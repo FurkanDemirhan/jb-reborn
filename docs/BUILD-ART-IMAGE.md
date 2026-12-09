@@ -1,6 +1,10 @@
 # Building the ART image (GT-I8200 / goldenve3g) from this repo
 
 **Status: written from the build chains used by the maintainer (scripts/art/*, /tmp/chain-rNN.sh); NOT yet replayed on a clean machine — expect to fix small things, and please open an issue.**
+**Overview:** sync AOSP 4.2.2 -> apply our patches -> create the ART tree -> build the ART runtime (host dex2oat, target libart/libjavacore/ICU) -> build the system image (it also compiles the boot image with the freshly built dex2oat) -> flash. Plan a few hours of build time and ~200 GB of disk.
+
+**Troubleshooting:** an empty/0-byte `boot.oat` means dex2oat aborted (see docs/HANDOFF.md, hard-coded vtable lengths); `crtbegin_dynamic.o` missing in the target ART build means the `-v jbr-out-art:/out` volume has no goldenve3g objects yet (build `libc`/`linker` once with `JBR_LUNCH=jbr_goldenve3g-eng scripts/dsh /work/scripts/jbr-make linker libdl`); if the image still contains old files after you changed an installed file set (e.g. CA certificates), delete the stale files from the product out directory and rebuild.
+
 Needs: macOS or Linux with Docker (Colima VM on macOS, ~40 GB RAM, 200 GB disk, case-sensitive volume), `repo`, git, python3, xz, `patch`.
 
 1. **AOSP 4.2.2 + our device tree**
