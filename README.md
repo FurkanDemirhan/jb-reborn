@@ -44,7 +44,9 @@ Related repo: device tree [`android_device_samsung_goldenve3g`](https://github.c
 Issues and PRs are welcome. Rules that keep the project coherent (`CLAUDE.md`): changes are commits on branch `jbr-dev` of the touched AOSP project exported with `scripts/export-patches`; every backport gets a row in `docs/04-backport-and-app-compat.md` with its RAM/size/boot cost; build failures go in `docs/BUILD-LOG.md`; priority is **app compatibility > Holo look > footprint**; nothing above Android 10; no secrets, IMEI/serials, blobs or keys in commits.
 
 ## License / notices
-Patches are derived from AOSP (Apache-2.0; the kernel is GPLv2) and keep their original licenses. Our own scripts, tests and documentation have **no license assigned yet** (to be decided by the maintainer). Android is a trademark of Google; this project is not affiliated with Google or Samsung.
+* Our code (scripts, tests, tools): **Apache-2.0** ([LICENSE](LICENSE)). Documentation: **CC BY 4.0** ([docs/LICENSE](docs/LICENSE)). Kernel patches: **GPL-2.0** ([kernel-patches/LICENSE](kernel-patches/LICENSE)).
+* `patches/` and `overlay/`: derived from AOSP and other upstream projects; each file keeps its original license (mostly Apache-2.0), see [NOTICE](NOTICE).
+* Android is a trademark of Google; this project is not affiliated with Google or Samsung. No Samsung proprietary files are included.
 
 ## Documents (read in this order)
 
