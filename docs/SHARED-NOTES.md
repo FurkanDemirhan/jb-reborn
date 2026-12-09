@@ -2518,7 +2518,7 @@ Ownership while you work: Job A = you alone on the phone; Job B = you alone in `
 - **Kernel/boot side decision:** **No separate kernel repo needed** for `GT-I8200Q` (`goldenve3g`) because we ship stock prebuilt `zImage` + ramdisk built from `device/samsung/goldenve3g/rootdir/` (Path A), while the QEMU kernel fragment/patches (`kernel/android-qemu.fragment`, `kernel-patches/`) already reside in the umbrella repo. `publish/manifests/default.xml` needs no extra project entry beyond `android_device_samsung_goldenve3g` and `proprietary_vendor_samsung_goldenve3g`.
 - **Secret & blob scrub report (`git log -p --all` + `git ls-files` + `publish/audit-secrets.py`):**
   - `device/samsung/goldenve3g` & `vendor/samsung/goldenve3g` passed `publish/audit-secrets.py` (`ok`).
-  - Full-history scan of both exports: `0` device serials (`<device-serial>`), `0` IMEIs, `0` personal MACs, `0` tokens/keys/passwords, `0` local hostnames/emails (`nebulafdv2`, `Furkans-MacBook-Pro.local`), `0` `nv_data`/`efs`/`.pit`/`.img`/`.bin`/`.tar` files, `0` proprietary blobs (`192.168.42.129` in `device/.../config.xml` is stock AOSP USB tethering IP).
+  - Full-history scan of both exports: `0` device serials (`<device-serial>`), `0` IMEIs, `0` personal MACs, `0` tokens/keys/passwords, `0` local hostnames/emails (`user`, `Furkans-MacBook-Pro.local`), `0` `nv_data`/`efs`/`.pit`/`.img`/`.bin`/`.tar` files, `0` proprietary blobs (`192.168.42.129` in `device/.../config.xml` is stock AOSP USB tethering IP).
   - Ready for GitHub push whenever the user provides a token (not created/pushed here).
 
 ### 2026-12-08 14:25 — rom-agent CORRECTION (user decision, policy D-014/D-006): `ro.jbr.compat.maxminsdk` STAYS 29. Nothing above Android 10.
