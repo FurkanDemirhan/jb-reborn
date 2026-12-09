@@ -1,0 +1,130 @@
+From a2b9d47522e16088a1dd472f956122540143b79a Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Sun, 6 Dec 2026 00:34:35 +0300
+Subject: [PATCH] jbr [C64]: Notification concrete, hide failing
+ MediaCodecInfo, ro.jbr.largeheap_packages
+
+Change-Id: I1f62c6153f91038be29ca682fec36152c4e47e97
+---
+ core/java/android/app/ActivityThread.java    | 11 ++++++++-
+ core/java/android/app/Notification.java      | 17 +++++++++----
+ media/java/android/media/MediaCodecList.java | 26 +++++++++++++++++---
+ 3 files changed, 45 insertions(+), 9 deletions(-)
+
+diff --git a/core/java/android/app/ActivityThread.java b/core/java/android/app/ActivityThread.java
+index 65537cf6..c70ae478 100644
+--- a/core/java/android/app/ActivityThread.java
++++ b/core/java/android/app/ActivityThread.java
+@@ -1567,6 +1567,14 @@ public final class ActivityThread {
+         return sThreadLocal.get();
+     }
+ 
++    /** jbr [C64]: ro.jbr.largeheap_packages = comma list of packages treated as android:largeHeap="true". */
++    private static boolean jbrLargeHeapPackage(String pkg) {
++        String list = android.os.SystemProperties.get("ro.jbr.largeheap_packages", "");
++        if (pkg == null || list.length() == 0) return false;
++        for (String p : list.split(",")) if (pkg.equals(p.trim())) return true;
++        return false;
++    }
++
+     /** jbr [C61]: hidden API 18 (microG and others reflect on it). @hide */
+     public static String currentProcessName() {
+         return currentPackageName();   // 4.2's currentPackageName() already returns the process name
+@@ -4402,7 +4410,8 @@ public final class ActivityThread {
+             mInstrumentation = new Instrumentation();
+         }
+ 
+-        if ((data.appInfo.flags&ApplicationInfo.FLAG_LARGE_HEAP) != 0) {
++        if ((data.appInfo.flags&ApplicationInfo.FLAG_LARGE_HEAP) != 0
++                || jbrLargeHeapPackage(data.appInfo.packageName)) {   // jbr [C64]
+             dalvik.system.VMRuntime.getRuntime().clearGrowthLimit();
+         }
+ 
+diff --git a/core/java/android/app/Notification.java b/core/java/android/app/Notification.java
+index dd799299..a28b8846 100644
+--- a/core/java/android/app/Notification.java
++++ b/core/java/android/app/Notification.java
+@@ -2535,13 +2535,15 @@ public class Notification implements Parcelable
+     /**
+      * jbr [compat stub]. @hide
+      */
+-    public static abstract class DecoratedCustomViewStyle extends android.app.Notification.Style {
++    public static class DecoratedCustomViewStyle extends android.app.Notification.Style {
+         public DecoratedCustomViewStyle() { }
++        /** jbr [C64]: plain 4.2 notification (no style-specific layout). */
++        public Notification build() { checkBuilder(); return mBuilder.buildUnstyled(); }
+     }
+     /**
+      * jbr [compat stub]. @hide
+      */
+-    public static abstract class DecoratedMediaCustomViewStyle extends android.app.Notification.MediaStyle {
++    public static class DecoratedMediaCustomViewStyle extends android.app.Notification.MediaStyle {
+         public DecoratedMediaCustomViewStyle() { }
+     }
+     /**
+@@ -2553,16 +2555,21 @@ public class Notification implements Parcelable
+     /**
+      * jbr [compat stub]. @hide
+      */
+-    public static abstract class MediaStyle extends android.app.Notification.Style {
++    public static class MediaStyle extends android.app.Notification.Style {
+         public MediaStyle() { }
+-        public MediaStyle(android.app.Notification.Builder p0) { }
++        public MediaStyle(android.app.Notification.Builder p0) { setBuilder(p0); }
+         public android.app.Notification.MediaStyle setMediaSession(android.media.session.MediaSession.Token p0) { return this; }
++        public android.app.Notification.MediaStyle setShowActionsInCompactView(int... actions) { return this; }
++        /** jbr [C64]: plain 4.2 notification (no style-specific layout). */
++        public Notification build() { checkBuilder(); return mBuilder.buildUnstyled(); }
+     }
+     /**
+      * jbr [compat stub]. @hide
+      */
+-    public static abstract class MessagingStyle extends android.app.Notification.Style {
++    public static class MessagingStyle extends android.app.Notification.Style {
+         public static final int MAXIMUM_RETAINED_MESSAGES = 25;
++        /** jbr [C64]: plain 4.2 notification (no style-specific layout). */
++        public Notification build() { checkBuilder(); return mBuilder.buildUnstyled(); }
+         public MessagingStyle(CharSequence p0) { }
+         public MessagingStyle(android.app.Person p0) { }
+         public android.app.Notification.MessagingStyle addHistoricMessage(android.app.Notification.MessagingStyle.Message p0) { return this; }
+diff --git a/media/java/android/media/MediaCodecList.java b/media/java/android/media/MediaCodecList.java
+index ae44f1d4..3b85ccda 100644
+--- a/media/java/android/media/MediaCodecList.java
++++ b/media/java/android/media/MediaCodecList.java
+@@ -136,10 +136,30 @@ final public class MediaCodecList {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
++    private static MediaCodecInfo[] sJbrUsable;   // jbr [C64]
++
+     public android.media.MediaCodecInfo[] getCodecInfos() {
+-        MediaCodecInfo[] out = new MediaCodecInfo[getCodecCount()];
+-        for (int i = 0; i < out.length; i++) out[i] = getCodecInfoAt(i);
+-        return out;
++        synchronized (MediaCodecList.class) {
++            if (sJbrUsable == null) {   // jbr [C64]: drop codecs whose capabilities cannot be queried (missing OMX component)
++                java.util.ArrayList<MediaCodecInfo> ok = new java.util.ArrayList<MediaCodecInfo>();
++                for (int i = 0; i < getCodecCount(); i++) {
++                    MediaCodecInfo info = getCodecInfoAt(i);
++                    boolean usable = true;
++                    for (String t : info.getSupportedTypes()) {
++                        try {
++                            info.getCapabilitiesForType(t);
++                        } catch (RuntimeException e) {
++                            usable = false;
++                            android.util.Log.w("MediaCodecList", "jbr: hiding " + info.getName() + " (" + t + "): " + e);
++                            break;
++                        }
++                    }
++                    if (usable) ok.add(info);
++                }
++                sJbrUsable = ok.toArray(new MediaCodecInfo[ok.size()]);
++            }
++            return sJbrUsable.clone();
++        }
+     }
+     // jbr-stubgen end
+ }
+-- 
+2.56.1
+

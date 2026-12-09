@@ -1,0 +1,155 @@
+From 8ecea01e0d02c9f093b3a728bf5b7fa4283c505b Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Sat, 5 Dec 2026 10:46:02 +0300
+Subject: [PATCH] jbr [C60]: split APK support via jbr_splits + .splits asset
+ loading
+
+Change-Id: I44cba5e70553abe05197e1212ebe197699db3d70
+---
+ core/java/android/app/ActivityThread.java     |  9 +++
+ .../android/content/pm/PackageInstaller.java  | 21 ++++--
+ .../server/pm/PackageManagerService.java      | 66 +++++++++++++++++++
+ 3 files changed, 91 insertions(+), 5 deletions(-)
+
+diff --git a/core/java/android/app/ActivityThread.java b/core/java/android/app/ActivityThread.java
+index 05598e89..6d93b5bc 100644
+--- a/core/java/android/app/ActivityThread.java
++++ b/core/java/android/app/ActivityThread.java
+@@ -1691,6 +1691,15 @@ public final class ActivityThread {
+         if (assets.addAssetPath(resDir) == 0) {
+             return null;
+         }
++        if (resDir != null && resDir.endsWith(".apk")) {   // jbr [C60]: installed split APKs (density/language/ABI)
++            final String[] splits = new java.io.File(resDir.substring(0, resDir.length() - 4) + ".splits").list();
++            if (splits != null) {
++                java.util.Arrays.sort(splits);
++                for (String n : splits) {
++                    if (n.endsWith(".apk")) assets.addAssetPath(resDir.substring(0, resDir.length() - 4) + ".splits/" + n);
++                }
++            }
++        }
+ 
+         //Slog.i(TAG, "Resource: key=" + key + ", display metrics=" + metrics);
+         DisplayMetrics dm = getDisplayMetricsLocked(displayId, null);
+diff --git a/core/java/android/content/pm/PackageInstaller.java b/core/java/android/content/pm/PackageInstaller.java
+index cf8774fe..bca4c5db 100644
+--- a/core/java/android/content/pm/PackageInstaller.java
++++ b/core/java/android/content/pm/PackageInstaller.java
+@@ -190,13 +190,22 @@ public class PackageInstaller {
+         File[] files = s.dir.listFiles();
+         List<File> apks = new ArrayList<File>();
+         if (files != null) for (File f : files) if (f.length() > 0) apks.add(f);
+-        if (apks.size() != 1) {
+-            String msg = apks.isEmpty() ? "Session contains no APK" : "Split APKs (" + apks.size() + " files) cannot be installed on this platform";
+-            sendStatus(statusReceiver, s.id, s.params.mAppPackageName, apks.isEmpty() ? STATUS_FAILURE_INVALID : STATUS_FAILURE_INCOMPATIBLE, msg, null);
++        if (apks.isEmpty()) {
++            sendStatus(statusReceiver, s.id, s.params.mAppPackageName, STATUS_FAILURE_INVALID, "Session contains no APK", null);
+             notifyCallbacks(s.id, 3, false, 0f);
+             return;
+         }
+-        File apk = apks.get(0);
++        // jbr [C60]: split APKs -- base = "base.apk" (else the largest); the others ride along in the install URI
++        File apk = null;
++        for (File f : apks) if (f.getName().equals("base.apk")) apk = f;
++        if (apk == null) for (File f : apks) if (apk == null || f.length() > apk.length()) apk = f;
++        StringBuilder splits = new StringBuilder();
++        for (File f : apks) {
++            if (f == apk) continue;
++            f.setReadable(true, false);
++            if (splits.length() > 0) splits.append(':');
++            splits.append(f.getAbsolutePath());
++        }
+         // the platform installer runs as another uid: make the staged APK readable through the whole path
+         apk.setReadable(true, false);
+         for (File d = apk.getParentFile(); d != null && !d.equals(mContext.getFilesDir().getParentFile()); d = d.getParentFile()) {
+@@ -205,7 +214,9 @@ public class PackageInstaller {
+         mContext.getCacheDir().setExecutable(true, false);
+         mContext.getCacheDir().getParentFile().setExecutable(true, false);
+         final String pkg = s.params.mAppPackageName != null ? s.params.mAppPackageName : packageNameOf(apk);
+-        Intent confirm = new Intent(Intent.ACTION_INSTALL_PACKAGE).setDataAndType(Uri.fromFile(apk), "application/vnd.android.package-archive")
++        Uri apkUri = Uri.fromFile(apk);
++        if (splits.length() > 0) apkUri = apkUri.buildUpon().appendQueryParameter("jbr_splits", splits.toString()).build();   // jbr [C60]
++        Intent confirm = new Intent(Intent.ACTION_INSTALL_PACKAGE).setDataAndType(apkUri, "application/vnd.android.package-archive")
+                 .putExtra(Intent.EXTRA_RETURN_RESULT, false).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+         if (pkg != null) {   // report success when the package (re)appears
+             IntentFilter f = new IntentFilter(Intent.ACTION_PACKAGE_ADDED);
+diff --git a/services/java/com/android/server/pm/PackageManagerService.java b/services/java/com/android/server/pm/PackageManagerService.java
+index 8b69c53e..d24bd4c9 100644
+--- a/services/java/com/android/server/pm/PackageManagerService.java
++++ b/services/java/com/android/server/pm/PackageManagerService.java
+@@ -7995,6 +7995,72 @@ public class PackageManagerService extends IPackageManager.Stub {
+                 res.newUsers = ps.queryInstalledUsers(sUserManager.getUserIds(), true);
+             }
+         }
++        if (res.returnCode == PackageManager.INSTALL_SUCCEEDED) {
++            jbrInstallSplits(args.packageURI, pkg);   // jbr [C60]
++        }
++    }
++
++    /** jbr [C60]: split APKs listed in the install URI -> /data/app/<pkg>-N.splits/ + their native libraries. */
++    private void jbrInstallSplits(Uri uri, PackageParser.Package pkg) {
++        final String base = pkg.applicationInfo.sourceDir;
++        if (base == null || !base.endsWith(".apk") || isForwardLocked(pkg) || isExternal(pkg)) return;
++        final File dir = new File(base.substring(0, base.length() - 4) + ".splits");
++        final File[] siblings = dir.getParentFile().listFiles();
++        if (siblings != null) {
++            for (File f : siblings) {   // stale splits of older installs of this package
++                if (!f.equals(dir) && f.isDirectory() && f.getName().startsWith(pkg.packageName + "-")
++                        && f.getName().endsWith(".splits")) {
++                    jbrDeleteTree(f);
++                }
++            }
++        }
++        final String list = uri != null && "file".equals(uri.getScheme()) ? uri.getQueryParameter("jbr_splits") : null;
++        if (list == null || list.length() == 0) return;
++        jbrDeleteTree(dir);
++        if (!dir.mkdirs()) {
++            Slog.w(TAG, "jbr: cannot create " + dir);
++            return;
++        }
++        FileUtils.setPermissions(dir.getPath(), 0755, -1, -1);
++        final File libDir = pkg.applicationInfo.nativeLibraryDir != null ? new File(pkg.applicationInfo.nativeLibraryDir) : null;
++        for (String path : list.split(":")) {
++            final File src = new File(path);
++            if (!src.isFile() || !path.endsWith(".apk")) continue;
++            if (!jbrSplitSignedLikeBase(src, pkg)) {
++                Slog.w(TAG, "jbr: split " + src.getName() + " of " + pkg.packageName + " skipped (signature differs / unreadable)");
++                continue;
++            }
++            final File dst = new File(dir, src.getName());
++            if (!FileUtils.copyFile(src, dst)) {
++                Slog.w(TAG, "jbr: copying split " + src + " failed");
++                continue;
++            }
++            FileUtils.setPermissions(dst.getPath(), 0644, -1, -1);
++            if (libDir != null) {
++                if (!libDir.isDirectory() && libDir.mkdirs()) FileUtils.setPermissions(libDir.getPath(), 0755, -1, -1);
++                final int r = NativeLibraryHelper.copyNativeBinariesIfNeededLI(dst, libDir);
++                if (r != PackageManager.INSTALL_SUCCEEDED) Slog.w(TAG, "jbr: native libs of split " + dst.getName() + ": " + r);
++            }
++            Slog.i(TAG, "jbr: installed split " + dst.getName() + " for " + pkg.packageName);
++        }
++    }
++
++    private boolean jbrSplitSignedLikeBase(File f, PackageParser.Package pkg) {
++        try {
++            final PackageParser pp = new PackageParser(f.getPath());
++            final PackageParser.Package sp = pp.parsePackage(f, f.getPath(), mMetrics, 0);
++            if (sp == null || !pkg.packageName.equals(sp.packageName) || !pp.collectCertificates(sp, 0)) return false;
++            return pkg.mSignatures != null && compareSignatures(pkg.mSignatures, sp.mSignatures) == PackageManager.SIGNATURE_MATCH;
++        } catch (RuntimeException e) {
++            Slog.w(TAG, "jbr: cannot verify split " + f, e);
++            return false;
++        }
++    }
++
++    private static void jbrDeleteTree(File f) {
++        final File[] kids = f.listFiles();
++        if (kids != null) for (File k : kids) jbrDeleteTree(k);
++        f.delete();
+     }
+ 
+     private static boolean isForwardLocked(PackageParser.Package pkg) {
+-- 
+2.56.1
+

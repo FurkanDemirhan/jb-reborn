@@ -1,0 +1,184 @@
+From d92a9fc89780931e842714ff831a73349f1a2e6f Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Sat, 5 Dec 2026 23:38:01 +0300
+Subject: [PATCH] jbr [C61]: ResourceTypes split lookup, DSA v2 sigs,
+ InputConnection stubs, currentProcessName
+
+Change-Id: I2f610ac536286c4f97da6fcd13b56633547d8c4e
+---
+ core/java/android/app/ActivityThread.java     |  5 ++
+ .../pm/ApkSignatureSchemeV2Verifier.java      | 67 +++++++++++++++++--
+ .../view/inputmethod/InputConnection.java     |  6 ++
+ .../internal/view/InputConnectionWrapper.java |  9 +++
+ libs/androidfw/ResourceTypes.cpp              |  5 +-
+ 5 files changed, 82 insertions(+), 10 deletions(-)
+
+diff --git a/core/java/android/app/ActivityThread.java b/core/java/android/app/ActivityThread.java
+index 6d93b5bc..65537cf6 100644
+--- a/core/java/android/app/ActivityThread.java
++++ b/core/java/android/app/ActivityThread.java
+@@ -1567,6 +1567,11 @@ public final class ActivityThread {
+         return sThreadLocal.get();
+     }
+ 
++    /** jbr [C61]: hidden API 18 (microG and others reflect on it). @hide */
++    public static String currentProcessName() {
++        return currentPackageName();   // 4.2's currentPackageName() already returns the process name
++    }
++
+     public static String currentPackageName() {
+         ActivityThread am = currentActivityThread();
+         return (am != null && am.mBoundApplication != null)
+diff --git a/core/java/android/content/pm/ApkSignatureSchemeV2Verifier.java b/core/java/android/content/pm/ApkSignatureSchemeV2Verifier.java
+index 59aa73d4..658c5b1a 100644
+--- a/core/java/android/content/pm/ApkSignatureSchemeV2Verifier.java
++++ b/core/java/android/content/pm/ApkSignatureSchemeV2Verifier.java
+@@ -151,14 +151,25 @@ public final class ApkSignatureSchemeV2Verifier {
+ 
+         // 1. the signature over the signed data
+         PublicKey pk = KeyFactory.getInstance(keyAlgorithm(bestAlgo)).generatePublic(new X509EncodedKeySpec(publicKey));
+-        Signature s = Signature.getInstance(jcaName(bestAlgo));
+-        AlgorithmParameterSpec params = params(bestAlgo);
+-        if (params != null) {
+-            s.setParameter(params);
++        boolean ok;
++        Signature s = null;
++        try {
++            s = Signature.getInstance(jcaName(bestAlgo));
++        } catch (java.security.NoSuchAlgorithmException e) {
++            if (bestAlgo != 0x0301) throw e;
++        }
++        if (s == null) {
++            ok = jbrDsaSha256Verify(pk, signedData, bestSig);   // jbr [C61]
++        } else {
++            AlgorithmParameterSpec params = params(bestAlgo);
++            if (params != null) {
++                s.setParameter(params);
++            }
++            s.initVerify(pk);
++            s.update(signedData);
++            ok = s.verify(bestSig);
+         }
+-        s.initVerify(pk);
+-        s.update(signedData);
+-        if (!s.verify(bestSig)) {
++        if (!ok) {
+             throw new SecurityException("APK Signature Scheme v2 signature did not verify");
+         }
+ 
+@@ -307,10 +318,52 @@ public final class ApkSignatureSchemeV2Verifier {
+         }
+     }
+ 
++    /** jbr [C61]: FIPS 186 DSA verification with SHA-256 (4.2's provider has only SHA1withDSA). */
++    static boolean jbrDsaSha256Verify(PublicKey pk, byte[] data, byte[] der) throws GeneralSecurityException {
++        if (!(pk instanceof java.security.interfaces.DSAPublicKey)) throw new java.security.InvalidKeyException("not a DSA key");
++        java.security.interfaces.DSAPublicKey k = (java.security.interfaces.DSAPublicKey) pk;
++        java.math.BigInteger p = k.getParams().getP(), q = k.getParams().getQ(), g = k.getParams().getG(), y = k.getY();
++        java.math.BigInteger r, sv;
++        try {
++            ByteBuffer b = ByteBuffer.wrap(der);
++            if (b.get() != 0x30) return false;
++            derLen(b);
++            r = derInt(b);
++            sv = derInt(b);
++        } catch (RuntimeException e) {
++            return false;   // malformed DER
++        }
++        if (r.signum() <= 0 || sv.signum() <= 0 || r.compareTo(q) >= 0 || sv.compareTo(q) >= 0) return false;
++        byte[] h = MessageDigest.getInstance("SHA-256").digest(data);
++        java.math.BigInteger z = new java.math.BigInteger(1, h);
++        if (h.length * 8 > q.bitLength()) z = z.shiftRight(h.length * 8 - q.bitLength());
++        java.math.BigInteger w = sv.modInverse(q);
++        java.math.BigInteger u1 = z.multiply(w).mod(q), u2 = r.multiply(w).mod(q);
++        return g.modPow(u1, p).multiply(y.modPow(u2, p)).mod(p).mod(q).equals(r);
++    }
++
++    private static int derLen(ByteBuffer b) {
++        int l = b.get() & 0xff;
++        if ((l & 0x80) != 0) {
++            int n = l & 0x7f;
++            l = 0;
++            for (int i = 0; i < n; i++) l = (l << 8) | (b.get() & 0xff);
++        }
++        return l;
++    }
++
++    private static java.math.BigInteger derInt(ByteBuffer b) {
++        if (b.get() != 0x02) throw new IllegalArgumentException("INTEGER expected");
++        byte[] x = new byte[derLen(b)];
++        b.get(x);
++        return new java.math.BigInteger(x);
++    }
++
+     private static boolean isSupported(int algo) {
+         if (rank(algo) < 0) {
+             return false;
+         }
++        if (algo == 0x0301) return true;   // jbr [C61]: verified by jbrDsaSha256Verify when the provider lacks SHA256withDSA
+         try {
+             Signature s = Signature.getInstance(jcaName(algo));
+             AlgorithmParameterSpec p = params(algo);
+diff --git a/core/java/android/view/inputmethod/InputConnection.java b/core/java/android/view/inputmethod/InputConnection.java
+index 76c6d19b..4cfe7e8e 100644
+--- a/core/java/android/view/inputmethod/InputConnection.java
++++ b/core/java/android/view/inputmethod/InputConnection.java
+@@ -31,6 +31,12 @@ import android.view.KeyEvent;
+  * application does not break when new methods are added to the interface.
+  */
+ public interface InputConnection {
++    // jbr [C61]: API 21-25 members (both framework implementations already have them; apps call them through this interface)
++    /** @hide */ public boolean requestCursorUpdates(int cursorUpdateMode);
++    /** @hide */ public android.os.Handler getHandler();
++    /** @hide */ public void closeConnection();
++    /** @hide */ public boolean deleteSurroundingTextInCodePoints(int beforeLength, int afterLength);
++    /** @hide */ public boolean commitContent(InputContentInfo inputContentInfo, int flags, android.os.Bundle opts);
+     /**
+      * Flag for use with {@link #getTextAfterCursor} and
+      * {@link #getTextBeforeCursor} to have style information returned along
+diff --git a/core/java/com/android/internal/view/InputConnectionWrapper.java b/core/java/com/android/internal/view/InputConnectionWrapper.java
+index 9024d8da..5eaf6ba1 100644
+--- a/core/java/com/android/internal/view/InputConnectionWrapper.java
++++ b/core/java/com/android/internal/view/InputConnectionWrapper.java
+@@ -396,6 +396,15 @@ public class InputConnectionWrapper implements InputConnection {
+         }
+     }
+ 
++    // jbr [C61]: API 21-25 InputConnection members (not forwarded to the IME process on this platform)
++    public boolean requestCursorUpdates(int cursorUpdateMode) { return false; }
++    public android.os.Handler getHandler() { return null; }
++    public void closeConnection() { }
++    public boolean deleteSurroundingTextInCodePoints(int beforeLength, int afterLength) {
++        return deleteSurroundingText(beforeLength, afterLength);
++    }
++    public boolean commitContent(android.view.inputmethod.InputContentInfo inputContentInfo, int flags, Bundle opts) { return false; }
++
+     public boolean reportFullscreenMode(boolean enabled) {
+         try {
+             mIInputContext.reportFullscreenMode(enabled);
+diff --git a/libs/androidfw/ResourceTypes.cpp b/libs/androidfw/ResourceTypes.cpp
+index 029c7111..fd40271b 100644
+--- a/libs/androidfw/ResourceTypes.cpp
++++ b/libs/androidfw/ResourceTypes.cpp
+@@ -3079,7 +3079,7 @@ ssize_t ResTable::getResource(uint32_t resID, Res_value* outValue, bool mayBeBag
+             // package is an overlay package (ip != 0), this simply means the
+             // overlay package did not specify a default.
+             // Non-overlay packages are still required to provide a default.
+-            if (offset < 0 && ip == 0) {
++            if (offset < 0 && ip == 0 && bestPackage == NULL) {   // jbr [C61]: a split (later package) may supply it
+                 ALOGW("Failure getting entry for 0x%08x (t=%d e=%d) in package %zd (error %d)\n",
+                         resID, T, E, ip, (int)offset);
+                 rc = offset;
+@@ -3358,8 +3358,7 @@ ssize_t ResTable::getBagLocked(uint32_t resID, const bag_entry** outBag,
+             // package is an overlay package (ip != 0), this simply means the
+             // overlay package did not specify a default.
+             // Non-overlay packages are still required to provide a default.
+-            if (offset < 0 && ip == 0) {
+-                if (set) free(set);
++            if (offset < 0 && ip == 0 && set == NULL) {   // jbr [C61]: keep what split packages supplied
+                 return offset;
+             }
+             continue;
+-- 
+2.56.1
+

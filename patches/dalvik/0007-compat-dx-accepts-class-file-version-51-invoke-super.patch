@@ -1,0 +1,552 @@
+From 32a519dc97d09b2eb85c7fb1659d734c714e2f46 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Thu, 3 Dec 2026 15:33:23 +0300
+Subject: [PATCH] [compat] dx accepts class file version 51; invoke-super on
+ interface default methods (METHOD_SUPER), regenerated mterp
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Change-Id: I614af60890dff063177f65d9caa018981e07ccba
+---
+ .../android/dx/cf/direct/DirectClassFile.java  |  3 ++-
+ vm/analysis/CodeVerify.cpp                     |  8 +++++---
+ vm/analysis/Optimize.cpp                       |  8 ++++++--
+ vm/mterp/armv5te/OP_INVOKE_SUPER.S             |  9 ++++++++-
+ vm/mterp/c/gotoTargets.cpp                     |  9 ++++++++-
+ vm/mterp/common/asm-constants.h                |  1 +
+ vm/mterp/out/InterpAsm-armv5te-vfp.S           | 18 ++++++++++++++++--
+ vm/mterp/out/InterpAsm-armv5te.S               | 18 ++++++++++++++++--
+ vm/mterp/out/InterpAsm-armv7-a-neon.S          | 18 ++++++++++++++++--
+ vm/mterp/out/InterpAsm-armv7-a.S               | 18 ++++++++++++++++--
+ vm/mterp/out/InterpC-allstubs.cpp              |  9 ++++++++-
+ vm/mterp/out/InterpC-mips.cpp                  |  9 ++++++++-
+ vm/mterp/out/InterpC-portable.cpp              |  9 ++++++++-
+ vm/mterp/out/InterpC-x86.cpp                   |  9 ++++++++-
+ vm/oo/Resolve.cpp                              |  2 ++
+ vm/oo/Resolve.h                                |  3 ++-
+ 16 files changed, 130 insertions(+), 21 deletions(-)
+
+diff --git a/dx/src/com/android/dx/cf/direct/DirectClassFile.java b/dx/src/com/android/dx/cf/direct/DirectClassFile.java
+index 4f1c85d..259ea88 100644
+--- a/dx/src/com/android/dx/cf/direct/DirectClassFile.java
++++ b/dx/src/com/android/dx/cf/direct/DirectClassFile.java
+@@ -68,7 +68,8 @@ public class DirectClassFile implements ClassFile {
+      *
+      * Note: if you change this, please change "java.class.version" in System.java.
+      */
+-    private static final int CLASS_FILE_MAX_MAJOR_VERSION = 50;
++    /** jbr [compat]: 51 (Java 7 class files, javac -source 1.7 -target 1.7) is accepted; no invokedynamic is produced for Java 7 source. */
++    private static final int CLASS_FILE_MAX_MAJOR_VERSION = 51;
+ 
+     /** maximum {@code .class} file minor version */
+     private static final int CLASS_FILE_MAX_MINOR_VERSION = 0;
+diff --git a/vm/analysis/CodeVerify.cpp b/vm/analysis/CodeVerify.cpp
+index e4ac580..654649c 100644
+--- a/vm/analysis/CodeVerify.cpp
++++ b/vm/analysis/CodeVerify.cpp
+@@ -1138,8 +1138,8 @@ static Method* verifyInvocationArgs(const Method* meth,
+     if (methodType == METHOD_INTERFACE) {
+         resMethod = dvmOptResolveInterfaceMethod(meth->clazz, pDecInsn->vB);
+     } else {
+-        resMethod = dvmOptResolveMethod(meth->clazz, pDecInsn->vB, methodType,
+-            pFailure);
++        resMethod = dvmOptResolveMethod(meth->clazz, pDecInsn->vB,
++            (isSuper && methodType == METHOD_VIRTUAL) ? METHOD_SUPER : methodType, pFailure);
+     }
+     if (resMethod == NULL) {
+         /* failed; print a meaningful failure message */
+@@ -1200,7 +1200,9 @@ static Method* verifyInvocationArgs(const Method* meth,
+     if (isSuper) {
+         assert(methodType == METHOD_VIRTUAL);
+         ClassObject* super = meth->clazz->super;
+-        if (super == NULL || resMethod->methodIndex > super->vtableCount) {
++        if (dvmIsInterfaceClass(resMethod->clazz)) {
++            /* jbr [compat]: Iface.super.m() - the interpreter calls the interface's default method itself */
++        } else if (super == NULL || resMethod->methodIndex > super->vtableCount) {
+             char* desc = dexProtoCopyMethodDescriptor(&resMethod->prototype);
+             LOG_VFY("VFY: invalid invoke-super from %s.%s to super %s.%s %s",
+                     meth->clazz->descriptor, meth->name,
+diff --git a/vm/analysis/Optimize.cpp b/vm/analysis/Optimize.cpp
+index f47700c..9d417eb 100644
+--- a/vm/analysis/Optimize.cpp
++++ b/vm/analysis/Optimize.cpp
+@@ -759,7 +759,8 @@ Method* dvmOptResolveMethod(ClassObject* referrer, u4 methodIdx,
+ 
+     assert(methodType == METHOD_DIRECT ||
+            methodType == METHOD_VIRTUAL ||
+-           methodType == METHOD_STATIC);
++           methodType == METHOD_STATIC ||
++           methodType == METHOD_SUPER);
+ 
+     LOGVV("--- resolving method %u (referrer=%s)", methodIdx,
+         referrer->descriptor);
+@@ -802,6 +803,9 @@ Method* dvmOptResolveMethod(ClassObject* referrer, u4 methodIdx,
+         if (methodType == METHOD_DIRECT) {
+             resMethod = dvmFindDirectMethod(resClass,
+                 dexStringById(pDvmDex->pDexFile, pMethodId->nameIdx), &proto);
++        } else if (methodType == METHOD_SUPER && dvmIsInterfaceClass(resClass)) {
++            resMethod = dvmFindInterfaceMethodHier(resClass,
++                dexStringById(pDvmDex->pDexFile, pMethodId->nameIdx), &proto);
+         } else if (methodType == METHOD_STATIC && dvmIsInterfaceClass(resClass)) {
+             resMethod = dvmFindDirectMethod(resClass,
+                 dexStringById(pDvmDex->pDexFile, pMethodId->nameIdx), &proto);
+@@ -826,7 +830,7 @@ Method* dvmOptResolveMethod(ClassObject* referrer, u4 methodIdx,
+                     *pFailure = VERIFY_ERROR_CLASS_CHANGE;
+                 return NULL;
+             }
+-        } else if (methodType == METHOD_VIRTUAL) {
++        } else if (methodType == METHOD_VIRTUAL || methodType == METHOD_SUPER) {
+             if (dvmIsStaticMethod(resMethod)) {
+                 ALOGD("DexOpt: wanted instance, got static for method %s.%s",
+                     resClass->descriptor, resMethod->name);
+diff --git a/vm/mterp/armv5te/OP_INVOKE_SUPER.S b/vm/mterp/armv5te/OP_INVOKE_SUPER.S
+index b1d1411..a2e7452 100644
+--- a/vm/mterp/armv5te/OP_INVOKE_SUPER.S
++++ b/vm/mterp/armv5te/OP_INVOKE_SUPER.S
+@@ -33,6 +33,10 @@
+      *  r10 = method->clazz
+      */
+ .L${opcode}_continue:
++    ldr     r1, [r0, #offMethod_clazz]          @ jbr [compat]: r1<- baseMethod->clazz
++    ldr     r2, [r1, #offClassObject_accessFlags]
++    tst     r2, #0x200                          @ ACC_INTERFACE: Iface.super.m() calls the default method itself
++    bne     .L${opcode}_iface
+     ldr     r1, [r10, #offClassObject_super]    @ r1<- method->clazz->super
+     ldrh    r2, [r0, #offMethod_methodIndex]    @ r2<- baseMethod->methodIndex
+     ldr     r3, [r1, #offClassObject_vtableCount]   @ r3<- super->vtableCount
+@@ -43,9 +47,12 @@
+     ldr     r0, [r1, r2, lsl #2]        @ r3<- vtable[methodIndex]
+     bl      common_invokeMethod${routine} @ continue on
+ 
++.L${opcode}_iface:
++    bl      common_invokeMethod${routine} @ r0 = the interface's default method
++
+ .L${opcode}_resolve:
+     mov     r0, r10                     @ r0<- method->clazz
+-    mov     r2, #METHOD_VIRTUAL         @ resolver method type
++    mov     r2, #METHOD_SUPER           @ resolver method type (jbr: may name an interface)
+     bl      dvmResolveMethod            @ r0<- call(clazz, ref, flags)
+     cmp     r0, #0                      @ got null?
+     bne     .L${opcode}_continue        @ no, continue
+diff --git a/vm/mterp/c/gotoTargets.cpp b/vm/mterp/c/gotoTargets.cpp
+index 452bee8..8b48783 100644
+--- a/vm/mterp/c/gotoTargets.cpp
++++ b/vm/mterp/c/gotoTargets.cpp
+@@ -233,13 +233,19 @@ GOTO_TARGET(invokeSuper, bool methodCallRange)
+          */
+         baseMethod = dvmDexGetResolvedMethod(methodClassDex, ref);
+         if (baseMethod == NULL) {
+-            baseMethod = dvmResolveMethod(curMethod->clazz, ref,METHOD_VIRTUAL);
++            baseMethod = dvmResolveMethod(curMethod->clazz, ref,METHOD_SUPER);
+             if (baseMethod == NULL) {
+                 ILOGV("+ unknown method or access denied");
+                 GOTO_exceptionThrown();
+             }
+         }
+ 
++        if (dvmIsInterfaceClass(baseMethod->clazz)) {
++            /* jbr [compat]: Iface.super.m(): call the interface's default method itself */
++            methodToCall = baseMethod;
++            goto jbr_super_invoke;
++        }
++
+         /*
+          * Combine the object we found with the vtable offset in the
+          * method's class.
+@@ -273,6 +279,7 @@ GOTO_TARGET(invokeSuper, bool methodCallRange)
+             methodToCall->clazz->descriptor, methodToCall->name);
+         assert(methodToCall != NULL);
+ 
++jbr_super_invoke:
+         GOTO_invokeMethod(methodCallRange, methodToCall, vsrc1, vdst);
+     }
+ GOTO_TARGET_END
+diff --git a/vm/mterp/common/asm-constants.h b/vm/mterp/common/asm-constants.h
+index 80b36fc..5fba856 100644
+--- a/vm/mterp/common/asm-constants.h
++++ b/vm/mterp/common/asm-constants.h
+@@ -281,6 +281,7 @@ MTERP_SIZEOF(sizeofMethodType,          MethodType, MTERP_SMALL_ENUM)
+ MTERP_CONSTANT(METHOD_DIRECT,       1)
+ MTERP_CONSTANT(METHOD_STATIC,       2)
+ MTERP_CONSTANT(METHOD_VIRTUAL,      3)
++MTERP_CONSTANT(METHOD_SUPER,        5)
+ MTERP_CONSTANT(METHOD_INTERFACE,    4)
+ 
+ /* ClassObject constants */
+diff --git a/vm/mterp/out/InterpAsm-armv5te-vfp.S b/vm/mterp/out/InterpAsm-armv5te-vfp.S
+index a7eeb50..603ec12 100644
+--- a/vm/mterp/out/InterpAsm-armv5te-vfp.S
++++ b/vm/mterp/out/InterpAsm-armv5te-vfp.S
+@@ -8963,6 +8963,10 @@ dvmAsmSisterStart:
+      *  r10 = method->clazz
+      */
+ .LOP_INVOKE_SUPER_continue:
++    ldr     r1, [r0, #offMethod_clazz]          @ jbr [compat]: r1<- baseMethod->clazz
++    ldr     r2, [r1, #offClassObject_accessFlags]
++    tst     r2, #0x200                          @ ACC_INTERFACE: Iface.super.m() calls the default method itself
++    bne     .LOP_INVOKE_SUPER_iface
+     ldr     r1, [r10, #offClassObject_super]    @ r1<- method->clazz->super
+     ldrh    r2, [r0, #offMethod_methodIndex]    @ r2<- baseMethod->methodIndex
+     ldr     r3, [r1, #offClassObject_vtableCount]   @ r3<- super->vtableCount
+@@ -8973,9 +8977,12 @@ dvmAsmSisterStart:
+     ldr     r0, [r1, r2, lsl #2]        @ r3<- vtable[methodIndex]
+     bl      common_invokeMethodNoRange @ continue on
+ 
++.LOP_INVOKE_SUPER_iface:
++    bl      common_invokeMethodNoRange @ r0 = the interface's default method
++
+ .LOP_INVOKE_SUPER_resolve:
+     mov     r0, r10                     @ r0<- method->clazz
+-    mov     r2, #METHOD_VIRTUAL         @ resolver method type
++    mov     r2, #METHOD_SUPER           @ resolver method type (jbr: may name an interface)
+     bl      dvmResolveMethod            @ r0<- call(clazz, ref, flags)
+     cmp     r0, #0                      @ got null?
+     bne     .LOP_INVOKE_SUPER_continue        @ no, continue
+@@ -9063,6 +9070,10 @@ dvmAsmSisterStart:
+      *  r10 = method->clazz
+      */
+ .LOP_INVOKE_SUPER_RANGE_continue:
++    ldr     r1, [r0, #offMethod_clazz]          @ jbr [compat]: r1<- baseMethod->clazz
++    ldr     r2, [r1, #offClassObject_accessFlags]
++    tst     r2, #0x200                          @ ACC_INTERFACE: Iface.super.m() calls the default method itself
++    bne     .LOP_INVOKE_SUPER_RANGE_iface
+     ldr     r1, [r10, #offClassObject_super]    @ r1<- method->clazz->super
+     ldrh    r2, [r0, #offMethod_methodIndex]    @ r2<- baseMethod->methodIndex
+     ldr     r3, [r1, #offClassObject_vtableCount]   @ r3<- super->vtableCount
+@@ -9073,9 +9084,12 @@ dvmAsmSisterStart:
+     ldr     r0, [r1, r2, lsl #2]        @ r3<- vtable[methodIndex]
+     bl      common_invokeMethodRange @ continue on
+ 
++.LOP_INVOKE_SUPER_RANGE_iface:
++    bl      common_invokeMethodRange @ r0 = the interface's default method
++
+ .LOP_INVOKE_SUPER_RANGE_resolve:
+     mov     r0, r10                     @ r0<- method->clazz
+-    mov     r2, #METHOD_VIRTUAL         @ resolver method type
++    mov     r2, #METHOD_SUPER           @ resolver method type (jbr: may name an interface)
+     bl      dvmResolveMethod            @ r0<- call(clazz, ref, flags)
+     cmp     r0, #0                      @ got null?
+     bne     .LOP_INVOKE_SUPER_RANGE_continue        @ no, continue
+diff --git a/vm/mterp/out/InterpAsm-armv5te.S b/vm/mterp/out/InterpAsm-armv5te.S
+index c0f27b3..f829e64 100644
+--- a/vm/mterp/out/InterpAsm-armv5te.S
++++ b/vm/mterp/out/InterpAsm-armv5te.S
+@@ -9421,6 +9421,10 @@ OP_CMPG_FLOAT_nan:
+      *  r10 = method->clazz
+      */
+ .LOP_INVOKE_SUPER_continue:
++    ldr     r1, [r0, #offMethod_clazz]          @ jbr [compat]: r1<- baseMethod->clazz
++    ldr     r2, [r1, #offClassObject_accessFlags]
++    tst     r2, #0x200                          @ ACC_INTERFACE: Iface.super.m() calls the default method itself
++    bne     .LOP_INVOKE_SUPER_iface
+     ldr     r1, [r10, #offClassObject_super]    @ r1<- method->clazz->super
+     ldrh    r2, [r0, #offMethod_methodIndex]    @ r2<- baseMethod->methodIndex
+     ldr     r3, [r1, #offClassObject_vtableCount]   @ r3<- super->vtableCount
+@@ -9431,9 +9435,12 @@ OP_CMPG_FLOAT_nan:
+     ldr     r0, [r1, r2, lsl #2]        @ r3<- vtable[methodIndex]
+     bl      common_invokeMethodNoRange @ continue on
+ 
++.LOP_INVOKE_SUPER_iface:
++    bl      common_invokeMethodNoRange @ r0 = the interface's default method
++
+ .LOP_INVOKE_SUPER_resolve:
+     mov     r0, r10                     @ r0<- method->clazz
+-    mov     r2, #METHOD_VIRTUAL         @ resolver method type
++    mov     r2, #METHOD_SUPER           @ resolver method type (jbr: may name an interface)
+     bl      dvmResolveMethod            @ r0<- call(clazz, ref, flags)
+     cmp     r0, #0                      @ got null?
+     bne     .LOP_INVOKE_SUPER_continue        @ no, continue
+@@ -9521,6 +9528,10 @@ OP_CMPG_FLOAT_nan:
+      *  r10 = method->clazz
+      */
+ .LOP_INVOKE_SUPER_RANGE_continue:
++    ldr     r1, [r0, #offMethod_clazz]          @ jbr [compat]: r1<- baseMethod->clazz
++    ldr     r2, [r1, #offClassObject_accessFlags]
++    tst     r2, #0x200                          @ ACC_INTERFACE: Iface.super.m() calls the default method itself
++    bne     .LOP_INVOKE_SUPER_RANGE_iface
+     ldr     r1, [r10, #offClassObject_super]    @ r1<- method->clazz->super
+     ldrh    r2, [r0, #offMethod_methodIndex]    @ r2<- baseMethod->methodIndex
+     ldr     r3, [r1, #offClassObject_vtableCount]   @ r3<- super->vtableCount
+@@ -9531,9 +9542,12 @@ OP_CMPG_FLOAT_nan:
+     ldr     r0, [r1, r2, lsl #2]        @ r3<- vtable[methodIndex]
+     bl      common_invokeMethodRange @ continue on
+ 
++.LOP_INVOKE_SUPER_RANGE_iface:
++    bl      common_invokeMethodRange @ r0 = the interface's default method
++
+ .LOP_INVOKE_SUPER_RANGE_resolve:
+     mov     r0, r10                     @ r0<- method->clazz
+-    mov     r2, #METHOD_VIRTUAL         @ resolver method type
++    mov     r2, #METHOD_SUPER           @ resolver method type (jbr: may name an interface)
+     bl      dvmResolveMethod            @ r0<- call(clazz, ref, flags)
+     cmp     r0, #0                      @ got null?
+     bne     .LOP_INVOKE_SUPER_RANGE_continue        @ no, continue
+diff --git a/vm/mterp/out/InterpAsm-armv7-a-neon.S b/vm/mterp/out/InterpAsm-armv7-a-neon.S
+index afa47db..33d491f 100644
+--- a/vm/mterp/out/InterpAsm-armv7-a-neon.S
++++ b/vm/mterp/out/InterpAsm-armv7-a-neon.S
+@@ -8900,6 +8900,10 @@ dvmAsmSisterStart:
+      *  r10 = method->clazz
+      */
+ .LOP_INVOKE_SUPER_continue:
++    ldr     r1, [r0, #offMethod_clazz]          @ jbr [compat]: r1<- baseMethod->clazz
++    ldr     r2, [r1, #offClassObject_accessFlags]
++    tst     r2, #0x200                          @ ACC_INTERFACE: Iface.super.m() calls the default method itself
++    bne     .LOP_INVOKE_SUPER_iface
+     ldr     r1, [r10, #offClassObject_super]    @ r1<- method->clazz->super
+     ldrh    r2, [r0, #offMethod_methodIndex]    @ r2<- baseMethod->methodIndex
+     ldr     r3, [r1, #offClassObject_vtableCount]   @ r3<- super->vtableCount
+@@ -8910,9 +8914,12 @@ dvmAsmSisterStart:
+     ldr     r0, [r1, r2, lsl #2]        @ r3<- vtable[methodIndex]
+     bl      common_invokeMethodNoRange @ continue on
+ 
++.LOP_INVOKE_SUPER_iface:
++    bl      common_invokeMethodNoRange @ r0 = the interface's default method
++
+ .LOP_INVOKE_SUPER_resolve:
+     mov     r0, r10                     @ r0<- method->clazz
+-    mov     r2, #METHOD_VIRTUAL         @ resolver method type
++    mov     r2, #METHOD_SUPER           @ resolver method type (jbr: may name an interface)
+     bl      dvmResolveMethod            @ r0<- call(clazz, ref, flags)
+     cmp     r0, #0                      @ got null?
+     bne     .LOP_INVOKE_SUPER_continue        @ no, continue
+@@ -9000,6 +9007,10 @@ dvmAsmSisterStart:
+      *  r10 = method->clazz
+      */
+ .LOP_INVOKE_SUPER_RANGE_continue:
++    ldr     r1, [r0, #offMethod_clazz]          @ jbr [compat]: r1<- baseMethod->clazz
++    ldr     r2, [r1, #offClassObject_accessFlags]
++    tst     r2, #0x200                          @ ACC_INTERFACE: Iface.super.m() calls the default method itself
++    bne     .LOP_INVOKE_SUPER_RANGE_iface
+     ldr     r1, [r10, #offClassObject_super]    @ r1<- method->clazz->super
+     ldrh    r2, [r0, #offMethod_methodIndex]    @ r2<- baseMethod->methodIndex
+     ldr     r3, [r1, #offClassObject_vtableCount]   @ r3<- super->vtableCount
+@@ -9010,9 +9021,12 @@ dvmAsmSisterStart:
+     ldr     r0, [r1, r2, lsl #2]        @ r3<- vtable[methodIndex]
+     bl      common_invokeMethodRange @ continue on
+ 
++.LOP_INVOKE_SUPER_RANGE_iface:
++    bl      common_invokeMethodRange @ r0 = the interface's default method
++
+ .LOP_INVOKE_SUPER_RANGE_resolve:
+     mov     r0, r10                     @ r0<- method->clazz
+-    mov     r2, #METHOD_VIRTUAL         @ resolver method type
++    mov     r2, #METHOD_SUPER           @ resolver method type (jbr: may name an interface)
+     bl      dvmResolveMethod            @ r0<- call(clazz, ref, flags)
+     cmp     r0, #0                      @ got null?
+     bne     .LOP_INVOKE_SUPER_RANGE_continue        @ no, continue
+diff --git a/vm/mterp/out/InterpAsm-armv7-a.S b/vm/mterp/out/InterpAsm-armv7-a.S
+index 9ce376e..0a6b680 100644
+--- a/vm/mterp/out/InterpAsm-armv7-a.S
++++ b/vm/mterp/out/InterpAsm-armv7-a.S
+@@ -8900,6 +8900,10 @@ dvmAsmSisterStart:
+      *  r10 = method->clazz
+      */
+ .LOP_INVOKE_SUPER_continue:
++    ldr     r1, [r0, #offMethod_clazz]          @ jbr [compat]: r1<- baseMethod->clazz
++    ldr     r2, [r1, #offClassObject_accessFlags]
++    tst     r2, #0x200                          @ ACC_INTERFACE: Iface.super.m() calls the default method itself
++    bne     .LOP_INVOKE_SUPER_iface
+     ldr     r1, [r10, #offClassObject_super]    @ r1<- method->clazz->super
+     ldrh    r2, [r0, #offMethod_methodIndex]    @ r2<- baseMethod->methodIndex
+     ldr     r3, [r1, #offClassObject_vtableCount]   @ r3<- super->vtableCount
+@@ -8910,9 +8914,12 @@ dvmAsmSisterStart:
+     ldr     r0, [r1, r2, lsl #2]        @ r3<- vtable[methodIndex]
+     bl      common_invokeMethodNoRange @ continue on
+ 
++.LOP_INVOKE_SUPER_iface:
++    bl      common_invokeMethodNoRange @ r0 = the interface's default method
++
+ .LOP_INVOKE_SUPER_resolve:
+     mov     r0, r10                     @ r0<- method->clazz
+-    mov     r2, #METHOD_VIRTUAL         @ resolver method type
++    mov     r2, #METHOD_SUPER           @ resolver method type (jbr: may name an interface)
+     bl      dvmResolveMethod            @ r0<- call(clazz, ref, flags)
+     cmp     r0, #0                      @ got null?
+     bne     .LOP_INVOKE_SUPER_continue        @ no, continue
+@@ -9000,6 +9007,10 @@ dvmAsmSisterStart:
+      *  r10 = method->clazz
+      */
+ .LOP_INVOKE_SUPER_RANGE_continue:
++    ldr     r1, [r0, #offMethod_clazz]          @ jbr [compat]: r1<- baseMethod->clazz
++    ldr     r2, [r1, #offClassObject_accessFlags]
++    tst     r2, #0x200                          @ ACC_INTERFACE: Iface.super.m() calls the default method itself
++    bne     .LOP_INVOKE_SUPER_RANGE_iface
+     ldr     r1, [r10, #offClassObject_super]    @ r1<- method->clazz->super
+     ldrh    r2, [r0, #offMethod_methodIndex]    @ r2<- baseMethod->methodIndex
+     ldr     r3, [r1, #offClassObject_vtableCount]   @ r3<- super->vtableCount
+@@ -9010,9 +9021,12 @@ dvmAsmSisterStart:
+     ldr     r0, [r1, r2, lsl #2]        @ r3<- vtable[methodIndex]
+     bl      common_invokeMethodRange @ continue on
+ 
++.LOP_INVOKE_SUPER_RANGE_iface:
++    bl      common_invokeMethodRange @ r0 = the interface's default method
++
+ .LOP_INVOKE_SUPER_RANGE_resolve:
+     mov     r0, r10                     @ r0<- method->clazz
+-    mov     r2, #METHOD_VIRTUAL         @ resolver method type
++    mov     r2, #METHOD_SUPER           @ resolver method type (jbr: may name an interface)
+     bl      dvmResolveMethod            @ r0<- call(clazz, ref, flags)
+     cmp     r0, #0                      @ got null?
+     bne     .LOP_INVOKE_SUPER_RANGE_continue        @ no, continue
+diff --git a/vm/mterp/out/InterpC-allstubs.cpp b/vm/mterp/out/InterpC-allstubs.cpp
+index 1ef8783..2414dce 100644
+--- a/vm/mterp/out/InterpC-allstubs.cpp
++++ b/vm/mterp/out/InterpC-allstubs.cpp
+@@ -3319,13 +3319,19 @@ GOTO_TARGET(invokeSuper, bool methodCallRange)
+          */
+         baseMethod = dvmDexGetResolvedMethod(methodClassDex, ref);
+         if (baseMethod == NULL) {
+-            baseMethod = dvmResolveMethod(curMethod->clazz, ref,METHOD_VIRTUAL);
++            baseMethod = dvmResolveMethod(curMethod->clazz, ref,METHOD_SUPER);
+             if (baseMethod == NULL) {
+                 ILOGV("+ unknown method or access denied");
+                 GOTO_exceptionThrown();
+             }
+         }
+ 
++        if (dvmIsInterfaceClass(baseMethod->clazz)) {
++            /* jbr [compat]: Iface.super.m(): call the interface's default method itself */
++            methodToCall = baseMethod;
++            goto jbr_super_invoke;
++        }
++
+         /*
+          * Combine the object we found with the vtable offset in the
+          * method's class.
+@@ -3359,6 +3365,7 @@ GOTO_TARGET(invokeSuper, bool methodCallRange)
+             methodToCall->clazz->descriptor, methodToCall->name);
+         assert(methodToCall != NULL);
+ 
++jbr_super_invoke:
+         GOTO_invokeMethod(methodCallRange, methodToCall, vsrc1, vdst);
+     }
+ GOTO_TARGET_END
+diff --git a/vm/mterp/out/InterpC-mips.cpp b/vm/mterp/out/InterpC-mips.cpp
+index 69260da..3ecc46f 100644
+--- a/vm/mterp/out/InterpC-mips.cpp
++++ b/vm/mterp/out/InterpC-mips.cpp
+@@ -1424,13 +1424,19 @@ GOTO_TARGET(invokeSuper, bool methodCallRange)
+          */
+         baseMethod = dvmDexGetResolvedMethod(methodClassDex, ref);
+         if (baseMethod == NULL) {
+-            baseMethod = dvmResolveMethod(curMethod->clazz, ref,METHOD_VIRTUAL);
++            baseMethod = dvmResolveMethod(curMethod->clazz, ref,METHOD_SUPER);
+             if (baseMethod == NULL) {
+                 ILOGV("+ unknown method or access denied");
+                 GOTO_exceptionThrown();
+             }
+         }
+ 
++        if (dvmIsInterfaceClass(baseMethod->clazz)) {
++            /* jbr [compat]: Iface.super.m(): call the interface's default method itself */
++            methodToCall = baseMethod;
++            goto jbr_super_invoke;
++        }
++
+         /*
+          * Combine the object we found with the vtable offset in the
+          * method's class.
+@@ -1464,6 +1470,7 @@ GOTO_TARGET(invokeSuper, bool methodCallRange)
+             methodToCall->clazz->descriptor, methodToCall->name);
+         assert(methodToCall != NULL);
+ 
++jbr_super_invoke:
+         GOTO_invokeMethod(methodCallRange, methodToCall, vsrc1, vdst);
+     }
+ GOTO_TARGET_END
+diff --git a/vm/mterp/out/InterpC-portable.cpp b/vm/mterp/out/InterpC-portable.cpp
+index 0328aa8..cb27f7a 100644
+--- a/vm/mterp/out/InterpC-portable.cpp
++++ b/vm/mterp/out/InterpC-portable.cpp
+@@ -3267,13 +3267,19 @@ GOTO_TARGET(invokeSuper, bool methodCallRange)
+          */
+         baseMethod = dvmDexGetResolvedMethod(methodClassDex, ref);
+         if (baseMethod == NULL) {
+-            baseMethod = dvmResolveMethod(curMethod->clazz, ref,METHOD_VIRTUAL);
++            baseMethod = dvmResolveMethod(curMethod->clazz, ref,METHOD_SUPER);
+             if (baseMethod == NULL) {
+                 ILOGV("+ unknown method or access denied");
+                 GOTO_exceptionThrown();
+             }
+         }
+ 
++        if (dvmIsInterfaceClass(baseMethod->clazz)) {
++            /* jbr [compat]: Iface.super.m(): call the interface's default method itself */
++            methodToCall = baseMethod;
++            goto jbr_super_invoke;
++        }
++
+         /*
+          * Combine the object we found with the vtable offset in the
+          * method's class.
+@@ -3307,6 +3313,7 @@ GOTO_TARGET(invokeSuper, bool methodCallRange)
+             methodToCall->clazz->descriptor, methodToCall->name);
+         assert(methodToCall != NULL);
+ 
++jbr_super_invoke:
+         GOTO_invokeMethod(methodCallRange, methodToCall, vsrc1, vdst);
+     }
+ GOTO_TARGET_END
+diff --git a/vm/mterp/out/InterpC-x86.cpp b/vm/mterp/out/InterpC-x86.cpp
+index 77dc888..1ffb8f3 100644
+--- a/vm/mterp/out/InterpC-x86.cpp
++++ b/vm/mterp/out/InterpC-x86.cpp
+@@ -1500,13 +1500,19 @@ GOTO_TARGET(invokeSuper, bool methodCallRange)
+          */
+         baseMethod = dvmDexGetResolvedMethod(methodClassDex, ref);
+         if (baseMethod == NULL) {
+-            baseMethod = dvmResolveMethod(curMethod->clazz, ref,METHOD_VIRTUAL);
++            baseMethod = dvmResolveMethod(curMethod->clazz, ref,METHOD_SUPER);
+             if (baseMethod == NULL) {
+                 ILOGV("+ unknown method or access denied");
+                 GOTO_exceptionThrown();
+             }
+         }
+ 
++        if (dvmIsInterfaceClass(baseMethod->clazz)) {
++            /* jbr [compat]: Iface.super.m(): call the interface's default method itself */
++            methodToCall = baseMethod;
++            goto jbr_super_invoke;
++        }
++
+         /*
+          * Combine the object we found with the vtable offset in the
+          * method's class.
+@@ -1540,6 +1546,7 @@ GOTO_TARGET(invokeSuper, bool methodCallRange)
+             methodToCall->clazz->descriptor, methodToCall->name);
+         assert(methodToCall != NULL);
+ 
++jbr_super_invoke:
+         GOTO_invokeMethod(methodCallRange, methodToCall, vsrc1, vdst);
+     }
+ GOTO_TARGET_END
+diff --git a/vm/oo/Resolve.cpp b/vm/oo/Resolve.cpp
+index 5f172fb..2133857 100644
+--- a/vm/oo/Resolve.cpp
++++ b/vm/oo/Resolve.cpp
+@@ -216,6 +216,8 @@ Method* dvmResolveMethod(const ClassObject* referrer, u4 methodIdx,
+     } else if (methodType == METHOD_STATIC) {
+         resMethod = dvmIsInterfaceClass(resClass) ? dvmFindDirectMethod(resClass, name, &proto)
+                                                   : dvmFindDirectMethodHier(resClass, name, &proto);
++    } else if (methodType == METHOD_SUPER && dvmIsInterfaceClass(resClass)) {
++        resMethod = dvmFindInterfaceMethodHier(resClass, name, &proto);   // jbr: Iface.super.m()
+     } else {
+         resMethod = dvmFindVirtualMethodHier(resClass, name, &proto);
+     }
+diff --git a/vm/oo/Resolve.h b/vm/oo/Resolve.h
+index 56a35b7..b082cd6 100644
+--- a/vm/oo/Resolve.h
++++ b/vm/oo/Resolve.h
+@@ -32,7 +32,8 @@ enum MethodType {
+     METHOD_DIRECT,      // <init>, private
+     METHOD_STATIC,      // static
+     METHOD_VIRTUAL,     // virtual, super
+-    METHOD_INTERFACE    // interface
++    METHOD_INTERFACE,   // interface
++    METHOD_SUPER        // jbr [compat]: invoke-super (may name an interface: "Iface.super.m()", dex 037)
+ };
+ 
+ /*
+-- 
+2.56.1
+

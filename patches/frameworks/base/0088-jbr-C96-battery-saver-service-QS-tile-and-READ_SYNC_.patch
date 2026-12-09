@@ -1,0 +1,277 @@
+From 189861dcbda91bf458557ef5558c698861209bae Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Sun, 6 Dec 2026 13:15:15 +0300
+Subject: [PATCH] jbr [C96]: battery saver service, QS tile, and
+ READ_SYNC_SETTINGS
+
+Change-Id: Ifc24fca348d6e9930f4ba228e2601feb1941240d
+---
+ packages/SystemUI/AndroidManifest.xml         |   4 +
+ .../res/drawable/jbr_ic_qs_saver_off.xml      |   7 +
+ .../res/drawable/jbr_ic_qs_saver_on.xml       |   7 +
+ .../com/android/systemui/JbrBatterySaver.java | 156 ++++++++++++++++++
+ .../com/android/systemui/SystemUIService.java |   1 +
+ .../statusbar/phone/QuickSettings.java        |  29 ++++
+ 6 files changed, 204 insertions(+)
+ create mode 100644 packages/SystemUI/res/drawable/jbr_ic_qs_saver_off.xml
+ create mode 100644 packages/SystemUI/res/drawable/jbr_ic_qs_saver_on.xml
+ create mode 100644 packages/SystemUI/src/com/android/systemui/JbrBatterySaver.java
+
+diff --git a/packages/SystemUI/AndroidManifest.xml b/packages/SystemUI/AndroidManifest.xml
+index 15b31cb3..7772adce 100644
+--- a/packages/SystemUI/AndroidManifest.xml
++++ b/packages/SystemUI/AndroidManifest.xml
+@@ -8,6 +8,10 @@
+     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
+     <uses-permission android:name="android.permission.ACCESS_ALL_EXTERNAL_STORAGE" />
+     <uses-permission android:name="android.permission.WAKE_LOCK" />
++    <!-- jbr [C96]: battery saver -->
++    <uses-permission android:name="android.permission.SET_ANIMATION_SCALE" />
++    <uses-permission android:name="android.permission.READ_SYNC_SETTINGS" />
++    <uses-permission android:name="android.permission.WRITE_SYNC_SETTINGS" />
+     <!-- jbr [C90]: flashlight tile -->
+     <uses-permission android:name="android.permission.CAMERA" />
+     <uses-permission android:name="android.permission.FLASHLIGHT" />
+diff --git a/packages/SystemUI/res/drawable/jbr_ic_qs_saver_off.xml b/packages/SystemUI/res/drawable/jbr_ic_qs_saver_off.xml
+new file mode 100644
+index 00000000..c8f44cc4
+--- /dev/null
++++ b/packages/SystemUI/res/drawable/jbr_ic_qs_saver_off.xml
+@@ -0,0 +1,7 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- jbr [C96]: battery saver tile icon, off: ring + leaf-ish bar -->
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item><shape android:shape="oval"><size android:width="32dp" android:height="32dp"/><stroke android:width="2dp" android:color="#FFBBBBBB"/><solid android:color="#00000000"/></shape></item>
++    <item android:left="14dp" android:top="8dp" android:right="14dp" android:bottom="8dp"><shape android:shape="rectangle"><solid android:color="#FFBBBBBB"/></shape></item>
++    <item android:left="8dp" android:top="14dp" android:right="8dp" android:bottom="14dp"><shape android:shape="rectangle"><solid android:color="#FFBBBBBB"/></shape></item>
++</layer-list>
+diff --git a/packages/SystemUI/res/drawable/jbr_ic_qs_saver_on.xml b/packages/SystemUI/res/drawable/jbr_ic_qs_saver_on.xml
+new file mode 100644
+index 00000000..dddd0352
+--- /dev/null
++++ b/packages/SystemUI/res/drawable/jbr_ic_qs_saver_on.xml
+@@ -0,0 +1,7 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- jbr [C96]: battery saver tile icon, on: green ring + leaf-ish bar -->
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item><shape android:shape="oval"><size android:width="32dp" android:height="32dp"/><stroke android:width="2dp" android:color="#FF66BB6A"/><solid android:color="#00000000"/></shape></item>
++    <item android:left="14dp" android:top="8dp" android:right="14dp" android:bottom="8dp"><shape android:shape="rectangle"><solid android:color="#FF66BB6A"/></shape></item>
++    <item android:left="8dp" android:top="14dp" android:right="8dp" android:bottom="14dp"><shape android:shape="rectangle"><solid android:color="#FF66BB6A"/></shape></item>
++</layer-list>
+diff --git a/packages/SystemUI/src/com/android/systemui/JbrBatterySaver.java b/packages/SystemUI/src/com/android/systemui/JbrBatterySaver.java
+new file mode 100644
+index 00000000..d22616c6
+--- /dev/null
++++ b/packages/SystemUI/src/com/android/systemui/JbrBatterySaver.java
+@@ -0,0 +1,156 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package com.android.systemui;
++
++import android.app.Notification;
++import android.app.NotificationManager;
++import android.app.PendingIntent;
++import android.content.BroadcastReceiver;
++import android.content.ContentResolver;
++import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
++import android.database.ContentObserver;
++import android.os.BatteryManager;
++import android.os.Handler;
++import android.os.ServiceManager;
++import android.provider.Settings;
++import android.util.Log;
++import android.view.IWindowManager;
++
++/**
++ * jbr [C96]: opt-in battery saver (Android 5.0 "battery saver", reduced to what 4.2.2 can do without touching the kernel):
++ * while on, window/transition/animator scales are at most 0.5, automatic sync is off, a manual screen brightness is capped at 80/255 and the
++ * screen timeout at 30 s, with an ongoing notification (tap = turn off). Everything it changes is remembered in Settings.System
++ * jbr_battery_saver_prev and put back when it ends, but only where the user did not change the value in the meantime.
++ * Switch: Settings.System jbr_battery_saver (0/1); automatic start: jbr_battery_saver_trigger = battery percent (0 = never, default),
++ * it then ends by itself when the phone is plugged in or the charge is 5 points above the trigger.
++ * Not done (shortcut): CPU governor / frequency cap (device specific), background-data restriction, location changes.
++ */
++public class JbrBatterySaver extends SystemUI {
++    private static final String TAG = "JbrBatterySaver";
++    public static final String KEY_ON = "jbr_battery_saver";
++    public static final String KEY_TRIGGER = "jbr_battery_saver_trigger";
++    private static final String KEY_AUTO = "jbr_battery_saver_auto";   // 1 = the current "on" was started by the trigger
++    private static final String KEY_PREV = "jbr_battery_saver_prev";
++    private static final String ACTION_OFF = "com.android.systemui.jbr.BATTERY_SAVER_OFF";
++    private static final int NOTIF_ID = 0x4a425331;
++    private static final float ANIM_MAX = 0.5f;
++    private static final int BRIGHTNESS_CAP = 80;
++    private static final int TIMEOUT_CAP_MS = 30000;
++
++    private ContentResolver mCr;
++    private Handler mHandler;
++    private boolean mBatteryRegistered;
++
++    @Override
++    public void start() {
++        mCr = mContext.getContentResolver();
++        mHandler = new Handler();
++        ContentObserver obs = new ContentObserver(mHandler) {
++            @Override public void onChange(boolean selfChange) { sync(); }
++        };
++        mCr.registerContentObserver(Settings.System.getUriFor(KEY_ON), false, obs);
++        mCr.registerContentObserver(Settings.System.getUriFor(KEY_TRIGGER), false, obs);
++        mContext.registerReceiver(new BroadcastReceiver() {
++            @Override public void onReceive(Context c, Intent i) { Settings.System.putInt(mCr, KEY_ON, 0); Settings.System.putInt(mCr, KEY_AUTO, 0); }
++        }, new IntentFilter(ACTION_OFF));
++        sync();
++    }
++
++    private void sync() {
++        if (Settings.System.getInt(mCr, KEY_TRIGGER, 0) > 0 && !mBatteryRegistered) {
++            mBatteryRegistered = true;
++            mContext.registerReceiver(mBattery, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
++        }
++        apply(Settings.System.getInt(mCr, KEY_ON, 0) == 1);
++    }
++
++    private final BroadcastReceiver mBattery = new BroadcastReceiver() {
++        @Override public void onReceive(Context c, Intent i) {
++            int trigger = Settings.System.getInt(mCr, KEY_TRIGGER, 0);
++            if (trigger <= 0) return;
++            int level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, 100);
++            int scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
++            int pct = scale > 0 ? level * 100 / scale : level;
++            boolean plugged = i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
++            boolean on = Settings.System.getInt(mCr, KEY_ON, 0) == 1;
++            if (!on && !plugged && pct <= trigger) {
++                Settings.System.putInt(mCr, KEY_AUTO, 1);
++                Settings.System.putInt(mCr, KEY_ON, 1);
++            } else if (on && Settings.System.getInt(mCr, KEY_AUTO, 0) == 1 && (plugged || pct >= trigger + 5)) {
++                Settings.System.putInt(mCr, KEY_AUTO, 0);
++                Settings.System.putInt(mCr, KEY_ON, 0);
++            }
++        }
++    };
++
++    /** prev format: a0,a1,a2|sync|bright|timeout  (each part: "-" = not touched; applied values follow after ';' for the unchanged check) */
++    private void apply(boolean on) {
++        String prev = Settings.System.getString(mCr, KEY_PREV);
++        NotificationManager nm = (NotificationManager) mContext.getSystemService(Context.NOTIFICATION_SERVICE);
++        if (on && prev == null) {
++            try {
++                StringBuilder sb = new StringBuilder();
++                IWindowManager wm = IWindowManager.Stub.asInterface(ServiceManager.getService(Context.WINDOW_SERVICE));
++                float[] a = wm.getAnimationScales();
++                float[] n = new float[a.length];
++                for (int k = 0; k < a.length; k++) { n[k] = Math.min(a[k], ANIM_MAX); sb.append(k == 0 ? "" : ",").append(a[k]); }
++                wm.setAnimationScales(n);
++                sb.append('|').append(ContentResolver.getMasterSyncAutomatically() ? 1 : 0);
++                ContentResolver.setMasterSyncAutomatically(false);
++                int bm = Settings.System.getInt(mCr, Settings.System.SCREEN_BRIGHTNESS_MODE, 0);
++                int br = Settings.System.getInt(mCr, Settings.System.SCREEN_BRIGHTNESS, 128);
++                if (bm == 0 && br > BRIGHTNESS_CAP) {
++                    sb.append('|').append(br);
++                    Settings.System.putInt(mCr, Settings.System.SCREEN_BRIGHTNESS, BRIGHTNESS_CAP);
++                } else sb.append("|-");
++                int to = Settings.System.getInt(mCr, Settings.System.SCREEN_OFF_TIMEOUT, 60000);
++                if (to > TIMEOUT_CAP_MS) {
++                    sb.append('|').append(to);
++                    Settings.System.putInt(mCr, Settings.System.SCREEN_OFF_TIMEOUT, TIMEOUT_CAP_MS);
++                } else sb.append("|-");
++                Settings.System.putString(mCr, KEY_PREV, sb.toString());
++                Notification.Builder b = new Notification.Builder(mContext)
++                        .setSmallIcon(android.R.drawable.ic_lock_idle_low_battery)
++                        .setContentTitle("Battery saver is on")
++                        .setContentText("Tap to turn it off")
++                        .setOngoing(true)
++                        .setContentIntent(PendingIntent.getBroadcast(mContext, 0, new Intent(ACTION_OFF), PendingIntent.FLAG_UPDATE_CURRENT));
++                nm.notify(NOTIF_ID, b.build());
++            } catch (Exception e) {
++                Log.w(TAG, "turning on failed", e);
++            }
++        } else if (!on && prev != null) {
++            try {
++                String[] p = prev.split("\\|", -1);
++                IWindowManager wm = IWindowManager.Stub.asInterface(ServiceManager.getService(Context.WINDOW_SERVICE));
++                String[] a = p[0].split(",");
++                float[] cur = wm.getAnimationScales();
++                float[] old = new float[cur.length];
++                for (int k = 0; k < cur.length; k++) {
++                    old[k] = k < a.length ? Float.parseFloat(a[k]) : cur[k];
++                    // keep a scale the user changed in the meantime (only restore if it is still what we set)
++                    if (Math.abs(cur[k] - Math.min(old[k], ANIM_MAX)) > 0.001f) old[k] = cur[k];
++                }
++                wm.setAnimationScales(old);
++                if ("1".equals(p[1])) ContentResolver.setMasterSyncAutomatically(true);
++                if (p.length > 2 && !"-".equals(p[2]) && Settings.System.getInt(mCr, Settings.System.SCREEN_BRIGHTNESS, 0) == BRIGHTNESS_CAP) {
++                    Settings.System.putInt(mCr, Settings.System.SCREEN_BRIGHTNESS, Integer.parseInt(p[2]));
++                }
++                if (p.length > 3 && !"-".equals(p[3]) && Settings.System.getInt(mCr, Settings.System.SCREEN_OFF_TIMEOUT, 0) == TIMEOUT_CAP_MS) {
++                    Settings.System.putInt(mCr, Settings.System.SCREEN_OFF_TIMEOUT, Integer.parseInt(p[3]));
++                }
++            } catch (Exception e) {
++                Log.w(TAG, "restore failed", e);
++            }
++            Settings.System.putString(mCr, KEY_PREV, null);
++            nm.cancel(NOTIF_ID);
++        }
++    }
++}
+diff --git a/packages/SystemUI/src/com/android/systemui/SystemUIService.java b/packages/SystemUI/src/com/android/systemui/SystemUIService.java
+index fb2ab54b..4e26b25a 100644
+--- a/packages/SystemUI/src/com/android/systemui/SystemUIService.java
++++ b/packages/SystemUI/src/com/android/systemui/SystemUIService.java
+@@ -45,6 +45,7 @@ public class SystemUIService extends Service {
+             com.android.systemui.power.PowerUI.class,
+             com.android.systemui.media.RingtonePlayer.class,
+             com.android.systemui.JbrMemOverlay.class,   // jbr [C79]
++            com.android.systemui.JbrBatterySaver.class,   // jbr [C96]
+         };
+ 
+     /**
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/QuickSettings.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/QuickSettings.java
+index d6521357..fbbd0620 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/QuickSettings.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/QuickSettings.java
+@@ -590,6 +590,35 @@ class QuickSettings {
+         });
+         jbrAdd(parent, batteryTile, "battery");
+ 
++        // jbr [C96]: Battery saver (opt-in: hidden unless "batterysaver" is in jbr_qs_tiles)
++        final QuickSettingsTileView saverTile = (QuickSettingsTileView)
++                inflater.inflate(R.layout.quick_settings_tile, parent, false);
++        saverTile.setContent(R.layout.quick_settings_tile_airplane, inflater);
++        final TextView saverTv = (TextView) saverTile.findViewById(R.id.airplane_mode_textview);
++        final Runnable saverRefresh = new Runnable() {
++            public void run() {
++                boolean on = Settings.System.getInt(mContext.getContentResolver(), "jbr_battery_saver", 0) == 1;
++                saverTv.setCompoundDrawablesWithIntrinsicBounds(0, on ? R.drawable.jbr_ic_qs_saver_on : R.drawable.jbr_ic_qs_saver_off, 0, 0);
++                saverTv.setText("Battery saver");
++                saverTile.setContentDescription("Battery saver " + (on ? "on" : "off"));
++            }
++        };
++        saverRefresh.run();
++        mContext.getContentResolver().registerContentObserver(Settings.System.getUriFor("jbr_battery_saver"), false,
++                new android.database.ContentObserver(new Handler()) {
++                    @Override public void onChange(boolean selfChange) { saverRefresh.run(); }
++                });
++        saverTile.setOnClickListener(new View.OnClickListener() {
++            public void onClick(View v) {
++                android.content.ContentResolver cr = mContext.getContentResolver();
++                boolean on = Settings.System.getInt(cr, "jbr_battery_saver", 0) == 1;
++                Settings.System.putInt(cr, "jbr_battery_saver_auto", 0);
++                Settings.System.putInt(cr, "jbr_battery_saver", on ? 0 : 1);
++            }
++        });
++        saverTile.setVisibility(View.GONE);   // shown by jbrApplyTiles() when listed
++        jbrAdd(parent, saverTile, "batterysaver");
++
+         // Airplane Mode
+         QuickSettingsTileView airplaneTile = (QuickSettingsTileView)
+                 inflater.inflate(R.layout.quick_settings_tile, parent, false);
+-- 
+2.56.1
+

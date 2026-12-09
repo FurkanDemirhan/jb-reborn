@@ -1,0 +1,29 @@
+#!/bin/bash
+ulimit -c 0
+# Build a QEMU test kernel from the device-independent kernel-patches library.
+#   scripts/dsh /work/scripts/build-kernel-vm 3.4     -> kernel/out-3.4/{zImage,vexpress-v2p-ca9.dtb,.config}   (Linux 3.4.113, same series as the phone's 3.4.5)
+#   scripts/dsh /work/scripts/build-kernel-vm 3.18    -> kernel/out-3.18/...                                     (Linux 3.18.140, = scripts/build-kernel)
+# Profile kernel-patches/profiles/vm-<line>.series decides which features/fragments go in. The source tree is copied to container-local /tmp,
+# patched there (the downloaded tree stays pristine) and built with the AOSP arm-eabi-4.6 toolchain (KCFLAGS=-march=armv7-a, see KERNEL notes).
+set -e -o pipefail
+LINE=${1:-3.4}
+case $LINE in 3.4) V=linux-3.4.113;; 3.18) V=linux-3.18.140;; *) echo "unknown line $LINE"; exit 2;; esac
+export PATH=/work/src/prebuilts/gcc/linux-x86/arm/arm-eabi-4.6/bin:$PATH
+S=/work/kernel/src/$V; T=/tmp/ksrc-$LINE; O=/work/kernel/out-$LINE
+mkdir -p $O; rm -rf $T /tmp/kout-$LINE 2>/dev/null; cp -a $S $T
+python3 /work/kernel-patches/tools/ks apply $T --profile vm-$LINE
+python3 /work/kernel-patches/tools/ks config vm-$LINE > /tmp/vm-$LINE.fragment
+cd $T
+: > .scmversion
+M="make O=/tmp/kout-$LINE ARCH=arm CROSS_COMPILE=arm-eabi- KCFLAGS=-march=armv7-a"
+mkdir -p /tmp/kout-$LINE
+$M vexpress_defconfig
+# 3.4 merge_config.sh does not support -O, so run it inside the output directory.
+(cd /tmp/kout-$LINE && $T/scripts/kconfig/merge_config.sh -m .config /tmp/vm-$LINE.fragment)
+set +o pipefail
+yes "" | $M oldconfig > /dev/null
+set -o pipefail
+$M -j${JBR_JOBS:-6} zImage dtbs 2>&1 | tail -20
+DTB=$(find /tmp/kout-$LINE/arch/arm/boot -name vexpress-v2p-ca9.dtb | head -n1)
+cp /tmp/kout-$LINE/arch/arm/boot/zImage "$DTB" /tmp/kout-$LINE/.config $O/
+ls -la $O

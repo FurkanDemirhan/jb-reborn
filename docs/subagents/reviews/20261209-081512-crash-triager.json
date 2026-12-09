@@ -1,0 +1,130 @@
+{
+ "role": "crash-triager",
+ "status": "ok",
+ "summary": "The abort is not a mapping-table failure of the miranda clone: the arithmetic proves ToDexPc was called with pc == 0 (0 - 0x6234494d = 0x9dcbb6b3). PC 0 is exactly what FinishCalleeSaveFrameSetup installs via SetTopOfStack(sp, 0), and the slot names toInstant because artInvokeInterfaceTrampoline overwrites the callee-save method with the resolved target (sp->Assign(called)) and tail-calls it without updating the managed-stack PC. A throw from that just-entered target before it installs another trampoline frame makes GetCurrentLocationForThrow walk (toInstant, pc 0): GetThisObject failed before A61 (vreg 4 = this), ToDexPc aborts now. A46 makes this path common (every non-overridden default method has a CONFLICT IMT slot) and line 817 additionally writes the miranda into the shared dex cache.",
+ "app": "tests/selftest JavaTimeInstantTests (testOffsetDateTimeIsEqual) / java.time.LocalDateTime.toInstant(ZoneOffset)",
+ "version": "aosp-art 5.1 + A32/A35/A43/A46/A56/A60/A61",
+ "classification": "rom-bug",
+ "root_cause": {
+  "fact": "The fatal PC offset is exactly 0 - entry_point (0 - 0x6234494d = 0x9dcbb6b3), so the visited quick frame had cur_quick_frame_pc_ == 0 while its method slot held the miranda clone ChronoLocalDateTime.toInstant (entry_point 0x6234494d is non-null, so FindOatMethodFor/GetQuickOatEntryPoint worked for the clone). A frame has PC 0 exactly when it is the top frame of a fragment installed by FinishCalleeSaveFrameSetup (SetTopOfStack(sp, 0)), and the slot can name a non-runtime miranda because artInvokeInterfaceTrampoline does sp->Assign(called) after a successful dispatch and the managed stack is never updated afterwards.",
+  "inference": "A throw in the just-entered target before it installs its own trampoline frame (e.g. the abstract check in artQuickToInterpreterBridge, an ICCE from a mis-resolved target, or an NPE) makes GetCurrentLocationForThrow visit (toInstant, pc 0); GetThisObject read vreg 4 = registers_size - ins_size (this) and failed before A61, and ToDexPc(0) aborts now. ToDexPc/FindOatMethodFor are fine for a clone with a real PC; the problem is the missing PC, not the miranda's ArtMethod. A46 (every miranda IMT slot = CONFLICT) routes every non-overridden default call through the trampoline, and line 817 stores the miranda under the interface dex index in the shared java.time dex cache, so a later call loads a miranda whose GetMethodIndex() is a vtable index and FindVirtualMethodForInterface indexes the interface method array with it.",
+  "confidence": 0.55
+ },
+ "evidence": [
+  {
+   "source": "logcat",
+   "location": "art_method.cc:178",
+   "snippet": "Failed to find Dex offset for PC offset 0x9dcbb6b3(PC 0x0, entry_point=0x6234494d) in ...toInstant(java.time.ZoneOffset)"
+  },
+  {
+   "source": "ref/android-5.1/art/runtime/mirror/art_method.cc",
+   "location": "162",
+   "snippet": "uint32_t sought_offset = pc - reinterpret_cast<uintptr_t>(entry_point);"
+  },
+  {
+   "source": "ref/android-5.1/art/runtime/mirror/art_method.cc",
+   "location": "177-180",
+   "snippet": "if (abort_on_failure) {\n      LOG(FATAL) << \"Failed to find Dex offset for PC offset \" << reinterpret_cast<void*>(sought_offset)\n             << \"(PC \" << reinterpret_cast<void*>(pc) << \", entry_point=\" << entry_point"
+  },
+  {
+   "source": "ref/android-5.1/art/runtime/entrypoints/quick/callee_save_frame.h",
+   "location": "44",
+   "snippet": "self->SetTopOfStack(sp, 0);"
+  },
+  {
+   "source": "ref/android-5.1/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc",
+   "location": "863",
+   "snippet": "sp->Assign(called);"
+  },
+  {
+   "source": "ref/android-5.1/art/runtime/stack.cc",
+   "location": "533",
+   "snippet": "cur_quick_frame_pc_ = current_fragment->GetTopQuickFramePc();"
+  },
+  {
+   "source": "ref/android-5.1/art/runtime/stack.cc",
+   "location": "109",
+   "snippet": "return GetMethod()->ToDexPc(cur_quick_frame_pc_, abort_on_failure);"
+  },
+  {
+   "source": "ref/android-5.1/art/runtime/thread.cc",
+   "location": "2000",
+   "snippet": "dex_pc_ = GetDexPc(abort_on_error_);"
+  },
+  {
+   "source": "ref/android-5.1/art/runtime/stack.cc",
+   "location": "143-144",
+   "snippet": "uint16_t reg = code_item->registers_size_ - code_item->ins_size;\n      return reinterpret_cast<mirror::Object*>(GetVReg(m, reg, kReferenceVReg));"
+  },
+  {
+   "source": "ref/android-5.1/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc",
+   "location": "816-817",
+   "snippet": "if (called->HasSameDexCacheResolvedMethods(caller)) {\n        caller->SetDexCacheResolvedMethod(called->GetDexMethodIndex(), called);"
+  },
+  {
+   "source": "ref/android-5.1/art/runtime/mirror/class-inl.h",
+   "location": "355",
+   "snippet": "return iftable->GetMethodArray(i)->Get(method->GetMethodIndex());"
+  },
+  {
+   "source": "ref/android-5.1/art/runtime/entrypoints/entrypoint_utils-inl.h",
+   "location": "430-431",
+   "snippet": "uint32_t imt_index = resolved_method->GetDexMethodIndex() % mirror::Class::kImtSize;\n      mirror::ArtMethod* imt_method = (*this_object)->GetClass()->GetEmbeddedImTableEntry(imt_index);"
+  },
+  {
+   "source": "ref/android-5.1/art/runtime/arch/arm/quick_entrypoints_arm.S",
+   "location": "968-972",
+   "snippet": "ldr    r0, [sp, #0]            @ load caller Method*\n    ldr    r0, [r0, #METHOD_DEX_CACHE_METHODS_OFFSET]  @ load dex_cache_resolved_methods\n    ldr    r0, [r0, r12, lsl 2]    @ load the target method"
+  },
+  {
+   "source": "ref/android-5.1/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc",
+   "location": "493-495",
+   "snippet": "if (method->IsAbstract()) {\n    ThrowAbstractMethodError(method);\n    return 0;"
+  },
+  {
+   "source": "scripts/art/patch-art.sh",
+   "location": "130",
+   "snippet": "out_imt->SetReference(interface_method->GetDexMethodIndex() % mirror::Class::kImtSize, runtime->GetImtConflictMethod());   // jbr [A46]"
+  },
+  {
+   "source": "ref/android-5.1/art/runtime/class_linker.cc",
+   "location": "5326-5332",
+   "snippet": "mirror::ArtMethod* method = miranda_list[i];\n      // Leave the declaring class alone as type indices are relative to it\n      method->SetAccessFlags(method->GetAccessFlags() | kAccMiranda);\n      method->SetMethodIndex(0xFFFF & (old_vtable_count + i));"
+  }
+ ],
+ "missing_api": [],
+ "suggested_fix": {
+  "where": "aosp-art runtime/mirror/art_method.cc, runtime/entrypoints/quick/quick_trampoline_entrypoints.cc (idempotent scripts/art/fw/a62_miranda_dispatch.py called from scripts/art/patch-art.sh); mirror the framework-side result per T5",
+  "sketch": "# jbr [A62]: a trampoline installs its frame with SetTopOfStack(sp, 0) and then tail-calls the target\n# after overwriting the slot (sp->Assign(called)). A throw from the just-entered target walks that\n# frame and ToDexPc(0) LOG(FATAL)s. PC 0 means \"method entry\": return dex pc 0, do not abort.\nsub(\"runtime/mirror/art_method.cc\",\n    \"  uint32_t sought_offset = pc - reinterpret_cast<uintptr_t>(entry_point);\",\n    \"  if (pc == 0) {   // jbr [A62]: just-entered frame, native pc not known yet\\n    return 0;\\n  }\\n  uint32_t sought_offset = pc - reinterpret_cast<uintptr_t>(entry_point);\")\n\n# jbr [A62]: never put a miranda under the interface method's dex index. Its method index is a\n# vtable index, so FindVirtualMethodForInterface(miranda) would index the interface method array\n# with it. The dex cache must keep the interface method.\nsub(\"runtime/entrypoints/quick/quick_trampoline_entrypoints.cc\",\n    \"      if (called->HasSameDexCacheResolvedMethods(caller)) {\",\n    \"      if (!called->IsMiranda() && called->HasSameDexCacheResolvedMethods(caller)) {   // jbr [A62]\")\n\n# jbr [A62]: a miranda is a vtable entry (method index = vtable index); dispatch it as virtual.\nsub(\"runtime/entrypoints/quick/quick_trampoline_entrypoints.cc\",\n    \"        called = receiver->GetClass()->FindVirtualMethodForInterface(called);\",\n    \"        called = receiver->GetClass()->FindVirtualMethodForVirtualOrInterface(called);   // jbr [A62]\")\n\n# optional root-cause follow-up for A46: only mark CONFLICT when the slot is already taken by a\n# different interface method; otherwise install the miranda itself so the common case stays direct.",
+  "risk": "low for the pc==0 guard (only frames without a native PC change; FindCatchBlock then sees dex pc 0 and normally finds no handler); medium for the dex-cache guard (sharpening for normal interface methods unchanged, mirandas no longer cached); low for FindVirtualMethodForVirtualOrInterface (identical for non-mirandas: interface lookup for interface methods, vtable for virtual ones)."
+ },
+ "alternatives": [
+  "The dispatched target was abstract or wrong: artQuickToInterpreterBridge throws AbstractMethodError while the top frame is still (miranda, pc 0) - this is the cleanest explanation of both the A61 vreg-4 failure and the current ToDexPc abort.",
+  "Dex-cache poisoning: after line 817, art_quick_imt_conflict_trampoline loads a miranda; FindVirtualMethodForInterface(miranda) uses its vtable index, returning garbage or null -> ICCE or jump to garbage. IMT itself is filled once at class linking, not lazily; only the dex cache and class-init state change between runs, which is why earlier java.time tests alter the behaviour.",
+  "A56's more-specific replacement can leave an iftable method array entry pointing at a clone whose own method index belongs to another interface, so a later lookup for the queried interface returns the wrong entry.",
+  "ToDexPc's entry_point (0x6234494d) does not correspond to the executing code, i.e. the miranda's entry point is stale; secondary, because PC 0 is proven by the arithmetic regardless of the entry point."
+ ],
+ "needs": [
+  "full logcat around the abort: the pending exception class/message and the frames below toInstant",
+  "tombstone registers at the abort (sp, r12, LR) to confirm the caller_pc read",
+  "whether the dispatched target was abstract (oatdump of the miranda, or log method->IsAbstract() in the trampoline)",
+  "the dex cache resolved-methods entry for the toEpochSecond index at crash time",
+  "compiler call_arm.cc invoke sequence to confirm LR is the bl return address",
+  "Runtime::SetTopOfStack / ManagedStack implementation (thread.h/thread-inl.h not supplied)"
+ ],
+ "coverage": {
+  "files_read": 13,
+  "lines_read": 15551,
+  "not_covered": [
+   "the selftest sources and the exact logcat lines",
+   "compiler/dex/quick/arm call generation",
+   "thread.h/thread-inl.h (SetTopOfStack, ManagedStack)",
+   "runtime iftable/method-array contents"
+  ]
+ },
+ "_meta": {
+  "parts": 1,
+  "seconds": 1037,
+  "unverified": 0
+ }
+}

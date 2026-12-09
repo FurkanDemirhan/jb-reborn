@@ -1,0 +1,234 @@
+From 5e2d890f1a3bfe96d0c14e82ffa3683882933716 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Sun, 6 Dec 2026 01:40:53 +0300
+Subject: [PATCH] jbr [C65]: port Marvell mrvl method HW buffer path into
+ OMXNodeInstance
+
+Change-Id: I31afc33eb067d557e1149da9f1c70c8d52f07670
+---
+ .../libstagefright/include/OMXNodeInstance.h  |   5 +
+ media/libstagefright/omx/OMXNodeInstance.cpp  | 157 ++++++++++++++++++
+ 2 files changed, 162 insertions(+)
+
+diff --git a/media/libstagefright/include/OMXNodeInstance.h b/media/libstagefright/include/OMXNodeInstance.h
+index 47ca579..f6b1db6 100644
+--- a/media/libstagefright/include/OMXNodeInstance.h
++++ b/media/libstagefright/include/OMXNodeInstance.h
+@@ -111,6 +111,11 @@ private:
+     void addActiveBuffer(OMX_U32 portIndex, OMX::buffer_id id);
+     void removeActiveBuffer(OMX_U32 portIndex, OMX::buffer_id id);
+     void freeActiveBuffers();
++#ifdef MRVL_HARDWARE
++    status_t jbrMrvlUseGraphicBuffer_l(   // jbr [C65]
++            OMX_U32 portIndex, const sp<GraphicBuffer> &graphicBuffer,
++            OMX::buffer_id *buffer);
++#endif
+     status_t useGraphicBuffer2_l(
+             OMX_U32 portIndex, const sp<GraphicBuffer> &graphicBuffer,
+             OMX::buffer_id *buffer);
+diff --git a/media/libstagefright/omx/OMXNodeInstance.cpp b/media/libstagefright/omx/OMXNodeInstance.cpp
+index bff3def..85839ff 100644
+--- a/media/libstagefright/omx/OMXNodeInstance.cpp
++++ b/media/libstagefright/omx/OMXNodeInstance.cpp
+@@ -28,6 +28,61 @@
+ #include <media/stagefright/foundation/ADebug.h>
+ #include <media/stagefright/MediaErrors.h>
+ 
++#ifdef MRVL_HARDWARE
++// jbr [C65]: Marvell PXA986 OMX buffer path ("mrvl method"), ported from the stock Samsung libstagefright_omx.so.
++#include <fcntl.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <ui/GraphicBuffer.h>
++#include <hardware/gralloc.h>
++#define JBR_MRVL_USAGE      0x80000433u   // stock: usage when getAndroidNativeBufferUsage is missing
++#define JBR_ION_IOC_IMPORT  0xc0084905    // kernel 3.4 ion.h _IOWR('I', 5, struct ion_fd_data)
++#define JBR_ION_IOC_CUSTOM  0xc0084906    // _IOWR('I', 6, struct ion_custom_data)
++#define JBR_ION_PXA_PHYS    1             // pxa_ion.h
++#define JBR_MRVL_GRALLOC_MAGIC 0x03141592 // Marvell gralloc private handle: 2 fds, 32 ints, magic in data[2]
++struct jbr_ion_fd_data { void *handle; int fd; };
++struct jbr_ion_custom_data { unsigned int cmd; unsigned long arg; };
++struct jbr_ion_pxa_region { void *handle; unsigned long addr; size_t len; };
++
++// Marvell's OMX_BUFFERHEADERTYPE appends nPhyAddr after the AOSP fields (byte 80); the component allocates the header.
++static inline void jbrSetPhyAddr(OMX_BUFFERHEADERTYPE *header, OMX_U32 phys) {
++    *(OMX_U32 *)((uint8_t *)header + 80) = phys;
++}
++
++static void jbrComponentName(OMX_HANDLETYPE handle, char name[128]) {
++    OMX_VERSIONTYPE compVer, specVer;
++    OMX_UUIDTYPE uuid;
++    if (OMX_GetComponentVersion(handle, name, &compVer, &specVer, &uuid) != OMX_ErrorNone) name[0] = 0;
++    name[127] = 0;
++}
++
++// Physical address of an ION-backed heap (stock: ION_IOC_IMPORT + ION_PXA_PHYS); 0 on failure.
++static unsigned long jbrIonPhys(int heapFd) {
++    int ion = open("/dev/ion", O_RDWR);
++    if (ion < 0) {
++        ALOGE("failed to open /dev/ion, ret:%d", ion);
++        return 0;
++    }
++    jbr_ion_fd_data imp = { NULL, heapFd };
++    unsigned long phys = 0;
++    if (ioctl(ion, JBR_ION_IOC_IMPORT, &imp) < 0) {
++        ALOGE("ION_IOC_IMPORT(fd %d) failed", heapFd);
++    } else {
++        jbr_ion_pxa_region region;
++        memset(&region, 0, sizeof(region));
++        region.handle = imp.handle;
++        jbr_ion_custom_data custom = { JBR_ION_PXA_PHYS, (unsigned long)&region };
++        if (ioctl(ion, JBR_ION_IOC_CUSTOM, &custom) < 0) {
++            ALOGE("failed to get physical address from ION");
++        } else {
++            phys = region.addr;
++        }
++    }
++    close(ion);   // also drops the imported handle
++    return phys;
++}
++#endif
++
+ namespace android {
+ 
+ struct BufferMeta {
+@@ -285,6 +340,11 @@ status_t OMXNodeInstance::enableGraphicBuffers(
+             &index);
+ 
+     if (err != OMX_ErrorNone) {
++#ifdef MRVL_HARDWARE
++        // jbr [C65]: Marvell components have no native-buffer extension; buffers go through useGraphicBuffer's mrvl path
++        ALOGI("OMX_GetExtensionIndex OMX.google.android.index.enableAndroidNativeBuffers failed, turn to mrvl method");
++        return OK;
++#endif
+         ALOGE("OMX_GetExtensionIndex failed");
+ 
+         return StatusFromOMXError(err);
+@@ -323,6 +383,11 @@ status_t OMXNodeInstance::getGraphicBufferUsage(
+             &index);
+ 
+     if (err != OMX_ErrorNone) {
++#ifdef MRVL_HARDWARE
++        ALOGI("OMX_GetExtensionIndex OMX.google.android.index.getAndroidNativeBufferUsage failed, turn to mrvl method");
++        *usage |= JBR_MRVL_USAGE;   // jbr [C65]
++        return OK;
++#endif
+         ALOGE("OMX_GetExtensionIndex failed");
+ 
+         return StatusFromOMXError(err);
+@@ -407,6 +472,40 @@ status_t OMXNodeInstance::useBuffer(
+ 
+     CHECK_EQ(header->pAppPrivate, buffer_meta);
+ 
++#ifdef MRVL_HARDWARE
++    {   // jbr [C65]: contiguous (DMA) ports need the physical address of the buffer
++        OMX_PARAM_PORTDEFINITIONTYPE def;
++        memset(&def, 0, sizeof(def));
++        def.nSize = sizeof(def);
++        def.nVersion.s.nVersionMajor = 1;
++        def.nPortIndex = portIndex;
++        OMX_ERRORTYPE perr = OMX_GetParameter(mHandle, OMX_IndexParamPortDefinition, &def);
++        if (perr != OMX_ErrorNone) {
++            ALOGE("%s::%d:Error getting OMX_IndexParamPortDefinition", __FUNCTION__, __LINE__);
++            OMX_FreeBuffer(mHandle, portIndex, header);
++            delete buffer_meta;
++            *buffer = 0;
++            return StatusFromOMXError(perr);
++        }
++        if (def.bBuffersContiguous == OMX_TRUE) {
++            sp<IMemoryHeap> heap = params->getMemory(NULL, NULL);
++            unsigned long phys = heap != NULL ? jbrIonPhys(heap->getHeapID()) : 0;
++            if (phys == 0) {
++                // stock returns the error too (OMXCodec then tries the next, software decoder); we also release the buffer
++                OMX_FreeBuffer(mHandle, portIndex, header);
++                delete buffer_meta;
++                *buffer = 0;
++                return UNKNOWN_ERROR;
++            }
++            jbrSetPhyAddr(header, phys + ((uint8_t *)header->pBuffer + header->nOffset - (uint8_t *)heap->getBase()));
++            char name[128];
++            jbrComponentName(mHandle, name);
++            ALOGD("[%s] useBuffer(port %lu) from ion: nPhyAddr = %p", name, portIndex,
++                    (void *)*(OMX_U32 *)((uint8_t *)header + 80));
++        }
++    }
++#endif
++
+     *buffer = header;
+ 
+     addActiveBuffer(portIndex, *buffer);
+@@ -468,6 +567,61 @@ status_t OMXNodeInstance::useGraphicBuffer2_l(
+ // XXX: This function is here for backwards compatibility.  Once the OMX
+ // implementations have been updated this can be removed and useGraphicBuffer2
+ // can be renamed to useGraphicBuffer.
++#ifdef MRVL_HARDWARE
++// jbr [C65]: stock "mrvl method" for components without useAndroidNativeBuffer: plain OMX_UseBuffer on the gralloc
++// buffer's CPU address, physical address from the Marvell gralloc handle for OMX.MARVELL.VIDEO.* components.
++status_t OMXNodeInstance::jbrMrvlUseGraphicBuffer_l(
++        OMX_U32 portIndex, const sp<GraphicBuffer>& graphicBuffer,
++        OMX::buffer_id *buffer) {
++    const native_handle_t *h = graphicBuffer->handle;
++    if (h == NULL || h->version != (int)sizeof(native_handle_t) || h->numFds != 2 || h->numInts != 32
++            || h->data[2] != JBR_MRVL_GRALLOC_MAGIC) {
++        // stock logs and carries on; we refuse, since size/phys below would be read from a foreign handle
++        ALOGE("handle:%p, version:0x%x, numInts:%d, numFds:%d, magic:0x%x", h,
++                h ? h->version : 0, h ? h->numInts : 0, h ? h->numFds : 0, (h && h->numInts > 0) ? h->data[2] : 0);
++        *buffer = 0;
++        return UNKNOWN_ERROR;
++    }
++    OMX_U32 size = h->data[4];
++    OMX_U32 phys = h->data[8];
++
++    void *vaddr = NULL;
++    status_t lerr = graphicBuffer->lock(GRALLOC_USAGE_SW_READ_OFTEN | GRALLOC_USAGE_SW_WRITE_OFTEN, &vaddr);
++    if (lerr != OK || vaddr == NULL) {
++        ALOGE("GraphicBuffer lock failed (%d)", lerr);
++        *buffer = 0;
++        return UNKNOWN_ERROR;
++    }
++
++    BufferMeta *bufferMeta = new BufferMeta(graphicBuffer);
++    OMX_BUFFERHEADERTYPE *header;
++    OMX_ERRORTYPE err = OMX_UseBuffer(
++            mHandle, &header, portIndex, bufferMeta, size, static_cast<OMX_U8 *>(vaddr));
++    graphicBuffer->unlock();
++
++    if (err != OMX_ErrorNone) {
++        ALOGE("OMX_UseBuffer failed with error %d (0x%08x)", err, err);
++        delete bufferMeta;
++        *buffer = 0;
++        return UNKNOWN_ERROR;
++    }
++
++    CHECK_EQ(header->pAppPrivate, bufferMeta);
++
++    char name[128];
++    jbrComponentName(mHandle, name);
++    if (!strncmp(name, "OMX.MARVELL.VIDEO.", 18)) {
++        jbrSetPhyAddr(header, phys);
++    }
++
++    *buffer = header;
++
++    addActiveBuffer(portIndex, *buffer);
++
++    return OK;
++}
++#endif
++
+ status_t OMXNodeInstance::useGraphicBuffer(
+         OMX_U32 portIndex, const sp<GraphicBuffer>& graphicBuffer,
+         OMX::buffer_id *buffer) {
+@@ -488,6 +642,9 @@ status_t OMXNodeInstance::useGraphicBuffer(
+             &index);
+ 
+     if (err != OMX_ErrorNone) {
++#ifdef MRVL_HARDWARE
++        return jbrMrvlUseGraphicBuffer_l(portIndex, graphicBuffer, buffer);   // jbr [C65]
++#endif
+         ALOGE("OMX_GetExtensionIndex failed");
+ 
+         return StatusFromOMXError(err);
+-- 
+2.56.1
+

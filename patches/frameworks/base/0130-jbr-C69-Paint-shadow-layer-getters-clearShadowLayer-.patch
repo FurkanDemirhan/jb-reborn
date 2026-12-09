@@ -1,0 +1,131 @@
+From 98e753feffacbfe414eac7f532705f54efd86241 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Wed, 9 Dec 2026 06:59:35 +0300
+Subject: [PATCH] jbr [C69]: Paint shadow layer getters/clearShadowLayer,
+ Path.approximate, DisplayMetrics.DENSITY_DEVICE_STABLE guard (self-test
+ findings)
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Change-Id: I5d97c83535d167d73b96c9c1bc87bde8e4e1c97e
+---
+ core/java/android/util/DisplayMetrics.java |  3 +-
+ graphics/java/android/graphics/Paint.java  | 12 ++++---
+ graphics/java/android/graphics/Path.java   | 42 ++++++++++++++++++++--
+ 3 files changed, 50 insertions(+), 7 deletions(-)
+
+diff --git a/core/java/android/util/DisplayMetrics.java b/core/java/android/util/DisplayMetrics.java
+index 6d9c9ec6..caf2245c 100644
+--- a/core/java/android/util/DisplayMetrics.java
++++ b/core/java/android/util/DisplayMetrics.java
+@@ -309,6 +309,7 @@ public class DisplayMetrics {
+      * jbr [compat stub]: API 18-29 field, default value only.
+      * @hide
+      */
+-    public static final int DENSITY_DEVICE_STABLE = DENSITY_DEVICE;
++    public static final int DENSITY_DEVICE_STABLE =
++            DENSITY_DEVICE > 0 ? DENSITY_DEVICE : DENSITY_DEFAULT;
+     // jbr-stubgen end
+ }
+diff --git a/graphics/java/android/graphics/Paint.java b/graphics/java/android/graphics/Paint.java
+index c5f155c7..ab67e48c 100644
+--- a/graphics/java/android/graphics/Paint.java
++++ b/graphics/java/android/graphics/Paint.java
+@@ -1050,6 +1050,10 @@ public class Paint {
+      */
+     public void clearShadowLayer() {
+         hasShadow = false;
++        shadowRadius = 0;
++        shadowDx = 0;
++        shadowDy = 0;
++        shadowColor = 0;
+         nSetShadowLayer(0, 0, 0, 0);
+     }
+ 
+@@ -2463,7 +2467,7 @@ public class Paint {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int getShadowLayerColor() { return 0; }
++    public int getShadowLayerColor() { return shadowColor; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -2473,17 +2477,17 @@ public class Paint {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public float getShadowLayerDx() { return 0; }
++    public float getShadowLayerDx() { return shadowDx; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public float getShadowLayerDy() { return 0; }
++    public float getShadowLayerDy() { return shadowDy; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public float getShadowLayerRadius() { return 0; }
++    public float getShadowLayerRadius() { return shadowRadius; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/graphics/java/android/graphics/Path.java b/graphics/java/android/graphics/Path.java
+index ec93ba12..bed2eed0 100644
+--- a/graphics/java/android/graphics/Path.java
++++ b/graphics/java/android/graphics/Path.java
+@@ -891,10 +891,48 @@ public class Path {
+      */
+     public void addRoundRect(float p0, float p1, float p2, float p3, float[] p4, android.graphics.Path.Direction p5) { addRoundRect(new RectF(p0, p1, p2, p3), p4, p5); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 26]: approximate the path as (fraction, x, y) triples.
+      * @hide
+      */
+-    public float[] approximate(float p0) { return new float[0]; }
++    public float[] approximate(float acceptableError) {
++        if (acceptableError < 0) {
++            throw new IllegalArgumentException("acceptableError must be >= 0");
++        }
++        PathMeasure measure = new PathMeasure(this, false);
++        float total = 0;
++        do {
++            total += measure.getLength();
++        } while (measure.nextContour());
++        if (total <= 0) {
++            return new float[0];
++        }
++        float step = acceptableError > 0 ? acceptableError : total / 256f;
++        java.util.ArrayList<Float> out = new java.util.ArrayList<Float>();
++        measure.setPath(this, false);
++        float base = 0;
++        do {
++            float len = measure.getLength();
++            if (len > 0) {
++                int n = (int) Math.ceil(len / step);
++                n = Math.max(1, Math.min(n, 256));
++                float[] pos = new float[2];
++                for (int i = 0; i <= n; i++) {
++                    float d = len * i / n;
++                    if (measure.getPosTan(d, pos, null)) {
++                        out.add(Float.valueOf((base + d) / total));
++                        out.add(Float.valueOf(pos[0]));
++                        out.add(Float.valueOf(pos[1]));
++                    }
++                }
++            }
++            base += len;
++        } while (measure.nextContour());
++        float[] result = new float[out.size()];
++        for (int i = 0; i < result.length; i++) {
++            result[i] = out.get(i).floatValue();
++        }
++        return result;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+-- 
+2.56.1
+

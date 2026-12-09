@@ -1,0 +1,90 @@
+From 10be4a947282f25cdbf55c57e8a78d4b57d7f858 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Thu, 3 Dec 2026 21:06:32 +0300
+Subject: [PATCH] C12: API 18-29 compat batch (dalvik): native ABI shims /
+ default-method invoke-super fix / stack sizes / java.time interop / framework
+ fixes (see docs/BUILD-LOG.md C12)
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Change-Id: I890f8e281db1d8fdff20d28b3efa8ff198e56e9e
+---
+ vm/Thread.h              |  4 ++--
+ vm/analysis/Optimize.cpp | 10 ++++++++++
+ vm/compiler/Frontend.cpp | 18 +++++++++++-------
+ 3 files changed, 23 insertions(+), 9 deletions(-)
+
+diff --git a/vm/Thread.h b/vm/Thread.h
+index 8deef6e..a4fdb9c 100644
+--- a/vm/Thread.h
++++ b/vm/Thread.h
+@@ -76,8 +76,8 @@ void dvmSlayDaemons(void);
+ #define kInternalRefMax         4096    /* mainly a sanity check */
+ 
+ #define kMinStackSize       (512 + STACK_OVERFLOW_RESERVE)
+-#define kDefaultStackSize   (16*1024)   /* four 4K pages */
+-#define kMaxStackSize       (256*1024 + STACK_OVERFLOW_RESERVE)
++#define kDefaultStackSize   (64*1024)   /* jbr: was 16K; Jetpack Compose/Kotlin need deep stacks (mmap, pages committed lazily) */
++#define kMaxStackSize       (1024*1024 + STACK_OVERFLOW_RESERVE)   /* jbr: was 256K */
+ 
+ /*
+  * Interpreter control struction.  Packed into a long long to enable
+diff --git a/vm/analysis/Optimize.cpp b/vm/analysis/Optimize.cpp
+index 9d417eb..d3a9bc8 100644
+--- a/vm/analysis/Optimize.cpp
++++ b/vm/analysis/Optimize.cpp
+@@ -908,6 +908,16 @@ static void rewriteVirtualInvoke(Method* method, u2* insns, Opcode newOpc)
+         return;
+     }
+ 
++    /*
++     * jbr [compat default methods]: a call whose target is an interface method (Interface.super.m() via invoke-super, or
++     * an inherited default reached through invoke-virtual) has no vtable index in methodIndex (it is an interface-table
++     * index); quickening it would call vtable[that index] of the superclass (e.g. Object.clone). Leave it unquickened:
++     * the interpreter resolves it correctly (METHOD_SUPER).
++     */
++    if (dvmIsInterfaceClass(baseMethod->clazz)) {
++        return;
++    }
++
+     assert((insns[0] & 0xff) == OP_INVOKE_VIRTUAL ||
+            (insns[0] & 0xff) == OP_INVOKE_VIRTUAL_RANGE ||
+            (insns[0] & 0xff) == OP_INVOKE_SUPER ||
+diff --git a/vm/compiler/Frontend.cpp b/vm/compiler/Frontend.cpp
+index 47c1898..7c7a701 100644
+--- a/vm/compiler/Frontend.cpp
++++ b/vm/compiler/Frontend.cpp
+@@ -84,10 +84,12 @@ static inline bool findBlockBoundary(const Method *caller, MIR *insn,
+             break;
+         case OP_INVOKE_SUPER:
+         case OP_INVOKE_SUPER_RANGE: {
+-            int mIndex = caller->clazz->pDvmDex->
+-                pResMethods[insn->dalvikInsn.vB]->methodIndex;
+-            const Method *calleeMethod =
+-                caller->clazz->super->vtable[mIndex];
++            const Method *resMethod = caller->clazz->pDvmDex->
++                pResMethods[insn->dalvikInsn.vB];
++            /* jbr [compat]: Interface.super.m() targets the default method itself (no vtable slot) */
++            const Method *calleeMethod = resMethod == NULL ? NULL :
++                (dvmIsInterfaceClass(resMethod->clazz) ? resMethod :
++                 caller->clazz->super->vtable[resMethod->methodIndex]);
+ 
+             if (calleeMethod && !dvmIsNativeMethod(calleeMethod)) {
+                 *target = (unsigned int) calleeMethod->insns;
+@@ -457,9 +459,11 @@ bool dvmCompilerCanIncludeThisInstruction(const Method *method,
+         }
+         case OP_INVOKE_SUPER:
+         case OP_INVOKE_SUPER_RANGE: {
+-            int mIndex = method->clazz->pDvmDex->
+-                pResMethods[insn->vB]->methodIndex;
+-            const Method *calleeMethod = method->clazz->super->vtable[mIndex];
++            const Method *resMethod = method->clazz->pDvmDex->pResMethods[insn->vB];
++            /* jbr [compat]: Interface.super.m() targets the default method itself (no vtable slot) */
++            const Method *calleeMethod = resMethod == NULL ? NULL :
++                (dvmIsInterfaceClass(resMethod->clazz) ? resMethod :
++                 method->clazz->super->vtable[resMethod->methodIndex]);
+             if (calleeMethod == NULL) {
+                 return false;
+             }
+-- 
+2.56.1
+

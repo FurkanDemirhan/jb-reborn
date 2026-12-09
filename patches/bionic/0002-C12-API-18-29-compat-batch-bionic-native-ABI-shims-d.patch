@@ -1,0 +1,858 @@
+From dd39b39a261031ed5590999dad64e1199619f845 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Thu, 3 Dec 2026 21:06:33 +0300
+Subject: [PATCH] C12: API 18-29 compat batch (bionic): native ABI shims /
+ default-method invoke-super fix / stack sizes / java.time interop / framework
+ fixes (see docs/BUILD-LOG.md C12)
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Change-Id: Iaee1c06e702406e12f6e6abafd18bbd257338066
+---
+ libc/Android.mk                |   2 +
+ libc/bionic/jbr_compat_api21.c | 185 +++++++++++++++++++++++++++++++++
+ libc/bionic/jbr_fortify.c      | 115 ++++++++++++++++++++
+ libc/include/link.h            |   4 +-
+ libdl/libdl.c                  |   1 +
+ libm/Android.mk                |   2 +
+ libm/include/math.h            |   2 +
+ libm/src/e_log2.c              | 115 ++++++++++++++++++++
+ libm/src/e_log2f.c             |  83 +++++++++++++++
+ libm/src/k_log.h               | 100 ++++++++++++++++++
+ libm/src/k_logf.h              |  39 +++++++
+ libm/src/math_private.h        |   2 +
+ linker/dlfcn.c                 |  15 ++-
+ linker/linker.cpp              |   4 +-
+ 14 files changed, 664 insertions(+), 5 deletions(-)
+ create mode 100644 libc/bionic/jbr_compat_api21.c
+ create mode 100644 libc/bionic/jbr_fortify.c
+ create mode 100644 libm/src/e_log2.c
+ create mode 100644 libm/src/e_log2f.c
+ create mode 100644 libm/src/k_log.h
+ create mode 100644 libm/src/k_logf.h
+
+diff --git a/libc/Android.mk b/libc/Android.mk
+index 6a77deb..e6f2c78 100644
+--- a/libc/Android.mk
++++ b/libc/Android.mk
+@@ -211,6 +211,8 @@ libc_common_src_files := \
+ 	string/__strlcat_chk.c \
+ 	string/__strlcpy_chk.c \
+ 	string/__strlen_chk.c \
++	bionic/jbr_fortify.c \
++	bionic/jbr_compat_api21.c \
+ 	string/__strncat_chk.c \
+ 	string/__strncpy_chk.c \
+ 	wchar/wcpcpy.c \
+diff --git a/libc/bionic/jbr_compat_api21.c b/libc/bionic/jbr_compat_api21.c
+new file mode 100644
+index 0000000..85ae01e
+--- /dev/null
++++ b/libc/bionic/jbr_compat_api21.c
+@@ -0,0 +1,185 @@
++/*
++ * jbr [compat API 18-23]: libc symbols imported by NDK libraries built for newer API levels (libc++_shared, JUCE,
++ * Rust/Go runtimes ...), found by scripts/native-gap.py. bionic only has the "C"/UTF-8 locale, so every *_l
++ * function forwards to its plain version and locale_t is a dummy handle (same as Android 5-10).
++ */
++/* the 4.2 headers define these as static inline: rename them away while the headers are parsed */
++#define rand __jbr_inline_rand
++#define srand __jbr_inline_srand
++#define random __jbr_inline_random
++#define srandom __jbr_inline_srandom
++#define strtof __jbr_inline_strtof
++#define atof __jbr_inline_atof
++#define strtold __jbr_inline_strtold
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <pthread.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#include <wchar.h>
++#include <sys/mman.h>
++#include <sys/syscall.h>
++#include <private/logd.h>
++#undef rand
++#undef srand
++#undef random
++#undef srandom
++#undef strtof
++#undef atof
++#undef strtold
++
++/* <stdlib.h> declares rand/srand/strtof/atof as static inline on 4.2: declare what we need by hand instead. */
++extern double strtod(const char*, char**);
++extern long long strtoll(const char*, char**, int);
++extern unsigned long long strtoull(const char*, char**, int);
++extern long lrand48(void);
++extern void srand48(long);
++extern int strcoll(const char*, const char*);
++extern size_t strxfrm(char*, const char*, size_t);
++
++/* ---- stdio globals: 4.2 only has the __sF array behind macros ---- */
++#undef stdin
++#undef stdout
++#undef stderr
++struct __sFILE;
++extern struct __sFILE __sF[];
++struct __sFILE* stdin = &__sF[0];
++struct __sFILE* stdout = &__sF[1];
++struct __sFILE* stderr = &__sF[2];
++
++/* ---- stdlib functions that were header-inline before API 21 ---- */
++int rand(void) { return (int) lrand48(); }
++void srand(unsigned int seed) { srand48(seed); }
++long random(void) { return lrand48(); }
++void srandom(unsigned int seed) { srand48(seed); }
++float strtof(const char* s, char** end) { return (float) strtod(s, end); }
++long double strtold(const char* s, char** end) { return strtod(s, end); }   /* long double == double on ARM */
++double atof(const char* s) { return strtod(s, NULL); }
++size_t __ctype_get_mb_cur_max(void) { return 1; }   /* MB_CUR_MAX of the 4.2 "C" locale */
++
++/* ---- mman / auxv / atfork / abort message ---- */
++void* mmap64(void* addr, size_t len, int prot, int flags, int fd, off64_t off) {
++    if (off < 0 || (off & 4095) != 0) { errno = EINVAL; return MAP_FAILED; }
++    return (void*) syscall(__NR_mmap2, addr, len, prot, flags, fd, (unsigned long) (off >> 12));
++}
++
++unsigned long getauxval(unsigned long type) {
++    static unsigned long cache[2 * 64]; static int loaded = -1;
++    if (loaded < 0) {
++        int fd = open("/proc/self/auxv", O_RDONLY), n = 0;
++        if (fd >= 0) { n = read(fd, cache, sizeof(cache) - 2 * sizeof(unsigned long)); close(fd); }
++        loaded = n > 0 ? n / (int) sizeof(unsigned long) : 0;
++    }
++    for (int i = 0; i + 1 < loaded && cache[i] != 0; i += 2) if (cache[i] == type) return cache[i + 1];
++    errno = ENOENT;
++    return 0;
++}
++
++int __register_atfork(void (*prepare)(void), void (*parent)(void), void (*child)(void), void* dso) {
++    (void) dso;   /* no dlclose()-time unregistration on 4.2 */
++    return pthread_atfork(prepare, parent, child);
++}
++
++void android_set_abort_message(const char* msg) {
++    __libc_android_log_print(ANDROID_LOG_FATAL, "libc", "abort message: %s", msg ? msg : "(null)");
++}
++
++/* ---- locale_t ---- */
++typedef struct jbr_locale* locale_t;
++static struct jbr_locale { int unused; } jbr_c_locale;
++static __thread locale_t jbr_cur_locale;   /* 0 = LC_GLOBAL_LOCALE */
++locale_t newlocale(int mask, const char* name, locale_t base) {
++    (void) mask; (void) base;
++    if (name == NULL) { errno = EINVAL; return 0; }
++    if (name[0] && strcmp(name, "C") && strcmp(name, "POSIX") && strcmp(name, "C.UTF-8") && strcmp(name, "en_US.UTF-8")) { errno = ENOENT; return 0; }
++    return &jbr_c_locale;
++}
++locale_t duplocale(locale_t l) { (void) l; return &jbr_c_locale; }
++void freelocale(locale_t l) { (void) l; }
++locale_t uselocale(locale_t l) {
++    locale_t old = jbr_cur_locale ? jbr_cur_locale : (locale_t) -1L;   /* LC_GLOBAL_LOCALE == (locale_t) -1 */
++    if (l) jbr_cur_locale = (l == (locale_t) -1L) ? 0 : l;
++    return old;
++}
++
++/* 4.2 declares "struct lconv { }": provide the C99 layout NDK headers expect. */
++struct jbr_lconv {
++    char *decimal_point, *thousands_sep, *grouping, *int_curr_symbol, *currency_symbol, *mon_decimal_point,
++         *mon_thousands_sep, *mon_grouping, *positive_sign, *negative_sign;
++    char int_frac_digits, frac_digits, p_cs_precedes, p_sep_by_space, n_cs_precedes, n_sep_by_space, p_sign_posn, n_sign_posn,
++         int_p_cs_precedes, int_p_sep_by_space, int_n_cs_precedes, int_n_sep_by_space, int_p_sign_posn, int_n_sign_posn;
++};
++struct jbr_lconv* localeconv(void) {
++    static struct jbr_lconv c = { ".", "", "", "", "", "", "", "", "", "",
++                                  CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX,
++                                  CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX };
++    return &c;
++}
++
++int strcoll_l(const char* a, const char* b, locale_t l) { (void) l; return strcoll(a, b); }
++size_t strxfrm_l(char* d, const char* s, size_t n, locale_t l) { (void) l; return strxfrm(d, s, n); }
++size_t strftime_l(char* s, size_t max, const char* f, const struct tm* tm, locale_t l) { (void) l; return strftime(s, max, f, tm); }
++long double strtold_l(const char* s, char** end, locale_t l) { (void) l; return strtod(s, end); }
++long long strtoll_l(const char* s, char** end, int base, locale_t l) { (void) l; return strtoll(s, end, base); }
++unsigned long long strtoull_l(const char* s, char** end, int base, locale_t l) { (void) l; return strtoull(s, end, base); }
++int wcscoll_l(const wchar_t* a, const wchar_t* b, locale_t l) { (void) l; return wcscoll(a, b); }
++size_t wcsxfrm_l(wchar_t* d, const wchar_t* s, size_t n, locale_t l) { (void) l; return wcsxfrm(d, s, n); }
++
++/* ---- wctype: bionic 4.2's isw* are ASCII-range only; keep the same semantics ---- */
++int iswblank(wint_t c) { return c == L' ' || c == L'\t'; }
++#define WL(n) int n##_l(wint_t c, locale_t l) { (void) l; return n(c); }
++WL(iswalpha) WL(iswblank) WL(iswcntrl) WL(iswdigit) WL(iswlower) WL(iswprint) WL(iswpunct) WL(iswspace) WL(iswupper) WL(iswxdigit)
++wint_t towlower_l(wint_t c, locale_t l) { (void) l; return towlower(c); }
++wint_t towupper_l(wint_t c, locale_t l) { (void) l; return towupper(c); }
++
++/* ---- multibyte <-> wide ---- */
++int mbtowc(wchar_t* pwc, const char* s, size_t n) {
++    static mbstate_t st;
++    if (s == NULL) { memset(&st, 0, sizeof(st)); return 0; }
++    size_t r = mbrtowc(pwc, s, n, &st);
++    if (r == (size_t) -1 || r == (size_t) -2) return -1;
++    return (int) r;
++}
++size_t mbsnrtowcs(wchar_t* dst, const char** src, size_t nms, size_t len, mbstate_t* ps) {
++    static mbstate_t st; const char* s = *src; size_t n = 0;
++    if (!ps) ps = &st;
++    while (nms > 0 && (dst == NULL || n < len)) {
++        wchar_t wc; size_t r = mbrtowc(&wc, s, nms, ps);
++        if (r == (size_t) -1) { *src = s; errno = EILSEQ; return (size_t) -1; }
++        if (r == (size_t) -2) break;
++        if (r == 0) { if (dst) { dst[n] = 0; *src = NULL; } return n; }
++        if (dst) dst[n] = wc;
++        s += r; nms -= r; n++;
++    }
++    if (dst) *src = s;
++    return n;
++}
++size_t wcsnrtombs(char* dst, const wchar_t** src, size_t nwc, size_t len, mbstate_t* ps) {
++    static mbstate_t st; const wchar_t* s = *src; size_t n = 0; char buf[8];
++    if (!ps) ps = &st;
++    for (; nwc > 0; nwc--, s++) {
++        size_t r = wcrtomb(buf, *s, ps);
++        if (r == (size_t) -1) { if (dst) *src = s; errno = EILSEQ; return (size_t) -1; }
++        if (dst && n + r > len) break;
++        if (dst) memcpy(dst + n, buf, r);
++        if (*s == 0) { if (dst) *src = NULL; return n; }
++        n += r;
++    }
++    if (dst) *src = s;
++    return n;
++}
++
++/* wide string -> number: narrow the (ASCII) prefix and reuse the char parsers */
++static const wchar_t* jbr_narrow(const wchar_t* w, char* buf, size_t cap) {
++    size_t i = 0;
++    while (i + 1 < cap && w[i] > 0 && w[i] < 128) { buf[i] = (char) w[i]; i++; }
++    buf[i] = 0;
++    return w;
++}
++#define WNUM(T, name, call) T name { char b[128], *e; jbr_narrow(s, b, sizeof(b)); T v = call; if (end) *end = (wchar_t*) s + (e - b); return v; }
++WNUM(long long, wcstoll(const wchar_t* s, wchar_t** end, int base), strtoll(b, &e, base))
++WNUM(unsigned long long, wcstoull(const wchar_t* s, wchar_t** end, int base), strtoull(b, &e, base))
++WNUM(float, wcstof(const wchar_t* s, wchar_t** end), (float) strtod(b, &e))
++WNUM(long double, wcstold(const wchar_t* s, wchar_t** end), strtod(b, &e))
+diff --git a/libc/bionic/jbr_fortify.c b/libc/bionic/jbr_fortify.c
+new file mode 100644
+index 0000000..60ba698
+--- /dev/null
++++ b/libc/bionic/jbr_fortify.c
+@@ -0,0 +1,115 @@
++/*
++ * jbr [compat API 21-29]: FORTIFY_SOURCE runtime checks referenced by NDK code built for newer API levels
++ * (e.g. "cannot locate symbol __read_chk"), plus stpcpy/stpncpy. Semantics follow bionic in Android 10:
++ * check the object size, abort with a log message on overflow, else call the plain function.
++ */
++#include <poll.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/select.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/types.h>
++#include <private/logd.h>
++
++static void __attribute__((noreturn)) jbr_chk_fail(const char* what) {
++    __libc_android_log_print(ANDROID_LOG_FATAL, "libc", "FORTIFY: %s: prevented buffer overflow\n", what);
++    abort();
++}
++#define CHK(cond, what) do { if (__builtin_expect(!(cond), 0)) jbr_chk_fail(what); } while (0)
++
++ssize_t __read_chk(int fd, void* buf, size_t count, size_t buf_size) {
++    CHK(count <= buf_size, "read"); return read(fd, buf, count);
++}
++ssize_t __pread_chk(int fd, void* buf, size_t count, off_t offset, size_t buf_size) {
++    CHK(count <= buf_size, "pread"); return pread(fd, buf, count, offset);
++}
++ssize_t __pread64_chk(int fd, void* buf, size_t count, off64_t offset, size_t buf_size) {
++    CHK(count <= buf_size, "pread64"); return pread64(fd, buf, count, offset);
++}
++ssize_t __write_chk(int fd, const void* buf, size_t count, size_t buf_size) {
++    CHK(count <= buf_size, "write"); return write(fd, buf, count);
++}
++ssize_t __pwrite_chk(int fd, const void* buf, size_t count, off_t offset, size_t buf_size) {
++    CHK(count <= buf_size, "pwrite"); return pwrite(fd, buf, count, offset);
++}
++ssize_t __pwrite64_chk(int fd, const void* buf, size_t count, off64_t offset, size_t buf_size) {
++    CHK(count <= buf_size, "pwrite64"); return pwrite64(fd, buf, count, offset);
++}
++ssize_t __recvfrom_chk(int s, void* buf, size_t len, size_t buf_size, int flags, struct sockaddr* from, socklen_t* fromlen) {
++    CHK(len <= buf_size, "recvfrom"); return recvfrom(s, buf, len, flags, from, fromlen);
++}
++ssize_t __sendto_chk(int s, const void* buf, size_t len, size_t buf_size, int flags, const struct sockaddr* to, socklen_t tolen) {
++    CHK(len <= buf_size, "sendto"); return sendto(s, buf, len, flags, to, tolen);
++}
++void __FD_SET_chk(int fd, fd_set* set, size_t set_size) {
++    CHK(fd >= 0 && fd < FD_SETSIZE && set_size >= sizeof(fd_set), "FD_SET"); FD_SET(fd, set);
++}
++void __FD_CLR_chk(int fd, fd_set* set, size_t set_size) {
++    CHK(fd >= 0 && fd < FD_SETSIZE && set_size >= sizeof(fd_set), "FD_CLR"); FD_CLR(fd, set);
++}
++int __FD_ISSET_chk(int fd, const fd_set* set, size_t set_size) {
++    CHK(fd >= 0 && fd < FD_SETSIZE && set_size >= sizeof(fd_set), "FD_ISSET"); return FD_ISSET(fd, (fd_set*) set);
++}
++int __poll_chk(struct pollfd* fds, nfds_t nfds, int timeout, size_t fds_size) {
++    CHK(fds_size / sizeof(*fds) >= nfds, "poll"); return poll(fds, nfds, timeout);
++}
++mode_t __umask_chk(mode_t mode) {
++    CHK((mode & 0777) == mode, "umask"); return umask(mode);
++}
++char* __getcwd_chk(char* buf, size_t len, size_t actual_size) {
++    CHK(len <= actual_size, "getcwd"); return getcwd(buf, len);
++}
++ssize_t __readlink_chk(const char* path, char* buf, size_t size, size_t buf_size) {
++    CHK(size <= buf_size, "readlink"); return readlink(path, buf, size);
++}
++void* __memchr_chk(const void* s, int c, size_t n, size_t buf_size) {
++    CHK(n <= buf_size, "memchr"); return memchr(s, c, n);
++}
++void* __memrchr_chk(const void* s, int c, size_t n, size_t buf_size) {
++    CHK(n <= buf_size, "memrchr"); return memrchr(s, c, n);
++}
++char* __strchr_chk(const char* s, int c, size_t s_len) {
++    for (;; s++, s_len--) {
++        CHK(s_len != 0, "strchr");
++        if (*s == (char) c) return (char*) s;
++        if (*s == '\0') return NULL;
++    }
++}
++char* __strrchr_chk(const char* s, int c, size_t s_len) {
++    const char* r = NULL;
++    for (;; s++, s_len--) {
++        CHK(s_len != 0, "strrchr");
++        if (*s == (char) c) r = s;
++        if (*s == '\0') return (char*) r;
++    }
++}
++char* __strncpy_chk2(char* dst, const char* src, size_t n, size_t dst_len, size_t src_len) {
++    CHK(n <= dst_len, "strncpy");
++    if (n > src_len) {   /* strncpy reads up to n bytes or the terminator, whichever is first */
++        size_t slen = strnlen(src, src_len);
++        CHK(slen < src_len, "strncpy read");
++    }
++    return strncpy(dst, src, n);
++}
++char* stpcpy(char* dst, const char* src) {
++    size_t n = strlen(src);
++    memcpy(dst, src, n + 1);
++    return dst + n;
++}
++char* stpncpy(char* dst, const char* src, size_t n) {
++    size_t len = strnlen(src, n);
++    memcpy(dst, src, len);
++    memset(dst + len, 0, n - len);
++    return dst + len;
++}
++char* __stpcpy_chk(char* dst, const char* src, size_t dst_len) {
++    CHK(strlen(src) < dst_len, "stpcpy"); return stpcpy(dst, src);
++}
++char* __stpncpy_chk(char* dst, const char* src, size_t n, size_t dst_len) {
++    CHK(n <= dst_len, "stpncpy"); return stpncpy(dst, src, n);
++}
++char* __stpncpy_chk2(char* dst, const char* src, size_t n, size_t dst_len, size_t src_len) {
++    CHK(n <= dst_len, "stpncpy"); (void) src_len; return stpncpy(dst, src, n);
++}
+diff --git a/libc/include/link.h b/libc/include/link.h
+index 842b448..6e38080 100644
+--- a/libc/include/link.h
++++ b/libc/include/link.h
+@@ -46,9 +46,9 @@ struct dl_phdr_info {
+ #ifdef __arm__
+ typedef long unsigned int* _Unwind_Ptr;
+ _Unwind_Ptr dl_unwind_find_exidx(_Unwind_Ptr pc, int* pcount);
+-#else
+-int dl_iterate_phdr(int (*cb)(struct dl_phdr_info*, size_t, void*), void*);
+ #endif
++/* jbr [compat API 21]: available on ARM too (libc++/libunwind of newer NDKs import it) */
++int dl_iterate_phdr(int (*cb)(struct dl_phdr_info*, size_t, void*), void*);
+ 
+ __END_DECLS
+ 
+diff --git a/libdl/libdl.c b/libdl/libdl.c
+index 1d51c37..68824ec 100644
+--- a/libdl/libdl.c
++++ b/libdl/libdl.c
+@@ -26,6 +26,7 @@ int dlclose(void *handle) { return 0; }
+ 
+ #ifdef __arm__
+ void *dl_unwind_find_exidx(void *pc, int *pcount) { return 0; }
++int dl_iterate_phdr(int (*cb)(void *info, void *size, void *data), void *data) { return 0; }   /* jbr [compat API 21] */
+ #elif defined(__i386__) || defined(__sh__) || defined(__mips__)
+ /* we munge the cb definition so we don't have to include any headers here.
+  * It won't affect anything since these are just symbols anyway */
+diff --git a/libm/Android.mk b/libm/Android.mk
+index 9c88798..a373e9c 100644
+--- a/libm/Android.mk
++++ b/libm/Android.mk
+@@ -42,6 +42,8 @@ libm_common_src_files:= \
+ 	src/e_log.c \
+ 	src/e_log10.c \
+ 	src/e_log10f.c \
++	src/e_log2.c \
++	src/e_log2f.c \
+ 	src/e_logf.c \
+ 	src/e_pow.c \
+ 	src/e_powf.c \
+diff --git a/libm/include/math.h b/libm/include/math.h
+index a86a16f..1d61313 100644
+--- a/libm/include/math.h
++++ b/libm/include/math.h
+@@ -450,6 +450,8 @@ long long	llroundl(long double);
+ long double	log10l(long double);
+ long double	log1pl(long double);
+ long double	log2l(long double);
++double	log2(double);   /* jbr [compat API 18] */
++float	log2f(float);   /* jbr [compat API 18] */
+ long double	logbl(long double);
+ long double	logl(long double);
+ long		lrintl(long double);
+diff --git a/libm/src/e_log2.c b/libm/src/e_log2.c
+new file mode 100644
+index 0000000..e392ffc
+--- /dev/null
++++ b/libm/src/e_log2.c
+@@ -0,0 +1,115 @@
++
++/* @(#)e_log10.c 1.3 95/01/18 */
++/*
++ * ====================================================
++ * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
++ *
++ * Developed at SunSoft, a Sun Microsystems, Inc. business.
++ * Permission to use, copy, modify, and distribute this
++ * software is freely granted, provided that this notice 
++ * is preserved.
++ * ====================================================
++ */
++
++#include <sys/cdefs.h>
++/* __FBSDID removed (jbr) */
++
++/*
++ * Return the base 2 logarithm of x.  See e_log.c and k_log.h for most
++ * comments.
++ *
++ * This reduces x to {k, 1+f} exactly as in e_log.c, then calls the kernel,
++ * then does the combining and scaling steps
++ *    log2(x) = (f - 0.5*f*f + k_log1p(f)) / ln2 + k
++ * in not-quite-routine extra precision.
++ */
++
++#include <float.h>
++
++#include "math.h"
++#include "math_private.h"
++#include "k_log.h"
++
++static const double
++two54      =  1.80143985094819840000e+16, /* 0x43500000, 0x00000000 */
++ivln2hi    =  1.44269504072144627571e+00, /* 0x3ff71547, 0x65200000 */
++ivln2lo    =  1.67517131648865118353e-10; /* 0x3de705fc, 0x2eefa200 */
++
++static const double zero   =  0.0;
++static volatile double vzero = 0.0;
++
++double
++__ieee754_log2(double x)
++{
++	double f,hfsq,hi,lo,r,val_hi,val_lo,w,y;
++	int32_t i,k,hx;
++	u_int32_t lx;
++
++	EXTRACT_WORDS(hx,lx,x);
++
++	k=0;
++	if (hx < 0x00100000) {			/* x < 2**-1022  */
++	    if (((hx&0x7fffffff)|lx)==0)
++		return -two54/vzero;		/* log(+-0)=-inf */
++	    if (hx<0) return (x-x)/zero;	/* log(-#) = NaN */
++	    k -= 54; x *= two54; /* subnormal number, scale up x */
++	    GET_HIGH_WORD(hx,x);
++	}
++	if (hx >= 0x7ff00000) return x+x;
++	if (hx == 0x3ff00000 && lx == 0)
++	    return zero;			/* log(1) = +0 */
++	k += (hx>>20)-1023;
++	hx &= 0x000fffff;
++	i = (hx+0x95f64)&0x100000;
++	SET_HIGH_WORD(x,hx|(i^0x3ff00000));	/* normalize x or x/2 */
++	k += (i>>20);
++	y = (double)k;
++	f = x - 1.0;
++	hfsq = 0.5*f*f;
++	r = k_log1p(f);
++
++	/*
++	 * f-hfsq must (for args near 1) be evaluated in extra precision
++	 * to avoid a large cancellation when x is near sqrt(2) or 1/sqrt(2).
++	 * This is fairly efficient since f-hfsq only depends on f, so can
++	 * be evaluated in parallel with R.  Not combining hfsq with R also
++	 * keeps R small (though not as small as a true `lo' term would be),
++	 * so that extra precision is not needed for terms involving R.
++	 *
++	 * Compiler bugs involving extra precision used to break Dekker's
++	 * theorem for spitting f-hfsq as hi+lo, unless double_t was used
++	 * or the multi-precision calculations were avoided when double_t
++	 * has extra precision.  These problems are now automatically
++	 * avoided as a side effect of the optimization of combining the
++	 * Dekker splitting step with the clear-low-bits step.
++	 *
++	 * y must (for args near sqrt(2) and 1/sqrt(2)) be added in extra
++	 * precision to avoid a very large cancellation when x is very near
++	 * these values.  Unlike the above cancellations, this problem is
++	 * specific to base 2.  It is strange that adding +-1 is so much
++	 * harder than adding +-ln2 or +-log10_2.
++	 *
++	 * This uses Dekker's theorem to normalize y+val_hi, so the
++	 * compiler bugs are back in some configurations, sigh.  And I
++	 * don't want to used double_t to avoid them, since that gives a
++	 * pessimization and the support for avoiding the pessimization
++	 * is not yet available.
++	 *
++	 * The multi-precision calculations for the multiplications are
++	 * routine.
++	 */
++	hi = f - hfsq;
++	SET_LOW_WORD(hi,0);
++	lo = (f - hi) - hfsq + r;
++	val_hi = hi*ivln2hi;
++	val_lo = (lo+hi)*ivln2lo + lo*ivln2hi;
++
++	/* spadd(val_hi, val_lo, y), except for not using double_t: */
++	w = y + val_hi;
++	val_lo += (y - w) + val_hi;
++	val_hi = w;
++
++	return val_lo + val_hi;
++}
++
++long double log2l(long double x) { return log2(x); }   /* jbr: long double == double on ARM */
+diff --git a/libm/src/e_log2f.c b/libm/src/e_log2f.c
+new file mode 100644
+index 0000000..dcbc82b
+--- /dev/null
++++ b/libm/src/e_log2f.c
+@@ -0,0 +1,83 @@
++/*
++ * ====================================================
++ * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
++ *
++ * Developed at SunPro, a Sun Microsystems, Inc. business.
++ * Permission to use, copy, modify, and distribute this
++ * software is freely granted, provided that this notice
++ * is preserved.
++ * ====================================================
++ */
++
++#include <sys/cdefs.h>
++/* __FBSDID removed (jbr) */
++
++/*
++ * Float version of e_log2.c.  See the latter for most comments.
++ */
++
++#include "math.h"
++#include "math_private.h"
++#include "k_logf.h"
++typedef float float_t;   /* jbr: 4.2 math.h has no float_t (FLT_EVAL_METHOD 0 on ARM) */
++
++static const float
++two25      =  3.3554432000e+07, /* 0x4c000000 */
++ivln2hi    =  1.4428710938e+00, /* 0x3fb8b000 */
++ivln2lo    = -1.7605285393e-04; /* 0xb9389ad4 */
++
++static const float zero   =  0.0;
++static volatile float vzero = 0.0;
++
++float
++__ieee754_log2f(float x)
++{
++	float f,hfsq,hi,lo,r,y;
++	int32_t i,k,hx;
++
++	GET_FLOAT_WORD(hx,x);
++
++	k=0;
++	if (hx < 0x00800000) {			/* x < 2**-126  */
++	    if ((hx&0x7fffffff)==0)
++		return -two25/vzero;		/* log(+-0)=-inf */
++	    if (hx<0) return (x-x)/zero;	/* log(-#) = NaN */
++	    k -= 25; x *= two25; /* subnormal number, scale up x */
++	    GET_FLOAT_WORD(hx,x);
++	}
++	if (hx >= 0x7f800000) return x+x;
++	if (hx == 0x3f800000)
++	    return zero;			/* log(1) = +0 */
++	k += (hx>>23)-127;
++	hx &= 0x007fffff;
++	i = (hx+(0x4afb0d))&0x800000;
++	SET_FLOAT_WORD(x,hx|(i^0x3f800000));	/* normalize x or x/2 */
++	k += (i>>23);
++	y = (float)k;
++	f = x - (float)1.0;
++	hfsq = (float)0.5*f*f;
++	r = k_log1pf(f);
++
++	/*
++	 * We no longer need to avoid falling into the multi-precision
++	 * calculations due to compiler bugs breaking Dekker's theorem.
++	 * Keep avoiding this as an optimization.  See e_log2.c for more
++	 * details (some details are here only because the optimization
++	 * is not yet available in double precision).
++	 *
++	 * Another compiler bug turned up.  With gcc on i386,
++	 * (ivln2lo + ivln2hi) would be evaluated in float precision
++	 * despite runtime evaluations using double precision.  So we
++	 * must cast one of its terms to float_t.  This makes the whole
++	 * expression have type float_t, so return is forced to waste
++	 * time clobbering its extra precision.
++	 */
++	if (sizeof(float_t) > sizeof(float))
++		return (r - hfsq + f) * ((float_t)ivln2lo + ivln2hi) + y;
++
++	hi = f - hfsq;
++	GET_FLOAT_WORD(hx,hi);
++	SET_FLOAT_WORD(hi,hx&0xfffff000);
++	lo = (f - hi) - hfsq + r;
++	return (lo+hi)*ivln2lo + lo*ivln2hi + hi*ivln2hi + y;
++}
+diff --git a/libm/src/k_log.h b/libm/src/k_log.h
+new file mode 100644
+index 0000000..0e03001
+--- /dev/null
++++ b/libm/src/k_log.h
+@@ -0,0 +1,100 @@
++
++/* @(#)e_log.c 1.3 95/01/18 */
++/*
++ * ====================================================
++ * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
++ *
++ * Developed at SunSoft, a Sun Microsystems, Inc. business.
++ * Permission to use, copy, modify, and distribute this
++ * software is freely granted, provided that this notice 
++ * is preserved.
++ * ====================================================
++ */
++
++#include <sys/cdefs.h>
++/* __FBSDID removed (jbr) */
++
++/*
++ * k_log1p(f):
++ * Return log(1+f) - f for 1+f in ~[sqrt(2)/2, sqrt(2)].
++ *
++ * The following describes the overall strategy for computing
++ * logarithms in base e.  The argument reduction and adding the final
++ * term of the polynomial are done by the caller for increased accuracy
++ * when different bases are used.
++ *
++ * Method :                  
++ *   1. Argument Reduction: find k and f such that 
++ *			x = 2^k * (1+f), 
++ *	   where  sqrt(2)/2 < 1+f < sqrt(2) .
++ *
++ *   2. Approximation of log(1+f).
++ *	Let s = f/(2+f) ; based on log(1+f) = log(1+s) - log(1-s)
++ *		 = 2s + 2/3 s**3 + 2/5 s**5 + .....,
++ *	     	 = 2s + s*R
++ *      We use a special Reme algorithm on [0,0.1716] to generate 
++ * 	a polynomial of degree 14 to approximate R The maximum error 
++ *	of this polynomial approximation is bounded by 2**-58.45. In
++ *	other words,
++ *		        2      4      6      8      10      12      14
++ *	    R(z) ~ Lg1*s +Lg2*s +Lg3*s +Lg4*s +Lg5*s  +Lg6*s  +Lg7*s
++ *  	(the values of Lg1 to Lg7 are listed in the program)
++ *	and
++ *	    |      2          14          |     -58.45
++ *	    | Lg1*s +...+Lg7*s    -  R(z) | <= 2 
++ *	    |                             |
++ *	Note that 2s = f - s*f = f - hfsq + s*hfsq, where hfsq = f*f/2.
++ *	In order to guarantee error in log below 1ulp, we compute log
++ *	by
++ *		log(1+f) = f - s*(f - R)	(if f is not too large)
++ *		log(1+f) = f - (hfsq - s*(hfsq+R)).	(better accuracy)
++ *	
++ *	3. Finally,  log(x) = k*ln2 + log(1+f).  
++ *			    = k*ln2_hi+(f-(hfsq-(s*(hfsq+R)+k*ln2_lo)))
++ *	   Here ln2 is split into two floating point number: 
++ *			ln2_hi + ln2_lo,
++ *	   where n*ln2_hi is always exact for |n| < 2000.
++ *
++ * Special cases:
++ *	log(x) is NaN with signal if x < 0 (including -INF) ; 
++ *	log(+INF) is +INF; log(0) is -INF with signal;
++ *	log(NaN) is that NaN with no signal.
++ *
++ * Accuracy:
++ *	according to an error analysis, the error is always less than
++ *	1 ulp (unit in the last place).
++ *
++ * Constants:
++ * The hexadecimal values are the intended ones for the following 
++ * constants. The decimal values may be used, provided that the 
++ * compiler will convert from decimal to binary accurately enough 
++ * to produce the hexadecimal values shown.
++ */
++
++static const double
++Lg1 = 6.666666666666735130e-01,  /* 3FE55555 55555593 */
++Lg2 = 3.999999999940941908e-01,  /* 3FD99999 9997FA04 */
++Lg3 = 2.857142874366239149e-01,  /* 3FD24924 94229359 */
++Lg4 = 2.222219843214978396e-01,  /* 3FCC71C5 1D8E78AF */
++Lg5 = 1.818357216161805012e-01,  /* 3FC74664 96CB03DE */
++Lg6 = 1.531383769920937332e-01,  /* 3FC39A09 D078C69F */
++Lg7 = 1.479819860511658591e-01;  /* 3FC2F112 DF3E5244 */
++
++/*
++ * We always inline k_log1p(), since doing so produces a
++ * substantial performance improvement (~40% on amd64).
++ */
++static inline double
++k_log1p(double f)
++{
++	double hfsq,s,z,R,w,t1,t2;
++
++ 	s = f/(2.0+f);
++	z = s*s;
++	w = z*z;
++	t1= w*(Lg2+w*(Lg4+w*Lg6));
++	t2= z*(Lg1+w*(Lg3+w*(Lg5+w*Lg7)));
++	R = t2+t1;
++	hfsq=0.5*f*f;
++	return s*(hfsq+R);
++}
+diff --git a/libm/src/k_logf.h b/libm/src/k_logf.h
+new file mode 100644
+index 0000000..6ebe62d
+--- /dev/null
++++ b/libm/src/k_logf.h
+@@ -0,0 +1,39 @@
++/*
++ * ====================================================
++ * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
++ *
++ * Developed at SunPro, a Sun Microsystems, Inc. business.
++ * Permission to use, copy, modify, and distribute this
++ * software is freely granted, provided that this notice
++ * is preserved.
++ * ====================================================
++ */
++
++#include <sys/cdefs.h>
++/* __FBSDID removed (jbr) */
++
++/*
++ * Float version of k_log.h.  See the latter for most comments.
++ */
++
++static const float
++/* |(log(1+s)-log(1-s))/s - Lg(s)| < 2**-34.24 (~[-4.95e-11, 4.97e-11]). */
++Lg1 =      0xaaaaaa.0p-24,	/* 0.66666662693 */
++Lg2 =      0xccce13.0p-25,	/* 0.40000972152 */
++Lg3 =      0x91e9ee.0p-25,	/* 0.28498786688 */
++Lg4 =      0xf89e26.0p-26;	/* 0.24279078841 */
++
++static inline float
++k_log1pf(float f)
++{
++	float hfsq,s,z,R,w,t1,t2;
++
++ 	s = f/((float)2.0+f);
++	z = s*s;
++	w = z*z;
++	t1= w*(Lg2+w*Lg4);
++	t2= z*(Lg1+w*Lg3);
++	R = t2+t1;
++	hfsq=(float)0.5*f*f;
++	return s*(hfsq+R);
++}
+diff --git a/libm/src/math_private.h b/libm/src/math_private.h
+index 5f6e088..13bf2b0 100644
+--- a/libm/src/math_private.h
++++ b/libm/src/math_private.h
+@@ -218,6 +218,7 @@ cpackl(long double x, long double y)
+ #define	__ieee754_lgamma_r lgamma_r
+ #define	__ieee754_gamma_r gamma_r
+ #define	__ieee754_log10	log10
++#define	__ieee754_log2	log2	/* jbr */
+ #define	__ieee754_sinh	sinh
+ #define	__ieee754_hypot	hypot
+ #define	__ieee754_j0	j0
+@@ -244,6 +245,7 @@ cpackl(long double x, long double y)
+ #define	__ieee754_lgammaf_r lgammaf_r
+ #define	__ieee754_gammaf_r gammaf_r
+ #define	__ieee754_log10f log10f
++#define	__ieee754_log2f	log2f	/* jbr */
+ #define	__ieee754_sinhf	sinhf
+ #define	__ieee754_hypotf hypotf
+ #define	__ieee754_j0f	j0f
+diff --git a/linker/dlfcn.c b/linker/dlfcn.c
+index 07e00ac..8ad896a 100644
+--- a/linker/dlfcn.c
++++ b/linker/dlfcn.c
+@@ -167,7 +167,7 @@ int dlclose(void* handle) {
+ //                     0000000 00011111 111112 22222222 2333333 333344444444445555555
+ //                     0123456 78901234 567890 12345678 9012345 678901234567890123456
+ #define ANDROID_LIBDL_STRTAB \
+-                      "dlopen\0dlclose\0dlsym\0dlerror\0dladdr\0dl_unwind_find_exidx\0"
++                      "dlopen\0dlclose\0dlsym\0dlerror\0dladdr\0dl_unwind_find_exidx\0dl_iterate_phdr\0"  /* jbr: +dl_iterate_phdr @57 */
+ 
+ #elif defined(ANDROID_X86_LINKER) || defined(ANDROID_MIPS_LINKER)
+ //                     0000000 00011111 111112 22222222 2333333 3333444444444455
+@@ -217,6 +217,11 @@ static Elf32_Sym libdl_symtab[] = {
+       st_info: STB_GLOBAL << 4,
+       st_shndx: 1,
+     },
++    { st_name: 57,
++      st_value: (Elf32_Addr) &dl_iterate_phdr,
++      st_info: STB_GLOBAL << 4,
++      st_shndx: 1,
++    },
+ #elif defined(ANDROID_X86_LINKER) || defined(ANDROID_MIPS_LINKER)
+     { st_name: 36,
+       st_value: (Elf32_Addr) &dl_iterate_phdr,
+@@ -246,7 +251,13 @@ static Elf32_Sym libdl_symtab[] = {
+  * stubbing them out in libdl.
+  */
+ static unsigned libdl_buckets[1] = { 1 };
++#ifdef ANDROID_ARM_LINKER
++static unsigned libdl_chains[8] = { 0, 2, 3, 4, 5, 6, 7, 0 };
++#define JBR_LIBDL_NCHAIN 8
++#else
+ static unsigned libdl_chains[7] = { 0, 2, 3, 4, 5, 6, 0 };
++#define JBR_LIBDL_NCHAIN 7
++#endif
+ 
+ soinfo libdl_info = {
+     name: "libdl.so",
+@@ -256,7 +267,7 @@ soinfo libdl_info = {
+     symtab: libdl_symtab,
+ 
+     nbucket: 1,
+-    nchain: 7,
++    nchain: JBR_LIBDL_NCHAIN,
+     bucket: libdl_buckets,
+     chain: libdl_chains,
+ };
+diff --git a/linker/linker.cpp b/linker/linker.cpp
+index 46d1335..6c1497b 100644
+--- a/linker/linker.cpp
++++ b/linker/linker.cpp
+@@ -362,7 +362,9 @@ _Unwind_Ptr dl_unwind_find_exidx(_Unwind_Ptr pc, int *pcount)
+     return NULL;
+ }
+ 
+-#elif defined(ANDROID_X86_LINKER) || defined(ANDROID_MIPS_LINKER)
++#endif
++/* jbr [compat API 21]: dl_iterate_phdr on every architecture (was x86/MIPS only) */
++#if 1
+ 
+ /* Here, we only have to provide a callback to iterate across all the
+  * loaded libraries. gcc_eh does the rest. */
+-- 
+2.56.1
+

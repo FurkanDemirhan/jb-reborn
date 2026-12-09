@@ -1,0 +1,269 @@
+From 51195c1e45f4004d0b69483fa380b29c12732aad Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Fri, 4 Dec 2026 23:33:38 +0300
+Subject: [PATCH] C48+C50: View WindowInsets listener dispatch & live
+ customizable QuickSettings
+
+Change-Id: I5c18ad9da631ef1584b7cb9dcef6ba2a47c4447c
+---
+ core/java/android/view/View.java              | 26 +++++++-
+ .../statusbar/phone/QuickSettings.java        | 64 ++++++++++++++-----
+ 2 files changed, 72 insertions(+), 18 deletions(-)
+
+diff --git a/core/java/android/view/View.java b/core/java/android/view/View.java
+index 7761352d..d790ffd6 100644
+--- a/core/java/android/view/View.java
++++ b/core/java/android/view/View.java
+@@ -5612,6 +5612,25 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+      * @see #setSystemUiVisibility(int)
+      */
+     protected boolean fitSystemWindows(Rect insets) {
++        // jbr [C48]: the root records the window insets (getRootWindowInsets) ...
++        if (mAttachInfo != null && mParent instanceof ViewRootImpl) {
++            mAttachInfo.mJbrRootInsets = new WindowInsets(new Rect(insets));
++        }
++        // ... and an API 20 OnApplyWindowInsetsListener (AndroidX edge-to-edge) gets the insets first
++        if (mJbrInsetsListener != null && !mJbrInInsetsListener) {
++            mJbrInInsetsListener = true;
++            try {
++                WindowInsets r = mJbrInsetsListener.onApplyWindowInsets(this, new WindowInsets(new Rect(insets)));
++                if (r == null || r.isConsumed()) {
++                    return true;
++                }
++                insets.set(r.getSystemWindowInsetLeft(), r.getSystemWindowInsetTop(),
++                        r.getSystemWindowInsetRight(), r.getSystemWindowInsetBottom());   // remaining insets go on to children
++                return false;
++            } finally {
++                mJbrInInsetsListener = false;
++            }
++        }
+         if ((mViewFlags & FITS_SYSTEM_WINDOWS) == FITS_SYSTEM_WINDOWS) {
+             mUserPaddingStart = UNDEFINED_PADDING;
+             mUserPaddingEnd = UNDEFINED_PADDING;
+@@ -14017,6 +14036,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+     }
+ 
+     private OnApplyWindowInsetsListener mJbrInsetsListener;
++    /** jbr [C48]: set while the listener runs, so a listener calling v.onApplyWindowInsets() reaches the legacy padding */
++    private boolean mJbrInInsetsListener;
+ 
+     public void setOnApplyWindowInsetsListener(OnApplyWindowInsetsListener listener) {
+         mJbrInsetsListener = listener;
+@@ -17798,6 +17819,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+      * window.
+      */
+     static class AttachInfo {
++        /** jbr [C48]: the last window insets the root view received (View.getRootWindowInsets) */
++        WindowInsets mJbrRootInsets;
++
+         interface Callbacks {
+             void playSoundEffect(int effectId);
+             boolean performHapticFeedback(int effectId, boolean always);
+@@ -19007,7 +19031,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.view.WindowInsets getRootWindowInsets() { return null; }
++    public android.view.WindowInsets getRootWindowInsets() { return mAttachInfo != null ? mAttachInfo.mJbrRootInsets : null; }   // jbr [C48]
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/QuickSettings.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/QuickSettings.java
+index 9b0a3207..f9006253 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/QuickSettings.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/QuickSettings.java
+@@ -267,11 +267,41 @@ class QuickSettings {
+         addUserTiles(mContainerView, inflater);
+         addSystemTiles(mContainerView, inflater);
+         addTemporaryTiles(mContainerView, inflater);
++        jbrApplyTiles();   // jbr [C50]
++        mContext.getContentResolver().registerContentObserver(Settings.System.getUriFor("jbr_qs_tiles"), false,
++                new android.database.ContentObserver(mHandler) {
++                    @Override public void onChange(boolean selfChange) { jbrApplyTiles(); }
++                });
+ 
+         queryForUserInformation();
+         mTilesSetUp = true;
+     }
+ 
++    // jbr [C50]: every tile with its id, in stock order; the container shows the ones listed in Settings.System "jbr_qs_tiles"
++    private final ArrayList<View> mJbrTiles = new ArrayList<View>();
++    private final ArrayList<String> mJbrTileIds = new ArrayList<String>();
++
++    private void jbrAdd(ViewGroup parent, View tile, String id) {
++        parent.addView(tile);
++        mJbrTiles.add(tile);
++        mJbrTileIds.add(id);
++    }
++
++    private void jbrApplyTiles() {
++        String list = Settings.System.getString(mContext.getContentResolver(), "jbr_qs_tiles");
++        mContainerView.removeAllViews();
++        if (list == null || list.trim().length() == 0) {
++            for (View v : mJbrTiles) mContainerView.addView(v);
++            return;
++        }
++        for (String id : list.split(",")) {
++            for (int i = 0; i < mJbrTiles.size(); i++) {
++                View v = mJbrTiles.get(i);
++                if (mJbrTileIds.get(i).equals(id.trim()) && v.getParent() == null) mContainerView.addView(v);
++            }
++        }
++    }
++
+     private void startSettingsActivity(String action) {
+         Intent intent = new Intent(action);
+         startSettingsActivity(intent);
+@@ -329,7 +359,7 @@ class QuickSettings {
+                         R.string.accessibility_quick_settings_user, state.label));
+             }
+         });
+-        parent.addView(userTile);
++        jbrAdd(parent, userTile, "user");
+         mDynamicSpannedTiles.add(userTile);
+ 
+         // Brightness
+@@ -352,7 +382,7 @@ class QuickSettings {
+                 dismissBrightnessDialog(mBrightnessDialogShortTimeout);
+             }
+         });
+-        parent.addView(brightnessTile);
++        jbrAdd(parent, brightnessTile, "brightness");
+         mDynamicSpannedTiles.add(brightnessTile);
+ 
+         // Time tile
+@@ -371,7 +401,7 @@ class QuickSettings {
+             @Override
+             public void refreshView(QuickSettingsTileView view, State alarmState) {}
+         });
+-        parent.addView(timeTile);
++        jbrAdd(parent, timeTile, "time");
+         mDynamicSpannedTiles.add(timeTile);
+         */
+ 
+@@ -392,7 +422,7 @@ class QuickSettings {
+                 tv.setText(state.label);
+             }
+         });
+-        parent.addView(settingsTile);
++        jbrAdd(parent, settingsTile, "settings");
+         mDynamicSpannedTiles.add(settingsTile);
+     }
+ 
+@@ -444,7 +474,7 @@ class QuickSettings {
+                         (wifiState.connected) ? wifiState.label : ""));
+             }
+         });
+-        parent.addView(wifiTile);
++        jbrAdd(parent, wifiTile, "wifi");
+ 
+         if (mModel.deviceHasMobileData()) {
+             // RSSI
+@@ -482,7 +512,7 @@ class QuickSettings {
+                             state.label));
+                 }
+             });
+-            parent.addView(rssiTile);
++            jbrAdd(parent, rssiTile, "rssi");
+         }
+ 
+         // Rotation Lock
+@@ -505,7 +535,7 @@ class QuickSettings {
+                     tv.setText(state.label);
+                 }
+             });
+-            parent.addView(rotationLockTile);
++            jbrAdd(parent, rotationLockTile, "rotationLock");
+         }
+ 
+         // Battery
+@@ -545,7 +575,7 @@ class QuickSettings {
+                         mContext.getString(R.string.accessibility_quick_settings_battery, t));
+             }
+         });
+-        parent.addView(batteryTile);
++        jbrAdd(parent, batteryTile, "battery");
+ 
+         // Airplane Mode
+         QuickSettingsTileView airplaneTile = (QuickSettingsTileView)
+@@ -565,7 +595,7 @@ class QuickSettings {
+                 tv.setText(state.label);
+             }
+         });
+-        parent.addView(airplaneTile);
++        jbrAdd(parent, airplaneTile, "airplane");
+ 
+         // Bluetooth
+         if (mModel.deviceSupportsBluetooth()) {
+@@ -619,7 +649,7 @@ class QuickSettings {
+                     tv.setText(label);
+                 }
+             });
+-            parent.addView(bluetoothTile);
++            jbrAdd(parent, bluetoothTile, "bluetooth");
+         }
+ 
+     }
+@@ -650,7 +680,7 @@ class QuickSettings {
+                         R.string.accessibility_quick_settings_alarm, alarmState.label));
+             }
+         });
+-        parent.addView(alarmTile);
++        jbrAdd(parent, alarmTile, "alarm");
+ 
+         // Location
+         QuickSettingsTileView locationTile = (QuickSettingsTileView)
+@@ -670,7 +700,7 @@ class QuickSettings {
+                 view.setVisibility(state.enabled ? View.VISIBLE : View.GONE);
+             }
+         });
+-        parent.addView(locationTile);
++        jbrAdd(parent, locationTile, "location");
+ 
+         // Wifi Display
+         QuickSettingsTileView wifiDisplayTile = (QuickSettingsTileView)
+@@ -691,7 +721,7 @@ class QuickSettings {
+                 view.setVisibility(state.enabled ? View.VISIBLE : View.GONE);
+             }
+         });
+-        parent.addView(wifiDisplayTile);
++        jbrAdd(parent, wifiDisplayTile, "wifiDisplay");
+ 
+         if (SHOW_IME_TILE) {
+             // IME
+@@ -719,7 +749,7 @@ class QuickSettings {
+                     view.setVisibility(state.enabled ? View.VISIBLE : View.GONE);
+                 }
+             });
+-            parent.addView(imeTile);
++            jbrAdd(parent, imeTile, "ime");
+         }
+ 
+         // Bug reports
+@@ -739,12 +769,12 @@ class QuickSettings {
+                 view.setVisibility(state.enabled ? View.VISIBLE : View.GONE);
+             }
+         });
+-        parent.addView(bugreportTile);
++        jbrAdd(parent, bugreportTile, "bugreport");
+         /*
+         QuickSettingsTileView mediaTile = (QuickSettingsTileView)
+                 inflater.inflate(R.layout.quick_settings_tile, parent, false);
+         mediaTile.setContent(R.layout.quick_settings_tile_media, inflater);
+-        parent.addView(mediaTile);
++        jbrAdd(parent, mediaTile, "media");
+         QuickSettingsTileView imeTile = (QuickSettingsTileView)
+                 inflater.inflate(R.layout.quick_settings_tile, parent, false);
+         imeTile.setContent(R.layout.quick_settings_tile_ime, inflater);
+@@ -754,7 +784,7 @@ class QuickSettings {
+                 parent.removeViewAt(0);
+             }
+         });
+-        parent.addView(imeTile);
++        jbrAdd(parent, imeTile, "ime");
+         */
+     }
+ 
+-- 
+2.56.1
+

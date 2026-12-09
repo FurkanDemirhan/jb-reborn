@@ -1,0 +1,1335 @@
+=== FILE: com/jbr/selftest/tests/IcuEdgeTests.java ===
+/*
+ * Edge-case self-tests for the android.icu compat subset.
+ * Oracle: Android 10 (API 29) documented ICU behaviour.
+ */
+package com.jbr.selftest.tests;
+
+import static com.jbr.selftest.JbrCheck.*;
+
+import android.icu.lang.UCharacter;
+import android.icu.text.BreakIterator;
+import android.icu.text.Collator;
+import android.icu.text.DateFormat;
+import android.icu.text.DecimalFormat;
+import android.icu.text.DecimalFormatSymbols;
+import android.icu.text.ListFormatter;
+import android.icu.text.MeasureFormat;
+import android.icu.text.MessageFormat;
+import android.icu.text.NumberFormat;
+import android.icu.text.PluralRules;
+import android.icu.util.Calendar;
+import android.icu.util.Currency;
+import android.icu.util.GregorianCalendar;
+import android.icu.util.Measure;
+import android.icu.util.MeasureUnit;
+import android.icu.util.TimeZone;
+import android.icu.util.ULocale;
+import java.text.ParseException;
+import java.text.ParsePosition;
+import java.util.Arrays;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+
+public class IcuEdgeTests {
+
+    private static final Locale US = Locale.US;
+    /** 2020-07-01T12:00:00Z: midday, so the year is 2020 in every time zone. */
+    private static final long JULY_2020 = 1593604800000L;
+
+    // ---------------------------------------------------------------- helpers
+
+    private static PluralRules plural(String lang) {
+        return PluralRules.forLocale(new ULocale(lang));
+    }
+
+    private static String mf(MessageFormat m, Object... args) {
+        return m.format(args, new StringBuffer(), null).toString();
+    }
+
+    private static String mf(MessageFormat m, Map<String, Object> args) {
+        return m.format(args, new StringBuffer(), null).toString();
+    }
+
+    private static String boundaries(BreakIterator bi, String text) {
+        bi.setText(text);
+        StringBuilder sb = new StringBuilder();
+        for (int p = bi.first(); p != BreakIterator.DONE; p = bi.next()) {
+            if (sb.length() > 0) sb.append(',');
+            sb.append(p);
+        }
+        return sb.toString();
+    }
+
+    // ----------------------------------------------------------- MessageFormat
+
+    public void testMessageFormatPositional() {
+        MessageFormat m = new MessageFormat("Hello {0}!", US);
+        assertEquals("positional argument", "Hello World!", mf(m, "World"));
+    }
+
+    public void testMessageFormatMultipleArguments() {
+        MessageFormat m = new MessageFormat("{0} + {1} = {2}", US);
+        assertEquals("three arguments", "1 + 2 = 3", mf(m, 1, 2, 3));
+    }
+
+    public void testMessageFormatNamedArguments() {
+        MessageFormat m = new MessageFormat("{name} is {age}", US);
+        Map<String, Object> a = new HashMap<String, Object>();
+        a.put("name", "Bob");
+        a.put("age", 42);
+        assertEquals("named arguments", "Bob is 42", mf(m, a));
+        assertTrue("usesNamedArguments", m.usesNamedArguments());
+    }
+
+    public void testMessageFormatPositionalIsNotNamed() {
+        assertFalse("positional not named", new MessageFormat("{0}", US).usesNamedArguments());
+    }
+
+    public void testMessageFormatNamedRejectsArrayFormat() {
+        final MessageFormat m = new MessageFormat("{name}", US);
+        assertThrows("array format rejects named pattern", IllegalArgumentException.class,
+                () -> m.format(new Object[] { "x" }, new StringBuffer(), null));
+    }
+
+    public void testMessageFormatStaticVarargs() {
+        assertEquals("static varargs", "Hi x", MessageFormat.format("Hi {0}", "x"));
+    }
+
+    public void testMessageFormatStaticMap() {
+        Map<String, Object> a = new HashMap<String, Object>();
+        a.put("n", 7);
+        assertEquals("static map", "n=7", MessageFormat.format("n={n}", a));
+    }
+
+    public void testMessageFormatToPatternRoundTrip() {
+        String p = "{0, plural, one{# x} other{# y}}";
+        assertEquals("toPattern", p, new MessageFormat(p, US).toPattern());
+    }
+
+    public void testMessageFormatEqualsHashCode() {
+        MessageFormat a = new MessageFormat("{0} and {1}", US);
+        MessageFormat b = new MessageFormat("{0} and {1}", US);
+        assertTrue("equals same pattern", a.equals(b));
+        assertEquals("hashCode", (long) a.hashCode(), (long) b.hashCode());
+        assertFalse("different pattern", a.equals(new MessageFormat("{0}", US)));
+        assertFalse("different locale", a.equals(new MessageFormat("{0} and {1}", Locale.UK)));
+    }
+
+    public void testMessageFormatApostropheQuotesBraces() {
+        assertEquals("quoted braces are literal", "The {0} value",
+                mf(new MessageFormat("The '{0}' value", US), "X"));
+    }
+
+    public void testMessageFormatDoubledApostrophe() {
+        assertEquals("doubled apostrophe", "It's X", mf(new MessageFormat("It''s {0}", US), "X"));
+    }
+
+    public void testMessageFormatLoneApostropheIsLiteral() {
+        assertEquals("lone apostrophe", "don't X", mf(new MessageFormat("don't {0}", US), "X"));
+    }
+
+    public void testMessageFormatUnmatchedClosingBrace() {
+        assertThrows("unmatched }", IllegalArgumentException.class, () -> new MessageFormat("a }", US));
+    }
+
+    public void testMessageFormatUnmatchedOpeningBrace() {
+        assertThrows("unmatched {", IllegalArgumentException.class, () -> new MessageFormat("a {", US));
+    }
+
+    public void testMessageFormatEmptyArgumentName() {
+        assertThrows("empty argument", IllegalArgumentException.class, () -> new MessageFormat("{}", US));
+    }
+
+    public void testMessageFormatEmptyPattern() {
+        assertEquals("empty pattern", "", mf(new MessageFormat("", US), new Object[0]));
+    }
+
+    public void testMessageFormatTextOnly() {
+        assertEquals("text only", "hello", mf(new MessageFormat("hello", US)));
+    }
+
+    public void testMessageFormatSingleObject() {
+        MessageFormat m = new MessageFormat("{0}", US);
+        assertEquals("single object", "x", m.format("x", new StringBuffer(), null).toString());
+    }
+
+    public void testMessageFormatMapWithPositionalPattern() {
+        Map<String, Object> a = new HashMap<String, Object>();
+        a.put("0", "x");
+        assertEquals("map key 0", "x", mf(new MessageFormat("{0}", US), a));
+    }
+
+    public void testMessageFormatLocaleAccessors() {
+        MessageFormat m = new MessageFormat("{0}", US);
+        assertEquals("getLocale", US, m.getLocale());
+        assertEquals("getULocale", US, m.getULocale().toLocale());
+        m.setLocale(Locale.GERMANY);
+        assertEquals("setLocale", Locale.GERMANY, m.getLocale());
+    }
+
+    public void testMessageFormatPluralCategories() {
+        MessageFormat m = new MessageFormat("{0, plural, one{# item} other{# items}}", US);
+        assertEquals("plural 1", "1 item", mf(m, 1));
+        assertEquals("plural 0", "0 items", mf(m, 0));
+        assertEquals("plural 2", "2 items", mf(m, 2));
+    }
+
+    public void testMessageFormatPluralFraction() {
+        MessageFormat m = new MessageFormat("{0, plural, one{# item} other{# items}}", US);
+        assertEquals("plural 1.5", "1.5 items", mf(m, 1.5));
+    }
+
+    public void testMessageFormatPluralExplicitValue() {
+        MessageFormat m = new MessageFormat("{0, plural, =0{none} one{one} other{other}}", US);
+        assertEquals("explicit =0", "none", mf(m, 0));
+        assertEquals("category one", "one", mf(m, 1));
+        assertEquals("category other", "other", mf(m, 2));
+    }
+
+    public void testMessageFormatPluralOffset() {
+        MessageFormat m = new MessageFormat("{0, plural, offset:1 one{one:#} other{other:#}}", US);
+        assertEquals("offset selects one", "one:1", mf(m, 2));
+        assertEquals("offset selects other", "other:2", mf(m, 3));
+        assertEquals("offset zero is other", "other:0", mf(m, 1));
+    }
+
+    public void testMessageFormatNamedPlural() {
+        MessageFormat m = new MessageFormat("{count, plural, one{# item} other{# items}}", US);
+        Map<String, Object> a = new HashMap<String, Object>();
+        a.put("count", 1);
+        assertEquals("named plural one", "1 item", mf(m, a));
+        a.put("count", 3);
+        assertEquals("named plural other", "3 items", mf(m, a));
+    }
+
+    public void testMessageFormatSelect() {
+        MessageFormat m = new MessageFormat("{0, select, male{he} female{she} other{they}}", US);
+        assertEquals("select female", "she", mf(m, "female"));
+        assertEquals("select other", "they", mf(m, "unknown"));
+    }
+
+    public void testMessageFormatSelectOrdinal() {
+        MessageFormat m = new MessageFormat("{0, selectordinal, one{#st} two{#nd} few{#rd} other{#th}}", US);
+        assertEquals("ordinal 1", "1st", mf(m, 1));
+        assertEquals("ordinal 2", "2nd", mf(m, 2));
+        assertEquals("ordinal 3", "3rd", mf(m, 3));
+        assertEquals("ordinal 4", "4th", mf(m, 4));
+        assertEquals("ordinal 11", "11th", mf(m, 11));
+        assertEquals("ordinal 21", "21st", mf(m, 21));
+    }
+
+    public void testMessageFormatNestedSelectPlural() {
+        MessageFormat m = new MessageFormat("{0, select, other{{1, plural, one{# x} other{# y}}}}", US);
+        assertEquals("nested plural one", "1 x", mf(m, "z", 1));
+        assertEquals("nested plural other", "2 y", mf(m, "z", 2));
+    }
+
+    public void testMessageFormatNumberIntegerStyle() {
+        assertEquals("integer style", "2", mf(new MessageFormat("{0, number, integer}", US), 1.9));
+    }
+
+    public void testMessageFormatNumberPercentStyle() {
+        assertEquals("percent style", "25%", mf(new MessageFormat("{0, number, percent}", US), 0.25));
+    }
+
+    public void testMessageFormatNumberCurrencyStyle() {
+        assertEquals("currency style", "$1.50", mf(new MessageFormat("{0, number, currency}", US), 1.5));
+    }
+
+    public void testMessageFormatNumberCustomPattern() {
+        assertEquals("number pattern", "1,234.50",
+                mf(new MessageFormat("{0, number, #,##0.00}", US), 1234.5));
+    }
+
+    public void testMessageFormatNumberDefaultGrouping() {
+        assertEquals("default number grouping", "1,234", mf(new MessageFormat("{0, number}", US), 1234));
+    }
+
+    public void testMessageFormatDatePattern() {
+        assertEquals("date pattern yyyy", "2020",
+                mf(new MessageFormat("{0, date, yyyy}", US), new Date(JULY_2020)));
+    }
+
+    public void testMessageFormatDateShortNotEmpty() {
+        String s = mf(new MessageFormat("{0, date, short}", US), new Date(JULY_2020));
+        assertTrue("short date not empty", s.length() > 0);
+    }
+
+    public void testMessageFormatChoice() {
+        MessageFormat m = new MessageFormat("{0, choice, 0#none|1#one|1<many}", US);
+        assertEquals("choice 0", "none", mf(m, 0));
+        assertEquals("choice 1", "one", mf(m, 1));
+        assertEquals("choice 5", "many", mf(m, 5));
+    }
+
+    public void testMessageFormatParseUnsupported() {
+        final MessageFormat m = new MessageFormat("{0}", US);
+        assertThrows("parseObject unsupported", UnsupportedOperationException.class,
+                () -> m.parseObject("x", new ParsePosition(0)));
+    }
+
+    public void testAutoQuoteApostropheLone() {
+        assertEquals("auto quote lone", "don''t", MessageFormat.autoQuoteApostrophe("don't"));
+    }
+
+    public void testAutoQuoteApostropheDoubled() {
+        assertEquals("auto quote doubled", "it''s", MessageFormat.autoQuoteApostrophe("it''s"));
+    }
+
+    // ------------------------------------------------------------ PluralRules
+
+    public void testPluralRulesEnglish() {
+        PluralRules p = plural("en");
+        assertEquals("en 1", "one", p.select(1));
+        assertEquals("en 0", "other", p.select(0));
+        assertEquals("en 2", "other", p.select(2));
+        assertEquals("en 1.5", "other", p.select(1.5));
+        assertEquals("en -1 uses absolute", "one", p.select(-1));
+    }
+
+    public void testPluralRulesEnglishOrdinal() {
+        PluralRules p = PluralRules.forLocale(US, PluralRules.PluralType.ORDINAL);
+        assertEquals("ord 1", "one", p.select(1));
+        assertEquals("ord 2", "two", p.select(2));
+        assertEquals("ord 3", "few", p.select(3));
+        assertEquals("ord 4", "other", p.select(4));
+        assertEquals("ord 11", "other", p.select(11));
+        assertEquals("ord 12", "other", p.select(12));
+        assertEquals("ord 13", "other", p.select(13));
+        assertEquals("ord 21", "one", p.select(21));
+        assertEquals("ord 22", "two", p.select(22));
+        assertEquals("ord 23", "few", p.select(23));
+    }
+
+    public void testPluralRulesRussian() {
+        PluralRules p = plural("ru");
+        assertEquals("ru 1", "one", p.select(1));
+        assertEquals("ru 21", "one", p.select(21));
+        assertEquals("ru 11", "many", p.select(11));
+        assertEquals("ru 12", "many", p.select(12));
+        assertEquals("ru 2", "few", p.select(2));
+        assertEquals("ru 22", "few", p.select(22));
+        assertEquals("ru 5", "many", p.select(5));
+        assertEquals("ru 1.5", "other", p.select(1.5));
+    }
+
+    public void testPluralRulesArabic() {
+        PluralRules p = plural("ar");
+        assertEquals("ar 0", "zero", p.select(0));
+        assertEquals("ar 1", "one", p.select(1));
+        assertEquals("ar 2", "two", p.select(2));
+        assertEquals("ar 3", "few", p.select(3));
+        assertEquals("ar 10", "few", p.select(10));
+        assertEquals("ar 11", "many", p.select(11));
+        assertEquals("ar 99", "many", p.select(99));
+        assertEquals("ar 100", "other", p.select(100));
+        assertEquals("ar 102", "other", p.select(102));
+    }
+
+    public void testPluralRulesPolish() {
+        PluralRules p = plural("pl");
+        assertEquals("pl 1", "one", p.select(1));
+        assertEquals("pl 2", "few", p.select(2));
+        assertEquals("pl 22", "few", p.select(22));
+        assertEquals("pl 12", "many", p.select(12));
+        assertEquals("pl 5", "many", p.select(5));
+        assertEquals("pl 1.5", "other", p.select(1.5));
+    }
+
+    public void testPluralRulesCzech() {
+        PluralRules p = plural("cs");
+        assertEquals("cs 1", "one", p.select(1));
+        assertEquals("cs 2", "few", p.select(2));
+        assertEquals("cs 4", "few", p.select(4));
+        assertEquals("cs 5", "other", p.select(5));
+        assertEquals("cs 1.5", "many", p.select(1.5));
+    }
+
+    public void testPluralRulesFrench() {
+        PluralRules p = plural("fr");
+        assertEquals("fr 0", "one", p.select(0));
+        assertEquals("fr 1", "one", p.select(1));
+        assertEquals("fr 2", "other", p.select(2));
+        assertEquals("fr 1.5", "one", p.select(1.5));
+    }
+
+    public void testPluralRulesJapanese() {
+        PluralRules p = plural("ja");
+        assertEquals("ja 0", "other", p.select(0));
+        assertEquals("ja 1", "other", p.select(1));
+        assertEquals("ja 2", "other", p.select(2));
+        assertEquals("ja 1.5", "other", p.select(1.5));
+    }
+
+    public void testPluralRulesHebrew() {
+        PluralRules p = plural("he");
+        assertEquals("he 1", "one", p.select(1));
+        assertEquals("he 2", "two", p.select(2));
+        assertEquals("he 3", "other", p.select(3));
+        assertEquals("he 10", "other", p.select(10));
+        assertEquals("he 1.5", "other", p.select(1.5));
+    }
+
+    public void testPluralRulesTurkish() {
+        PluralRules p = plural("tr");
+        assertEquals("tr 1", "one", p.select(1));
+        assertEquals("tr 0", "other", p.select(0));
+        assertEquals("tr 2", "other", p.select(2));
+        assertEquals("tr 1.0", "one", p.select(1.0));
+    }
+
+    public void testPluralRulesGetKeywords() {
+        Set<String> en = plural("en").getKeywords();
+        assertEquals("en keyword count", 2L, (long) en.size());
+        assertTrue("en has one", en.contains(PluralRules.KEYWORD_ONE));
+        assertTrue("en has other", en.contains(PluralRules.KEYWORD_OTHER));
+        Set<String> ja = plural("ja").getKeywords();
+        assertEquals("ja keyword count", 1L, (long) ja.size());
+        assertTrue("ja has other", ja.contains(PluralRules.KEYWORD_OTHER));
+    }
+
+    public void testPluralRulesKeywordsUnmodifiable() {
+        final Set<String> s = plural("en").getKeywords();
+        assertThrows("keywords unmodifiable", UnsupportedOperationException.class, () -> s.add("x"));
+    }
+
+    public void testPluralRulesNoUniqueValue() {
+        assertTrue("other has no unique value",
+                plural("en").getUniqueKeywordValue("other") == PluralRules.NO_UNIQUE_VALUE);
+    }
+
+    public void testPluralRulesKeywordConstants() {
+        assertEquals("KEYWORD_ONE", "one", PluralRules.KEYWORD_ONE);
+        assertEquals("KEYWORD_OTHER", "other", PluralRules.KEYWORD_OTHER);
+    }
+
+    public void testPluralRulesCreateRules() {
+        PluralRules p = PluralRules.createRules("one: n is 1");
+        assertNotNull("createRules", p);
+        assertEquals("createRules select 1", "one", p.select(1));
+    }
+
+    public void testPluralRulesSelectWithFraction() {
+        assertEquals("select with visible fraction", "one", plural("en").select(1, 0, 0));
+    }
+
+    // --------------------------------------------------------------- Calendar
+
+    public void testCalendarConstants() {
+        assertEquals("JANUARY", 0L, (long) Calendar.JANUARY);
+        assertEquals("DECEMBER", 11L, (long) Calendar.DECEMBER);
+        assertEquals("DATE equals DAY_OF_MONTH", (long) Calendar.DAY_OF_MONTH, (long) Calendar.DATE);
+        assertEquals("SUNDAY", 1L, (long) Calendar.SUNDAY);
+        assertEquals("SATURDAY", 7L, (long) Calendar.SATURDAY);
+    }
+
+    public void testCalendarLeapYear() {
+        GregorianCalendar c = new GregorianCalendar(2020, Calendar.JANUARY, 1);
+        assertTrue("2020 leap", c.isLeapYear(2020));
+        assertFalse("1900 not leap", c.isLeapYear(1900));
+        assertTrue("2000 leap", c.isLeapYear(2000));
+    }
+
+    public void testCalendarActualMaximumDayOfMonth() {
+        assertEquals("Feb 2020", 29L,
+                (long) new GregorianCalendar(2020, Calendar.FEBRUARY, 1).getActualMaximum(Calendar.DAY_OF_MONTH));
+        assertEquals("Feb 2019", 28L,
+                (long) new GregorianCalendar(2019, Calendar.FEBRUARY, 1).getActualMaximum(Calendar.DAY_OF_MONTH));
+    }
+
+    public void testCalendarActualMaximumDayOfYear() {
+        assertEquals("2020 days", 366L,
+                (long) new GregorianCalendar(2020, Calendar.JANUARY, 1).getActualMaximum(Calendar.DAY_OF_YEAR));
+    }
+
+    public void testCalendarAddMonthClamps() {
+        Calendar c = new GregorianCalendar(2020, Calendar.JANUARY, 31);
+        c.add(Calendar.MONTH, 1);
+        assertEquals("month", (long) Calendar.FEBRUARY, (long) c.get(Calendar.MONTH));
+        assertEquals("clamped day", 29L, (long) c.get(Calendar.DAY_OF_MONTH));
+    }
+
+    public void testCalendarAddDayRollsYear() {
+        Calendar c = new GregorianCalendar(2019, Calendar.DECEMBER, 31);
+        c.add(Calendar.DAY_OF_MONTH, 1);
+        assertEquals("year", 2020L, (long) c.get(Calendar.YEAR));
+        assertEquals("month", (long) Calendar.JANUARY, (long) c.get(Calendar.MONTH));
+        assertEquals("day", 1L, (long) c.get(Calendar.DAY_OF_MONTH));
+    }
+
+    public void testCalendarAddYearFromLeapDay() {
+        Calendar c = new GregorianCalendar(2020, Calendar.FEBRUARY, 29);
+        c.add(Calendar.YEAR, 1);
+        assertEquals("year", 2021L, (long) c.get(Calendar.YEAR));
+        assertEquals("clamped day", 28L, (long) c.get(Calendar.DAY_OF_MONTH));
+    }
+
+    public void testCalendarRollMonthKeepsYear() {
+        Calendar c = new GregorianCalendar(2019, Calendar.DECEMBER, 15);
+        c.roll(Calendar.MONTH, 1);
+        assertEquals("year unchanged", 2019L, (long) c.get(Calendar.YEAR));
+        assertEquals("month wrapped", (long) Calendar.JANUARY, (long) c.get(Calendar.MONTH));
+        assertEquals("day unchanged", 15L, (long) c.get(Calendar.DAY_OF_MONTH));
+    }
+
+    public void testCalendarRollDayUp() {
+        Calendar c = new GregorianCalendar(2020, Calendar.JANUARY, 31);
+        c.roll(Calendar.DAY_OF_MONTH, true);
+        assertEquals("rolled day", 1L, (long) c.get(Calendar.DAY_OF_MONTH));
+        assertEquals("month unchanged", (long) Calendar.JANUARY, (long) c.get(Calendar.MONTH));
+    }
+
+    public void testCalendarCloneIndependent() {
+        Calendar c = new GregorianCalendar(2020, Calendar.JANUARY, 1);
+        Calendar copy = (Calendar) c.clone();
+        copy.add(Calendar.YEAR, 1);
+        assertEquals("original year", 2020L, (long) c.get(Calendar.YEAR));
+        assertEquals("copy year", 2021L, (long) copy.get(Calendar.YEAR));
+    }
+
+    public void testCalendarCompareTo() {
+        Calendar a = new GregorianCalendar(2020, Calendar.JANUARY, 1);
+        Calendar b = new GregorianCalendar(2020, Calendar.JANUARY, 2);
+        assertTrue("a < b", a.compareTo(b) < 0);
+        assertTrue("b > a", b.compareTo(a) > 0);
+        assertEquals("equal to clone", 0L, (long) a.compareTo((Calendar) a.clone()));
+    }
+
+    public void testCalendarBeforeAfter() {
+        Calendar a = new GregorianCalendar(2020, Calendar.JANUARY, 1);
+        Calendar b = new GregorianCalendar(2020, Calendar.JANUARY, 2);
+        assertTrue("a before b", a.before(b));
+        assertFalse("a after b", a.after(b));
+        assertTrue("b after a", b.after(a));
+    }
+
+    public void testCalendarClearField() {
+        Calendar c = new GregorianCalendar(2020, Calendar.JANUARY, 1);
+        c.clear(Calendar.MONTH);
+        assertFalse("month cleared", c.isSet(Calendar.MONTH));
+        assertTrue("year still set", c.isSet(Calendar.YEAR));
+    }
+
+    public void testCalendarClearAll() {
+        Calendar c = new GregorianCalendar(2020, Calendar.JANUARY, 1);
+        c.clear();
+        assertFalse("year cleared", c.isSet(Calendar.YEAR));
+        assertEquals("default year", 1970L, (long) c.get(Calendar.YEAR));
+    }
+
+    public void testCalendarTimeMillisRoundTrip() {
+        Calendar c = new GregorianCalendar(2020, Calendar.MARCH, 4, 5, 6, 7);
+        long ms = c.getTimeInMillis();
+        Calendar d = new GregorianCalendar();
+        d.setTimeInMillis(ms);
+        assertEquals("round trip", ms, d.getTimeInMillis());
+    }
+
+    public void testCalendarSetTime() {
+        Calendar c = new GregorianCalendar();
+        c.setTime(new Date(123456789L));
+        assertEquals("setTime/getTime", 123456789L, c.getTime().getTime());
+    }
+
+    public void testCalendarDayOfWeek() {
+        assertEquals("2020-01-01 is Wednesday", (long) Calendar.WEDNESDAY,
+                (long) new GregorianCalendar(2020, Calendar.JANUARY, 1).get(Calendar.DAY_OF_WEEK));
+    }
+
+    public void testCalendarFirstDayOfWeek() {
+        Calendar c = new GregorianCalendar();
+        c.setFirstDayOfWeek(Calendar.MONDAY);
+        assertEquals("first day", (long) Calendar.MONDAY, (long) c.getFirstDayOfWeek());
+        c.setMinimalDaysInFirstWeek(4);
+        assertEquals("minimal days", 4L, (long) c.getMinimalDaysInFirstWeek());
+    }
+
+    public void testCalendarMinMax() {
+        Calendar c = new GregorianCalendar(2020, Calendar.JANUARY, 1);
+        assertEquals("minimum day", 1L, (long) c.getMinimum(Calendar.DAY_OF_MONTH));
+        assertEquals("maximum day", 31L, (long) c.getMaximum(Calendar.DAY_OF_MONTH));
+        assertEquals("least maximum", 28L, (long) c.getLeastMaximum(Calendar.DAY_OF_MONTH));
+        assertEquals("greatest minimum", 1L, (long) c.getGreatestMinimum(Calendar.DAY_OF_MONTH));
+        assertEquals("actual minimum", 1L, (long) c.getActualMinimum(Calendar.DAY_OF_MONTH));
+    }
+
+    public void testCalendarFieldDifference() {
+        Calendar c = new GregorianCalendar(2020, Calendar.JANUARY, 1);
+        Date target = new java.util.GregorianCalendar(2020, Calendar.MARCH, 1).getTime();
+        int diff = c.fieldDifference(target, Calendar.MONTH);
+        assertEquals("month difference", 2L, (long) diff);
+        assertEquals("calendar advanced", (long) Calendar.MARCH, (long) c.get(Calendar.MONTH));
+    }
+
+    public void testCalendarTypeAndDisplayName() {
+        Calendar c = new GregorianCalendar();
+        assertEquals("type", "gregorian", c.getType());
+        assertTrue("display name not empty", c.getDisplayName(US).length() > 0);
+        assertTrue("toString mentions Calendar", c.toString().indexOf("Calendar") >= 0);
+    }
+
+    public void testCalendarEqualsClone() {
+        Calendar c = new GregorianCalendar(2020, Calendar.JANUARY, 1);
+        Calendar d = (Calendar) c.clone();
+        assertTrue("clone equals", c.equals(d));
+        assertEquals("hashCode", (long) c.hashCode(), (long) d.hashCode());
+    }
+
+    public void testCalendarLenient() {
+        Calendar c = new GregorianCalendar();
+        assertTrue("lenient default", c.isLenient());
+        c.setLenient(false);
+        assertFalse("lenient off", c.isLenient());
+    }
+
+    public void testCalendarTimeZone() {
+        Calendar c = new GregorianCalendar();
+        c.setTimeZone(TimeZone.getTimeZone("GMT"));
+        assertTrue("time zone id", c.getTimeZone().getID().indexOf("GMT") >= 0);
+    }
+
+    public void testGregorianCalendarChange() {
+        GregorianCalendar c = new GregorianCalendar();
+        assertNotNull("gregorian change", c.getGregorianChange());
+        assertTrue("change before epoch", c.getGregorianChange().getTime() < 0);
+    }
+
+    // ----------------------------------------------------------- MeasureFormat
+
+    public void testMeasureFormatWide() {
+        MeasureFormat f = MeasureFormat.getInstance(US, MeasureFormat.FormatWidth.WIDE);
+        assertEquals("wide 1", "1 meter",
+                f.formatMeasure(new Measure(1, MeasureUnit.METER), new StringBuilder()).toString());
+        assertEquals("wide 2", "2 meters",
+                f.formatMeasure(new Measure(2, MeasureUnit.METER), new StringBuilder()).toString());
+    }
+
+    public void testMeasureFormatShort() {
+        MeasureFormat f = MeasureFormat.getInstance(US, MeasureFormat.FormatWidth.SHORT);
+        assertEquals("short 1", "1 m",
+                f.formatMeasure(new Measure(1, MeasureUnit.METER), new StringBuilder()).toString());
+    }
+
+    public void testMeasureFormatDurationPlural() {
+        MeasureFormat f = MeasureFormat.getInstance(US, MeasureFormat.FormatWidth.WIDE);
+        assertEquals("hour 1", "1 hour", f.formatMeasures(new Measure(1, MeasureUnit.HOUR)));
+        assertEquals("hour 2", "2 hours", f.formatMeasures(new Measure(2, MeasureUnit.HOUR)));
+    }
+
+    public void testMeasureFormatMultipleMeasures() {
+        MeasureFormat f = MeasureFormat.getInstance(US, MeasureFormat.FormatWidth.WIDE);
+        assertEquals("two measures", "1 hour, 30 minutes",
+                f.formatMeasures(new Measure(1, MeasureUnit.HOUR), new Measure(30, MeasureUnit.MINUTE)));
+    }
+
+    public void testMeasureFormatNarrow() {
+        MeasureFormat f = MeasureFormat.getInstance(US, MeasureFormat.FormatWidth.NARROW);
+        String s = f.formatMeasures(new Measure(1, MeasureUnit.METER));
+        assertTrue("narrow starts with 1", s.startsWith("1"));
+        assertTrue("narrow ends with m", s.endsWith("m"));
+    }
+
+    public void testMeasureFormatNoMeasures() {
+        MeasureFormat f = MeasureFormat.getInstance(US, MeasureFormat.FormatWidth.WIDE);
+        assertEquals("no measures", "", f.formatMeasures());
+    }
+
+    public void testMeasureFormatAccessors() {
+        MeasureFormat f = MeasureFormat.getInstance(US, MeasureFormat.FormatWidth.SHORT);
+        assertEquals("width", MeasureFormat.FormatWidth.SHORT, f.getWidth());
+        assertEquals("locale", US, f.getLocale().toLocale());
+    }
+
+    public void testMeasureFormatObjectFormat() {
+        MeasureFormat f = MeasureFormat.getInstance(US, MeasureFormat.FormatWidth.WIDE);
+        StringBuffer sb = new StringBuffer();
+        f.format(new Measure(1, MeasureUnit.METER), sb, null);
+        assertEquals("format object", "1 meter", sb.toString());
+    }
+
+    public void testMeasureFormatInvalidObject() {
+        final MeasureFormat f = MeasureFormat.getInstance(US, MeasureFormat.FormatWidth.WIDE);
+        assertThrows("invalid object", IllegalArgumentException.class,
+                () -> f.format("x", new StringBuffer(), null));
+    }
+
+    public void testMeasureFormatParseUnsupported() {
+        final MeasureFormat f = MeasureFormat.getInstance(US, MeasureFormat.FormatWidth.WIDE);
+        assertThrows("parse unsupported", UnsupportedOperationException.class,
+                () -> f.parseObject("1 m", new ParsePosition(0)));
+    }
+
+    public void testMeasureFormatUnitDisplayName() {
+        MeasureFormat f = MeasureFormat.getInstance(US, MeasureFormat.FormatWidth.WIDE);
+        assertTrue("display name mentions meter", f.getUnitDisplayName(MeasureUnit.METER).indexOf("meter") >= 0);
+    }
+
+    public void testMeasureFormatCustomNumberFormat() {
+        NumberFormat nf = NumberFormat.getInstance(US);
+        nf.setMaximumFractionDigits(0);
+        MeasureFormat f = MeasureFormat.getInstance(US, MeasureFormat.FormatWidth.WIDE, nf);
+        assertEquals("rounded number", "2 meters", f.formatMeasures(new Measure(1.6, MeasureUnit.METER)));
+    }
+
+    // ------------------------------------------------------------ Measure(Unit)
+
+    public void testMeasureUnitTypeSubtype() {
+        assertEquals("meter type", "length", MeasureUnit.METER.getType());
+        assertEquals("meter subtype", "meter", MeasureUnit.METER.getSubtype());
+        assertEquals("hour type", "duration", MeasureUnit.HOUR.getType());
+    }
+
+    public void testMeasureUnitAvailableTypes() {
+        Set<String> types = MeasureUnit.getAvailableTypes();
+        assertTrue("has length", types.contains("length"));
+        assertTrue("has mass", types.contains("mass"));
+        assertTrue("has duration", types.contains("duration"));
+    }
+
+    public void testMeasureUnitAvailableByType() {
+        Set<MeasureUnit> length = MeasureUnit.getAvailable("length");
+        assertTrue("length has meter", length.contains(MeasureUnit.METER));
+        assertFalse("length has no kilogram", length.contains(MeasureUnit.KILOGRAM));
+    }
+
+    public void testMeasureUnitAvailableAll() {
+        assertTrue("all has meter", MeasureUnit.getAvailable().contains(MeasureUnit.METER));
+    }
+
+    public void testMeasureUnitEqualsHashCode() {
+        assertTrue("same constant", MeasureUnit.METER.equals(MeasureUnit.METER));
+        assertEquals("hashCode stable", (long) MeasureUnit.METER.hashCode(),
+                (long) MeasureUnit.METER.hashCode());
+        assertFalse("different units", MeasureUnit.METER.equals(MeasureUnit.KILOMETER));
+    }
+
+    public void testMeasureUnitTemperature() {
+        assertEquals("celsius type", "temperature", MeasureUnit.CELSIUS.getType());
+    }
+
+    public void testMeasureAccessors() {
+        Measure m = new Measure(3, MeasureUnit.KILOGRAM);
+        assertTrue("number", m.getNumber().intValue() == 3);
+        assertEquals("unit", MeasureUnit.KILOGRAM, m.getUnit());
+    }
+
+    public void testMeasureNullNumber() {
+        assertThrows("null number", NullPointerException.class, () -> new Measure(null, MeasureUnit.METER));
+    }
+
+    public void testMeasureNullUnit() {
+        assertThrows("null unit", NullPointerException.class, () -> new Measure(1, null));
+    }
+
+    public void testMeasureEqualsHashCode() {
+        Measure a = new Measure(2, MeasureUnit.LITER);
+        Measure b = new Measure(2, MeasureUnit.LITER);
+        assertTrue("equals", a.equals(b));
+        assertEquals("hashCode", (long) a.hashCode(), (long) b.hashCode());
+        assertFalse("different number", a.equals(new Measure(3, MeasureUnit.LITER)));
+    }
+
+    public void testMeasureToString() {
+        assertTrue("toString contains number",
+                new Measure(2, MeasureUnit.LITER).toString().indexOf("2") >= 0);
+    }
+
+    // ----------------------------------------------------------- ListFormatter
+
+    public void testListFormatterEnglishTwo() {
+        assertEquals("en two", "a and b", ListFormatter.getInstance(US).format("a", "b"));
+    }
+
+    public void testListFormatterEnglishThree() {
+        assertEquals("en three", "a, b, and c", ListFormatter.getInstance(US).format("a", "b", "c"));
+    }
+
+    public void testListFormatterEnglishFour() {
+        assertEquals("en four", "a, b, c, and d", ListFormatter.getInstance(US).format("a", "b", "c", "d"));
+    }
+
+    public void testListFormatterEnglishOne() {
+        assertEquals("en one", "a", ListFormatter.getInstance(US).format("a"));
+    }
+
+    public void testListFormatterEmpty() {
+        assertEquals("empty", "", ListFormatter.getInstance(US).format());
+    }
+
+    public void testListFormatterGbNoOxfordComma() {
+        assertEquals("en_GB three", "a, b and c",
+                ListFormatter.getInstance(Locale.UK).format("a", "b", "c"));
+    }
+
+    public void testListFormatterGerman() {
+        assertEquals("de three", "a, b und c",
+                ListFormatter.getInstance(Locale.GERMANY).format("a", "b", "c"));
+    }
+
+    public void testListFormatterCollection() {
+        ListFormatter f = ListFormatter.getInstance(US);
+        assertEquals("collection equals varargs",
+                f.format("a", "b", "c"), f.format(Arrays.asList("a", "b", "c")));
+    }
+
+    public void testListFormatterNonStrings() {
+        assertEquals("ints", "1 and 2", ListFormatter.getInstance(US).format(1, 2));
+    }
+
+    public void testListFormatterJapaneseSingle() {
+        assertEquals("ja one", "a", ListFormatter.getInstance(Locale.JAPAN).format("a"));
+    }
+
+    public void testListFormatterPatternNotNull() {
+        assertNotNull("pattern for 3 items", ListFormatter.getInstance(US).getPatternForNumItems(3));
+    }
+
+    // ------------------------------------------------------------ BreakIterator
+
+    public void testBreakIteratorConstants() {
+        assertEquals("DONE", -1L, (long) BreakIterator.DONE);
+        assertEquals("KIND_CHARACTER", 0L, (long) BreakIterator.KIND_CHARACTER);
+        assertEquals("KIND_WORD", 1L, (long) BreakIterator.KIND_WORD);
+        assertEquals("KIND_LINE", 2L, (long) BreakIterator.KIND_LINE);
+        assertEquals("KIND_SENTENCE", 3L, (long) BreakIterator.KIND_SENTENCE);
+        assertEquals("KIND_TITLE", 4L, (long) BreakIterator.KIND_TITLE);
+    }
+
+    public void testBreakIteratorWordBoundaries() {
+        assertEquals("word boundaries", "0,5,6,11",
+                boundaries(BreakIterator.getWordInstance(US), "Hello world"));
+    }
+
+    public void testBreakIteratorCharacterBoundaries() {
+        assertEquals("character boundaries", "0,1,2,3",
+                boundaries(BreakIterator.getCharacterInstance(US), "abc"));
+    }
+
+    public void testBreakIteratorIsBoundary() {
+        BreakIterator bi = BreakIterator.getWordInstance(US);
+        bi.setText("hello");
+        assertTrue("0 is boundary", bi.isBoundary(0));
+        assertFalse("1 is not boundary", bi.isBoundary(1));
+        assertTrue("5 is boundary", bi.isBoundary(5));
+    }
+
+    public void testBreakIteratorLast() {
+        BreakIterator bi = BreakIterator.getWordInstance(US);
+        bi.setText("Hello world");
+        assertEquals("last", 11L, (long) bi.last());
+    }
+
+    public void testBreakIteratorFollowingPreceding() {
+        BreakIterator bi = BreakIterator.getWordInstance(US);
+        bi.setText("Hello world");
+        assertEquals("following 0", 5L, (long) bi.following(0));
+        assertEquals("following 5", 6L, (long) bi.following(5));
+        assertEquals("preceding 6", 5L, (long) bi.preceding(6));
+    }
+
+    public void testBreakIteratorNextN() {
+        BreakIterator bi = BreakIterator.getWordInstance(US);
+        bi.setText("a b c");
+        bi.first();
+        assertEquals("next(2)", 2L, (long) bi.next(2));
+    }
+
+    public void testBreakIteratorPrevious() {
+        BreakIterator bi = BreakIterator.getWordInstance(US);
+        bi.setText("a b c");
+        bi.last();
+        assertEquals("previous", 4L, (long) bi.previous());
+    }
+
+    public void testBreakIteratorSetTextCharSequence() {
+        BreakIterator bi = BreakIterator.getWordInstance(US);
+        bi.setText((CharSequence) new StringBuilder("abc"));
+        assertEquals("text", "abc", bi.getText().toString());
+    }
+
+    public void testBreakIteratorCloneIndependent() {
+        BreakIterator bi = BreakIterator.getWordInstance(US);
+        bi.setText("a b");
+        bi.first();
+        BreakIterator copy = (BreakIterator) bi.clone();
+        bi.next();
+        assertEquals("clone current", 0L, (long) copy.current());
+        assertEquals("original current", 1L, (long) bi.current());
+    }
+
+    public void testBreakIteratorSentenceStructural() {
+        BreakIterator bi = BreakIterator.getSentenceInstance(US);
+        bi.setText("One. Two.");
+        int prev = bi.first();
+        int count = 0;
+        for (int p = bi.next(); p != BreakIterator.DONE; p = bi.next()) {
+            assertTrue("sentence boundaries increase", p > prev);
+            prev = p;
+            count++;
+        }
+        assertEquals("last is text length", 9L, (long) prev);
+        assertTrue("at least one boundary", count >= 1);
+    }
+
+    public void testBreakIteratorTitleInstance() {
+        assertNotNull("title instance", BreakIterator.getTitleInstance(US));
+    }
+
+    // ---------------------------------------------------------------- Collator
+
+    public void testCollatorConstants() {
+        assertEquals("PRIMARY", 0L, (long) Collator.PRIMARY);
+        assertEquals("SECONDARY", 1L, (long) Collator.SECONDARY);
+        assertEquals("TERTIARY", 2L, (long) Collator.TERTIARY);
+        assertEquals("QUATERNARY", 3L, (long) Collator.QUATERNARY);
+        assertEquals("IDENTICAL", 15L, (long) Collator.IDENTICAL);
+    }
+
+    public void testCollatorCompareOrder() {
+        Collator c = Collator.getInstance(US);
+        assertTrue("a < b", c.compare("a", "b") < 0);
+        assertTrue("b > a", c.compare("b", "a") > 0);
+        assertEquals("a == a", 0L, (long) c.compare("a", "a"));
+    }
+
+    public void testCollatorEquals() {
+        Collator c = Collator.getInstance(US);
+        assertTrue("equals same", c.equals("a", "a"));
+        assertFalse("equals different", c.equals("a", "b"));
+    }
+
+    public void testCollatorStrengthRoundTrip() {
+        Collator c = Collator.getInstance(US);
+        assertEquals("default strength", (long) Collator.TERTIARY, (long) c.getStrength());
+        c.setStrength(Collator.PRIMARY);
+        assertEquals("primary strength", (long) Collator.PRIMARY, (long) c.getStrength());
+    }
+
+    public void testCollatorInvalidStrength() {
+        final Collator c = Collator.getInstance(US);
+        assertThrows("invalid strength", IllegalArgumentException.class, () -> c.setStrength(99));
+    }
+
+    public void testCollatorPrimaryIgnoresCase() {
+        Collator c = Collator.getInstance(US);
+        c.setStrength(Collator.PRIMARY);
+        assertEquals("case ignored at primary", 0L, (long) c.compare("a", "A"));
+    }
+
+    public void testCollatorDecompositionRoundTrip() {
+        Collator c = Collator.getInstance(US);
+        c.setDecomposition(Collator.CANONICAL_DECOMPOSITION);
+        assertEquals("decomposition", (long) Collator.CANONICAL_DECOMPOSITION, (long) c.getDecomposition());
+    }
+
+    public void testCollatorCloneKeepsStrength() {
+        Collator c = Collator.getInstance(US);
+        c.setStrength(Collator.PRIMARY);
+        Collator copy = (Collator) c.clone();
+        assertEquals("clone keeps strength", (long) Collator.PRIMARY, (long) copy.getStrength());
+    }
+
+    public void testCollatorULocaleInstance() {
+        assertNotNull("ulocale instance", Collator.getInstance(new ULocale("en_US")));
+    }
+
+    // ---------------------------------------------------------------- Currency
+
+    public void testCurrencyCode() {
+        assertEquals("code", "USD", Currency.getInstance("USD").getCurrencyCode());
+    }
+
+    public void testCurrencyFractionDigits() {
+        assertEquals("USD digits", 2L, (long) Currency.getInstance("USD").getDefaultFractionDigits());
+        assertEquals("JPY digits", 0L, (long) Currency.getInstance("JPY").getDefaultFractionDigits());
+    }
+
+    public void testCurrencySymbol() {
+        assertEquals("USD symbol", "$", Currency.getInstance("USD").getSymbol(Locale.US));
+    }
+
+    public void testCurrencyToString() {
+        assertEquals("toString", "USD", Currency.getInstance("USD").toString());
+    }
+
+    public void testCurrencyEqualsHashCode() {
+        Currency a = Currency.getInstance("USD");
+        Currency b = Currency.getInstance(Locale.US);
+        assertTrue("equals", a.equals(b));
+        assertEquals("hashCode", (long) a.hashCode(), (long) b.hashCode());
+    }
+
+    public void testCurrencyULocale() {
+        assertEquals("ulocale", "USD", Currency.getInstance(new ULocale("en_US")).getCurrencyCode());
+    }
+
+    public void testCurrencyDisplayName() {
+        assertTrue("display name mentions Dollar",
+                Currency.getInstance("USD").getDisplayName(Locale.US).indexOf("Dollar") >= 0);
+    }
+
+    public void testCurrencyNumericCode() {
+        assertEquals("USD numeric code", 840L, (long) Currency.getInstance("USD").getNumericCode());
+    }
+
+    // -------------------------------------------------------------- UCharacter
+
+    public void testUCharacterConstants() {
+        assertEquals("MIN_VALUE", 0L, (long) UCharacter.MIN_VALUE);
+        assertEquals("MAX_VALUE", 0x10FFFFL, (long) UCharacter.MAX_VALUE);
+    }
+
+    public void testUCharacterLetterDigit() {
+        assertTrue("isLetter A", UCharacter.isLetter('A'));
+        assertFalse("isLetter 1", UCharacter.isLetter('1'));
+        assertTrue("isDigit 5", UCharacter.isDigit('5'));
+        assertTrue("isLetterOrDigit 5", UCharacter.isLetterOrDigit('5'));
+    }
+
+    public void testUCharacterWhitespaceVsSpaceChar() {
+        assertFalse("NBSP is not whitespace", UCharacter.isWhitespace('\u00A0'));
+        assertTrue("NBSP is space char", UCharacter.isSpaceChar('\u00A0'));
+    }
+
+    public void testUCharacterCasePredicates() {
+        assertTrue("upper A", UCharacter.isUpperCase('A'));
+        assertTrue("lower a", UCharacter.isLowerCase('a'));
+        assertTrue("titlecase DZ", UCharacter.isTitleCase('\u01C5'));
+    }
+
+    public void testUCharacterControl() {
+        assertTrue("newline is control", UCharacter.isISOControl('\n'));
+        assertFalse("a is not control", UCharacter.isISOControl('a'));
+    }
+
+    public void testUCharacterCodePointValidity() {
+        assertTrue("max valid", UCharacter.isValidCodePoint(0x10FFFF));
+        assertFalse("0x110000 invalid", UCharacter.isValidCodePoint(0x110000));
+        assertTrue("supplementary", UCharacter.isSupplementaryCodePoint(0x10000));
+        assertFalse("BMP not supplementary", UCharacter.isSupplementaryCodePoint(0xFFFF));
+    }
+
+    public void testUCharacterType() {
+        assertEquals("type A", (long) Character.UPPERCASE_LETTER, (long) UCharacter.getType('A'));
+    }
+
+    public void testUCharacterNumericValue() {
+        assertEquals("numeric 7", 7L, (long) UCharacter.getNumericValue('7'));
+    }
+
+    public void testUCharacterDigit() {
+        assertEquals("hex a", 10L, (long) UCharacter.digit('a', 16));
+        assertEquals("decimal a", -1L, (long) UCharacter.digit('a', 10));
+        assertEquals("digit 7", 7L, (long) UCharacter.digit('7'));
+    }
+
+    public void testUCharacterForDigit() {
+        assertEquals("forDigit 10/16", (long) 'a', (long) UCharacter.forDigit(10, 16));
+    }
+
+    public void testUCharacterStringCase() {
+        assertEquals("lower", "abc", UCharacter.toLowerCase("AbC"));
+        assertEquals("upper", "ABC", UCharacter.toUpperCase("AbC"));
+        assertEquals("turkish I", "\u0131", UCharacter.toLowerCase(new ULocale("tr"), "I"));
+    }
+
+    public void testUCharacterToString() {
+        assertEquals("A", "A", UCharacter.toString(65));
+        assertEquals("surrogate pair", "\uD83D\uDE00", UCharacter.toString(0x1F600));
+    }
+
+    public void testUCharacterCharCount() {
+        assertEquals("BMP", 1L, (long) UCharacter.charCount(65));
+        assertEquals("supplementary", 2L, (long) UCharacter.charCount(0x1F600));
+    }
+
+    public void testUCharacterCodePointAt() {
+        assertEquals("string", 0x1F600L, (long) UCharacter.codePointAt("\uD83D\uDE00", 0));
+        assertEquals("array", 0x1F600L,
+                (long) UCharacter.codePointAt(new char[] { '\uD83D', '\uDE00' }, 0));
+    }
+
+    public void testUCharacterToCodePoint() {
+        assertEquals("toCodePoint", 0x1F600L, (long) UCharacter.toCodePoint('\uD83D', '\uDE00'));
+    }
+
+    public void testUCharacterSurrogates() {
+        assertTrue("high surrogate", UCharacter.isHighSurrogate('\uD83D'));
+        assertTrue("low surrogate", UCharacter.isLowSurrogate('\uDE00'));
+        assertFalse("a is not high surrogate", UCharacter.isHighSurrogate('a'));
+    }
+
+    public void testUCharacterDirectionality() {
+        assertEquals("LTR", (long) Character.DIRECTIONALITY_LEFT_TO_RIGHT,
+                (long) UCharacter.getDirectionality('A'));
+    }
+
+    public void testUCharacterMirrored() {
+        assertTrue("paren is mirrored", UCharacter.isMirrored('('));
+    }
+
+    public void testUCharacterToChars() {
+        assertEquals("length", 2L, (long) UCharacter.toChars(0x1F600).length);
+    }
+
+    // ----------------------------------------------------------------- ULocale
+
+    public void testULocaleParse() {
+        ULocale l = new ULocale("en_US");
+        assertEquals("language", "en", l.getLanguage());
+        assertEquals("country", "US", l.getCountry());
+        assertEquals("variant", "", l.getVariant());
+        assertEquals("toString", "en_US", l.toString());
+    }
+
+    public void testULocaleVariant() {
+        assertEquals("variant", "POSIX", new ULocale("en_US_POSIX").getVariant());
+    }
+
+    public void testULocaleLanguageTag() {
+        assertEquals("language tag", "en-US", new ULocale("en_US").toLanguageTag());
+    }
+
+    public void testULocaleName() {
+        assertEquals("name", "en_US", new ULocale("en_US").getName());
+        assertEquals("base name", "en_US", new ULocale("en_US").getBaseName());
+    }
+
+    public void testULocaleForLocale() {
+        ULocale l = ULocale.forLocale(Locale.US);
+        assertTrue("equals en_US", l.equals(new ULocale("en_US")));
+        assertEquals("hashCode", (long) l.hashCode(), (long) new ULocale("en_US").hashCode());
+    }
+
+    public void testULocaleScriptEmpty() {
+        assertEquals("script", "", new ULocale("en").getScript());
+    }
+
+    public void testULocaleAddLikelySubtags() {
+        assertEquals("zh_TW", "Hant", ULocale.addLikelySubtags(new ULocale("zh_TW")).getScript());
+        assertEquals("zh_CN", "Hans", ULocale.addLikelySubtags(new ULocale("zh_CN")).getScript());
+        assertEquals("ru", "Cyrl", ULocale.addLikelySubtags(new ULocale("ru")).getScript());
+        assertEquals("he", "Hebr", ULocale.addLikelySubtags(new ULocale("he")).getScript());
+        assertEquals("ar", "Arab", ULocale.addLikelySubtags(new ULocale("ar")).getScript());
+        assertEquals("ja", "Jpan", ULocale.addLikelySubtags(new ULocale("ja")).getScript());
+        assertEquals("ko", "Kore", ULocale.addLikelySubtags(new ULocale("ko")).getScript());
+        assertEquals("hi", "Deva", ULocale.addLikelySubtags(new ULocale("hi")).getScript());
+        assertEquals("th", "Thai", ULocale.addLikelySubtags(new ULocale("th")).getScript());
+        assertEquals("el", "Grek", ULocale.addLikelySubtags(new ULocale("el")).getScript());
+        assertEquals("en", "Latn", ULocale.addLikelySubtags(new ULocale("en")).getScript());
+    }
+
+    public void testULocaleAddLikelySubtagsIdempotent() {
+        ULocale once = ULocale.addLikelySubtags(new ULocale("ru"));
+        assertEquals("keeps script", "Cyrl", ULocale.addLikelySubtags(once).getScript());
+    }
+
+    public void testULocaleAddLikelySubtagsChangesEquality() {
+        assertFalse("script differs from plain locale",
+                ULocale.forLocale(Locale.US).equals(ULocale.addLikelySubtags(ULocale.US)));
+    }
+
+    public void testULocaleCompareTo() {
+        assertTrue("en < fr", new ULocale("en").compareTo(new ULocale("fr")) < 0);
+        assertEquals("equal", 0L, (long) new ULocale("en").compareTo(new ULocale("en")));
+    }
+
+    public void testULocaleRootAndConstants() {
+        assertEquals("root language", "", ULocale.ROOT.getLanguage());
+        assertEquals("english", "en", ULocale.ENGLISH.getLanguage());
+        assertEquals("US country", "US", ULocale.US.getCountry());
+    }
+
+    // ---------------------------------------------------------------- TimeZone
+
+    public void testTimeZoneGmt() {
+        TimeZone tz = TimeZone.getTimeZone("GMT");
+        assertEquals("id", "GMT", tz.getID());
+        assertEquals("raw offset", 0L, (long) tz.getRawOffset());
+        assertEquals("offset", 0L, (long) tz.getOffset(0));
+        assertFalse("no daylight time", tz.inDaylightTime(new Date(0)));
+    }
+
+    public void testTimeZoneConstantsAndDefault() {
+        assertNotNull("GMT_ZONE", TimeZone.GMT_ZONE);
+        assertEquals("GMT_ZONE offset", 0L, (long) TimeZone.GMT_ZONE.getRawOffset());
+        assertNotNull("UNKNOWN_ZONE", TimeZone.UNKNOWN_ZONE);
+        assertNotNull("default zone", TimeZone.getDefault());
+    }
+
+    public void testTimeZoneClone() {
+        TimeZone tz = TimeZone.getTimeZone("GMT");
+        TimeZone copy = (TimeZone) tz.clone();
+        assertEquals("clone id", tz.getID(), copy.getID());
+        assertNotNull("display name", tz.getDisplayName());
+    }
+
+    // ------------------------------------------------------------ NumberFormat
+
+    public void testNumberFormatConstants() {
+        assertEquals("NUMBERSTYLE", 0L, (long) NumberFormat.NUMBERSTYLE);
+        assertEquals("CURRENCYSTYLE", 1L, (long) NumberFormat.CURRENCYSTYLE);
+        assertEquals("PERCENTSTYLE", 2L, (long) NumberFormat.PERCENTSTYLE);
+        assertEquals("INTEGERSTYLE", 4L, (long) NumberFormat.INTEGERSTYLE);
+    }
+
+    public void testNumberFormatGrouping() {
+        assertEquals("grouped", "1,234.5", NumberFormat.getInstance(US).format(1234.5));
+    }
+
+    public void testNumberFormatGroupingOff() {
+        NumberFormat nf = NumberFormat.getInstance(US);
+        nf.setGroupingUsed(false);
+        assertFalse("grouping off", nf.isGroupingUsed());
+        assertEquals("ungrouped", "1234.5", nf.format(1234.5));
+    }
+
+    public void testNumberFormatIntegerInstance() {
+        assertEquals("round up", "2", NumberFormat.getIntegerInstance(US).format(1.6));
+        assertEquals("round down", "1", NumberFormat.getIntegerInstance(US).format(1.4));
+    }
+
+    public void testNumberFormatPercent() {
+        assertEquals("percent", "25%", NumberFormat.getPercentInstance(US).format(0.25));
+    }
+
+    public void testNumberFormatCurrency() {
+        assertEquals("currency", "$1.50", NumberFormat.getCurrencyInstance(US).format(1.5));
+    }
+
+    public void testNumberFormatLong() {
+        assertEquals("long", "1,234", NumberFormat.getInstance(US).format(1234L));
+    }
+
+    public void testNumberFormatNegative() {
+        assertEquals("negative", "-1,234.5", NumberFormat.getInstance(US).format(-1234.5));
+    }
+
+    public void testNumberFormatParse() throws Exception {
+        Number n = NumberFormat.getInstance(US).parse("1,234.5");
+        assertTrue("parsed", Math.abs(n.doubleValue() - 1234.5) < 1e-9);
+    }
+
+    public void testNumberFormatParseObjectPosition() {
+        ParsePosition pos = new ParsePosition(0);
+        Number n = (Number) NumberFormat.getInstance(US).parseObject("1,234", pos);
+        assertNotNull("parsed", n);
+        assertEquals("index", 5L, (long) pos.getIndex());
+    }
+
+    public void testNumberFormatMaxFractionDigits() {
+        NumberFormat nf = NumberFormat.getInstance(US);
+        nf.setMaximumFractionDigits(2);
+        assertEquals("max fraction", 2L, (long) nf.getMaximumFractionDigits());
+        assertEquals("rounded", "1.23", nf.format(1.2345));
+    }
+
+    public void testNumberFormatMinFractionDefault() {
+        assertEquals("min fraction", 0L, (long) NumberFormat.getInstance(US).getMinimumFractionDigits());
+    }
+
+    public void testNumberFormatULocale() {
+        assertEquals("ulocale", NumberFormat.getInstance(US).format(1234.5),
+                NumberFormat.getInstance(new ULocale("en_US")).format(1234.5));
+    }
+
+    // ----------------------------------------------------------- DecimalFormat
+
+    public void testDecimalFormatPattern() {
+        assertEquals("two decimals", "1.50",
+                new DecimalFormat("0.00", new DecimalFormatSymbols(US)).format(1.5));
+    }
+
+    public void testDecimalFormatApplyPattern() {
+        DecimalFormat df = new DecimalFormat("0", new DecimalFormatSymbols(US));
+        df.applyPattern("0.000");
+        assertEquals("toPattern", "0.000", df.toPattern());
+        assertEquals("formatted", "1.500", df.format(1.5));
+    }
+
+    public void testDecimalFormatGrouping() {
+        assertEquals("grouping", "1,234,567",
+                new DecimalFormat("#,##0", new DecimalFormatSymbols(US)).format(1234567));
+    }
+
+    public void testDecimalFormatNegativePattern() {
+        assertEquals("negative subpattern", "(5)",
+                new DecimalFormat("(0)", new DecimalFormatSymbols(US)).format(-5));
+    }
+
+    public void testDecimalFormatNaN() {
+        assertEquals("NaN", "NaN", new DecimalFormat("0", new DecimalFormatSymbols(US)).format(Double.NaN));
+    }
+
+    public void testDecimalFormatInfinity() {
+        assertEquals("infinity", "\u221E",
+                new DecimalFormat("0", new DecimalFormatSymbols(US)).format(Double.POSITIVE_INFINITY));
+    }
+
+    public void testDecimalFormatMultiplier() {
+        DecimalFormat df = new DecimalFormat("0", new DecimalFormatSymbols(US));
+        df.setMultiplier(1000);
+        assertEquals("multiplier", "1500", df.format(1.5));
+    }
+
+    public void testDecimalFormatAffixes() {
+        DecimalFormat df = new DecimalFormat("0", new DecimalFormatSymbols(US));
+        df.setPositivePrefix("+");
+        df.setPositiveSuffix(" kg");
+        assertEquals("positive prefix", "+", df.getPositivePrefix());
+        assertEquals("affixes", "+5 kg", df.format(5));
+    }
+
+    public void testDecimalFormatSymbolsApplied() {
+        DecimalFormat df = new DecimalFormat("0.0", new DecimalFormatSymbols(US));
+        df.setDecimalFormatSymbols(new DecimalFormatSymbols(Locale.GERMANY));
+        assertEquals("german separator", "1,5", df.format(1.5));
+    }
+
+    public void testDecimalFormatGetSymbols() {
+        DecimalFormat df = new DecimalFormat("0", new DecimalFormatSymbols(US));
+        assertTrue("decimal separator", df.getDecimalFormatSymbols().getDecimalSeparator() == '.');
+    }
+
+    // ---------------------------------------------------- DecimalFormatSymbols
+
+    public void testDecimalFormatSymbolsUs() {
+        DecimalFormatSymbols s = new DecimalFormatSymbols(US);
+        assertTrue("decimal separator", s.getDecimalSeparator() == '.');
+        assertTrue("grouping separator", s.getGroupingSeparator() == ',');
+        assertTrue("zero digit", s.getZeroDigit() == '0');
+        assertEquals("infinity", "\u221E", s.getInfinity());
+        assertEquals("NaN", "NaN", s.getNaN());
+    }
+
+    public void testDecimalFormatSymbolsDigitStrings() {
+        String[] d = new DecimalFormatSymbols(US).getDigitStrings();
+        assertEquals("length", 10L, (long) d.length);
+        assertEquals("zero", "0", d[0]);
+        assertEquals("nine", "9", d[9]);
+    }
+
+    public void testDecimalFormatSymbolsSetGet() {
+        DecimalFormatSymbols s = new DecimalFormatSymbols(US);
+        s.setDecimalSeparator('#');
+        s.setGroupingSeparator(';');
+        assertTrue("decimal set", s.getDecimalSeparator() == '#');
+        assertTrue("grouping set", s.getGroupingSeparator() == ';');
+    }
+
+    public void testDecimalFormatSymbolsCloneIndependent() {
+        DecimalFormatSymbols s = new DecimalFormatSymbols(US);
+        DecimalFormatSymbols copy = (DecimalFormatSymbols) s.clone();
+        s.setDecimalSeparator('@');
+        assertTrue("original changed", s.getDecimalSeparator() == '@');
+        assertTrue("clone unchanged", copy.getDecimalSeparator() == '.');
+    }
+
+    public void testDecimalFormatSymbolsGetInstance() {
+        assertEquals("locale instance", "NaN", DecimalFormatSymbols.getInstance(US).getNaN());
+        assertEquals("ulocale instance", "NaN",
+                DecimalFormatSymbol

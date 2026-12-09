@@ -1,0 +1,84 @@
+From b9a988e3d4b9418739191270b4437524259feda1 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Fri, 4 Dec 2026 05:54:03 +0300
+Subject: [PATCH] C29: AEAD (GCM/CCM) updateAAD: collect AAD and re-init with
+ AEADParameters
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Change-Id: Icefffcb0a9e77314ea0e4918a42d2670164e14e6
+---
+ .../symmetric/util/BaseBlockCipher.java       | 51 +++++++++++++++++++
+ 1 file changed, 51 insertions(+)
+
+diff --git a/bcprov/src/main/java/org/bouncycastle/jcajce/provider/symmetric/util/BaseBlockCipher.java b/bcprov/src/main/java/org/bouncycastle/jcajce/provider/symmetric/util/BaseBlockCipher.java
+index 5ffc09f..cd55fed 100644
+--- a/bcprov/src/main/java/org/bouncycastle/jcajce/provider/symmetric/util/BaseBlockCipher.java
++++ b/bcprov/src/main/java/org/bouncycastle/jcajce/provider/symmetric/util/BaseBlockCipher.java
+@@ -570,6 +570,9 @@ public class BaseBlockCipher
+             param = new ParametersWithRandom(param, random);
+         }
+ 
++        jbrInitParam = param;   // jbr [compat Java 7]: kept for engineUpdateAAD
++        jbrForEncryption = opmode == Cipher.ENCRYPT_MODE || opmode == Cipher.WRAP_MODE;
++        jbrAad = null;
+         try
+         {
+             switch (opmode)
+@@ -783,6 +786,54 @@ public class BaseBlockCipher
+      * The ciphers that inherit from us.
+      */
+ 
++    // jbr [compat Java 7]: Cipher.updateAAD for the AEAD modes (GCM, CCM). BC 1.47 takes associated data only at init, so it is
++    // collected and the mode re-initialised with AEADParameters(key, macSize, nonce, aad); like GCM itself this requires the AAD
++    // before any data. Before this, Cipher.updateAAD was a no-op (AAD silently ignored: wrong tags for data from other systems).
++    private CipherParameters jbrInitParam;
++    private boolean jbrForEncryption;
++    private byte[] jbrAad;
++
++    protected void engineUpdateAAD(byte[] input, int offset, int len)
++    {
++        if (!(cipher instanceof AEADGenericBlockCipher))
++        {
++            throw new UnsupportedOperationException("AAD is not supported in " + modeName + " mode");
++        }
++        byte[] aad = new byte[(jbrAad == null ? 0 : jbrAad.length) + len];
++        if (jbrAad != null)
++        {
++            System.arraycopy(jbrAad, 0, aad, 0, jbrAad.length);
++        }
++        System.arraycopy(input, offset, aad, aad.length - len, len);
++        CipherParameters p = jbrInitParam;
++        if (p instanceof ParametersWithRandom)
++        {
++            p = ((ParametersWithRandom)p).getParameters();
++        }
++        KeyParameter key;
++        byte[] nonce;
++        int macBits;
++        if (p instanceof org.bouncycastle.crypto.params.AEADParameters)
++        {
++            org.bouncycastle.crypto.params.AEADParameters a = (org.bouncycastle.crypto.params.AEADParameters)p;
++            key = a.getKey();
++            nonce = a.getNonce();
++            macBits = a.getMacSize();
++        }
++        else if (p instanceof ParametersWithIV && ((ParametersWithIV)p).getParameters() instanceof KeyParameter)
++        {
++            key = (KeyParameter)((ParametersWithIV)p).getParameters();
++            nonce = ((ParametersWithIV)p).getIV();
++            macBits = 128;
++        }
++        else
++        {
++            throw new IllegalStateException("Cipher not initialised for AEAD");
++        }
++        jbrAad = aad;
++        cipher.init(jbrForEncryption, new org.bouncycastle.crypto.params.AEADParameters(key, macBits, nonce, aad));
++    }
++
+     static private interface GenericBlockCipher
+     {
+         public void init(boolean forEncryption, CipherParameters params)
+-- 
+2.56.1
+

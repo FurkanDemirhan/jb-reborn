@@ -1,0 +1,30 @@
+# JB-Reborn generic ARMv7 test product (QEMU harness). Device-agnostic: no vendor code. See docs/05-roadmap.md Phase 3.
+$(call inherit-product, $(SRC_TARGET_DIR)/product/full_base.mk)
+
+PRODUCT_NAME := jbr_qemu_arm
+PRODUCT_DEVICE := qemu_arm
+PRODUCT_BRAND := jbr
+PRODUCT_MODEL := JBR QEMU ARM
+
+PRODUCT_COPY_FILES += \
+    device/jbr/qemu_arm/init.jbrqemu.rc:root/init.jbrqemu.rc \
+    device/jbr/qemu_arm/ueventd.jbrqemu.rc:root/ueventd.jbrqemu.rc \
+    device/jbr/qemu_arm/vold.fstab:system/etc/vold.fstab \
+    device/jbr/qemu_arm/egl.cfg:system/lib/egl/egl.cfg
+
+# Software GL (libGLES_android) needs egl.cfg; SurfaceFlinger needs a density.
+PRODUCT_PROPERTY_OVERRIDES += ro.sf.lcd_density=160
+
+# AC1 (docs/04): accept apps whose minSdkVersion is up to 29 although SDK_INT stays 17.
+PRODUCT_PROPERTY_OVERRIDES += ro.jbr.compat.maxminsdk=29
+# harness only: external storage is a tmpfs on /mnt/sdcard (init.jbrqemu.rc) reported as mounted by MountService
+PRODUCT_PROPERTY_OVERRIDES += ro.jbr.fakesd=1
+
+# Dalvik heap for a 1 GB device (docs/08): without these Dalvik defaults to a 16 MB app heap and a full-screen bitmap OOMs.
+PRODUCT_PROPERTY_OVERRIDES += \
+    dalvik.vm.heapstartsize=8m \
+    dalvik.vm.heapgrowthlimit=64m \
+    dalvik.vm.heapsize=128m \
+    dalvik.vm.heapminfree=2m \
+    dalvik.vm.heapmaxfree=8m \
+    dalvik.vm.heaptargetutilization=0.75

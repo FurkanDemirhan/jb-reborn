@@ -1,0 +1,348 @@
+From d063509117c7550aa1064ffa70d64becd66abe08 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Tue, 8 Dec 2026 07:01:36 +0300
+Subject: [PATCH] compat batch: PhoneWindow.requestFeature (A10 semantics),
+ midi/subscription services, ServiceWorkerController,
+ SubscriptionManager.from, Telephony.Sms.getDefaultSmsPackage, Window.Callback
+ API 24/26, Menu.setGroupDividerEnabled, AlarmManager.setAlarmClock,
+ Notification.Action API 28, MethodHandleInfo, misc API<=29 members
+
+Change-Id: If312d84e3ea3ba07d44052114cc049c0756c30da
+---
+ core/java/android/app/Activity.java           |  6 +++
+ core/java/android/app/AlarmManager.java       |  3 ++
+ core/java/android/app/AppOpsManager.java      |  2 +
+ core/java/android/app/ContextImpl.java        |  5 +++
+ core/java/android/app/Dialog.java             |  6 +++
+ core/java/android/app/Notification.java       |  6 +++
+ core/java/android/os/Trace.java               |  4 ++
+ .../android/service/dreams/DreamService.java  |  6 +++
+ .../telephony/SubscriptionManager.java        |  4 +-
+ core/java/android/view/Menu.java              |  3 ++
+ core/java/android/view/View.java              |  3 ++
+ core/java/android/view/Window.java            |  6 +++
+ .../accessibility/AccessibilityNodeInfo.java  |  2 +
+ .../webkit/ServiceWorkerController.java       | 38 ++++++++++++++-----
+ .../internal/view/menu/ActionMenu.java        |  2 +
+ .../internal/view/menu/MenuBuilder.java       |  2 +
+ .../internal/policy/impl/PhoneWindow.java     |  7 +++-
+ 17 files changed, 93 insertions(+), 12 deletions(-)
+
+diff --git a/core/java/android/app/Activity.java b/core/java/android/app/Activity.java
+index d8fbf7b7..b7a65b96 100644
+--- a/core/java/android/app/Activity.java
++++ b/core/java/android/app/Activity.java
+@@ -3175,6 +3175,12 @@ public class Activity extends ContextThemeWrapper
+      * 
+      * @see android.app.SearchManager
+      */
++    /** jbr [compat API 24]: keyboard shortcut help does not exist on this platform. */
++    public void onProvideKeyboardShortcuts(java.util.List<android.view.KeyboardShortcutGroup> data, Menu menu, int deviceId) { }
++
++    /** jbr [compat API 26]: pointer capture does not exist on this platform. */
++    public void onPointerCaptureChanged(boolean hasCapture) { }
++
+     public boolean onSearchRequested() {
+         startSearch(null, false, null, false); 
+         return true;
+diff --git a/core/java/android/app/AlarmManager.java b/core/java/android/app/AlarmManager.java
+index a020f3e2..711d9883 100644
+--- a/core/java/android/app/AlarmManager.java
++++ b/core/java/android/app/AlarmManager.java
+@@ -372,6 +372,9 @@ public class AlarmManager
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
++    /** jbr [compat API 21]: an alarm clock is an exact RTC_WAKEUP alarm here (no clock UI indicator). */
++    public void setAlarmClock(AlarmClockInfo info, android.app.PendingIntent operation) { set(RTC_WAKEUP, info.getTriggerTime(), operation); }
++
+     public void setExact(int p0, long p1, android.app.PendingIntent p2) { set(p0, p1, p2);   /* 4.2 alarms are exact */ }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+diff --git a/core/java/android/app/AppOpsManager.java b/core/java/android/app/AppOpsManager.java
+index af446a8b..0255940b 100644
+--- a/core/java/android/app/AppOpsManager.java
++++ b/core/java/android/app/AppOpsManager.java
+@@ -16,6 +16,8 @@ public class AppOpsManager {
+     public int checkOp(String op, int uid, String packageName) { return MODE_ALLOWED; }
+     public int checkOpNoThrow(String op, int uid, String packageName) { return MODE_ALLOWED; }
+     public int noteOp(String op, int uid, String packageName) { return MODE_ALLOWED; }
++    public int noteProxyOp(String op, String proxiedPackageName) { return MODE_ALLOWED; }   // jbr [compat API 23]
++    public int noteProxyOpNoThrow(String op, String proxiedPackageName) { return MODE_ALLOWED; }
+     public int noteOpNoThrow(String op, int uid, String packageName) { return MODE_ALLOWED; }
+     public int startOp(String op, int uid, String packageName) { return MODE_ALLOWED; }
+     public int startOpNoThrow(String op, int uid, String packageName) { return MODE_ALLOWED; }
+diff --git a/core/java/android/app/ContextImpl.java b/core/java/android/app/ContextImpl.java
+index ede36152..7657021d 100644
+--- a/core/java/android/app/ContextImpl.java
++++ b/core/java/android/app/ContextImpl.java
+@@ -551,6 +551,11 @@ class ContextImpl extends Context {
+                     return new WifiP2pManager(service);
+                 }});
+ 
++        registerService("midi", new ServiceFetcher() {   // jbr [compat API 23]: no MIDI devices on this platform; callers get an empty MidiManager
++                public Object createService(ContextImpl ctx) { return new android.media.midi.MidiManager(); }});
++        registerService("telephony_subscription_service", new ServiceFetcher() {   // jbr [compat API 22]
++                public Object createService(ContextImpl ctx) { return new android.telephony.SubscriptionManager(); }});
++
+         registerService(WINDOW_SERVICE, new ServiceFetcher() {
+                 public Object getService(ContextImpl ctx) {
+                     Display display = ctx.mDisplay;
+diff --git a/core/java/android/app/Dialog.java b/core/java/android/app/Dialog.java
+index 46f01e53..700187e3 100644
+--- a/core/java/android/app/Dialog.java
++++ b/core/java/android/app/Dialog.java
+@@ -951,6 +951,12 @@ public class Dialog implements DialogInterface, Window.Callback,
+     /**
+      * This hook is called when the user signals the desire to start a search.
+      */
++    /** jbr [compat API 24]: keyboard shortcut help does not exist on this platform. */
++    public void onProvideKeyboardShortcuts(java.util.List<android.view.KeyboardShortcutGroup> data, Menu menu, int deviceId) { }
++
++    /** jbr [compat API 26]: pointer capture does not exist on this platform. */
++    public void onPointerCaptureChanged(boolean hasCapture) { }
++
+     public boolean onSearchRequested() {
+         final SearchManager searchManager = (SearchManager) mContext
+                 .getSystemService(Context.SEARCH_SERVICE);
+diff --git a/core/java/android/app/Notification.java b/core/java/android/app/Notification.java
+index dc2117ac..8c445912 100644
+--- a/core/java/android/app/Notification.java
++++ b/core/java/android/app/Notification.java
+@@ -449,6 +449,12 @@ public class Notification implements Parcelable
+         private Bundle mJbrExtras = new Bundle();
+         /** API 20. @hide */
+         public Bundle getExtras() { return mJbrExtras; }
++        /** jbr [compat API 28-29] */
++        public boolean getAllowGeneratedReplies() { return false; }
++        public int getSemanticAction() { return 0; }
++        public boolean isContextual() { return false; }
++        public android.graphics.drawable.Icon getIcon() { return null; }
++
+         /** API 20: remote inputs are not supported on this platform. @hide */
+         public RemoteInput[] getRemoteInputs() { return null; }
+         public int icon;
+diff --git a/core/java/android/os/Trace.java b/core/java/android/os/Trace.java
+index 1ea3aa53..1e8c5f9c 100644
+--- a/core/java/android/os/Trace.java
++++ b/core/java/android/os/Trace.java
+@@ -187,4 +187,8 @@ public final class Trace {
+             nativeTraceEnd(traceTag);
+         }
+     }
++
++    /** jbr [compat API 29]: async trace sections are not recorded on this platform. */
++    public static void beginAsyncSection(String sectionName, int cookie) { }
++    public static void endAsyncSection(String sectionName, int cookie) { }
+ }
+diff --git a/core/java/android/service/dreams/DreamService.java b/core/java/android/service/dreams/DreamService.java
+index e3390096..f2f17845 100644
+--- a/core/java/android/service/dreams/DreamService.java
++++ b/core/java/android/service/dreams/DreamService.java
+@@ -296,6 +296,12 @@ public class DreamService extends Service implements Window.Callback {
+ 
+     /** {@inheritDoc} */
+     @Override
++    /** jbr [compat API 24]: keyboard shortcut help does not exist on this platform. */
++    public void onProvideKeyboardShortcuts(java.util.List<android.view.KeyboardShortcutGroup> data, Menu menu, int deviceId) { }
++
++    /** jbr [compat API 26]: pointer capture does not exist on this platform. */
++    public void onPointerCaptureChanged(boolean hasCapture) { }
++
+     public boolean onSearchRequested() {
+         return false;
+     }
+diff --git a/core/java/android/telephony/SubscriptionManager.java b/core/java/android/telephony/SubscriptionManager.java
+index dba57a23..02f190a1 100644
+--- a/core/java/android/telephony/SubscriptionManager.java
++++ b/core/java/android/telephony/SubscriptionManager.java
+@@ -1,4 +1,4 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/* Hand-edited copy of the generated stub (overlay/jbr-compat-src wins). Licensed under the Apache License, Version 2.0. */
+ 
+ package android.telephony;
+ 
+@@ -24,7 +24,7 @@ public class SubscriptionManager {
+     public void addSubscriptionsIntoGroup(java.util.List<java.lang.Integer> p0, android.os.ParcelUuid p1) {  }
+     public boolean canManageSubscription(android.telephony.SubscriptionInfo p0) { return false; }
+     public android.os.ParcelUuid createSubscriptionGroup(java.util.List<java.lang.Integer> p0) { return null; }
+-    public static android.telephony.SubscriptionManager from(android.content.Context p0) { return null; }
++    public static android.telephony.SubscriptionManager from(android.content.Context p0) { return new android.telephony.SubscriptionManager(); }   // jbr: callers (e.g. Dialer apps) null-assert the result
+     public java.util.List<android.telephony.SubscriptionInfo> getAccessibleSubscriptionInfoList() { return java.util.Collections.emptyList(); }
+     public android.telephony.SubscriptionInfo getActiveSubscriptionInfo(int p0) { return null; }
+     public int getActiveSubscriptionInfoCount() { return 0; }
+diff --git a/core/java/android/view/Menu.java b/core/java/android/view/Menu.java
+index 7157bc54..83cffe92 100644
+--- a/core/java/android/view/Menu.java
++++ b/core/java/android/view/Menu.java
+@@ -443,5 +443,8 @@ public interface Menu {
+      *                 will use numeric shortcuts.
+      */
+     public void setQwertyMode(boolean isQwerty);
++
++    /** jbr [compat API 28]: group dividers are not drawn on this platform. */
++    public void setGroupDividerEnabled(boolean enabled);
+ }
+ 
+diff --git a/core/java/android/view/View.java b/core/java/android/view/View.java
+index b77b0259..a5f95356 100644
+--- a/core/java/android/view/View.java
++++ b/core/java/android/view/View.java
+@@ -5231,6 +5231,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+      * @attr ref android.R.styleable#View_contentDescription
+      */
+     @RemotableViewMethod
++    /** jbr [compat API 26]: autofill does not exist on this platform. */
++    public void setAutofillHints(String... autofillHints) { }
++
+     public void setContentDescription(CharSequence contentDescription) {
+         if (mContentDescription == null) {
+             if (contentDescription == null) {
+diff --git a/core/java/android/view/Window.java b/core/java/android/view/Window.java
+index 702d8c6a..b7604be5 100644
+--- a/core/java/android/view/Window.java
++++ b/core/java/android/view/Window.java
+@@ -359,6 +359,12 @@ public abstract class Window {
+          */
+         public boolean onSearchRequested();
+ 
++        /** jbr [compat API 24] */
++        public void onProvideKeyboardShortcuts(java.util.List<android.view.KeyboardShortcutGroup> data, Menu menu, int deviceId);
++
++        /** jbr [compat API 26] */
++        public void onPointerCaptureChanged(boolean hasCapture);
++
+         /**
+          * Called when an action mode is being started for this window. Gives the
+          * callback an opportunity to handle the action mode in its own unique and
+diff --git a/core/java/android/view/accessibility/AccessibilityNodeInfo.java b/core/java/android/view/accessibility/AccessibilityNodeInfo.java
+index 5c4ac914..808932fb 100644
+--- a/core/java/android/view/accessibility/AccessibilityNodeInfo.java
++++ b/core/java/android/view/accessibility/AccessibilityNodeInfo.java
+@@ -2334,6 +2334,8 @@ public class AccessibilityNodeInfo implements Parcelable {
+      * @hide
+      */
+     public void setHeading(boolean p0) {  }
++    /** jbr [compat API 28] */
++    public boolean isHeading() { return false; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/webkit/ServiceWorkerController.java b/core/java/android/webkit/ServiceWorkerController.java
+index f35176f4..e67501b6 100644
+--- a/core/java/android/webkit/ServiceWorkerController.java
++++ b/core/java/android/webkit/ServiceWorkerController.java
+@@ -1,14 +1,34 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
+-
++/* jbr [compat API 24]: hand-written. The 4.2.2 WebView has no service workers: the controller exists (apps call getInstance() unconditionally), accepts a client and never uses it. */
+ package android.webkit;
+ 
+-/**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
+- * @hide
+- */
+ public abstract class ServiceWorkerController {
++    private static ServiceWorkerController sInstance;
++
+     public ServiceWorkerController() { }
+-    public static android.webkit.ServiceWorkerController getInstance() { return null; }
+-    public abstract android.webkit.ServiceWorkerWebSettings getServiceWorkerWebSettings();
+-    public abstract void setServiceWorkerClient(android.webkit.ServiceWorkerClient p0);
++
++    public static synchronized ServiceWorkerController getInstance() {
++        if (sInstance == null) {
++            sInstance = new ServiceWorkerController() {
++                private final ServiceWorkerWebSettings mSettings = new ServiceWorkerWebSettings() {
++                    private boolean mBlockNetwork, mAllowContent = true, mAllowFile;
++                    private int mCacheMode = -1;
++                    public void setCacheMode(int m) { mCacheMode = m; }
++                    public int getCacheMode() { return mCacheMode; }
++                    public void setAllowContentAccess(boolean a) { mAllowContent = a; }
++                    public boolean getAllowContentAccess() { return mAllowContent; }
++                    public void setAllowFileAccess(boolean a) { mAllowFile = a; }
++                    public boolean getAllowFileAccess() { return mAllowFile; }
++                    public void setBlockNetworkLoads(boolean b) { mBlockNetwork = b; }
++                    public boolean getBlockNetworkLoads() { return mBlockNetwork; }
++                };
++                public ServiceWorkerWebSettings getServiceWorkerWebSettings() { return mSettings; }
++                public void setServiceWorkerClient(ServiceWorkerClient client) { }
++            };
++        }
++        return sInstance;
++    }
++
++    public abstract ServiceWorkerWebSettings getServiceWorkerWebSettings();
++
++    public abstract void setServiceWorkerClient(ServiceWorkerClient client);
+ }
+diff --git a/core/java/com/android/internal/view/menu/ActionMenu.java b/core/java/com/android/internal/view/menu/ActionMenu.java
+index 3d44ebc2..7dda3646 100644
+--- a/core/java/com/android/internal/view/menu/ActionMenu.java
++++ b/core/java/com/android/internal/view/menu/ActionMenu.java
+@@ -253,6 +253,8 @@ public class ActionMenu implements Menu {
+         }
+     }
+ 
++    public void setGroupDividerEnabled(boolean enabled) { }   // jbr [compat API 28]
++
+     public void setQwertyMode(boolean isQwerty) {
+         mIsQwerty = isQwerty;
+     }
+diff --git a/core/java/com/android/internal/view/menu/MenuBuilder.java b/core/java/com/android/internal/view/menu/MenuBuilder.java
+index 458ea2f8..6046acd9 100644
+--- a/core/java/com/android/internal/view/menu/MenuBuilder.java
++++ b/core/java/com/android/internal/view/menu/MenuBuilder.java
+@@ -660,6 +660,8 @@ public class MenuBuilder implements Menu {
+         return findItemWithShortcutForKey(keyCode, event) != null;
+     }
+ 
++    public void setGroupDividerEnabled(boolean enabled) { }   // jbr [compat API 28]
++
+     public void setQwertyMode(boolean isQwerty) {
+         mQwertyMode = isQwerty;
+ 
+diff --git a/policy/src/com/android/internal/policy/impl/PhoneWindow.java b/policy/src/com/android/internal/policy/impl/PhoneWindow.java
+index 41d67bc6..3a782b7c 100644
+--- a/policy/src/com/android/internal/policy/impl/PhoneWindow.java
++++ b/policy/src/com/android/internal/policy/impl/PhoneWindow.java
+@@ -223,9 +223,11 @@ public class PhoneWindow extends Window implements MenuBuilder.Callback {
+         super.setContainer(container);
+     }
+ 
++    private boolean mJbrContentExplicit;   // jbr [compat API 23]
++
+     @Override
+     public boolean requestFeature(int featureId) {
+-        if (mContentParent != null) {
++        if (mJbrContentExplicit) {   // jbr [compat API 23]: A10 semantics (was mContentParent != null)
+             throw new AndroidRuntimeException("requestFeature() must be called before adding content");
+         }
+         final int features = getFeatures();
+@@ -262,6 +264,7 @@ public class PhoneWindow extends Window implements MenuBuilder.Callback {
+ 
+     @Override
+     public void setContentView(int layoutResID) {
++        mJbrContentExplicit = true;
+         if (mContentParent == null) {
+             installDecor();
+         } else {
+@@ -281,6 +284,7 @@ public class PhoneWindow extends Window implements MenuBuilder.Callback {
+ 
+     @Override
+     public void setContentView(View view, ViewGroup.LayoutParams params) {
++        mJbrContentExplicit = true;
+         if (mContentParent == null) {
+             installDecor();
+         } else {
+@@ -295,6 +299,7 @@ public class PhoneWindow extends Window implements MenuBuilder.Callback {
+ 
+     @Override
+     public void addContentView(View view, ViewGroup.LayoutParams params) {
++        mJbrContentExplicit = true;
+         if (mContentParent == null) {
+             installDecor();
+         }
+-- 
+2.56.1
+

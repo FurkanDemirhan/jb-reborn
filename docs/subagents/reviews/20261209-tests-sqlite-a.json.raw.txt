@@ -1,0 +1,1615 @@
+=== FILE: com/jbr/selftest/tests/SqliteTests.java ===
+package com.jbr.selftest.tests;
+
+import static com.jbr.selftest.JbrCheck.*;
+
+import android.content.ContentValues;
+import android.database.Cursor;
+import android.database.CursorWrapper;
+import android.database.DatabaseUtils;
+import android.database.MatrixCursor;
+import android.database.MergeCursor;
+import android.database.sqlite.SQLiteConstraintException;
+import android.database.sqlite.SQLiteCursorDriver;
+import android.database.sqlite.SQLiteDatabase;
+import android.database.sqlite.SQLiteException;
+import android.database.sqlite.SQLiteQuery;
+import android.database.sqlite.SQLiteQueryBuilder;
+import android.database.sqlite.SQLiteStatement;
+import android.os.OperationCanceledException;
+import android.os.Parcel;
+import android.os.ParcelFileDescriptor;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+/**
+ * Self-tests for android.database and android.database.sqlite against Android 10 behaviour.
+ * No Context is used: databases are in-memory or temporary files in /data/local/tmp.
+ */
+public class SqliteTests {
+
+    private static final String TMP_DIR = "/data/local/tmp";
+
+    private static SQLiteDatabase memoryDb() {
+        return SQLiteDatabase.create(null);
+    }
+
+    private static File diskFile(String name) {
+        return new File(TMP_DIR, "jbrtest-" + name + ".db");
+    }
+
+    private static SQLiteDatabase openDisk(String name) {
+        File f = diskFile(name);
+        f.delete();
+        return SQLiteDatabase.openOrCreateDatabase(f.getPath(), null);
+    }
+
+    private static void closeDisk(SQLiteDatabase db, String name) {
+        try {
+            db.close();
+        } finally {
+            diskFile(name).delete();
+        }
+    }
+
+    // ---------------- SQLiteQueryBuilder: buildQueryString / appendColumns ----------------
+
+    public void testBuildQueryStringBasic() throws Exception {
+        String sql = SQLiteQueryBuilder.buildQueryString(false, "t", new String[]{"a", "b"},
+                null, null, null, null, null);
+        assertEquals("buildQueryString basic", "SELECT a, b FROM t", sql);
+    }
+
+    public void testBuildQueryStringDistinct() throws Exception {
+        String sql = SQLiteQueryBuilder.buildQueryString(true, "t", new String[]{"a"},
+                null, null, null, null, null);
+        assertEquals("buildQueryString distinct", "SELECT DISTINCT a FROM t", sql);
+    }
+
+    public void testBuildQueryStringNullColumns() throws Exception {
+        String sql = SQLiteQueryBuilder.buildQueryString(false, "t", null,
+                null, null, null, null, null);
+        assertEquals("buildQueryString null projection", "SELECT * FROM t", sql);
+    }
+
+    public void testBuildQueryStringAllClauses() throws Exception {
+        String sql = SQLiteQueryBuilder.buildQueryString(true, "t", new String[]{"a"}, "a>1",
+                "a", "count(*)>0", "a DESC", "5");
+        assertEquals("buildQueryString all clauses",
+                "SELECT DISTINCT a FROM t WHERE a>1 GROUP BY a HAVING count(*)>0 ORDER BY a DESC LIMIT 5",
+                sql);
+    }
+
+    public void testBuildQueryStringHavingWithoutGroupByThrows() throws Exception {
+        assertThrows("HAVING without GROUP BY rejected", IllegalArgumentException.class, new Block() {
+            public void run() throws Throwable {
+                SQLiteQueryBuilder.buildQueryString(false, "t", null, null, null, "x", null, null);
+            }
+        });
+    }
+
+    public void testBuildQueryStringInvalidLimitThrows() throws Exception {
+        assertThrows("invalid LIMIT rejected", IllegalArgumentException.class, new Block() {
+            public void run() throws Throwable {
+                SQLiteQueryBuilder.buildQueryString(false, "t", null, null, null, null, null, "abc");
+            }
+        });
+    }
+
+    public void testBuildQueryStringValidLimits() throws Exception {
+        assertTrue("plain limit accepted",
+                SQLiteQueryBuilder.buildQueryString(false, "t", null, null, null, null, null, "10")
+                        .endsWith("LIMIT 10"));
+        assertTrue("offset limit accepted",
+                SQLiteQueryBuilder.buildQueryString(false, "t", null, null, null, null, null, "10, 20")
+                        .endsWith("LIMIT 10, 20"));
+        assertTrue("spaced limit accepted",
+                SQLiteQueryBuilder.buildQueryString(false, "t", null, null, null, null, null, " 3 ")
+                        .endsWith("LIMIT  3 "));
+    }
+
+    public void testAppendColumnsSkipsNulls() throws Exception {
+        StringBuilder sb = new StringBuilder();
+        SQLiteQueryBuilder.appendColumns(sb, new String[]{"a", null, "b"});
+        assertEquals("appendColumns skips null entries", "a, b ", sb.toString());
+    }
+
+    public void testAppendColumnsSingle() throws Exception {
+        StringBuilder sb = new StringBuilder();
+        SQLiteQueryBuilder.appendColumns(sb, new String[]{"only"});
+        assertEquals("appendColumns single column", "only ", sb.toString());
+    }
+
+    // ---------------- SQLiteQueryBuilder: state ----------------
+
+    public void testBuilderDefaultState() throws Exception {
+        SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+        assertEquals("default tables", "", qb.getTables());
+        assertFalse("default distinct", qb.isDistinct());
+        assertFalse("default strict", qb.isStrict());
+        assertNull("default projection map", qb.getProjectionMap());
+        assertNull("default cursor factory", qb.getCursorFactory());
+    }
+
+    public void testTablesRoundTrip() throws Exception {
+        SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+        qb.setTables("a, b");
+        assertEquals("tables round trip", "a, b", qb.getTables());
+        qb.setTables(null);
+        assertNull("tables accepts null", qb.getTables());
+    }
+
+    public void testDistinctAndStrictFlags() throws Exception {
+        SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+        qb.setDistinct(true);
+        assertTrue("distinct flag set", qb.isDistinct());
+        qb.setDistinct(false);
+        assertFalse("distinct flag cleared", qb.isDistinct());
+        qb.setStrict(true);
+        assertTrue("strict flag set", qb.isStrict());
+        qb.setStrict(false);
+        assertFalse("strict flag cleared", qb.isStrict());
+    }
+
+    public void testProjectionMapAccessor() throws Exception {
+        SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+        Map<String, String> map = new HashMap<String, String>();
+        map.put("a", "t.a");
+        qb.setProjectionMap(map);
+        assertSame("projection map returned as set", map, qb.getProjectionMap());
+    }
+
+    public void testCursorFactoryAccessor() throws Exception {
+        SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+        SQLiteDatabase.CursorFactory factory = new SQLiteDatabase.CursorFactory() {
+            public Cursor newCursor(SQLiteDatabase db, SQLiteCursorDriver masterQuery,
+                    String editTable, SQLiteQuery query) {
+                return null;
+            }
+        };
+        qb.setCursorFactory(factory);
+        assertSame("cursor factory returned as set", factory, qb.getCursorFactory());
+        qb.setCursorFactory(null);
+        assertNull("cursor factory cleared", qb.getCursorFactory());
+    }
+
+    // ---------------- SQLiteQueryBuilder: buildQuery ----------------
+
+    public void testBuildQuerySimple() throws Exception {
+        SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+        qb.setTables("t");
+        assertEquals("buildQuery simple", "SELECT a FROM t WHERE (a>1)",
+                qb.buildQuery(new String[]{"a"}, "a>1", null, null, null, null));
+    }
+
+    public void testBuildQueryWithAppendWhere() throws Exception {
+        SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+        qb.setTables("t");
+        qb.appendWhere("a=1");
+        assertEquals("buildQuery appended where", "SELECT a FROM t WHERE (a=1)",
+                qb.buildQuery(new String[]{"a"}, null, null, null, null, null));
+    }
+
+    public void testBuildQueryAppendWhereChunks() throws Exception {
+        SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+        qb.setTables("t");
+        qb.appendWhere("a=1");
+        qb.appendWhere(" AND b=2");
+        assertEquals("appended chunks share one parenthesis", "SELECT a FROM t WHERE (a=1 AND b=2)",
+                qb.buildQuery(new String[]{"a"}, null, null, null, null, null));
+    }
+
+    public void testBuildQueryAppendWhereAndSelection() throws Exception {
+        SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+        qb.setTables("t");
+        qb.appendWhere("a=1");
+        assertEquals("selection ANDed with appended where",
+                "SELECT a FROM t WHERE (a=1) AND (b=2)",
+                qb.buildQuery(new String[]{"a"}, "b=2", null, null, null, null));
+    }
+
+    public void testBuildQueryAppendWhereEscapeString() throws Exception {
+        SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+        qb.setTables("t");
+        qb.appendWhereEscapeString("x='1'");
+        assertEquals("appendWhereEscapeString escapes quotes",
+                "SELECT a FROM t WHERE ('x=''1'')",
+                qb.buildQuery(new String[]{"a"}, null, null, null, null, null));
+    }
+
+    public void testBuildQueryProjectionMapRename() throws Exception {
+        SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+        qb.setTables("people");
+        Map<String, String> map = new HashMap<String, String>();
+        map.put("name", "people.name");
+        qb.setProjectionMap(map);
+        assertEquals("projection map renames column", "SELECT people.name FROM people",
+                qb.buildQuery(new String[]{"name"}, null, null, null, null, null));
+    }
+
+    public void testBuildQueryProjectionMapUnknownColumnThrows() throws Exception {
+        final SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+        qb.setTables("t");
+        Map<String, String> map = new HashMap<String, String>();
+        map.put("a", "t.a");
+        qb.setProjectionMap(map);
+        assertThrows("unknown column rejected by projection map", IllegalArgumentException.class,
+                new Block() {
+                    public void run() throws Throwable {
+                        qb.buildQuery(new String[]{"missing"}, null, null, null, null, null);
+                    }
+                });
+    }
+
+    public void testBuildQueryProjectionMapAliasAllowed() throws Exception {
+        SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+        qb.setTables("t");
+        Map<String, String> map = new HashMap<String, String>();
+        map.put("a", "t.a");
+        qb.setProjectionMap(map);
+        assertEquals("alias passes when not strict", "SELECT a AS alias FROM t",
+                qb.buildQuery(new String[]{"a AS alias"}, null, null, null, null, null));
+    }
+
+    public void testBuildQueryProjectionMapAliasRejectedWhenStrict() throws Exception {
+        final SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+        qb.setTables("t");
+        Map<String, String> map = new HashMap<String, String>();
+        map.put("a", "t.a");
+        qb.setProjectionMap(map);
+        qb.setStrict(true);
+        assertThrows("alias rejected when strict", IllegalArgumentException.class, new Block() {
+            public void run() throws Throwable {
+                qb.buildQuery(new String[]{"a AS alias"}, null, null, null, null, null);
+            }
+        });
+    }
+
+    public void testBuildQueryProjectionMapNullProjection() throws Exception {
+        SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+        qb.setTables("t");
+        Map<String, String> map = new LinkedHashMap<String, String>();
+        map.put("a", "t.a");
+        map.put("_count", "count(*)");
+        qb.setProjectionMap(map);
+        assertEquals("null projection uses map values and drops _count",
+                "SELECT t.a FROM t", qb.buildQuery(null, null, null, null, null, null));
+    }
+
+    public void testBuildQueryDeprecatedIgnoresSelectionArgs() throws Exception {
+        SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+        qb.setTables("t");
+        assertEquals("deprecated overload ignores selection args",
+                qb.buildQuery(new String[]{"a"}, "a=?", null, null, null, null),
+                qb.buildQuery(new String[]{"a"}, "a=?", new String[]{"1"}, null, null, null, null));
+    }
+
+    // ---------------- SQLiteQueryBuilder: union helpers ----------------
+
+    public void testBuildUnionSubQuery() throws Exception {
+        SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+        qb.setTables("t1");
+        java.util.Set<String> present = new java.util.HashSet<String>();
+        present.add("name");
+        String sql = qb.buildUnionSubQuery("_id", new String[]{"_id", "name", "extra"}, present,
+                0, "t1", null, null, null);
+        assertEquals("union sub query fills absent columns with NULL",
+                "SELECT 't1' AS _id, name, NULL AS extra FROM t1", sql);
+    }
+
+    public void testBuildUnionSubQueryComputedOffset() throws Exception {
+        SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+        qb.setTables("t1");
+        java.util.Set<String> present = new java.util.HashSet<String>();
+        present.add("extra");
+        String sql = qb.buildUnionSubQuery("_id", new String[]{"_id", "date", "extra"}, present,
+                1, "t1", null, null, null);
+        assertEquals("computed columns offset keeps columns", "SELECT 't1' AS _id, date, extra FROM t1", sql);
+    }
+
+    public void testBuildUnionQueryUnionAll() throws Exception {
+        SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+        assertEquals("union all by default", "SELECT a FROM t1 UNION ALL SELECT a FROM t2",
+                qb.buildUnionQuery(new String[]{"SELECT a FROM t1", "SELECT a FROM t2"}, null, null));
+    }
+
+    public void testBuildUnionQueryDistinct() throws Exception {
+        SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+        qb.setDistinct(true);
+        assertEquals("union when distinct", "SELECT a FROM t1 UNION SELECT a FROM t2",
+                qb.buildUnionQuery(new String[]{"SELECT a FROM t1", "SELECT a FROM t2"}, null, null));
+    }
+
+    public void testBuildUnionQueryOrderAndLimit() throws Exception {
+        SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+        assertEquals("union with order and limit",
+                "SELECT a FROM t1 UNION ALL SELECT a FROM t2 ORDER BY a LIMIT 5",
+                qb.buildUnionQuery(new String[]{"SELECT a FROM t1", "SELECT a FROM t2"}, "a", "5"));
+    }
+
+    // ---------------- SQLiteQueryBuilder: query / delete / update on a database ----------------
+
+    public void testBuilderQueryAllRows() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(_id INTEGER PRIMARY KEY, name TEXT)");
+            db.execSQL("INSERT INTO t VALUES(1, 'a')");
+            db.execSQL("INSERT INTO t VALUES(2, 'b')");
+            SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+            qb.setTables("t");
+            Cursor c = qb.query(db, new String[]{"name"}, null, null, null, null, "_id");
+            try {
+                assertEquals("builder query count", 2, c.getCount());
+                assertTrue("builder query moves", c.moveToFirst());
+                assertEquals("builder query first", "a", c.getString(0));
+            } finally {
+                c.close();
+            }
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testBuilderQuerySelectionArgs() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(_id INTEGER PRIMARY KEY, name TEXT)");
+            db.execSQL("INSERT INTO t VALUES(1, 'a')");
+            db.execSQL("INSERT INTO t VALUES(2, 'b')");
+            SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+            qb.setTables("t");
+            Cursor c = qb.query(db, null, "_id=?", new String[]{"2"}, null, null, null);
+            try {
+                assertEquals("builder selection args count", 1, c.getCount());
+                assertTrue(c.moveToFirst());
+                assertEquals("builder selection args value", "b", c.getString(c.getColumnIndexOrThrow("name")));
+            } finally {
+                c.close();
+            }
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testBuilderQueryLimit() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(v INTEGER)");
+            db.execSQL("INSERT INTO t VALUES(1)");
+            db.execSQL("INSERT INTO t VALUES(2)");
+            db.execSQL("INSERT INTO t VALUES(3)");
+            SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+            qb.setTables("t");
+            Cursor c = qb.query(db, null, null, null, null, null, "v", "2");
+            try {
+                assertEquals("builder limit count", 2, c.getCount());
+            } finally {
+                c.close();
+            }
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testBuilderQueryProjectionMap() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(name TEXT)");
+            db.execSQL("INSERT INTO t VALUES('x')");
+            SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+            qb.setTables("t");
+            Map<String, String> map = new HashMap<String, String>();
+            map.put("n", "name");
+            qb.setProjectionMap(map);
+            Cursor c = qb.query(db, new String[]{"n"}, null, null, null, null, null);
+            try {
+                assertTrue("projection map query moves", c.moveToFirst());
+                assertEquals("projection map query value", "x", c.getString(0));
+            } finally {
+                c.close();
+            }
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testBuilderQueryNullTablesReturnsNull() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+            qb.setTables(null);
+            assertNull("query with null tables returns null",
+                    qb.query(db, null, null, null, null, null, null));
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testBuilderQueryWithoutTablesThrows() throws Exception {
+        final SQLiteDatabase db = memoryDb();
+        try {
+            final SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+            assertThrows("query without tables fails in SQLite", SQLiteException.class, new Block() {
+                public void run() throws Throwable {
+                    qb.query(db, null, null, null, null, null, null);
+                }
+            });
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testBuilderDeleteAppendedWhere() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(_id INTEGER PRIMARY KEY)");
+            db.execSQL("INSERT INTO t VALUES(1)");
+            db.execSQL("INSERT INTO t VALUES(2)");
+            SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+            qb.setTables("t");
+            qb.appendWhereStandalone("_id=1");
+            assertEquals("delete with appended where", 1, qb.delete(db, null, null));
+            assertEquals("delete left one row", 1L, DatabaseUtils.queryNumEntries(db, "t"));
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testBuilderDeleteSelectionAndAppendedWhere() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(_id INTEGER PRIMARY KEY)");
+            db.execSQL("INSERT INTO t VALUES(1)");
+            db.execSQL("INSERT INTO t VALUES(2)");
+            db.execSQL("INSERT INTO t VALUES(3)");
+            SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+            qb.setTables("t");
+            qb.appendWhereStandalone("_id>1");
+            assertEquals("delete combines where and selection", 1, qb.delete(db, "_id<3", null));
+            assertEquals("delete combined left two rows", 2L, DatabaseUtils.queryNumEntries(db, "t"));
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testBuilderDeleteWithoutTablesThrows() throws Exception {
+        final SQLiteDatabase db = memoryDb();
+        try {
+            final SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+            assertThrows("delete without tables", IllegalStateException.class, new Block() {
+                public void run() throws Throwable {
+                    qb.delete(db, null, null);
+                }
+            });
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testBuilderUpdateAppendedWhere() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(_id INTEGER PRIMARY KEY, v TEXT)");
+            db.execSQL("INSERT INTO t VALUES(1, 'a')");
+            db.execSQL("INSERT INTO t VALUES(2, 'b')");
+            SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+            qb.setTables("t");
+            qb.appendWhereStandalone("_id=2");
+            ContentValues cv = new ContentValues();
+            cv.put("v", "z");
+            assertEquals("update with appended where", 1, qb.update(db, cv, null, null));
+            assertEquals("update changed row", "z",
+                    DatabaseUtils.stringForQuery(db, "SELECT v FROM t WHERE _id=2", null));
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testBuilderUpdateSelectionAndAppendedWhere() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(_id INTEGER PRIMARY KEY, v TEXT)");
+            db.execSQL("INSERT INTO t VALUES(1, 'a')");
+            db.execSQL("INSERT INTO t VALUES(2, 'a')");
+            SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+            qb.setTables("t");
+            qb.appendWhereStandalone("_id>0");
+            ContentValues cv = new ContentValues();
+            cv.put("v", "b");
+            assertEquals("update combines where and selection", 1, qb.update(db, cv, "_id=1", null));
+            assertEquals("update combined one row", 1L,
+                    DatabaseUtils.queryNumEntries(db, "t", "v='b'"));
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testBuilderUpdateWithoutTablesThrows() throws Exception {
+        final SQLiteDatabase db = memoryDb();
+        try {
+            final SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+            assertThrows("update without tables", IllegalStateException.class, new Block() {
+                public void run() throws Throwable {
+                    qb.update(db, new ContentValues(), null, null);
+                }
+            });
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testBuilderAppendWhereStandaloneTwiceDelete() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(_id INTEGER PRIMARY KEY, v INTEGER)");
+            db.execSQL("INSERT INTO t VALUES(1, 10)");
+            db.execSQL("INSERT INTO t VALUES(2, 10)");
+            db.execSQL("INSERT INTO t VALUES(3, 20)");
+            SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+            qb.setTables("t");
+            qb.appendWhereStandalone("v=10");
+            qb.appendWhereStandalone("_id=2");
+            assertEquals("two standalone chunks ANDed", 1, qb.delete(db, null, null));
+            assertEquals("two standalone chunks kept two", 2L, DatabaseUtils.queryNumEntries(db, "t"));
+        } finally {
+            db.close();
+        }
+    }
+
+    // ---------------- SQLiteDatabase basics / on-disk behaviour ----------------
+
+    public void testCreateInMemoryIsOpen() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            assertTrue("memory db isOpen", db.isOpen());
+            assertFalse("memory db isReadOnly", db.isReadOnly());
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testCloseMakesNotOpen() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        assertTrue("open before close", db.isOpen());
+        db.close();
+        assertFalse("not open after close", db.isOpen());
+    }
+
+    public void testIsReadOnlyFalseForWritable() throws Exception {
+        SQLiteDatabase db = openDisk("writable");
+        try {
+            assertFalse("writable disk db isReadOnly", db.isReadOnly());
+        } finally {
+            closeDisk(db, "writable");
+        }
+    }
+
+    public void testOpenOrCreateOnDisk() throws Exception {
+        SQLiteDatabase db = openDisk("open");
+        try {
+            assertTrue("disk db isOpen", db.isOpen());
+            assertEquals("disk db path", diskFile("open").getPath(), db.getPath());
+        } finally {
+            closeDisk(db, "open");
+        }
+    }
+
+    public void testOpenDatabaseReadOnly() throws Exception {
+        SQLiteDatabase db = openDisk("readonly");
+        try {
+            db.execSQL("CREATE TABLE t(a TEXT)");
+            db.execSQL("INSERT INTO t VALUES('x')");
+        } finally {
+            db.close();
+        }
+        SQLiteDatabase ro = SQLiteDatabase.openDatabase(diskFile("readonly").getPath(), null,
+                SQLiteDatabase.OPEN_READONLY);
+        try {
+            assertTrue("read-only db isReadOnly", ro.isReadOnly());
+            assertEquals("read-only db query", 1L,
+                    DatabaseUtils.longForQuery(ro, "SELECT count(*) FROM t", null));
+        } finally {
+            ro.close();
+            diskFile("readonly").delete();
+        }
+    }
+
+    public void testPersistsAcrossReopen() throws Exception {
+        SQLiteDatabase db = openDisk("persist");
+        try {
+            db.execSQL("CREATE TABLE t(v INTEGER)");
+            db.execSQL("INSERT INTO t VALUES(7)");
+        } finally {
+            db.close();
+        }
+        SQLiteDatabase again = SQLiteDatabase.openDatabase(diskFile("persist").getPath(), null,
+                SQLiteDatabase.OPEN_READWRITE);
+        try {
+            assertEquals("value survives reopen", 7L,
+                    DatabaseUtils.longForQuery(again, "SELECT v FROM t", null));
+        } finally {
+            again.close();
+            diskFile("persist").delete();
+        }
+    }
+
+    public void testVersionRoundTrip() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            assertEquals("new database version", 0, db.getVersion());
+            db.setVersion(3);
+            assertEquals("version round trip", 3, db.getVersion());
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testNeedUpgrade() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.setVersion(3);
+            assertFalse("needUpgrade same version", db.needUpgrade(3));
+            assertTrue("needUpgrade higher version", db.needUpgrade(4));
+            assertFalse("needUpgrade lower version", db.needUpgrade(2));
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testPageSizePositive() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            assertTrue("page size is positive", db.getPageSize() > 0);
+        } finally {
+            db.close();
+        }
+    }
+
+    // ---------------- SQLiteDatabase: execSQL / insert / update / delete / query ----------------
+
+    public void testExecSQLCreateAndInsert() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(v INTEGER)");
+            db.execSQL("INSERT INTO t VALUES(1)");
+            db.execSQL("INSERT INTO t VALUES(2)");
+            assertEquals("execSQL inserted rows", 2L, DatabaseUtils.queryNumEntries(db, "t"));
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testExecSQLWithBindArgs() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(v INTEGER, s TEXT)");
+            db.execSQL("INSERT INTO t VALUES(?, ?)", new Object[]{7, "x"});
+            assertEquals("bound integer", 7L, DatabaseUtils.longForQuery(db, "SELECT v FROM t", null));
+            assertEquals("bound string", "x", DatabaseUtils.stringForQuery(db, "SELECT s FROM t", null));
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testExecSQLBlobBindArg() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(b BLOB)");
+            db.execSQL("INSERT INTO t VALUES(?)", new Object[]{new byte[]{1, 2}});
+            Cursor c = db.rawQuery("SELECT b FROM t", null);
+            try {
+                assertTrue("blob cursor moves", c.moveToFirst());
+                assertTrue("blob bound by execSQL", Arrays.equals(new byte[]{1, 2}, c.getBlob(0)));
+            } finally {
+                c.close();
+            }
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testExecSQLInvalidThrows() throws Exception {
+        final SQLiteDatabase db = memoryDb();
+        try {
+            assertThrows("invalid execSQL throws SQLiteException", SQLiteException.class, new Block() {
+                public void run() throws Throwable {
+                    db.execSQL("NOT SQL AT ALL");
+                }
+            });
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testInsertReturnsRowIds() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(_id INTEGER PRIMARY KEY, name TEXT)");
+            ContentValues cv = new ContentValues();
+            cv.put("name", "a");
+            assertEquals("first insert row id", 1L, db.insert("t", null, cv));
+            cv.put("name", "b");
+            assertEquals("second insert row id", 2L, db.insert("t", null, cv));
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testInsertNullValueStoredAsNull() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(_id INTEGER PRIMARY KEY, name TEXT)");
+            ContentValues cv = new ContentValues();
+            cv.put("name", (String) null);
+            long id = db.insert("t", null, cv);
+            assertTrue("row with null inserted", id > 0);
+            Cursor c = db.query("t", new String[]{"name"}, "_id=?",
+                    new String[]{String.valueOf(id)}, null, null, null);
+            try {
+                assertTrue("null row found", c.moveToFirst());
+                assertTrue("null value stored as NULL", c.isNull(0));
+            } finally {
+                c.close();
+            }
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testInsertOrThrowConflictThrows() throws Exception {
+        final SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(_id INTEGER PRIMARY KEY)");
+            db.execSQL("INSERT INTO t VALUES(1)");
+            final ContentValues cv = new ContentValues();
+            cv.put("_id", 1);
+            assertThrows("duplicate primary key throws", SQLiteConstraintException.class, new Block() {
+                public void run() throws Throwable {
+                    db.insertOrThrow("t", null, cv);
+                }
+            });
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testInsertWithOnConflictIgnoreKeepsRows() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(_id INTEGER PRIMARY KEY, name TEXT)");
+            db.execSQL("INSERT INTO t VALUES(1, 'old')");
+            ContentValues cv = new ContentValues();
+            cv.put("_id", 1);
+            cv.put("name", "new");
+            db.insertWithOnConflict("t", null, cv, SQLiteDatabase.CONFLICT_IGNORE);
+            assertEquals("ignored insert keeps one row", 1L, DatabaseUtils.queryNumEntries(db, "t"));
+            assertEquals("ignored insert keeps old value", "old",
+                    DatabaseUtils.stringForQuery(db, "SELECT name FROM t WHERE _id=1", null));
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testInsertWithOnConflictReplaceUpdates() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(_id INTEGER PRIMARY KEY, name TEXT)");
+            db.execSQL("INSERT INTO t VALUES(1, 'old')");
+            ContentValues cv = new ContentValues();
+            cv.put("_id", 1);
+            cv.put("name", "new");
+            db.insertWithOnConflict("t", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+            assertEquals("replace keeps one row", 1L, DatabaseUtils.queryNumEntries(db, "t"));
+            assertEquals("replace updates value", "new",
+                    DatabaseUtils.stringForQuery(db, "SELECT name FROM t WHERE _id=1", null));
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testReplaceUpdatesExistingRow() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(_id INTEGER PRIMARY KEY, name TEXT)");
+            db.execSQL("INSERT INTO t VALUES(1, 'old')");
+            ContentValues cv = new ContentValues();
+            cv.put("_id", 1);
+            cv.put("name", "new");
+            db.replace("t", null, cv);
+            assertEquals("replace row count", 1L, DatabaseUtils.queryNumEntries(db, "t"));
+            assertEquals("replace value", "new",
+                    DatabaseUtils.stringForQuery(db, "SELECT name FROM t", null));
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testUpdateMatchesRows() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(_id INTEGER PRIMARY KEY, name TEXT)");
+            db.execSQL("INSERT INTO t VALUES(1, 'a')");
+            db.execSQL("INSERT INTO t VALUES(2, 'b')");
+            db.execSQL("INSERT INTO t VALUES(3, 'c')");
+            ContentValues cv = new ContentValues();
+            cv.put("name", "z");
+            assertEquals("update matched rows", 2, db.update("t", cv, "_id > ?", new String[]{"1"}));
+            assertEquals("updated rows count", 2L, DatabaseUtils.queryNumEntries(db, "t", "name='z'"));
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testUpdateNoMatchReturnsZero() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(_id INTEGER PRIMARY KEY, name TEXT)");
+            db.execSQL("INSERT INTO t VALUES(1, 'a')");
+            ContentValues cv = new ContentValues();
+            cv.put("name", "z");
+            assertEquals("update without match", 0, db.update("t", cv, "_id=?", new String[]{"99"}));
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testDeleteMatchesRows() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(_id INTEGER PRIMARY KEY)");
+            db.execSQL("INSERT INTO t VALUES(1)");
+            db.execSQL("INSERT INTO t VALUES(2)");
+            assertEquals("delete matched rows", 1, db.delete("t", "_id=?", new String[]{"1"}));
+            assertEquals("delete left one row", 1L, DatabaseUtils.queryNumEntries(db, "t"));
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testDeleteAllRows() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(_id INTEGER PRIMARY KEY)");
+            db.execSQL("INSERT INTO t VALUES(1)");
+            db.execSQL("INSERT INTO t VALUES(2)");
+            assertEquals("delete all returns count", 2, db.delete("t", null, null));
+            assertEquals("delete all leaves empty", 0L, DatabaseUtils.queryNumEntries(db, "t"));
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testQueryAllColumns() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(a TEXT, b INTEGER)");
+            db.execSQL("INSERT INTO t VALUES('x', 1)");
+            Cursor c = db.query("t", null, null, null, null, null, null);
+            try {
+                assertEquals("query all column count", 2, c.getColumnCount());
+                assertTrue(c.moveToFirst());
+                assertEquals("query all first column", "x", c.getString(0));
+                assertEquals("query all second column", 1, c.getInt(1));
+            } finally {
+                c.close();
+            }
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testQuerySelectionArgs() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(v INTEGER)");
+            db.execSQL("INSERT INTO t VALUES(1)");
+            db.execSQL("INSERT INTO t VALUES(2)");
+            Cursor c = db.query("t", new String[]{"v"}, "v=?", new String[]{"2"},
+                    null, null, null);
+            try {
+                assertEquals("selection args count", 1, c.getCount());
+                assertTrue(c.moveToFirst());
+                assertEquals("selection args value", 2, c.getInt(0));
+            } finally {
+                c.close();
+            }
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testQueryDistinct() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(v INTEGER)");
+            db.execSQL("INSERT INTO t VALUES(1)");
+            db.execSQL("INSERT INTO t VALUES(1)");
+            db.execSQL("INSERT INTO t VALUES(2)");
+            Cursor c = db.query(true, "t", new String[]{"v"}, null, null, null, null, null, null);
+            try {
+                assertEquals("distinct query count", 2, c.getCount());
+            } finally {
+                c.close();
+            }
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testQueryGroupByHaving() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(k TEXT, v INTEGER)");
+            db.execSQL("INSERT INTO t VALUES('a', 1)");
+            db.execSQL("INSERT INTO t VALUES('a', 2)");
+            db.execSQL("INSERT INTO t VALUES('b', 5)");
+            Cursor c = db.query("t", new String[]{"k", "sum(v) AS total"}, null, null,
+                    "k", "sum(v) > 4", "k");
+            try {
+                assertEquals("group by having count", 1, c.getCount());
+                assertTrue(c.moveToFirst());
+                assertEquals("group by having key", "b", c.getString(0));
+                assertEquals("group by having total", 5, c.getInt(1));
+            } finally {
+                c.close();
+            }
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testQueryOrderByLimit() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(v INTEGER)");
+            db.execSQL("INSERT INTO t VALUES(3)");
+            db.execSQL("INSERT INTO t VALUES(1)");
+            db.execSQL("INSERT INTO t VALUES(2)");
+            Cursor c = db.query("t", new String[]{"v"}, null, null, null, null, "v DESC", "2");
+            try {
+                assertEquals("order limit count", 2, c.getCount());
+                assertTrue(c.moveToFirst());
+                assertEquals("order limit first", 3, c.getInt(0));
+                assertTrue(c.moveToNext());
+                assertEquals("order limit second", 2, c.getInt(0));
+            } finally {
+                c.close();
+            }
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testRawQueryWithSelectionArgs() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(v INTEGER)");
+            db.execSQL("INSERT INTO t VALUES(1)");
+            db.execSQL("INSERT INTO t VALUES(2)");
+            Cursor c = db.rawQuery("SELECT v FROM t WHERE v > ?", new String[]{"1"});
+            try {
+                assertEquals("rawQuery count", 1, c.getCount());
+                assertTrue(c.moveToFirst());
+                assertEquals("rawQuery value", 2, c.getInt(0));
+            } finally {
+                c.close();
+            }
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testRawQueryInvalidThrows() throws Exception {
+        final SQLiteDatabase db = memoryDb();
+        try {
+            assertThrows("rawQuery on missing table throws", SQLiteException.class, new Block() {
+                public void run() throws Throwable {
+                    db.rawQuery("SELECT * FROM missing_table", null);
+                }
+            });
+        } finally {
+            db.close();
+        }
+    }
+
+    // ---------------- transactions ----------------
+
+    public void testTransactionCommit() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(v INTEGER)");
+            db.beginTransaction();
+            try {
+                db.execSQL("INSERT INTO t VALUES(1)");
+                db.setTransactionSuccessful();
+            } finally {
+                db.endTransaction();
+            }
+            assertEquals("committed rows", 1L, DatabaseUtils.queryNumEntries(db, "t"));
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testTransactionRollbackWithoutSuccess() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(v INTEGER)");
+            db.beginTransaction();
+            db.execSQL("INSERT INTO t VALUES(1)");
+            db.endTransaction();
+            assertEquals("rolled back rows", 0L, DatabaseUtils.queryNumEntries(db, "t"));
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testInTransactionFlag() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            assertFalse("not in transaction initially", db.inTransaction());
+            db.beginTransaction();
+            try {
+                assertTrue("in transaction after begin", db.inTransaction());
+            } finally {
+                db.endTransaction();
+            }
+            assertFalse("not in transaction after end", db.inTransaction());
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testNestedTransactionCommit() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(v INTEGER)");
+            db.beginTransaction();
+            try {
+                db.execSQL("INSERT INTO t VALUES(1)");
+                db.beginTransaction();
+                try {
+                    db.execSQL("INSERT INTO t VALUES(2)");
+                    db.setTransactionSuccessful();
+                } finally {
+                    db.endTransaction();
+                }
+                assertTrue("still in outer transaction", db.inTransaction());
+                db.setTransactionSuccessful();
+            } finally {
+                db.endTransaction();
+            }
+            assertEquals("nested commit rows", 2L, DatabaseUtils.queryNumEntries(db, "t"));
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testTransactionRollbackOnException() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(v INTEGER)");
+            db.beginTransaction();
+            try {
+                db.execSQL("INSERT INTO t VALUES(1)");
+                throw new RuntimeException("boom");
+            } catch (RuntimeException expected) {
+                // expected: transaction was never marked successful
+            } finally {
+                db.endTransaction();
+            }
+            assertEquals("rollback after exception", 0L, DatabaseUtils.queryNumEntries(db, "t"));
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testEndTransactionWithoutBeginThrows() throws Exception {
+        final SQLiteDatabase db = memoryDb();
+        try {
+            assertThrows("endTransaction without begin", IllegalStateException.class, new Block() {
+                public void run() throws Throwable {
+                    db.endTransaction();
+                }
+            });
+        } finally {
+            db.close();
+        }
+    }
+
+    // ---------------- compileStatement / SQLiteStatement ----------------
+
+    public void testCompiledInsertStatement() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(_id INTEGER PRIMARY KEY, s TEXT, n REAL)");
+            SQLiteStatement st = db.compileStatement("INSERT INTO t(s, n) VALUES(?, ?)");
+            try {
+                st.bindString(1, "hello");
+                st.bindDouble(2, 1.5);
+                assertEquals("compiled insert row id", 1L, st.executeInsert());
+            } finally {
+                st.close();
+            }
+            assertEquals("compiled insert string", "hello",
+                    DatabaseUtils.stringForQuery(db, "SELECT s FROM t", null));
+            Cursor c = db.rawQuery("SELECT n FROM t", null);
+            try {
+                assertTrue(c.moveToFirst());
+                assertTrue("compiled insert double",
+                        Math.abs(c.getDouble(0) - 1.5) < 0.0001);
+            } finally {
+                c.close();
+            }
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testStatementSimpleQueryForLong() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            SQLiteStatement st = db.compileStatement("SELECT 42");
+            try {
+                assertEquals("simpleQueryForLong", 42L, st.simpleQueryForLong());
+            } finally {
+                st.close();
+            }
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testStatementSimpleQueryForString() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            SQLiteStatement st = db.compileStatement("SELECT 'hi'");
+            try {
+                assertEquals("simpleQueryForString", "hi", st.simpleQueryForString());
+            } finally {
+                st.close();
+            }
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testStatementBindString() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            SQLiteStatement st = db.compileStatement("SELECT ?");
+            try {
+                st.bindString(1, "abc");
+                assertEquals("bound string", "abc", st.simpleQueryForString());
+            } finally {
+                st.close();
+            }
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testStatementBindNull() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            SQLiteStatement st = db.compileStatement("SELECT ?");
+            try {
+                st.bindNull(1);
+                assertNull("bound null", st.simpleQueryForString());
+            } finally {
+                st.close();
+            }
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testStatementClearBindings() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            SQLiteStatement st = db.compileStatement("SELECT ?");
+            try {
+                st.bindString(1, "abc");
+                st.clearBindings();
+                st.bindLong(1, 99);
+                assertEquals("bindings cleared then rebound", 99L, st.simpleQueryForLong());
+            } finally {
+                st.close();
+            }
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testStatementExecuteUpdateDelete() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(v INTEGER)");
+            db.execSQL("INSERT INTO t VALUES(1)");
+            db.execSQL("INSERT INTO t VALUES(2)");
+            db.execSQL("INSERT INTO t VALUES(3)");
+            SQLiteStatement st = db.compileStatement("DELETE FROM t WHERE v > ?");
+            try {
+                st.bindLong(1, 1);
+                assertEquals("executeUpdateDelete count", 2, st.executeUpdateDelete());
+            } finally {
+                st.close();
+            }
+            assertEquals("executeUpdateDelete remaining", 1L, DatabaseUtils.queryNumEntries(db, "t"));
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testStatementBindBlobFileDescriptor() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(b BLOB)");
+            byte[] data = new byte[]{10, 20, 30};
+            SQLiteStatement ins = db.compileStatement("INSERT INTO t(b) VALUES(?)");
+            long id;
+            try {
+                ins.bindBlob(1, data);
+                id = ins.executeInsert();
+            } finally {
+                ins.close();
+            }
+            SQLiteStatement q = db.compileStatement("SELECT b FROM t WHERE rowid = ?");
+            ParcelFileDescriptor pfd = null;
+            try {
+                q.bindLong(1, id);
+                pfd = q.simpleQueryForBlobFileDescriptor();
+                assertNotNull("blob file descriptor", pfd);
+                FileInputStream in = new FileInputStream(pfd.getFileDescriptor());
+                byte[] read = new byte[3];
+                int total = 0;
+                int n;
+                while (total < read.length && (n = in.read(read, total, read.length - total)) > 0) {
+                    total += n;
+                }
+                in.close();
+                assertEquals("blob fd byte count", 3, total);
+                assertTrue("blob fd content", Arrays.equals(data, read));
+            } finally {
+                if (pfd != null) {
+                    pfd.close();
+                }
+                q.close();
+            }
+        } finally {
+            db.close();
+        }
+    }
+
+    // ---------------- Cursor from SQLite ----------------
+
+    public void testCursorCountAndColumns() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(a TEXT, b INTEGER)");
+            db.execSQL("INSERT INTO t VALUES('x', 1)");
+            Cursor c = db.query("t", null, null, null, null, null, null);
+            try {
+                assertEquals("cursor count", 1, c.getCount());
+                assertEquals("cursor column count", 2, c.getColumnCount());
+                assertEquals("cursor column names length", 2, c.getColumnNames().length);
+                assertEquals("cursor column name", "a", c.getColumnName(0));
+            } finally {
+                c.close();
+            }
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testCursorColumnIndex() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(a TEXT, b INTEGER)");
+            db.execSQL("INSERT INTO t VALUES('x', 1)");
+            Cursor c = db.query("t", null, null, null, null, null, null);
+            try {
+                assertEquals("column index a", 0, c.getColumnIndex("a"));
+                assertEquals("column index b", 1, c.getColumnIndex("b"));
+                assertEquals("column index missing", -1, c.getColumnIndex("c"));
+            } finally {
+                c.close();
+            }
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testCursorColumnIndexOrThrow() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(a TEXT)");
+            db.execSQL("INSERT INTO t VALUES('x')");
+            final Cursor c = db.query("t", null, null, null, null, null, null);
+            try {
+                assertEquals("column index or throw", 0, c.getColumnIndexOrThrow("a"));
+                assertThrows("column index or throw on missing column",
+                        IllegalArgumentException.class, new Block() {
+                            public void run() throws Throwable {
+                                c.getColumnIndexOrThrow("missing");
+                            }
+                        });
+            } finally {
+                c.close();
+            }
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testCursorMoveMethods() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(v INTEGER)");
+            db.execSQL("INSERT INTO t VALUES(10)");
+            db.execSQL("INSERT INTO t VALUES(20)");
+            db.execSQL("INSERT INTO t VALUES(30)");
+            Cursor c = db.query("t", new String[]{"v"}, null, null, null, null, "v");
+            try {
+                assertEquals("initial position", -1, c.getPosition());
+                assertTrue("moveToFirst", c.moveToFirst());
+                assertEquals("position after first", 0, c.getPosition());
+                assertTrue("moveToNext", c.moveToNext());
+                assertEquals("position after next", 1, c.getPosition());
+                assertTrue("moveToLast", c.moveToLast());
+                assertEquals("position after last", 2, c.getPosition());
+                assertEquals("value at last", 30, c.getInt(0));
+                assertTrue("moveToPrevious", c.moveToPrevious());
+                assertEquals("position after previous", 1, c.getPosition());
+                assertTrue("moveToPosition", c.moveToPosition(0));
+                assertEquals("value at position 0", 10, c.getInt(0));
+                assertFalse("moveToPosition out of range", c.moveToPosition(99));
+                assertTrue("move from position", c.moveToPosition(1) && c.move(1));
+                assertEquals("position after relative move", 2, c.getPosition());
+            } finally {
+                c.close();
+            }
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testCursorBeforeAfterFlags() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(v INTEGER)");
+            db.execSQL("INSERT INTO t VALUES(1)");
+            db.execSQL("INSERT INTO t VALUES(2)");
+            Cursor c = db.query("t", new String[]{"v"}, null, null, null, null, "v");
+            try {
+                assertTrue("before first", c.isBeforeFirst());
+                c.moveToFirst();
+                assertTrue("is first", c.isFirst());
+                assertFalse("not last at first", c.isLast());
+                c.moveToLast();
+                assertTrue("is last", c.isLast());
+                assertFalse("not after last at last", c.isAfterLast());
+                c.moveToNext();
+                assertTrue("after last", c.isAfterLast());
+            } finally {
+                c.close();
+            }
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testCursorGetTypes() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            Cursor c = db.rawQuery(
+                    "SELECT 1 AS i, 'x' AS t, 1.5 AS r, x'0102' AS b, NULL AS n", null);
+            try {
+                assertTrue("types cursor moves", c.moveToFirst());
+                assertEquals("integer type", Cursor.FIELD_TYPE_INTEGER, c.getType(0));
+                assertEquals("string type", Cursor.FIELD_TYPE_STRING, c.getType(1));
+                assertEquals("float type", Cursor.FIELD_TYPE_FLOAT, c.getType(2));
+                assertEquals("blob type", Cursor.FIELD_TYPE_BLOB, c.getType(3));
+                assertEquals("null type", Cursor.FIELD_TYPE_NULL, c.getType(4));
+                assertEquals("integer value", 1L, c.getLong(0));
+                assertEquals("string value", "x", c.getString(1));
+                assertTrue("float value", Math.abs(c.getDouble(2) - 1.5) < 0.0001);
+                assertTrue("null isNull", c.isNull(4));
+            } finally {
+                c.close();
+            }
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testCursorBlob() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(b BLOB)");
+            db.execSQL("INSERT INTO t VALUES(x'0102')");
+            Cursor c = db.rawQuery("SELECT b FROM t", null);
+            try {
+                assertTrue("blob cursor moves", c.moveToFirst());
+                assertFalse("blob column not null", c.isNull(0));
+                assertTrue("blob bytes", Arrays.equals(new byte[]{1, 2}, c.getBlob(0)));
+                assertEquals("blob type", Cursor.FIELD_TYPE_BLOB, c.getType(0));
+            } finally {
+                c.close();
+            }
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testCursorClose() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            Cursor c = db.rawQuery("SELECT 1", null);
+            assertFalse("cursor open initially", c.isClosed());
+            c.close();
+            assertTrue("cursor closed", c.isClosed());
+        } finally {
+            db.close();
+        }
+    }
+
+    // ---------------- DatabaseUtils ----------------
+
+    public void testSqlEscapeString() throws Exception {
+        assertEquals("escape plain", "'abc'", DatabaseUtils.sqlEscapeString("abc"));
+        assertEquals("escape quote", "'it''s'", DatabaseUtils.sqlEscapeString("it's"));
+        assertEquals("escape empty", "''", DatabaseUtils.sqlEscapeString(""));
+    }
+
+    public void testAppendEscapedSQLString() throws Exception {
+        StringBuilder sb = new StringBuilder("x");
+        DatabaseUtils.appendEscapedSQLString(sb, "a'b");
+        assertEquals("appended escaped string", "x'a''b'", sb.toString());
+    }
+
+    public void testConcatenateWhere() throws Exception {
+        assertEquals("concatenate null first", "b", DatabaseUtils.concatenateWhere(null, "b"));
+        assertEquals("concatenate null second", "a", DatabaseUtils.concatenateWhere("a", null));
+        assertEquals("concatenate empty first", "b", DatabaseUtils.concatenateWhere("", "b"));
+        assertEquals("concatenate both", "(a) AND (b)", DatabaseUtils.concatenateWhere("a", "b"));
+    }
+
+    public void testAppendSelectionArgs() throws Exception {
+        String[] r = DatabaseUtils.appendSelectionArgs(new String[]{"a"},
+                new String[]{"b", "c"});
+        assertEquals("appended args length", 3, r.length);
+        assertEquals("appended args first kept", "a", r[0]);
+        assertEquals("appended args second", "b", r[1]);
+        assertEquals("appended args third", "c", r[2]);
+        String[] only = DatabaseUtils.appendSelectionArgs(null, new String[]{"x"});
+        assertEquals("null original returns new args", 1, only.length);
+        assertEquals("null original content", "x", only[0]);
+        String[] empty = DatabaseUtils.appendSelectionArgs(new String[0], new String[]{"y"});
+        assertEquals("empty original returns new args", 1, empty.length);
+        assertEquals("empty original content", "y", empty[0]);
+    }
+
+    public void testGetSqlStatementTypeSelect() throws Exception {
+        assertEquals("select type", DatabaseUtils.STATEMENT_SELECT,
+                DatabaseUtils.getSqlStatementType("SELECT * FROM t"));
+        assertEquals("select type trimmed and lowercased", DatabaseUtils.STATEMENT_SELECT,
+                DatabaseUtils.getSqlStatementType("  select 1"));
+    }
+
+    public void testGetSqlStatementTypeUpdate() throws Exception {
+        assertEquals("insert type", DatabaseUtils.STATEMENT_UPDATE,
+                DatabaseUtils.getSqlStatementType("INSERT INTO t VALUES(1)"));
+        assertEquals("update type", DatabaseUtils.STATEMENT_UPDATE,
+                DatabaseUtils.getSqlStatementType("update t set a=1"));
+        assertEquals("delete type", DatabaseUtils.STATEMENT_UPDATE,
+                DatabaseUtils.getSqlStatementType("delete from t"));
+        assertEquals("replace type", DatabaseUtils.STATEMENT_UPDATE,
+                DatabaseUtils.getSqlStatementType("replace into t values(1)"));
+    }
+
+    public void testGetSqlStatementTypeTransaction() throws Exception {
+        assertEquals("begin type", DatabaseUtils.STATEMENT_BEGIN,
+                DatabaseUtils.getSqlStatementType("begin transaction"));
+        assertEquals("commit type", DatabaseUtils.STATEMENT_COMMIT,
+                DatabaseUtils.getSqlStatementType("commit"));
+        assertEquals("end type", DatabaseUtils.STATEMENT_COMMIT,
+                DatabaseUtils.getSqlStatementType("end transaction"));
+        assertEquals("rollback type", DatabaseUtils.STATEMENT_ABORT,
+                DatabaseUtils.getSqlStatementType("rollback"));
+        assertEquals("attach type", DatabaseUtils.STATEMENT_ATTACH,
+                DatabaseUtils.getSqlStatementType("attach database 'x' as y"));
+    }
+
+    public void testGetSqlStatementTypeDdl() throws Exception {
+        assertEquals("create type", DatabaseUtils.STATEMENT_DDL,
+                DatabaseUtils.getSqlStatementType("create table t(a)"));
+        assertEquals("drop type", DatabaseUtils.STATEMENT_DDL,
+                DatabaseUtils.getSqlStatementType("drop table t"));
+        assertEquals("alter type", DatabaseUtils.STATEMENT_DDL,
+                DatabaseUtils.getSqlStatementType("alter table t add column b"));
+        assertEquals("pragma type", DatabaseUtils.STATEMENT_PRAGMA,
+                DatabaseUtils.getSqlStatementType("pragma table_info(t)"));
+    }
+
+    public void testGetSqlStatementTypeOther() throws Exception {
+        assertEquals("analyze type", DatabaseUtils.STATEMENT_UNPREPARED,
+                DatabaseUtils.getSqlStatementType("analyze"));
+        assertEquals("detach type", DatabaseUtils.STATEMENT_UNPREPARED,
+                DatabaseUtils.getSqlStatementType("detach database y"));
+        assertEquals("vacuum type", DatabaseUtils.STATEMENT_OTHER,
+                DatabaseUtils.getSqlStatementType("vacuum"));
+        assertEquals("short statement type", DatabaseUtils.STATEMENT_OTHER,
+                DatabaseUtils.getSqlStatementType("ab"));
+        assertEquals("empty statement type", DatabaseUtils.STATEMENT_OTHER,
+                DatabaseUtils.getSqlStatementType(""));
+    }
+
+    public void testGetTypeOfObject() throws Exception {
+        assertEquals("null object type", Cursor.FIELD_TYPE_NULL,
+                DatabaseUtils.getTypeOfObject(null));
+        assertEquals("blob object type", Cursor.FIELD_TYPE_BLOB,
+                DatabaseUtils.getTypeOfObject(new byte[]{1}));
+        assertEquals("double object type", Cursor.FIELD_TYPE_FLOAT,
+                DatabaseUtils.getTypeOfObject(Double.valueOf(1)));
+        assertEquals("float object type", Cursor.FIELD_TYPE_FLOAT,
+                DatabaseUtils.getTypeOfObject(Float.valueOf(1)));
+        assertEquals("integer object type", Cursor.FIELD_TYPE_INTEGER,
+                DatabaseUtils.getTypeOfObject(Integer.valueOf(1)));
+        assertEquals("long object type", Cursor.FIELD_TYPE_INTEGER,
+                DatabaseUtils.getTypeOfObject(Long.valueOf(1)));
+        assertEquals("string object type", Cursor.FIELD_TYPE_STRING,
+                DatabaseUtils.getTypeOfObject("x"));
+    }
+
+    public void testLongForQuery() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(v INTEGER)");
+            db.execSQL("INSERT INTO t VALUES(42)");
+            assertEquals("longForQuery", 42L,
+                    DatabaseUtils.longForQuery(db, "SELECT v FROM t", null));
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testLongForQueryWithArgs() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(v INTEGER)");
+            db.execSQL("INSERT INTO t VALUES(42)");
+            assertEquals("longForQuery with args", 42L,
+                    DatabaseUtils.longForQuery(db, "SELECT v FROM t WHERE v = ?",
+                            new String[]{"42"}));
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testStringForQuery() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(s TEXT)");
+            db.execSQL("INSERT INTO t VALUES('hi')");
+            assertEquals("stringForQuery", "hi",
+                    DatabaseUtils.stringForQuery(db, "SELECT s FROM t", null));
+            assertEquals("stringForQuery with args", "hi",
+                    DatabaseUtils.stringForQuery(db, "SELECT s FROM t WHERE s = ?",
+                            new String[]{"hi"}));
+        } finally {
+            db.close();
+        }
+    }
+
+    public void testQueryNumEntries() throws Exception {
+        SQLiteDatabase db = memoryDb();
+        try {
+            db.execSQL("CREATE TABLE t(v INTEGER)");
+            db.execSQL("INSERT INTO t VALUES(1)");
+            db.execSQL("INSERT INTO

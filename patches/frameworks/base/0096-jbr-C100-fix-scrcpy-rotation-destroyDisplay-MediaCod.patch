@@ -1,0 +1,261 @@
+From 1d4b20f77ed4cfaf68c4fdd7cefa7e9b6f983f25 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Sun, 6 Dec 2026 18:48:15 +0300
+Subject: [PATCH] jbr [C100]: fix scrcpy rotation (destroyDisplay,
+ MediaCodec.reset, JbrSurfaceInput shutdown, isInteractive)
+
+Change-Id: I3720bac3896677327cd5f5f3bce24db9e5186679
+---
+ core/java/android/os/IPowerManager.aidl       |  2 +
+ core/java/android/view/Surface.java           |  9 +++++
+ core/java/android/view/SurfaceControl.java    |  4 +-
+ core/jni/android_view_Surface.cpp             |  9 +++++
+ media/java/android/media/JbrSurfaceInput.java | 18 +++++++--
+ media/java/android/media/MediaCodec.java      | 38 +++++++++++++++++--
+ media/jni/android_media_MediaCodec.cpp        |  4 +-
+ .../server/power/PowerManagerService.java     |  5 +++
+ 8 files changed, 79 insertions(+), 10 deletions(-)
+
+diff --git a/core/java/android/os/IPowerManager.aidl b/core/java/android/os/IPowerManager.aidl
+index 6d6d147b..022677f1 100644
+--- a/core/java/android/os/IPowerManager.aidl
++++ b/core/java/android/os/IPowerManager.aidl
+@@ -51,4 +51,6 @@ interface IPowerManager
+ 
+     // sets the attention light (used by phone app only)
+     void setAttentionLight(boolean on, int color);
++
++    boolean isInteractive();
+ }
+diff --git a/core/java/android/view/Surface.java b/core/java/android/view/Surface.java
+index 000e81aa..032196bc 100644
+--- a/core/java/android/view/Surface.java
++++ b/core/java/android/view/Surface.java
+@@ -262,6 +262,7 @@ public class Surface implements Parcelable {
+ 
+     private static native IBinder nativeGetBuiltInDisplay(int physicalDisplayId);
+     private static native IBinder nativeCreateDisplay(String name, boolean secure);
++    private static native void nativeDestroyDisplay(IBinder displayToken);
+     private static native void nativeSetDisplaySurface(
+             IBinder displayToken, Surface surface);
+     private static native void nativeSetDisplayLayerStack(
+@@ -621,6 +622,14 @@ public class Surface implements Parcelable {
+         return nativeCreateDisplay(name, secure);
+     }
+ 
++    /** @hide */
++    public static void destroyDisplay(IBinder displayToken) {
++        if (displayToken == null) {
++            throw new IllegalArgumentException("displayToken must not be null");
++        }
++        nativeDestroyDisplay(displayToken);
++    }
++
+     /** @hide */
+     public static void setDisplaySurface(IBinder displayToken, Surface surface) {
+         if (displayToken == null) {
+diff --git a/core/java/android/view/SurfaceControl.java b/core/java/android/view/SurfaceControl.java
+index fde3b949..264530ef 100644
+--- a/core/java/android/view/SurfaceControl.java
++++ b/core/java/android/view/SurfaceControl.java
+@@ -14,7 +14,9 @@ public final class SurfaceControl implements android.os.Parcelable {
+     public static void closeTransaction() { android.view.Surface.closeTransaction(); }
+     public static android.os.IBinder getBuiltInDisplay(int builtInDisplayId) { return android.view.Surface.getBuiltInDisplay(builtInDisplayId); }
+     public static android.os.IBinder createDisplay(String name, boolean secure) { return android.view.Surface.createDisplay(name, secure); }
+-    public static void destroyDisplay(android.os.IBinder displayToken) { /* 4.2.2 has no explicit destroy: the token's last reference removes the display */ }
++    public static void destroyDisplay(android.os.IBinder displayToken) {
++        if (displayToken != null) android.view.Surface.destroyDisplay(displayToken);
++    }
+     public static void setDisplaySurface(android.os.IBinder displayToken, android.view.Surface surface) { android.view.Surface.setDisplaySurface(displayToken, surface); }
+     public static void setDisplayLayerStack(android.os.IBinder displayToken, int layerStack) { android.view.Surface.setDisplayLayerStack(displayToken, layerStack); }
+     public static void setDisplayProjection(android.os.IBinder displayToken, int orientation, android.graphics.Rect layerStackRect, android.graphics.Rect displayRect) {
+diff --git a/core/jni/android_view_Surface.cpp b/core/jni/android_view_Surface.cpp
+index 2767e945..85009c59 100644
+--- a/core/jni/android_view_Surface.cpp
++++ b/core/jni/android_view_Surface.cpp
+@@ -662,6 +662,13 @@ static jobject nativeCreateDisplay(JNIEnv* env, jclass clazz, jstring nameObj,
+     return javaObjectForIBinder(env, token);
+ }
+ 
++static void nativeDestroyDisplay(JNIEnv* env, jclass clazz, jobject tokenObj) {
++    sp<IBinder> token(ibinderForJavaObject(env, tokenObj));
++    if (token == NULL) return;
++
++    SurfaceComposerClient::destroyDisplay(token);
++}
++
+ static void nativeSetDisplaySurface(JNIEnv* env, jclass clazz,
+         jobject tokenObj, jobject surfaceObj) {
+     sp<IBinder> token(ibinderForJavaObject(env, tokenObj));
+@@ -851,6 +858,8 @@ static JNINativeMethod gSurfaceMethods[] = {
+             (void*)nativeGetBuiltInDisplay },
+     {"nativeCreateDisplay", "(Ljava/lang/String;Z)Landroid/os/IBinder;",
+             (void*)nativeCreateDisplay },
++    {"nativeDestroyDisplay", "(Landroid/os/IBinder;)V",
++            (void*)nativeDestroyDisplay },
+     {"nativeSetDisplaySurface", "(Landroid/os/IBinder;Landroid/view/Surface;)V",
+             (void*)nativeSetDisplaySurface },
+     {"nativeSetDisplayLayerStack", "(Landroid/os/IBinder;I)V",
+diff --git a/media/java/android/media/JbrSurfaceInput.java b/media/java/android/media/JbrSurfaceInput.java
+index 4d8e556b..70c835ce 100644
+--- a/media/java/android/media/JbrSurfaceInput.java
++++ b/media/java/android/media/JbrSurfaceInput.java
+@@ -87,7 +87,18 @@ final class JbrSurfaceInput {
+     void quit() {
+         mQuit = true;
+         Handler h = mHandler;
+-        if (h != null) h.getLooper().quit();
++        if (h != null) {
++            h.removeCallbacksAndMessages(null);
++            h.getLooper().quit();
++        }
++    }
++
++    /** jbr [C100]: wait for GL/SurfaceTexture teardown before codec stop/reconfigure. */
++    void shutdown() {
++        quit();
++        if (Thread.currentThread() != mThread) {
++            try { mThread.join(1500); } catch (InterruptedException e) { }
++        }
+     }
+ 
+     // ---- GL thread
+@@ -194,8 +205,9 @@ final class JbrSurfaceInput {
+ 
+     private void releaseGl() {
+         try {
+-            if (mSurface != null) mSurface.release();
+-            if (mTex != null) mTex.release();
++            if (mTex != null) mTex.setOnFrameAvailableListener(null);
++            if (mSurface != null) { mSurface.release(); mSurface = null; }
++            if (mTex != null) { mTex.release(); mTex = null; }
+             if (mDpy != EGL14.EGL_NO_DISPLAY) {
+                 EGL14.eglMakeCurrent(mDpy, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
+                 if (mPb != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(mDpy, mPb);
+diff --git a/media/java/android/media/MediaCodec.java b/media/java/android/media/MediaCodec.java
+index b77198d2..15cc4659 100644
+--- a/media/java/android/media/MediaCodec.java
++++ b/media/java/android/media/MediaCodec.java
+@@ -227,6 +227,7 @@ final public class MediaCodec {
+ 
+     @Override
+     protected void finalize() {
++        jbrReleaseInputSurface();
+         native_finalize();
+     }
+ 
+@@ -235,7 +236,12 @@ final public class MediaCodec {
+      * component instance instead of relying on the garbage collector
+      * to do this for you at some point in the future.
+      */
+-    public native final void release();
++    public final void release() {
++        jbrReleaseInputSurface();
++        native_release();
++    }
++
++    private native final void native_release();
+ 
+     /**
+      * If this codec is to be used as an encoder, pass this flag.
+@@ -257,6 +263,7 @@ final public class MediaCodec {
+     public void configure(
+             MediaFormat format,
+             Surface surface, MediaCrypto crypto, int flags) {
++        jbrReleaseInputSurface();   // jbr [C100]: discard prior session's input surface on reconfigure
+         format = jbrPrepareSurfaceInput(format, flags);   // jbr [C82] [C88]: works on a copy
+         mJbrCfg = format;
+         Map<String, Object> formatMap = format.getMap();
+@@ -295,7 +302,12 @@ final public class MediaCodec {
+      * To ensure that it is available to other client call {@link #release}
+      * and don't just rely on garbage collection to eventually do this for you.
+      */
+-    public native final void stop();
++    public final void stop() {
++        jbrReleaseInputSurface();
++        native_stop();
++    }
++
++    private native final void native_stop();
+ 
+     /**
+      * Flush both input and output ports of the component, all indices
+@@ -775,6 +787,14 @@ final public class MediaCodec {
+         return mJbrIn.getSurface();
+     }
+ 
++    private void jbrReleaseInputSurface() {   // jbr [C100]
++        JbrSurfaceInput in = mJbrIn;
++        if (in != null) {
++            mJbrIn = null;
++            in.shutdown();
++        }
++    }
++
+     // jbr [C82] [C88]: encoder + COLOR_FormatSurface -> a colour format the component really supports (the input Surface converts to it).
+     // Returns the format to configure with: a COPY when changed, so the caller's MediaFormat stays reusable for a retry.
+     private MediaFormat jbrPrepareSurfaceInput(MediaFormat format, int flags) {
+@@ -898,10 +918,20 @@ final public class MediaCodec {
+      */
+     public void releaseOutputBuffer(int p0, long p1) {  }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [C100]: tear down native OMX component + input surface and re-instantiate cleanly so configure() works on the same MediaCodec.
+      * @hide
+      */
+-    public void reset() {  }
++    public void reset() {
++        jbrReleaseInputSurface();
++        mJbrSurfaceMode = false;
++        mJbrCfg = null;
++        native_release();
++        if (mJbrName != null) {
++            native_setup(mJbrName, false, mJbrEnc);
++        } else if (mJbrType != null) {
++            native_setup(mJbrType, true, mJbrEnc);
++        }
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/media/jni/android_media_MediaCodec.cpp b/media/jni/android_media_MediaCodec.cpp
+index 4d2d5875..e3fec465 100644
+--- a/media/jni/android_media_MediaCodec.cpp
++++ b/media/jni/android_media_MediaCodec.cpp
+@@ -810,7 +810,7 @@ static void android_media_MediaCodec_native_finalize(
+ }
+ 
+ static JNINativeMethod gMethods[] = {
+-    { "release", "()V", (void *)android_media_MediaCodec_release },
++    { "native_release", "()V", (void *)android_media_MediaCodec_release },
+ 
+     { "native_configure",
+       "([Ljava/lang/String;[Ljava/lang/Object;Landroid/view/Surface;"
+@@ -818,7 +818,7 @@ static JNINativeMethod gMethods[] = {
+       (void *)android_media_MediaCodec_native_configure },
+ 
+     { "start", "()V", (void *)android_media_MediaCodec_start },
+-    { "stop", "()V", (void *)android_media_MediaCodec_stop },
++    { "native_stop", "()V", (void *)android_media_MediaCodec_stop },
+     { "flush", "()V", (void *)android_media_MediaCodec_flush },
+ 
+     { "queueInputBuffer", "(IIIJI)V",
+diff --git a/services/java/com/android/server/power/PowerManagerService.java b/services/java/com/android/server/power/PowerManagerService.java
+index 546f22e6..84427bfb 100644
+--- a/services/java/com/android/server/power/PowerManagerService.java
++++ b/services/java/com/android/server/power/PowerManagerService.java
+@@ -1743,6 +1743,11 @@ public final class PowerManagerService extends IPowerManager.Stub
+         }
+     }
+ 
++    @Override // Binder call
++    public boolean isInteractive() {
++        return isScreenOn();
++    }
++
+     private boolean isScreenOnInternal() {
+         synchronized (mLock) {
+             return !mSystemReady
+-- 
+2.56.1
+

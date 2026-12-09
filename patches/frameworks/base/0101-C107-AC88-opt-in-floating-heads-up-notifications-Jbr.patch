@@ -1,0 +1,477 @@
+From fa5ee66033b6fa7e1a61c83a59d780fdb03126fe Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Sun, 6 Dec 2026 22:55:25 +0300
+Subject: [PATCH] C107 (AC88): opt-in floating heads-up notifications
+ (JbrHeadsUp)
+
+- Register JbrHeadsUp in SystemUIService (Settings.System jbr_headsup, default 0)
+- Hook PhoneStatusBar add/update/removeNotification + PhoneWindowManager sys.jbr_fullscreen
+- Honor priority >= HIGH or fullScreenIntent, screen on, non-fullscreen, C91 zen_mode
+
+Co-Authored-By: Gemini 4 Hydrogen <noreply@google.com>
+Change-Id: Ic86d85fd02fc3906d099f30c1e9e25b466a2b451
+---
+ .../src/com/android/systemui/JbrHeadsUp.java  | 368 ++++++++++++++++++
+ .../com/android/systemui/SystemUIService.java |   1 +
+ .../statusbar/phone/PhoneStatusBar.java       |  23 ++
+ .../policy/impl/PhoneWindowManager.java       |   6 +
+ 4 files changed, 398 insertions(+)
+ create mode 100644 packages/SystemUI/src/com/android/systemui/JbrHeadsUp.java
+
+diff --git a/packages/SystemUI/src/com/android/systemui/JbrHeadsUp.java b/packages/SystemUI/src/com/android/systemui/JbrHeadsUp.java
+new file mode 100644
+index 00000000..a20d70c2
+--- /dev/null
++++ b/packages/SystemUI/src/com/android/systemui/JbrHeadsUp.java
+@@ -0,0 +1,368 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package com.android.systemui;
++
++import android.app.ActivityManagerNative;
++import android.app.Notification;
++import android.app.PendingIntent;
++import android.content.ContentResolver;
++import android.content.Context;
++import android.database.ContentObserver;
++import android.graphics.Color;
++import android.graphics.PixelFormat;
++import android.graphics.drawable.GradientDrawable;
++import android.os.Handler;
++import android.os.IBinder;
++import android.os.PowerManager;
++import android.os.RemoteException;
++import android.os.SystemProperties;
++import android.provider.Settings;
++import android.text.TextUtils;
++import android.util.Log;
++import android.view.Gravity;
++import android.view.MotionEvent;
++import android.view.View;
++import android.view.ViewConfiguration;
++import android.view.WindowManager;
++import android.widget.FrameLayout;
++import android.widget.LinearLayout;
++import android.widget.TextView;
++
++import com.android.internal.statusbar.IStatusBarService;
++import com.android.internal.statusbar.StatusBarNotification;
++
++/**
++ * jbr [C107] (docs/04 AC88, docs/09 #4): Opt-in floating heads-up notifications
++ * (Settings.System jbr_headsup, default 0).
++ *
++ * Shows a floating top overlay banner for notifications with priority >= HIGH
++ * (1/2) or a non-null fullScreenIntent while the screen is on and no fullscreen
++ * app is active, honoring DND rules from C91 (zen_mode). Supports tap-to-open,
++ * horizontal/up swipe-to-dismiss, and ~5 s auto-hide. Zero windows or timers
++ * allocated when disabled or idle.
++ */
++public class JbrHeadsUp extends SystemUI {
++    private static final String TAG = "JbrHeadsUp";
++    public static final String KEY = "jbr_headsup";
++    private static final long AUTO_HIDE_MS = 5000L;
++
++    private static JbrHeadsUp sInstance;
++    private static IStatusBarService sBarService;
++
++    private ContentResolver mCr;
++    private Handler mHandler;
++    private WindowManager mWm;
++    private PowerManager mPm;
++    private boolean mEnabled;
++    private float mDensity;
++    private int mTouchSlop;
++
++    private FrameLayout mRoot;
++    private View mCard;
++    private IBinder mActiveKey;
++    private StatusBarNotification mActiveSbn;
++
++    private final Runnable mAutoHide = new Runnable() {
++        @Override
++        public void run() {
++            hideBanner();
++        }
++    };
++
++    @Override
++    public void start() {
++        sInstance = this;
++        mCr = mContext.getContentResolver();
++        mHandler = new Handler();
++        mWm = (WindowManager) mContext.getSystemService(Context.WINDOW_SERVICE);
++        mPm = (PowerManager) mContext.getSystemService(Context.POWER_SERVICE);
++        mDensity = mContext.getResources().getDisplayMetrics().density;
++        mTouchSlop = ViewConfiguration.get(mContext).getScaledTouchSlop();
++
++        mCr.registerContentObserver(Settings.System.getUriFor(KEY), false,
++                new ContentObserver(mHandler) {
++                    @Override
++                    public void onChange(boolean selfChange) {
++                        syncSetting();
++                    }
++                });
++        syncSetting();
++    }
++
++    private void syncSetting() {
++        mEnabled = Settings.System.getInt(mCr, KEY, 0) == 1;
++        if (!mEnabled) {
++            hideBanner();
++        }
++    }
++
++    public static void setBarService(IStatusBarService barService) {
++        sBarService = barService;
++    }
++
++    public static void notifyPosted(final IBinder key, final StatusBarNotification sbn,
++            final boolean isUpdate, final boolean statusBarSuppressed) {
++        final JbrHeadsUp inst = sInstance;
++        if (inst == null || !inst.mEnabled || key == null || sbn == null) {
++            return;
++        }
++        inst.mHandler.post(new Runnable() {
++            @Override
++            public void run() {
++                inst.handlePosted(key, sbn, isUpdate, statusBarSuppressed);
++            }
++        });
++    }
++
++    public static void notifyRemoved(final IBinder key) {
++        final JbrHeadsUp inst = sInstance;
++        if (inst == null || key == null) {
++            return;
++        }
++        inst.mHandler.post(new Runnable() {
++            @Override
++            public void run() {
++                if (inst.mActiveKey == key) {
++                    inst.hideBanner();
++                }
++            }
++        });
++    }
++
++    private void handlePosted(IBinder key, StatusBarNotification sbn,
++            boolean isUpdate, boolean statusBarSuppressed) {
++        if (!mEnabled || mPm == null || !mPm.isScreenOn()) {
++            return;
++        }
++        final Notification n = sbn.notification;
++        if (n == null) {
++            return;
++        }
++        if (isUpdate && key != mActiveKey && (n.flags & Notification.FLAG_ONLY_ALERT_ONCE) != 0) {
++            return;
++        }
++        if (statusBarSuppressed || SystemProperties.getBoolean("sys.jbr_fullscreen", false)) {
++            return;
++        }
++        final boolean qualifies = (n.priority >= Notification.PRIORITY_HIGH)
++                || (n.fullScreenIntent != null);
++        if (!qualifies) {
++            return;
++        }
++        if ((n.flags & Notification.FLAG_ONGOING_EVENT) != 0 && n.fullScreenIntent == null) {
++            return;
++        }
++        if (jbrZenSuppresses(sbn.pkg, n)) {
++            return;
++        }
++        showBanner(key, sbn);
++    }
++
++    // Mirrors C91 NotificationManagerService.jbrZenSuppresses rules.
++    private boolean jbrZenSuppresses(String pkg, Notification n) {
++        int z = Settings.Global.getInt(mCr, "zen_mode", 0);
++        if (z == 0) return false;
++        String cat = n.category;
++        if (cat == null && n.extras != null) cat = n.extras.getString("jbr.category");
++        boolean alarm = "alarm".equals(cat) || "com.android.deskclock".equals(pkg);
++        if (z == 2) return true;
++        if (z == 3) return !alarm;
++        if (alarm || n.priority >= Notification.PRIORITY_MAX) return false;
++        if ("call".equals(cat) || "msg".equals(cat) || "event".equals(cat) || "reminder".equals(cat)) {
++            return false;
++        }
++        return !("com.android.phone".equals(pkg) || "com.android.mms".equals(pkg) || "android".equals(pkg));
++    }
++
++    private void showBanner(IBinder key, StatusBarNotification sbn) {
++        hideBanner();
++
++        final int pad = Math.round(8 * mDensity);
++        FrameLayout root = new FrameLayout(mContext);
++        root.setPadding(pad, Math.round(6 * mDensity), pad, pad);
++
++        LinearLayout card = new LinearLayout(mContext);
++        card.setOrientation(LinearLayout.VERTICAL);
++        GradientDrawable bg = new GradientDrawable();
++        bg.setColor(0xF0181A1D);
++        bg.setCornerRadius(6 * mDensity);
++        bg.setStroke(Math.max(1, Math.round(1.5f * mDensity)), 0xFF33B5E5);
++        card.setBackgroundDrawable(bg);
++
++        View body = null;
++        if (sbn.notification.contentView != null) {
++            try {
++                body = sbn.notification.contentView.apply(mContext, card);
++            } catch (RuntimeException e) {
++                Log.w(TAG, "contentView.apply failed for " + sbn.pkg, e);
++            }
++        }
++        if (body == null) {
++            TextView tv = new TextView(mContext);
++            int tp = Math.round(12 * mDensity);
++            tv.setPadding(tp, tp, tp, tp);
++            tv.setTextColor(Color.WHITE);
++            tv.setTextSize(14);
++            tv.setMaxLines(2);
++            tv.setEllipsize(TextUtils.TruncateAt.END);
++            CharSequence fallback = sbn.notification.tickerText;
++            if (fallback == null) fallback = sbn.pkg;
++            tv.setText(fallback);
++            body = tv;
++        }
++        card.addView(body, new LinearLayout.LayoutParams(
++                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
++        root.addView(card, new FrameLayout.LayoutParams(
++                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
++
++        mRoot = root;
++        mCard = card;
++        mActiveKey = key;
++        mActiveSbn = sbn;
++        attachTouchHandler(card, sbn);
++
++        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
++                WindowManager.LayoutParams.MATCH_PARENT,
++                WindowManager.LayoutParams.WRAP_CONTENT,
++                WindowManager.LayoutParams.TYPE_SYSTEM_ALERT,
++                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
++                        | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
++                        | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
++                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
++                PixelFormat.TRANSLUCENT);
++        lp.gravity = Gravity.TOP | Gravity.FILL_HORIZONTAL;
++        lp.y = Math.round(25 * mDensity);
++        lp.setTitle("JbrHeadsUp");
++
++        try {
++            mWm.addView(root, lp);
++        } catch (RuntimeException e) {
++            Log.w(TAG, "addView failed", e);
++            mRoot = null;
++            mCard = null;
++            mActiveKey = null;
++            mActiveSbn = null;
++            return;
++        }
++
++        mHandler.removeCallbacks(mAutoHide);
++        mHandler.postDelayed(mAutoHide, AUTO_HIDE_MS);
++    }
++
++    private void attachTouchHandler(final View card, final StatusBarNotification sbn) {
++        card.setOnTouchListener(new View.OnTouchListener() {
++            private float mDownX;
++            private float mDownY;
++            private int mMode; // 0=none, 1=horiz, 2=up
++
++            @Override
++            public boolean onTouch(View v, MotionEvent ev) {
++                switch (ev.getActionMasked()) {
++                    case MotionEvent.ACTION_DOWN:
++                        mDownX = ev.getRawX();
++                        mDownY = ev.getRawY();
++                        mMode = 0;
++                        mHandler.removeCallbacks(mAutoHide);
++                        return true;
++                    case MotionEvent.ACTION_MOVE: {
++                        float dx = ev.getRawX() - mDownX;
++                        float dy = ev.getRawY() - mDownY;
++                        if (mMode == 0) {
++                            if (Math.abs(dx) > mTouchSlop && Math.abs(dx) >= Math.abs(dy)) {
++                                mMode = 1;
++                            } else if (dy < -mTouchSlop) {
++                                mMode = 2;
++                            }
++                        }
++                        if (mMode == 1) {
++                            card.setTranslationX(dx);
++                            float w = Math.max(240 * mDensity, card.getWidth());
++                            card.setAlpha(Math.max(0.25f, 1.0f - Math.abs(dx) / w));
++                        } else if (mMode == 2) {
++                            card.setTranslationY(Math.min(0f, dy));
++                        }
++                        return true;
++                    }
++                    case MotionEvent.ACTION_UP: {
++                        float dx = ev.getRawX() - mDownX;
++                        float dy = ev.getRawY() - mDownY;
++                        float dismissDx = Math.max(56 * mDensity, card.getWidth() * 0.25f);
++                        if (mMode == 1 && Math.abs(dx) >= dismissDx) {
++                            boolean clearable = (sbn.notification.flags
++                                    & (Notification.FLAG_ONGOING_EVENT | Notification.FLAG_NO_CLEAR)) == 0;
++                            hideBanner();
++                            if (clearable && sBarService != null) {
++                                try {
++                                    sBarService.onNotificationClear(sbn.pkg, sbn.tag, sbn.id);
++                                } catch (RemoteException ignored) {
++                                }
++                            }
++                        } else if (mMode == 2 && dy <= -32 * mDensity) {
++                            hideBanner();
++                        } else if (Math.abs(dx) <= mTouchSlop && Math.abs(dy) <= mTouchSlop) {
++                            openNotification(sbn);
++                        } else {
++                            card.setTranslationX(0f);
++                            card.setTranslationY(0f);
++                            card.setAlpha(1.0f);
++                            mHandler.postDelayed(mAutoHide, AUTO_HIDE_MS);
++                        }
++                        return true;
++                    }
++                    case MotionEvent.ACTION_CANCEL:
++                        card.setTranslationX(0f);
++                        card.setTranslationY(0f);
++                        card.setAlpha(1.0f);
++                        mHandler.postDelayed(mAutoHide, AUTO_HIDE_MS);
++                        return true;
++                }
++                return false;
++            }
++        });
++    }
++
++    private void openNotification(StatusBarNotification sbn) {
++        hideBanner();
++        PendingIntent pi = sbn.notification.contentIntent;
++        if (pi != null) {
++            try {
++                if (pi.isActivity()) {
++                    ActivityManagerNative.getDefault().resumeAppSwitches();
++                    ActivityManagerNative.getDefault().dismissKeyguardOnNextActivity();
++                }
++            } catch (RemoteException ignored) {
++            }
++            try {
++                pi.send();
++            } catch (PendingIntent.CanceledException ignored) {
++            }
++        }
++        if (sBarService != null) {
++            try {
++                sBarService.onNotificationClick(sbn.pkg, sbn.tag, sbn.id);
++            } catch (RemoteException ignored) {
++            }
++        }
++    }
++
++    private void hideBanner() {
++        if (mHandler != null) {
++            mHandler.removeCallbacks(mAutoHide);
++        }
++        if (mRoot != null && mWm != null) {
++            try {
++                mWm.removeViewImmediate(mRoot);
++            } catch (RuntimeException ignored) {
++            }
++        }
++        mRoot = null;
++        mCard = null;
++        mActiveKey = null;
++        mActiveSbn = null;
++    }
++}
+diff --git a/packages/SystemUI/src/com/android/systemui/SystemUIService.java b/packages/SystemUI/src/com/android/systemui/SystemUIService.java
+index 4e26b25a..aee42510 100644
+--- a/packages/SystemUI/src/com/android/systemui/SystemUIService.java
++++ b/packages/SystemUI/src/com/android/systemui/SystemUIService.java
+@@ -46,6 +46,7 @@ public class SystemUIService extends Service {
+             com.android.systemui.media.RingtonePlayer.class,
+             com.android.systemui.JbrMemOverlay.class,   // jbr [C79]
+             com.android.systemui.JbrBatterySaver.class,   // jbr [C96]
++            com.android.systemui.JbrHeadsUp.class,   // jbr [C107]
+         };
+ 
+     /**
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java
+index 30af333f..ebd0bb5a 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java
+@@ -76,6 +76,7 @@ import android.widget.TextView;
+ 
+ import com.android.internal.statusbar.StatusBarIcon;
+ import com.android.internal.statusbar.StatusBarNotification;
++import com.android.systemui.JbrHeadsUp;
+ import com.android.systemui.R;
+ import com.android.systemui.statusbar.BaseStatusBar;
+ import com.android.systemui.statusbar.CommandQueue;
+@@ -321,6 +322,7 @@ public class PhoneStatusBar extends BaseStatusBar {
+                 ServiceManager.checkService(DreamService.DREAM_SERVICE));
+ 
+         super.start(); // calls createAndAddWindows()
++        JbrHeadsUp.setBarService(mBarService); // jbr [C107]
+ 
+         addNavigationBar();
+ 
+@@ -926,9 +928,30 @@ public class PhoneStatusBar extends BaseStatusBar {
+         // Recalculate the position of the sliding windows and the titles.
+         setAreThereNotifications();
+         updateExpandedViewPos(EXPANDED_LEAVE_ALONE);
++        JbrHeadsUp.notifyPosted(key, notification, false, isHeadsUpSuppressed(immersive));
++    }
++
++    @Override
++    public void updateNotification(IBinder key, StatusBarNotification notification) {
++        super.updateNotification(key, notification);
++        boolean immersive = false;
++        try {
++            immersive = ActivityManagerNative.getDefault().isTopActivityImmersive();
++        } catch (RemoteException ex) {
++        }
++        JbrHeadsUp.notifyPosted(key, notification, true, isHeadsUpSuppressed(immersive));
++    }
++
++    private boolean isHeadsUpSuppressed(boolean immersive) {
++        return immersive
++                || mExpandedVisible
++                || (mDisabled & StatusBarManager.DISABLE_NOTIFICATION_ALERTS) != 0
++                || (mSystemUiVisibility & (View.SYSTEM_UI_FLAG_FULLSCREEN
++                        | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION)) != 0;
+     }
+ 
+     public void removeNotification(IBinder key) {
++        JbrHeadsUp.notifyRemoved(key);
+         StatusBarNotification old = removeNotificationViews(key);
+         if (SPEW) Slog.d(TAG, "removeNotification key=" + key + " old=" + old);
+ 
+diff --git a/policy/src/com/android/internal/policy/impl/PhoneWindowManager.java b/policy/src/com/android/internal/policy/impl/PhoneWindowManager.java
+index 82a34a63..69e6d146 100755
+--- a/policy/src/com/android/internal/policy/impl/PhoneWindowManager.java
++++ b/policy/src/com/android/internal/policy/impl/PhoneWindowManager.java
+@@ -3259,6 +3259,12 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+             }
+         }
+ 
++        if (mTopIsFullscreen != topIsFullscreen) { // jbr [C107]: expose fullscreen app state to SystemUI heads-up
++            final boolean fs = topIsFullscreen;
++            mHandler.post(new Runnable() {
++                public void run() { SystemProperties.set("sys.jbr_fullscreen", fs ? "1" : "0"); }
++            });
++        }
+         mTopIsFullscreen = topIsFullscreen;
+ 
+         // Hide the key guard if a visible window explicitly specifies that it wants to be
+-- 
+2.56.1
+

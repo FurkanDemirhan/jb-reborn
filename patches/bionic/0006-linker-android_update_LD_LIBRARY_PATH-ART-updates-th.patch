@@ -1,0 +1,97 @@
+From 04b4e5dc2ef6bd791a8690ea01de1b82ddc4571b Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Tue, 8 Dec 2026 14:40:01 +0300
+Subject: [PATCH] linker: android_update_LD_LIBRARY_PATH (ART updates the
+ linker search path before loading an app library so that dependencies are
+ found in the app's library directories)
+
+Change-Id: I107cc772926d1b3317fc57c25f1927fb31e63026
+---
+ linker/dlfcn.c    | 18 +++++++++++++++---
+ linker/linker.cpp |  6 ++++++
+ linker/linker.h   |  2 ++
+ 3 files changed, 23 insertions(+), 3 deletions(-)
+
+diff --git a/linker/dlfcn.c b/linker/dlfcn.c
+index 8ad896a..0362cb5 100644
+--- a/linker/dlfcn.c
++++ b/linker/dlfcn.c
+@@ -51,6 +51,13 @@ static void set_dlerror(int err)
+     dl_err_str = (const char *)&dl_err_buf[0];
+ };
+ 
++void android_update_LD_LIBRARY_PATH(const char* ld_library_path)
++{
++    pthread_mutex_lock(&dl_lock);
++    linker_update_ldpaths(ld_library_path);
++    pthread_mutex_unlock(&dl_lock);
++}
++
+ void *dlopen(const char *filename, int flag)
+ {
+     soinfo *ret;
+@@ -167,7 +174,7 @@ int dlclose(void* handle) {
+ //                     0000000 00011111 111112 22222222 2333333 333344444444445555555
+ //                     0123456 78901234 567890 12345678 9012345 678901234567890123456
+ #define ANDROID_LIBDL_STRTAB \
+-                      "dlopen\0dlclose\0dlsym\0dlerror\0dladdr\0dl_unwind_find_exidx\0dl_iterate_phdr\0"  /* jbr: +dl_iterate_phdr @57 */
++                      "dlopen\0dlclose\0dlsym\0dlerror\0dladdr\0dl_unwind_find_exidx\0dl_iterate_phdr\0android_update_LD_LIBRARY_PATH\0"  /* jbr: +dl_iterate_phdr @57, +android_update_LD_LIBRARY_PATH @73 */
+ 
+ #elif defined(ANDROID_X86_LINKER) || defined(ANDROID_MIPS_LINKER)
+ //                     0000000 00011111 111112 22222222 2333333 3333444444444455
+@@ -222,6 +229,11 @@ static Elf32_Sym libdl_symtab[] = {
+       st_info: STB_GLOBAL << 4,
+       st_shndx: 1,
+     },
++    { st_name: 73,   /* jbr: android_update_LD_LIBRARY_PATH (API 21): ART calls it before loading an app library so that its dependencies are found in the app's library directories */
++      st_value: (Elf32_Addr) &android_update_LD_LIBRARY_PATH,
++      st_info: STB_GLOBAL << 4,
++      st_shndx: 1,
++    },
+ #elif defined(ANDROID_X86_LINKER) || defined(ANDROID_MIPS_LINKER)
+     { st_name: 36,
+       st_value: (Elf32_Addr) &dl_iterate_phdr,
+@@ -252,8 +264,8 @@ static Elf32_Sym libdl_symtab[] = {
+  */
+ static unsigned libdl_buckets[1] = { 1 };
+ #ifdef ANDROID_ARM_LINKER
+-static unsigned libdl_chains[8] = { 0, 2, 3, 4, 5, 6, 7, 0 };
+-#define JBR_LIBDL_NCHAIN 8
++static unsigned libdl_chains[9] = { 0, 2, 3, 4, 5, 6, 7, 8, 0 };
++#define JBR_LIBDL_NCHAIN 9
+ #else
+ static unsigned libdl_chains[7] = { 0, 2, 3, 4, 5, 6, 0 };
+ #define JBR_LIBDL_NCHAIN 7
+diff --git a/linker/linker.cpp b/linker/linker.cpp
+index 8251224..1dc33b6 100644
+--- a/linker/linker.cpp
++++ b/linker/linker.cpp
+@@ -902,6 +902,12 @@ static soinfo *find_loaded_library(const char *name)
+     return NULL;
+ }
+ 
++void linker_update_ldpaths(const char* path)   /* jbr: android_update_LD_LIBRARY_PATH */
++{
++    if (path == NULL) path = "";
++    parse_path(path, ":", ldpaths, ldpaths_buf, sizeof(ldpaths_buf), LDPATH_MAX);
++}
++
+ soinfo *find_library(const char *name)
+ {
+     soinfo *si;
+diff --git a/linker/linker.h b/linker/linker.h
+index fa1437d..8286e39 100644
+--- a/linker/linker.h
++++ b/linker/linker.h
+@@ -227,6 +227,8 @@ extern soinfo libdl_info;
+ #endif
+ 
+ soinfo *find_library(const char *name);
++void android_update_LD_LIBRARY_PATH(const char* ld_library_path);
++void linker_update_ldpaths(const char* path);
+ Elf32_Sym *lookup(const char *name, soinfo **found, soinfo *start);
+ soinfo *find_containing_library(const void *addr);
+ const char *linker_get_error(void);
+-- 
+2.56.1
+

@@ -1,0 +1,251 @@
+From 7d3059e6ac40c7bfdd003d7afb12cd75dcce3641 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Sun, 6 Dec 2026 22:33:14 +0300
+Subject: [PATCH] C105/C106 (AC86/AC87): edge-swipe back gesture & force-dark
+ sync in PhoneWindowManager
+
+- C105 (jbr_gesture_back, default 0): passive JbrEdgeBack monitor on 12dp edges injects KEYCODE_BACK
+- C106 (jbr_force_dark, default 0): syncs SurfaceFlinger tx 1014 on setting changes
+
+Co-Authored-By: Gemini 4 Hydrogen <noreply@google.com>
+Change-Id: I8ae47a5ea615b1fe322b9da7d1f3d2e52dbd521d
+---
+ .../policy/impl/PhoneWindowManager.java       | 166 ++++++++++++++++++
+ 1 file changed, 166 insertions(+)
+
+diff --git a/policy/src/com/android/internal/policy/impl/PhoneWindowManager.java b/policy/src/com/android/internal/policy/impl/PhoneWindowManager.java
+index 7823fed7..82a34a63 100755
+--- a/policy/src/com/android/internal/policy/impl/PhoneWindowManager.java
++++ b/policy/src/com/android/internal/policy/impl/PhoneWindowManager.java
+@@ -37,6 +37,7 @@ import android.content.res.TypedArray;
+ import android.database.ContentObserver;
+ import android.graphics.PixelFormat;
+ import android.graphics.Rect;
++import android.hardware.input.InputManager;
+ import android.media.AudioManager;
+ import android.media.IAudioService;
+ import android.media.Ringtone;
+@@ -49,6 +50,7 @@ import android.os.IRemoteCallback;
+ import android.os.Looper;
+ import android.os.Message;
+ import android.os.Messenger;
++import android.os.Parcel;
+ import android.os.PowerManager;
+ import android.os.RemoteException;
+ import android.os.ServiceManager;
+@@ -319,6 +321,12 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+     boolean mHasSoftInput = false;
+     
+     int mPointerLocationMode = 0; // guarded by mLock
++    int mGestureBackMode = 0; // jbr [C105]: guarded by mLock
++    int mForceDarkMode = 0; // jbr [C106]: guarded by mLock
++
++    // jbr [C105] & [C106]: Settings.System keys (default 0)
++    private static final String JBR_GESTURE_BACK = "jbr_gesture_back";
++    private static final String JBR_FORCE_DARK = "jbr_force_dark";
+ 
+     // The last window we were told about in focusChanged.
+     WindowState mFocusedWindow;
+@@ -354,6 +362,96 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+     PointerLocationView mPointerLocationView;
+     InputChannel mPointerLocationInputChannel;
+ 
++    // jbr [C105]: Edge-swipe back gesture monitor, only active when jbr_gesture_back != 0.
++    private final class JbrGestureBackInputEventReceiver extends InputEventReceiver {
++        private static final float EDGE_DP = 12.0f;
++        private static final float SWIPE_DP = 40.0f;
++        private static final long MAX_SWIPE_MS = 800L;
++
++        private boolean mTracking;
++        private boolean mFromLeft;
++        private int mActivePointerId = -1;
++        private float mDownX;
++        private float mDownY;
++        private long mDownTime;
++
++        public JbrGestureBackInputEventReceiver(InputChannel inputChannel, Looper looper) {
++            super(inputChannel, looper);
++        }
++
++        @Override
++        public void onInputEvent(InputEvent event) {
++            try {
++                if (event instanceof MotionEvent
++                        && (event.getSource() & InputDevice.SOURCE_CLASS_POINTER) != 0) {
++                    handleMotion((MotionEvent) event);
++                }
++            } finally {
++                // Passive monitor: never swallow events from apps or scrcpy.
++                finishInputEvent(event, false);
++            }
++        }
++
++        private void handleMotion(MotionEvent ev) {
++            final int action = ev.getActionMasked();
++            final float density = mContext.getResources().getDisplayMetrics().density;
++            final int width = mContext.getResources().getDisplayMetrics().widthPixels;
++            if (action == MotionEvent.ACTION_DOWN) {
++                final float x = ev.getRawX();
++                final float edgePx = EDGE_DP * density;
++                mTracking = ev.getPointerCount() == 1 && width > 0
++                        && (x <= edgePx || x >= width - edgePx);
++                if (mTracking) {
++                    mFromLeft = x <= edgePx;
++                    mActivePointerId = ev.getPointerId(0);
++                    mDownX = x;
++                    mDownY = ev.getRawY();
++                    mDownTime = ev.getEventTime();
++                }
++                return;
++            }
++            if (!mTracking) {
++                return;
++            }
++            if (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_CANCEL) {
++                mTracking = false;
++                return;
++            }
++            if (ev.findPointerIndex(mActivePointerId) < 0) {
++                mTracking = false;
++                return;
++            }
++            final long dt = ev.getEventTime() - mDownTime;
++            final float dx = mFromLeft ? (ev.getRawX() - mDownX) : (mDownX - ev.getRawX());
++            final float dy = Math.abs(ev.getRawY() - mDownY);
++            if (dt > MAX_SWIPE_MS || dy > Math.max(SWIPE_DP * density, Math.abs(dx) * 0.8f)) {
++                mTracking = false;
++                return;
++            }
++            if (action == MotionEvent.ACTION_UP) {
++                mTracking = false;
++                if (dx >= SWIPE_DP * density && dx > dy * 1.5f) {
++                    injectBackKey();
++                }
++            }
++        }
++
++        private void injectBackKey() {
++            final long now = SystemClock.uptimeMillis();
++            final InputManager im = InputManager.getInstance();
++            final int flags = KeyEvent.FLAG_FROM_SYSTEM | KeyEvent.FLAG_VIRTUAL_HARD_KEY;
++            im.injectInputEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK,
++                    0, 0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, flags, InputDevice.SOURCE_KEYBOARD),
++                    InputManager.INJECT_INPUT_EVENT_MODE_ASYNC);
++            im.injectInputEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK,
++                    0, 0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, flags, InputDevice.SOURCE_KEYBOARD),
++                    InputManager.INJECT_INPUT_EVENT_MODE_ASYNC);
++        }
++    }
++
++    JbrGestureBackInputEventReceiver mGestureBackInputEventReceiver;
++    InputChannel mGestureBackInputChannel;
++
+     // The current size of the screen; really; (ir)regardless of whether the status
+     // bar can be hidden or not
+     int mUnrestrictedScreenLeft, mUnrestrictedScreenTop;
+@@ -485,6 +583,9 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+     private static final int MSG_DISABLE_POINTER_LOCATION = 2;
+     private static final int MSG_DISPATCH_MEDIA_KEY_WITH_WAKE_LOCK = 3;
+     private static final int MSG_DISPATCH_MEDIA_KEY_REPEAT_WITH_WAKE_LOCK = 4;
++    private static final int MSG_ENABLE_GESTURE_BACK = 5;
++    private static final int MSG_DISABLE_GESTURE_BACK = 6;
++    private static final int MSG_SYNC_FORCE_DARK = 7;
+ 
+     private class PolicyHandler extends Handler {
+         @Override
+@@ -502,6 +603,15 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+                 case MSG_DISPATCH_MEDIA_KEY_REPEAT_WITH_WAKE_LOCK:
+                     dispatchMediaKeyRepeatWithWakeLock((KeyEvent)msg.obj);
+                     break;
++                case MSG_ENABLE_GESTURE_BACK:
++                    enableGestureBack();
++                    break;
++                case MSG_DISABLE_GESTURE_BACK:
++                    disableGestureBack();
++                    break;
++                case MSG_SYNC_FORCE_DARK:
++                    syncForceDark(msg.arg1 != 0);
++                    break;
+             }
+         }
+     }
+@@ -545,6 +655,12 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+             resolver.registerContentObserver(Settings.System.getUriFor(
+                     "fancy_rotation_anim"), false, this,
+                     UserHandle.USER_ALL);
++            resolver.registerContentObserver(Settings.System.getUriFor(
++                    JBR_GESTURE_BACK), false, this,
++                    UserHandle.USER_ALL);
++            resolver.registerContentObserver(Settings.System.getUriFor(
++                    JBR_FORCE_DARK), false, this,
++                    UserHandle.USER_ALL);
+             updateSettings();
+         }
+ 
+@@ -1099,6 +1215,20 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+                     mHandler.sendEmptyMessage(pointerLocation != 0 ?
+                             MSG_ENABLE_POINTER_LOCATION : MSG_DISABLE_POINTER_LOCATION);
+                 }
++                int gestureBack = Settings.System.getIntForUser(resolver,
++                        JBR_GESTURE_BACK, 0, UserHandle.USER_CURRENT);
++                if (mGestureBackMode != gestureBack) {
++                    mGestureBackMode = gestureBack;
++                    mHandler.sendEmptyMessage(gestureBack != 0 ?
++                            MSG_ENABLE_GESTURE_BACK : MSG_DISABLE_GESTURE_BACK);
++                }
++                int forceDark = Settings.System.getIntForUser(resolver,
++                        JBR_FORCE_DARK, 0, UserHandle.USER_CURRENT);
++                if (mForceDarkMode != forceDark) {
++                    mForceDarkMode = forceDark;
++                    mHandler.obtainMessage(MSG_SYNC_FORCE_DARK,
++                            forceDark != 0 ? 1 : 0, 0).sendToTarget();
++                }
+             }
+             // use screen off timeout setting as the timeout for the lockscreen
+             mLockScreenTimeout = Settings.System.getIntForUser(resolver,
+@@ -1168,6 +1298,42 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+         }
+     }
+ 
++    private void enableGestureBack() {
++        if (mGestureBackInputEventReceiver == null) {
++            mGestureBackInputChannel = mWindowManagerFuncs.monitorInput("JbrEdgeBack");
++            mGestureBackInputEventReceiver = new JbrGestureBackInputEventReceiver(
++                    mGestureBackInputChannel, Looper.myLooper());
++        }
++    }
++
++    private void disableGestureBack() {
++        if (mGestureBackInputEventReceiver != null) {
++            mGestureBackInputEventReceiver.dispose();
++            mGestureBackInputEventReceiver = null;
++        }
++        if (mGestureBackInputChannel != null) {
++            mGestureBackInputChannel.dispose();
++            mGestureBackInputChannel = null;
++        }
++    }
++
++    private void syncForceDark(boolean enabled) {
++        IBinder sf = ServiceManager.getService("SurfaceFlinger");
++        if (sf == null) {
++            return;
++        }
++        Parcel data = Parcel.obtain();
++        try {
++            data.writeInterfaceToken("android.ui.ISurfaceComposer");
++            data.writeInt(enabled ? 1 : 0);
++            sf.transact(1014, data, null, 0);
++        } catch (RemoteException ex) {
++            Slog.w(TAG, "syncForceDark failed", ex);
++        } finally {
++            data.recycle();
++        }
++    }
++
+     private int readRotation(int resID) {
+         try {
+             int rotation = mContext.getResources().getInteger(resID);
+-- 
+2.56.1
+

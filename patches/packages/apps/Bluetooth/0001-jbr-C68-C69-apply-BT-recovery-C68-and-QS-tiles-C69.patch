@@ -1,0 +1,68 @@
+From e1a521801f7e5da3135b618b0280151eaa712223 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Sun, 6 Dec 2026 04:45:33 +0300
+Subject: [PATCH] jbr [C68/C69]: apply BT recovery (C68) and QS tiles (C69)
+
+Change-Id: Ie0934251fc54fc2d2c4d363a419e6de623af463f
+---
+ .../bluetooth/btservice/AdapterState.java     | 23 ++++++++++++++++++-
+ 1 file changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/src/com/android/bluetooth/btservice/AdapterState.java b/src/com/android/bluetooth/btservice/AdapterState.java
+index a50a463..511ae81 100755
+--- a/src/com/android/bluetooth/btservice/AdapterState.java
++++ b/src/com/android/bluetooth/btservice/AdapterState.java
+@@ -59,7 +59,9 @@ final class AdapterState extends StateMachine {
+     static final int USER_TURN_OFF_DELAY_MS=500;
+ 
+     //TODO: tune me
+-    private static final int ENABLE_TIMEOUT_DELAY = 8000;
++    private static final int ENABLE_TIMEOUT_DELAY = 20000;   // jbr [C68]: SD8787 cold power-up exceeds AOSP's 8 s
++    private static final String JBR_FAIL_PROP = "bluetooth.jbr_enable_fail";   // jbr [C68]
++    private static final int JBR_MAX_RESTARTS = 3;
+     private static final int DISABLE_TIMEOUT_DELAY = 8000;
+     private static final int START_TIMEOUT_DELAY = 5000;
+     private static final int STOP_TIMEOUT_DELAY = 5000;
+@@ -144,6 +146,7 @@ final class AdapterState extends StateMachine {
+         @Override
+         public void enter() {
+             infoLog("Entering On State");
++            android.os.SystemProperties.set(JBR_FAIL_PROP, "0");   // jbr [C68]
+             mAdapterService.autoConnect();
+         }
+ 
+@@ -299,6 +302,7 @@ final class AdapterState extends StateMachine {
+                     mPendingCommandState.setTurningOn(false);
+                     transitionTo(mOffState);
+                     notifyAdapterStateChange(BluetoothAdapter.STATE_OFF);
++                    jbrRestartAfterEnableTimeout();   // jbr [C68]
+                     break;
+                 case STOP_TIMEOUT:
+                     if (DBG) Log.d(TAG,"CURRENT_STATE=PENDING, MESSAGE = STOP_TIMEOUT, isTurningOn=" + isTurningOn + ", isTurningOff=" + isTurningOff);
+@@ -321,6 +325,23 @@ final class AdapterState extends StateMachine {
+     }
+ 
+ 
++    // jbr [C68]: the native stack is still stuck in BTIF_CORE_STATE_ENABLING; a fresh process resets it.
++    // Exit after the STATE_OFF broadcast has been handled (BluetoothManagerService unbinds, so it does not auto-restart us).
++    private void jbrRestartAfterEnableTimeout() {
++        int fails = android.os.SystemProperties.getInt(JBR_FAIL_PROP, 0) + 1;
++        android.os.SystemProperties.set(JBR_FAIL_PROP, Integer.toString(fails));
++        if (fails > JBR_MAX_RESTARTS) {
++            errorLog("Bluetooth enable timed out " + fails + " times in a row; not restarting the stack again");
++            return;
++        }
++        errorLog("Restarting the Bluetooth process to reset the native stack (timeout " + fails + "/" + JBR_MAX_RESTARTS + ")");
++        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
++            public void run() {
++                android.os.Process.killProcess(android.os.Process.myPid());
++            }
++        }, 2000);
++    }
++
+     private void notifyAdapterStateChange(int newState) {
+         int oldState = mAdapterProperties.getState();
+         mAdapterProperties.setState(newState);
+-- 
+2.56.1
+

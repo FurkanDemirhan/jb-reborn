@@ -1,0 +1,410 @@
+From a0fad3341fd71bdb876200e31e4f5d98041917a9 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Fri, 4 Dec 2026 06:19:13 +0300
+Subject: [PATCH] C31/C32: MediaSession -> RemoteControlClient bridge,
+ AudioManager PendingIntent media button receiver; RotateDrawable without
+ child (API 23 DrawableWrapper semantics)
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Change-Id: I3f036c243602febf51be50eb17efa478f26c3fb9
+---
+ .../android/media/session/MediaSession.java   | 93 ++++++++++++++++++-
+ .../graphics/drawable/RotateDrawable.java     | 72 +++++++++-----
+ media/java/android/media/AudioManager.java    |  4 +-
+ 3 files changed, 140 insertions(+), 29 deletions(-)
+
+diff --git a/core/java/android/media/session/MediaSession.java b/core/java/android/media/session/MediaSession.java
+index 0399ca9e..bedb1fe9 100644
+--- a/core/java/android/media/session/MediaSession.java
++++ b/core/java/android/media/session/MediaSession.java
+@@ -38,7 +38,7 @@ import java.util.List;
+  * needs on its API 21+ path, which R8 makes unconditional for minSdk >= 21 apps (noice, AntennaPod, NewPipe, VLC ...).
+  * shortcut: no system-wide session service — other processes (and SystemUI) do not see the session, a Token parcelled to
+  * another process resolves to "no session"; hardware media buttons reach the app through its own MediaButtonReceiver as on
+- * 4.2. Upgrade path: bridge setActive/setMetadata/setPlaybackState to RemoteControlClient for the 4.2 lock screen.
++ * 4.2. An active session with a media-button PendingIntent also drives a RemoteControlClient (4.2 lock-screen controls, C31).
+  * @hide
+  */
+ public final class MediaSession {
+@@ -131,7 +131,7 @@ public final class MediaSession {
+     }
+ 
+     public void setSessionActivity(PendingIntent pi) { synchronized (mLock) { mSessionActivity = pi; } }
+-    public void setMediaButtonReceiver(PendingIntent mbr) { synchronized (mLock) { mMediaButtonReceiver = mbr; } }
++    public void setMediaButtonReceiver(PendingIntent mbr) { synchronized (mLock) { mMediaButtonReceiver = mbr; } jbrUpdateRcc(); }
+     public void setFlags(int flags) { synchronized (mLock) { mFlags = flags; } }
+ 
+     public void setPlaybackToLocal(AudioAttributes attributes) {
+@@ -152,6 +152,7 @@ public final class MediaSession {
+             mActive = active;
+         }
+         MediaSessionManager.notifyActiveSessionsChanged();
++        jbrUpdateRcc();
+     }
+ 
+     public boolean isActive() { synchronized (mLock) { return mActive; } }
+@@ -171,6 +172,7 @@ public final class MediaSession {
+         for (final ControllerCb c : cbs()) c.post(new Runnable() { public void run() { c.cb.onSessionDestroyed(); } });
+         synchronized (mLock) { mControllerCbs.clear(); }
+         MediaSessionManager.notifyActiveSessionsChanged();
++        jbrUpdateRcc();
+     }
+ 
+     public Token getSessionToken() { return mToken; }
+@@ -178,12 +180,14 @@ public final class MediaSession {
+ 
+     public void setPlaybackState(final PlaybackState state) {
+         synchronized (mLock) { mPlaybackState = state; }
++        jbrUpdateRcc();
+         for (final ControllerCb c : cbs()) c.post(new Runnable() { public void run() { c.cb.onPlaybackStateChanged(state); } });
+     }
+ 
+     public void setMetadata(MediaMetadata metadata) {
+         final MediaMetadata m = metadata;
+         synchronized (mLock) { mMetadata = m; }
++        jbrUpdateRcc();
+         for (final ControllerCb c : cbs()) c.post(new Runnable() { public void run() { c.cb.onMetadataChanged(m); } });
+     }
+ 
+@@ -209,6 +213,91 @@ public final class MediaSession {
+         return new MediaSessionManager.RemoteUserInfo(mContext.getPackageName(), Process.myPid(), Process.myUid());
+     }
+ 
++    // ---- jbr [compat]: 4.2 lock screen / media keys through RemoteControlClient ------------------------------------------
++    // An active session with a media-button PendingIntent registers it as the media button receiver and drives a
++    // RemoteControlClient with its metadata/state, so the 4.2 lock screen shows transport controls; their key events reach
++    // the app's MediaButtonReceiver -> MediaSessionCompat -> MediaController.dispatchMediaButtonEvent -> this session.
++    private android.media.RemoteControlClient mRcc;
++    private PendingIntent mRccIntent;
++
++    private void jbrUpdateRcc() {
++        final PendingIntent pi;
++        final boolean on;
++        final PlaybackState st;
++        final MediaMetadata md;
++        synchronized (mLock) { pi = mMediaButtonReceiver; on = mActive && !mReleased && pi != null; st = mPlaybackState; md = mMetadata; }
++        try {
++            AudioManager am = (AudioManager) mContext.getSystemService(Context.AUDIO_SERVICE);
++            if (mRcc != null && (!on || mRccIntent != pi)) {
++                am.unregisterRemoteControlClient(mRcc);
++                am.unregisterMediaButtonEventReceiver(mRccIntent);
++                mRcc = null;
++                mRccIntent = null;
++            }
++            if (!on) return;
++            if (mRcc == null) {
++                am.registerMediaButtonEventReceiver(pi);
++                mRcc = new android.media.RemoteControlClient(pi, Looper.getMainLooper());
++                mRccIntent = pi;
++                am.registerRemoteControlClient(mRcc);
++            }
++            if (st != null) {
++                mRcc.setPlaybackState(rccState(st.getState()));
++                mRcc.setTransportControlFlags(rccFlags(st.getActions()));
++            }
++            if (md != null) {
++                android.media.RemoteControlClient.MetadataEditor ed = mRcc.editMetadata(true);
++                putText(ed, android.media.MediaMetadataRetriever.METADATA_KEY_TITLE, md.getText(MediaMetadata.METADATA_KEY_TITLE));
++                putText(ed, android.media.MediaMetadataRetriever.METADATA_KEY_ARTIST, md.getText(MediaMetadata.METADATA_KEY_ARTIST));
++                putText(ed, android.media.MediaMetadataRetriever.METADATA_KEY_ALBUM, md.getText(MediaMetadata.METADATA_KEY_ALBUM));
++                putText(ed, android.media.MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST, md.getText(MediaMetadata.METADATA_KEY_ALBUM_ARTIST));
++                if (md.containsKey(MediaMetadata.METADATA_KEY_DURATION)) {
++                    ed.putLong(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION, md.getLong(MediaMetadata.METADATA_KEY_DURATION));
++                }
++                android.graphics.Bitmap art = md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
++                if (art == null) art = md.getBitmap(MediaMetadata.METADATA_KEY_ART);
++                if (art != null) ed.putBitmap(android.media.RemoteControlClient.MetadataEditor.BITMAP_KEY_ARTWORK, art);
++                ed.apply();
++            }
++        } catch (RuntimeException e) {
++            android.util.Log.w("MediaSession", "RemoteControlClient bridge: " + e);   // lock-screen controls are best effort
++        }
++    }
++
++    private static void putText(android.media.RemoteControlClient.MetadataEditor ed, int key, CharSequence v) {
++        if (v != null) ed.putString(key, v.toString());
++    }
++
++    private static int rccState(int s) {
++        switch (s) {
++            case PlaybackState.STATE_STOPPED: return android.media.RemoteControlClient.PLAYSTATE_STOPPED;
++            case PlaybackState.STATE_PAUSED: return android.media.RemoteControlClient.PLAYSTATE_PAUSED;
++            case PlaybackState.STATE_PLAYING: return android.media.RemoteControlClient.PLAYSTATE_PLAYING;
++            case PlaybackState.STATE_FAST_FORWARDING: return android.media.RemoteControlClient.PLAYSTATE_FAST_FORWARDING;
++            case PlaybackState.STATE_REWINDING: return android.media.RemoteControlClient.PLAYSTATE_REWINDING;
++            case PlaybackState.STATE_BUFFERING:
++            case PlaybackState.STATE_CONNECTING: return android.media.RemoteControlClient.PLAYSTATE_BUFFERING;
++            case PlaybackState.STATE_ERROR: return android.media.RemoteControlClient.PLAYSTATE_ERROR;
++            case PlaybackState.STATE_SKIPPING_TO_PREVIOUS: return android.media.RemoteControlClient.PLAYSTATE_SKIPPING_BACKWARDS;
++            case PlaybackState.STATE_SKIPPING_TO_NEXT:
++            case PlaybackState.STATE_SKIPPING_TO_QUEUE_ITEM: return android.media.RemoteControlClient.PLAYSTATE_SKIPPING_FORWARDS;
++            default: return android.media.RemoteControlClient.PLAYSTATE_NONE;
++        }
++    }
++
++    private static int rccFlags(long a) {
++        int f = 0;
++        if ((a & PlaybackState.ACTION_STOP) != 0) f |= android.media.RemoteControlClient.FLAG_KEY_MEDIA_STOP;
++        if ((a & PlaybackState.ACTION_PAUSE) != 0) f |= android.media.RemoteControlClient.FLAG_KEY_MEDIA_PAUSE;
++        if ((a & PlaybackState.ACTION_PLAY) != 0) f |= android.media.RemoteControlClient.FLAG_KEY_MEDIA_PLAY;
++        if ((a & PlaybackState.ACTION_PLAY_PAUSE) != 0) f |= android.media.RemoteControlClient.FLAG_KEY_MEDIA_PLAY_PAUSE;
++        if ((a & PlaybackState.ACTION_REWIND) != 0) f |= android.media.RemoteControlClient.FLAG_KEY_MEDIA_REWIND;
++        if ((a & PlaybackState.ACTION_FAST_FORWARD) != 0) f |= android.media.RemoteControlClient.FLAG_KEY_MEDIA_FAST_FORWARD;
++        if ((a & PlaybackState.ACTION_SKIP_TO_PREVIOUS) != 0) f |= android.media.RemoteControlClient.FLAG_KEY_MEDIA_PREVIOUS;
++        if ((a & PlaybackState.ACTION_SKIP_TO_NEXT) != 0) f |= android.media.RemoteControlClient.FLAG_KEY_MEDIA_NEXT;
++        return f;
++    }
++
+     // ---- state for MediaController ---------------------------------------------------------------------------------------
+     PlaybackState playbackState() { synchronized (mLock) { return mPlaybackState; } }
+     MediaMetadata metadata() { synchronized (mLock) { return mMetadata; } }
+diff --git a/graphics/java/android/graphics/drawable/RotateDrawable.java b/graphics/java/android/graphics/drawable/RotateDrawable.java
+index 24c9942c..0805a703 100644
+--- a/graphics/java/android/graphics/drawable/RotateDrawable.java
++++ b/graphics/java/android/graphics/drawable/RotateDrawable.java
+@@ -71,6 +71,7 @@ public class RotateDrawable extends DrawableWrapper implements Drawable.Callback
+     }
+ 
+     public void draw(Canvas canvas) {
++        if (mState.mDrawable == null) return;   // jbr [compat API 23]: no child drawable (set later via setDrawable)
+         int saveCount = canvas.save();
+ 
+         Rect bounds = mState.mDrawable.getBounds();
+@@ -101,19 +102,19 @@ public class RotateDrawable extends DrawableWrapper implements Drawable.Callback
+     public int getChangingConfigurations() {
+         return super.getChangingConfigurations()
+                 | mState.mChangingConfigurations
+-                | mState.mDrawable.getChangingConfigurations();
++                | (mState.mDrawable != null ? mState.mDrawable.getChangingConfigurations() : 0);
+     }
+     
+     public void setAlpha(int alpha) {
+-        mState.mDrawable.setAlpha(alpha);
++        if (mState.mDrawable != null) mState.mDrawable.setAlpha(alpha);
+     }
+ 
+     public void setColorFilter(ColorFilter cf) {
+-        mState.mDrawable.setColorFilter(cf);
++        if (mState.mDrawable != null) mState.mDrawable.setColorFilter(cf);
+     }
+ 
+     public int getOpacity() {
+-        return mState.mDrawable.getOpacity();
++        return mState.mDrawable != null ? mState.mDrawable.getOpacity() : android.graphics.PixelFormat.TRANSPARENT;
+     }
+ 
+     public void invalidateDrawable(Drawable who) {
+@@ -139,30 +140,31 @@ public class RotateDrawable extends DrawableWrapper implements Drawable.Callback
+ 
+    @Override
+     public boolean getPadding(Rect padding) {
++        if (mState.mDrawable == null) { padding.set(0, 0, 0, 0); return false; }
+         return mState.mDrawable.getPadding(padding);
+     }
+ 
+     @Override
+     public boolean setVisible(boolean visible, boolean restart) {
+-        mState.mDrawable.setVisible(visible, restart);
++        if (mState.mDrawable != null) mState.mDrawable.setVisible(visible, restart);
+         return super.setVisible(visible, restart);
+     }
+ 
+     @Override
+     public boolean isStateful() {
+-        return mState.mDrawable.isStateful();
++        return mState.mDrawable != null && mState.mDrawable.isStateful();
+     }
+     
+     @Override
+     protected boolean onStateChange(int[] state) {
+-        boolean changed = mState.mDrawable.setState(state);
++        boolean changed = mState.mDrawable != null && mState.mDrawable.setState(state);
+         onBoundsChange(getBounds());
+         return changed;
+     }
+ 
+     @Override
+     protected boolean onLevelChange(int level) {
+-        mState.mDrawable.setLevel(level);
++        if (mState.mDrawable != null) mState.mDrawable.setLevel(level);
+         onBoundsChange(getBounds());
+ 
+         mState.mCurrentDegrees = mState.mFromDegrees +
+@@ -175,18 +177,18 @@ public class RotateDrawable extends DrawableWrapper implements Drawable.Callback
+ 
+     @Override
+     protected void onBoundsChange(Rect bounds) {
+-        mState.mDrawable.setBounds(bounds.left, bounds.top,
++        if (mState.mDrawable != null) mState.mDrawable.setBounds(bounds.left, bounds.top,
+                 bounds.right, bounds.bottom);
+     }
+ 
+     @Override
+     public int getIntrinsicWidth() {
+-        return mState.mDrawable.getIntrinsicWidth();
++        return mState.mDrawable != null ? mState.mDrawable.getIntrinsicWidth() : -1;
+     }
+ 
+     @Override
+     public int getIntrinsicHeight() {
+-        return mState.mDrawable.getIntrinsicHeight();
++        return mState.mDrawable != null ? mState.mDrawable.getIntrinsicHeight() : -1;
+     }
+ 
+     @Override
+@@ -279,7 +281,7 @@ public class RotateDrawable extends DrawableWrapper implements Drawable.Callback
+     @Override
+     public Drawable mutate() {
+         if (!mMutated && super.mutate() == this) {
+-            mState.mDrawable.mutate();
++            if (mState.mDrawable != null) mState.mDrawable.mutate();
+             mMutated = true;
+         }
+         return this;
+@@ -310,12 +312,14 @@ public class RotateDrawable extends DrawableWrapper implements Drawable.Callback
+ 
+         public RotateState(RotateState source, RotateDrawable owner, Resources res) {
+             if (source != null) {
++                if (source.mDrawable != null) {   // jbr [compat API 23]: copy without a child
+                 if (res != null) {
+                     mDrawable = source.mDrawable.getConstantState().newDrawable(res);
+                 } else {
+                     mDrawable = source.mDrawable.getConstantState().newDrawable();
+                 }
+                 mDrawable.setCallback(owner);
++                }
+                 mPivotXRel = source.mPivotXRel;
+                 mPivotX = source.mPivotX;
+                 mPivotYRel = source.mPivotYRel;
+@@ -343,7 +347,7 @@ public class RotateDrawable extends DrawableWrapper implements Drawable.Callback
+ 
+         public boolean canConstantState() {
+             if (!mCheckedConstantState) {
+-                mCanConstantState = mDrawable.getConstantState() != null;
++                mCanConstantState = mDrawable == null || mDrawable.getConstantState() != null;
+                 mCheckedConstantState = true;
+             }
+ 
+@@ -399,67 +403,85 @@ public class RotateDrawable extends DrawableWrapper implements Drawable.Callback
+ 
+ 
+ 
++
++    /**
++     * jbr [compat API 23]: DrawableWrapper.setDrawable — the rotated child may be set (or replaced) after inflation.
++     * @hide
++     */
++    public void setDrawable(Drawable dr) {
++        if (mState.mDrawable != null) mState.mDrawable.setCallback(null);
++        mState.mDrawable = dr;
++        mState.mCheckedConstantState = false;
++        if (dr != null) {
++            dr.setCallback(this);
++            dr.setVisible(isVisible(), true);
++            dr.setState(getState());
++            dr.setLevel(getLevel());
++            dr.setBounds(getBounds());
++        }
++        invalidateSelf();
++    }
+ 
+     // jbr-stubgen begin
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public float getFromDegrees() { return 0; }
++    public float getFromDegrees() { return mState.mFromDegrees; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public float getPivotX() { return 0; }
++    public float getPivotX() { return mState.mPivotX; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public float getPivotY() { return 0; }
++    public float getPivotY() { return mState.mPivotY; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public float getToDegrees() { return 0; }
++    public float getToDegrees() { return mState.mToDegrees; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean isPivotXRelative() { return false; }
++    public boolean isPivotXRelative() { return mState.mPivotXRel; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean isPivotYRelative() { return false; }
++    public boolean isPivotYRelative() { return mState.mPivotYRel; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setFromDegrees(float p0) {  }
++    public void setFromDegrees(float p0) { if (mState.mFromDegrees != p0) { mState.mFromDegrees = p0; invalidateSelf(); } }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setPivotX(float p0) {  }
++    public void setPivotX(float p0) { if (mState.mPivotX != p0) { mState.mPivotX = p0; invalidateSelf(); } }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setPivotXRelative(boolean p0) {  }
++    public void setPivotXRelative(boolean p0) { if (mState.mPivotXRel != p0) { mState.mPivotXRel = p0; invalidateSelf(); } }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setPivotY(float p0) {  }
++    public void setPivotY(float p0) { if (mState.mPivotY != p0) { mState.mPivotY = p0; invalidateSelf(); } }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setPivotYRelative(boolean p0) {  }
++    public void setPivotYRelative(boolean p0) { if (mState.mPivotYRel != p0) { mState.mPivotYRel = p0; invalidateSelf(); } }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setToDegrees(float p0) {  }
++    public void setToDegrees(float p0) { if (mState.mToDegrees != p0) { mState.mToDegrees = p0; invalidateSelf(); } }
+     // jbr-stubgen end
+ }
+diff --git a/media/java/android/media/AudioManager.java b/media/java/android/media/AudioManager.java
+index 54f2708f..71506d6a 100644
+--- a/media/java/android/media/AudioManager.java
++++ b/media/java/android/media/AudioManager.java
+@@ -2674,7 +2674,7 @@ public class AudioManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void registerMediaButtonEventReceiver(android.app.PendingIntent p0) {  }
++    public void registerMediaButtonEventReceiver(android.app.PendingIntent p0) { if (p0 != null) registerMediaButtonIntent(p0, new android.content.ComponentName(mContext.getPackageName(), "jbr.MediaButtonPendingIntent"));   /* API 18: the component only names the registration */ }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -2709,7 +2709,7 @@ public class AudioManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void unregisterMediaButtonEventReceiver(android.app.PendingIntent p0) {  }
++    public void unregisterMediaButtonEventReceiver(android.app.PendingIntent p0) { if (p0 != null) unregisterMediaButtonIntent(p0, new android.content.ComponentName(mContext.getPackageName(), "jbr.MediaButtonPendingIntent")); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+-- 
+2.56.1
+

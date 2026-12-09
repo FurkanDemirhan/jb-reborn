@@ -1,0 +1,375 @@
+From aa741c018fa42afa6cc2a8e0125b44417a300e4f Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Sun, 6 Dec 2026 12:27:02 +0300
+Subject: [PATCH] jbr [C90+C91]: flashlight QS tile and Do Not Disturb zen_mode
+
+Change-Id: I228d987dccae26f90c583702386a30ead4d77a85
+---
+ core/java/android/app/Notification.java       |  7 +-
+ .../java/android/app/NotificationManager.java | 23 ++++-
+ packages/SystemUI/AndroidManifest.xml         |  3 +
+ .../res/drawable/jbr_ic_qs_dnd_off.xml        |  6 ++
+ .../res/drawable/jbr_ic_qs_dnd_on.xml         |  6 ++
+ .../res/drawable/jbr_ic_qs_torch_off.xml      |  6 ++
+ .../res/drawable/jbr_ic_qs_torch_on.xml       |  6 ++
+ .../src/com/android/systemui/JbrTorch.java    | 83 +++++++++++++++++++
+ .../statusbar/phone/QuickSettings.java        | 56 +++++++++++++
+ .../server/NotificationManagerService.java    | 39 ++++++++-
+ 10 files changed, 231 insertions(+), 4 deletions(-)
+ create mode 100644 packages/SystemUI/res/drawable/jbr_ic_qs_dnd_off.xml
+ create mode 100644 packages/SystemUI/res/drawable/jbr_ic_qs_dnd_on.xml
+ create mode 100644 packages/SystemUI/res/drawable/jbr_ic_qs_torch_off.xml
+ create mode 100644 packages/SystemUI/res/drawable/jbr_ic_qs_torch_on.xml
+ create mode 100644 packages/SystemUI/src/com/android/systemui/JbrTorch.java
+
+diff --git a/core/java/android/app/Notification.java b/core/java/android/app/Notification.java
+index a28b8846..dc2117ac 100644
+--- a/core/java/android/app/Notification.java
++++ b/core/java/android/app/Notification.java
+@@ -1729,6 +1729,7 @@ public class Notification implements Parcelable
+             }
+             n.priority = mPriority;
+             n.extras = mExtras != null ? new Bundle(mExtras) : new Bundle();   // jbr [C56]: never null
++            n.category = n.extras.getString("jbr.category");   // jbr [C91]
+             if (mActions.size() > 0) {
+                 n.actions = new Action[mActions.size()];
+                 mActions.toArray(n.actions);
+@@ -1877,7 +1878,11 @@ public class Notification implements Parcelable
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.app.Notification.Builder setCategory(String p0) { return this; }
++    public android.app.Notification.Builder setCategory(String p0) {   // jbr [C91]: real (stored in extras, see NotificationManagerService zen filter)
++        if (mExtras == null) mExtras = new Bundle();
++        mExtras.putString("jbr.category", p0);
++        return this;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/app/NotificationManager.java b/core/java/android/app/NotificationManager.java
+index 1db39f0c..116b65ae 100644
+--- a/core/java/android/app/NotificationManager.java
++++ b/core/java/android/app/NotificationManager.java
+@@ -407,7 +407,19 @@ public class NotificationManager
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int getCurrentInterruptionFilter() { return 0; }
++    public int getCurrentInterruptionFilter() {   // jbr [C91]: real (Settings.Global zen_mode 0..3 -> filter 1..4)
++        try {
++            int z = android.provider.Settings.Global.getInt(mContext.getContentResolver(), "zen_mode", 0);
++            return z >= 0 && z <= 3 ? z + 1 : 0;
++        } catch (RuntimeException e) {
++            return 0;
++        }
++    }
++    /** @hide jbr [C91] */ public static final int INTERRUPTION_FILTER_UNKNOWN = 0;
++    /** @hide jbr [C91] */ public static final int INTERRUPTION_FILTER_ALL = 1;
++    /** @hide jbr [C91] */ public static final int INTERRUPTION_FILTER_PRIORITY = 2;
++    /** @hide jbr [C91] */ public static final int INTERRUPTION_FILTER_NONE = 3;
++    /** @hide jbr [C91] */ public static final int INTERRUPTION_FILTER_ALARMS = 4;
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -472,7 +484,14 @@ public class NotificationManager
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setInterruptionFilter(int p0) {  }
++    public void setInterruptionFilter(int filter) {   // jbr [C91]: needs WRITE_SECURE_SETTINGS, otherwise ignored
++        if (filter < 1 || filter > 4) return;
++        try {
++            android.provider.Settings.Global.putInt(mContext.getContentResolver(), "zen_mode", filter - 1);
++        } catch (RuntimeException e) {
++            Log.w(TAG, "setInterruptionFilter ignored: " + e);
++        }
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/packages/SystemUI/AndroidManifest.xml b/packages/SystemUI/AndroidManifest.xml
+index cfe70dc8..15b31cb3 100644
+--- a/packages/SystemUI/AndroidManifest.xml
++++ b/packages/SystemUI/AndroidManifest.xml
+@@ -8,6 +8,9 @@
+     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
+     <uses-permission android:name="android.permission.ACCESS_ALL_EXTERNAL_STORAGE" />
+     <uses-permission android:name="android.permission.WAKE_LOCK" />
++    <!-- jbr [C90]: flashlight tile -->
++    <uses-permission android:name="android.permission.CAMERA" />
++    <uses-permission android:name="android.permission.FLASHLIGHT" />
+ 
+     <uses-permission android:name="android.permission.INJECT_EVENTS" />
+     <uses-permission android:name="android.permission.WRITE_SETTINGS" />
+diff --git a/packages/SystemUI/res/drawable/jbr_ic_qs_dnd_off.xml b/packages/SystemUI/res/drawable/jbr_ic_qs_dnd_off.xml
+new file mode 100644
+index 00000000..0a1c77ed
+--- /dev/null
++++ b/packages/SystemUI/res/drawable/jbr_ic_qs_dnd_off.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- jbr [C91]: do-not-disturb tile icon, off: ring + bar -->
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item><shape android:shape="oval"><size android:width="32dp" android:height="32dp"/><stroke android:width="2dp" android:color="#FFBBBBBB"/><solid android:color="#00000000"/></shape></item>
++    <item android:left="8dp" android:top="14dp" android:right="8dp" android:bottom="14dp"><shape android:shape="rectangle"><solid android:color="#FFBBBBBB"/></shape></item>
++</layer-list>
+diff --git a/packages/SystemUI/res/drawable/jbr_ic_qs_dnd_on.xml b/packages/SystemUI/res/drawable/jbr_ic_qs_dnd_on.xml
+new file mode 100644
+index 00000000..b2f93806
+--- /dev/null
++++ b/packages/SystemUI/res/drawable/jbr_ic_qs_dnd_on.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- jbr [C91]: do-not-disturb tile icon, on: red ring + bar -->
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item><shape android:shape="oval"><size android:width="32dp" android:height="32dp"/><stroke android:width="2dp" android:color="#FFFF5252"/><solid android:color="#00000000"/></shape></item>
++    <item android:left="8dp" android:top="14dp" android:right="8dp" android:bottom="14dp"><shape android:shape="rectangle"><solid android:color="#FFFF5252"/></shape></item>
++</layer-list>
+diff --git a/packages/SystemUI/res/drawable/jbr_ic_qs_torch_off.xml b/packages/SystemUI/res/drawable/jbr_ic_qs_torch_off.xml
+new file mode 100644
+index 00000000..a1f346ff
+--- /dev/null
++++ b/packages/SystemUI/res/drawable/jbr_ic_qs_torch_off.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- jbr [C90]: flashlight tile icon, off: ring + small dot -->
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item><shape android:shape="oval"><size android:width="32dp" android:height="32dp"/><stroke android:width="2dp" android:color="#FFBBBBBB"/><solid android:color="#00000000"/></shape></item>
++    <item android:left="10dp" android:top="10dp" android:right="10dp" android:bottom="10dp"><shape android:shape="oval"><solid android:color="#FFBBBBBB"/></shape></item>
++</layer-list>
+diff --git a/packages/SystemUI/res/drawable/jbr_ic_qs_torch_on.xml b/packages/SystemUI/res/drawable/jbr_ic_qs_torch_on.xml
+new file mode 100644
+index 00000000..3945c05d
+--- /dev/null
++++ b/packages/SystemUI/res/drawable/jbr_ic_qs_torch_on.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- jbr [C90]: flashlight tile icon, on: yellow ring + filled disc -->
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item><shape android:shape="oval"><size android:width="32dp" android:height="32dp"/><stroke android:width="2dp" android:color="#FFFFD54F"/><solid android:color="#00000000"/></shape></item>
++    <item android:left="6dp" android:top="6dp" android:right="6dp" android:bottom="6dp"><shape android:shape="oval"><solid android:color="#FFFFD54F"/></shape></item>
++</layer-list>
+diff --git a/packages/SystemUI/src/com/android/systemui/JbrTorch.java b/packages/SystemUI/src/com/android/systemui/JbrTorch.java
+new file mode 100644
+index 00000000..41f20a4b
+--- /dev/null
++++ b/packages/SystemUI/src/com/android/systemui/JbrTorch.java
+@@ -0,0 +1,83 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package com.android.systemui;
++
++import android.graphics.SurfaceTexture;
++import android.hardware.Camera;
++import android.os.Handler;
++import android.os.Looper;
++import android.util.Log;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * jbr [C90]: flashlight for the Quick Settings tile. Camera HAL1 has no torch-only mode, so the torch is "camera open + flash mode torch +
++ * preview running into a throw-away SurfaceTexture" (the usual 4.x flashlight recipe). Limits: the camera is busy while the torch is on
++ * (the Camera app then reports "camera in use"); an automatic switch-off after 15 minutes protects the LED and the battery.
++ */
++public final class JbrTorch {
++    private static final String TAG = "JbrTorch";
++    private static final long AUTO_OFF_MS = 15 * 60 * 1000;
++
++    public interface Listener { void onTorchChanged(boolean on); }
++
++    private static final Handler sHandler = new Handler(Looper.getMainLooper());
++    private static final ArrayList<Listener> sListeners = new ArrayList<Listener>();
++    private static Camera sCamera;
++    private static SurfaceTexture sTexture;
++    private static final Runnable sAutoOff = new Runnable() { public void run() { set(false); } };
++
++    private JbrTorch() { }
++
++    public static synchronized boolean isOn() { return sCamera != null; }
++
++    public static synchronized void addListener(Listener l) { sListeners.add(l); }
++
++    /** @return true when the torch is in the requested state afterwards */
++    public static synchronized boolean set(boolean on) {
++        if (on == (sCamera != null)) return true;
++        if (on) {
++            Camera c = null;
++            try {
++                c = Camera.open();
++                Camera.Parameters p = c.getParameters();
++                List<String> modes = p.getSupportedFlashModes();
++                if (modes == null || !modes.contains(Camera.Parameters.FLASH_MODE_TORCH)) {
++                    Log.w(TAG, "no torch flash mode");
++                    c.release();
++                    return false;
++                }
++                p.setFlashMode(Camera.Parameters.FLASH_MODE_TORCH);
++                c.setParameters(p);
++                sTexture = new SurfaceTexture(0);
++                c.setPreviewTexture(sTexture);
++                c.startPreview();
++                sCamera = c;
++            } catch (Exception e) {
++                Log.w(TAG, "torch on failed (camera busy?)", e);
++                if (c != null) try { c.release(); } catch (Exception ignored) { }
++                sTexture = null;
++                return false;
++            }
++            sHandler.removeCallbacks(sAutoOff);
++            sHandler.postDelayed(sAutoOff, AUTO_OFF_MS);
++        } else {
++            sHandler.removeCallbacks(sAutoOff);
++            try { sCamera.stopPreview(); } catch (Exception ignored) { }
++            try { sCamera.release(); } catch (Exception ignored) { }
++            sCamera = null;
++            if (sTexture != null) { sTexture.release(); sTexture = null; }
++        }
++        final boolean state = on;
++        for (final Listener l : new ArrayList<Listener>(sListeners)) {
++            sHandler.post(new Runnable() { public void run() { l.onTorchChanged(state); } });
++        }
++        return true;
++    }
++}
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/QuickSettings.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/QuickSettings.java
+index 1e41d568..d6521357 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/QuickSettings.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/QuickSettings.java
+@@ -610,6 +610,62 @@ class QuickSettings {
+         });
+         jbrAdd(parent, airplaneTile, "airplane");
+ 
++        // jbr [C90]: Flashlight (opt-in: hidden unless "flashlight" is in jbr_qs_tiles)
++        final QuickSettingsTileView torchTile = (QuickSettingsTileView)
++                inflater.inflate(R.layout.quick_settings_tile, parent, false);
++        torchTile.setContent(R.layout.quick_settings_tile_airplane, inflater);
++        final TextView torchTv = (TextView) torchTile.findViewById(R.id.airplane_mode_textview);
++        final Runnable torchRefresh = new Runnable() {
++            public void run() {
++                boolean on = com.android.systemui.JbrTorch.isOn();
++                torchTv.setCompoundDrawablesWithIntrinsicBounds(0,
++                        on ? R.drawable.jbr_ic_qs_torch_on : R.drawable.jbr_ic_qs_torch_off, 0, 0);
++                torchTv.setText("Flashlight");
++                torchTile.setContentDescription("Flashlight " + (on ? "on" : "off"));
++            }
++        };
++        torchRefresh.run();
++        com.android.systemui.JbrTorch.addListener(new com.android.systemui.JbrTorch.Listener() {
++            public void onTorchChanged(boolean on) { torchRefresh.run(); }
++        });
++        torchTile.setOnClickListener(new View.OnClickListener() {
++            public void onClick(View v) {
++                com.android.systemui.JbrTorch.set(!com.android.systemui.JbrTorch.isOn());
++                torchRefresh.run();
++            }
++        });
++        torchTile.setVisibility(View.GONE);   // shown by jbrApplyTiles() when listed
++        jbrAdd(parent, torchTile, "flashlight");
++
++        // jbr [C91]: Do Not Disturb (opt-in: hidden unless "dnd" is in jbr_qs_tiles); off -> priority only -> silence -> off
++        final QuickSettingsTileView dndTile = (QuickSettingsTileView)
++                inflater.inflate(R.layout.quick_settings_tile, parent, false);
++        dndTile.setContent(R.layout.quick_settings_tile_airplane, inflater);
++        final TextView dndTv = (TextView) dndTile.findViewById(R.id.airplane_mode_textview);
++        final Runnable dndRefresh = new Runnable() {
++            public void run() {
++                int z = Settings.Global.getInt(mContext.getContentResolver(), "zen_mode", 0);
++                dndTv.setCompoundDrawablesWithIntrinsicBounds(0, z != 0 ? R.drawable.jbr_ic_qs_dnd_on : R.drawable.jbr_ic_qs_dnd_off, 0, 0);
++                String label = z == 1 ? "Priority only" : z == 2 ? "Silence" : z == 3 ? "Alarms only" : "Do not disturb";
++                dndTv.setText(label);
++                dndTile.setContentDescription(label);
++            }
++        };
++        dndRefresh.run();
++        mContext.getContentResolver().registerContentObserver(Settings.Global.getUriFor("zen_mode"), false,
++                new android.database.ContentObserver(new Handler()) {
++                    @Override public void onChange(boolean selfChange) { dndRefresh.run(); }
++                });
++        dndTile.setOnClickListener(new View.OnClickListener() {
++            public void onClick(View v) {
++                int z = Settings.Global.getInt(mContext.getContentResolver(), "zen_mode", 0);
++                Settings.Global.putInt(mContext.getContentResolver(), "zen_mode", z == 0 ? 1 : z == 1 ? 2 : 0);
++                dndRefresh.run();
++            }
++        });
++        dndTile.setVisibility(View.GONE);   // shown by jbrApplyTiles() when listed
++        jbrAdd(parent, dndTile, "dnd");
++
+         // Bluetooth
+         if (mModel.deviceSupportsBluetooth()) {
+             final QuickSettingsTileView bluetoothTile = (QuickSettingsTileView)
+diff --git a/services/java/com/android/server/NotificationManagerService.java b/services/java/com/android/server/NotificationManagerService.java
+index e981dd8e..18408cf7 100755
+--- a/services/java/com/android/server/NotificationManagerService.java
++++ b/services/java/com/android/server/NotificationManagerService.java
+@@ -593,6 +593,7 @@ public class NotificationManagerService extends INotificationManager.Stub
+             ContentResolver resolver = mContext.getContentResolver();
+             resolver.registerContentObserver(Settings.System.getUriFor(
+                     Settings.System.NOTIFICATION_LIGHT_PULSE), false, this);
++            resolver.registerContentObserver(Settings.Global.getUriFor("zen_mode"), false, this);   // jbr [C91]
+             update();
+         }
+ 
+@@ -608,6 +609,42 @@ public class NotificationManagerService extends INotificationManager.Stub
+                 mNotificationPulseEnabled = pulseEnabled;
+                 updateNotificationPulse();
+             }
++            jbrZenChanged();   // jbr [C91]
++        }
++    }
++
++    // jbr [C91]: Do Not Disturb. Settings.Global zen_mode: 0 off, 1 priority only, 2 no interruptions, 3 alarms only (Android 5.0 numbering).
++    private boolean jbrZenSuppresses(String pkg, Notification n) {
++        int z = Settings.Global.getInt(mContext.getContentResolver(), "zen_mode", 0);
++        if (z == 0) return false;
++        String cat = n.category;
++        if (cat == null && n.extras != null) cat = n.extras.getString("jbr.category");
++        boolean alarm = "alarm".equals(cat) || "com.android.deskclock".equals(pkg);
++        if (z == 2) return true;
++        if (z == 3) return !alarm;
++        if (alarm || n.priority >= Notification.PRIORITY_MAX) return false;
++        if ("call".equals(cat) || "msg".equals(cat) || "event".equals(cat) || "reminder".equals(cat)) return false;
++        return !("com.android.phone".equals(pkg) || "com.android.mms".equals(pkg) || "android".equals(pkg));
++    }
++
++    // modes 2 and 3 silence the ringer; the previous ringer mode (+1, 0 = none saved) is kept in Settings.System jbr_zen_prev_ringer
++    private void jbrZenChanged() {
++        try {
++            ContentResolver cr = mContext.getContentResolver();
++            int z = Settings.Global.getInt(cr, "zen_mode", 0);
++            int prev = Settings.System.getInt(cr, "jbr_zen_prev_ringer", 0);
++            AudioManager am = (AudioManager) mContext.getSystemService(Context.AUDIO_SERVICE);
++            if (am == null) return;
++            boolean quiet = (z == 2 || z == 3);
++            if (quiet && prev == 0) {
++                Settings.System.putInt(cr, "jbr_zen_prev_ringer", 1 + am.getRingerMode());
++                am.setRingerMode(AudioManager.RINGER_MODE_SILENT);
++            } else if (!quiet && prev != 0) {
++                Settings.System.putInt(cr, "jbr_zen_prev_ringer", 0);
++                am.setRingerMode(prev - 1);
++            }
++        } catch (RuntimeException e) {
++            Slog.w(TAG, "jbrZenChanged", e);
+         }
+     }
+ 
+@@ -1003,7 +1040,7 @@ public class NotificationManagerService extends INotificationManager.Stub
+         }
+ 
+         // Should this notification make noise, vibe, or use the LED?
+-        final boolean canInterrupt = (score >= SCORE_INTERRUPTION_THRESHOLD);
++        final boolean canInterrupt = (score >= SCORE_INTERRUPTION_THRESHOLD) && !jbrZenSuppresses(pkg, notification);   // jbr [C91]
+ 
+         synchronized (mNotificationList) {
+             NotificationRecord r = new NotificationRecord(pkg, tag, id, 
+-- 
+2.56.1
+

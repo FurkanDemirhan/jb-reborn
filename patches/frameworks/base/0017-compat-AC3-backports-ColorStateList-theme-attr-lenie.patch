@@ -1,0 +1,421 @@
+From bd194dba71fe91232c3d58940ffee1690d43ebfa Mon Sep 17 00:00:00 2001
+From: jbr <jbr@localhost>
+Date: Thu, 3 Dec 2026 05:16:08 +0300
+Subject: [PATCH] [compat AC3 backports] ColorStateList theme-attr leniency,
+ StateListAnimator, View tint/state-list animator, Handler.createAsync,
+ Path.isConvex, runtime-permission entry points,
+ Network/NetworkCapabilities/NetworkRequest/NetworkCallback
+
+Change-Id: I8d6981e7139900c8dc764bc13dbcc980d1f35415
+---
+ .../android/animation/AnimatorInflater.java   |  6 ++
+ .../android/animation/StateListAnimator.java  | 33 ++++++++++
+ core/java/android/app/Activity.java           | 20 ++++++
+ core/java/android/content/Context.java        |  5 ++
+ core/java/android/content/res/TypedArray.java |  4 ++
+ .../java/android/net/ConnectivityManager.java | 64 +++++++++++++++++++
+ core/java/android/net/Network.java            | 34 ++++++++++
+ .../java/android/net/NetworkCapabilities.java | 47 ++++++++++++++
+ core/java/android/net/NetworkRequest.java     | 19 ++++++
+ core/java/android/os/Handler.java             | 16 +++++
+ core/java/android/view/View.java              | 33 ++++++++++
+ graphics/java/android/graphics/Path.java      |  5 ++
+ 12 files changed, 286 insertions(+)
+ create mode 100644 core/java/android/animation/StateListAnimator.java
+ create mode 100644 core/java/android/net/Network.java
+ create mode 100644 core/java/android/net/NetworkCapabilities.java
+ create mode 100644 core/java/android/net/NetworkRequest.java
+
+diff --git a/core/java/android/animation/AnimatorInflater.java b/core/java/android/animation/AnimatorInflater.java
+index ed4036db..cfafe924 100644
+--- a/core/java/android/animation/AnimatorInflater.java
++++ b/core/java/android/animation/AnimatorInflater.java
+@@ -63,6 +63,12 @@ public class AnimatorInflater {
+      * @return The animator object reference by the specified id
+      * @throws android.content.res.Resources.NotFoundException when the animation cannot be loaded
+      */
++    /** jbr [compat API 21]: state-list animators are accepted but not interpreted; an empty one is returned. */
++    public static StateListAnimator loadStateListAnimator(Context context, int id)
++            throws android.content.res.Resources.NotFoundException {
++        return new StateListAnimator();
++    }
++
+     public static Animator loadAnimator(Context context, int id)
+             throws NotFoundException {
+ 
+diff --git a/core/java/android/animation/StateListAnimator.java b/core/java/android/animation/StateListAnimator.java
+new file mode 100644
+index 00000000..634077da
+--- /dev/null
++++ b/core/java/android/animation/StateListAnimator.java
+@@ -0,0 +1,33 @@
++/*
++ * jbr [compat]: backport of an API missing in Android 4.2; own implementation of the public API surface (Apache-2.0).
++ */
++package android.animation;
++
++import java.util.ArrayList;
++
++/** Animations bound to view states (API 21). States and animators are stored; they are not run by this platform. */
++public class StateListAnimator implements Cloneable {
++    private final ArrayList<int[]> mSpecs = new ArrayList<int[]>();
++    private final ArrayList<Animator> mAnimators = new ArrayList<Animator>();
++
++    public void addState(int[] specs, Animator animator) {
++        mSpecs.add(specs);
++        mAnimators.add(animator);
++    }
++
++    public void jumpToCurrentState() {
++        for (Animator a : mAnimators) {
++            if (a.isRunning()) {
++                a.end();
++            }
++        }
++    }
++
++    @Override
++    public StateListAnimator clone() {
++        StateListAnimator c = new StateListAnimator();
++        c.mSpecs.addAll(mSpecs);
++        c.mAnimators.addAll(mAnimators);
++        return c;
++    }
++}
+diff --git a/core/java/android/app/Activity.java b/core/java/android/app/Activity.java
+index be4abc4a..91067753 100644
+--- a/core/java/android/app/Activity.java
++++ b/core/java/android/app/Activity.java
+@@ -5306,4 +5306,24 @@ public class Activity extends ContextThemeWrapper
+             }
+         }
+     }
++
++    /** jbr [compat API 23]: permissions are granted at install time on this platform. */
++    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
++    }
++
++    public final void requestPermissions(final String[] permissions, final int requestCode) {
++        final int[] results = new int[permissions == null ? 0 : permissions.length];
++        for (int i = 0; i < results.length; i++) {
++            results[i] = checkPermission(permissions[i], android.os.Process.myPid(), android.os.Process.myUid());
++        }
++        runOnUiThread(new Runnable() {
++            public void run() {
++                onRequestPermissionsResult(requestCode, permissions, results);
++            }
++        });
++    }
++
++    public boolean shouldShowRequestPermissionRationale(String permission) {
++        return false;
++    }
+ }
+diff --git a/core/java/android/content/Context.java b/core/java/android/content/Context.java
+index aef35756..50a3f727 100644
+--- a/core/java/android/content/Context.java
++++ b/core/java/android/content/Context.java
+@@ -1857,6 +1857,11 @@ public abstract class Context {
+      */
+     public abstract Object getSystemService(String name);
+ 
++    /** jbr [compat API 23] */
++    public int checkSelfPermission(String permission) {
++        return checkPermission(permission, android.os.Process.myPid(), android.os.Process.myUid());
++    }
++
+     /**
+      * jbr [compat API 23]: type-safe system service lookup. Maps the service class to its 4.2 service name.
+      * Returns null for classes that are not system services on this platform.
+diff --git a/core/java/android/content/res/TypedArray.java b/core/java/android/content/res/TypedArray.java
+index 502dbfb3..ec2804ff 100644
+--- a/core/java/android/content/res/TypedArray.java
++++ b/core/java/android/content/res/TypedArray.java
+@@ -345,6 +345,10 @@ public class TypedArray {
+     public ColorStateList getColorStateList(int index) {
+         final TypedValue value = mValue;
+         if (getValueAt(index*AssetManager.STYLE_NUM_ENTRIES, value)) {
++            if (value.type == TypedValue.TYPE_ATTRIBUTE) {
++                // jbr [compat]: unresolved theme attribute (API 21+ attr missing from this theme) = not set
++                return null;
++            }
+             return mResources.loadColorStateList(value, value.resourceId);
+         }
+         return null;
+diff --git a/core/java/android/net/ConnectivityManager.java b/core/java/android/net/ConnectivityManager.java
+index 6ff1a339..1ce4bbc8 100644
+--- a/core/java/android/net/ConnectivityManager.java
++++ b/core/java/android/net/ConnectivityManager.java
+@@ -940,4 +940,68 @@ public class ConnectivityManager {
+         }
+     }
+ 
++
++    // ---- jbr [compat API 21-24]: Network based API on top of the legacy NetworkInfo ----
++
++    private static NetworkCapabilities jbrCapabilities(NetworkInfo info) {
++        int transport;
++        switch (info.getType()) {
++            case TYPE_WIFI: transport = NetworkCapabilities.TRANSPORT_WIFI; break;
++            case TYPE_ETHERNET: transport = NetworkCapabilities.TRANSPORT_ETHERNET; break;
++            case TYPE_BLUETOOTH: transport = NetworkCapabilities.TRANSPORT_BLUETOOTH; break;
++            default: transport = NetworkCapabilities.TRANSPORT_CELLULAR; break;
++        }
++        return new NetworkCapabilities(transport, isActiveNetworkMetered_(info));
++    }
++
++    private static boolean isActiveNetworkMetered_(NetworkInfo info) {
++        return info.getType() != TYPE_WIFI && info.getType() != TYPE_ETHERNET;
++    }
++
++    public Network getActiveNetwork() {
++        NetworkInfo info = getActiveNetworkInfo();
++        return (info != null && info.isConnected()) ? new Network(info.getType() + 100) : null;
++    }
++
++    public NetworkInfo getNetworkInfo(Network network) {
++        return network == null ? null : getActiveNetworkInfo();
++    }
++
++    public NetworkCapabilities getNetworkCapabilities(Network network) {
++        NetworkInfo info = getNetworkInfo(network);
++        return info == null ? null : jbrCapabilities(info);
++    }
++
++    public Network[] getAllNetworks() {
++        Network n = getActiveNetwork();
++        return n == null ? new Network[0] : new Network[] { n };
++    }
++
++    /** Callback for network changes (API 21). Only the initial "available" event is delivered on this platform. */
++    public static class NetworkCallback {
++        public void onAvailable(Network network) { }
++        public void onLosing(Network network, int maxMsToLive) { }
++        public void onLost(Network network) { }
++        public void onUnavailable() { }
++        public void onCapabilitiesChanged(Network network, NetworkCapabilities networkCapabilities) { }
++    }
++
++    public void registerNetworkCallback(NetworkRequest request, final NetworkCallback callback) {
++        final Network n = getActiveNetwork();
++        if (n != null && callback != null) {
++            new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
++                public void run() {
++                    callback.onAvailable(n);
++                    callback.onCapabilitiesChanged(n, getNetworkCapabilities(n));
++                }
++            });
++        }
++    }
++
++    public void registerDefaultNetworkCallback(NetworkCallback callback) {
++        registerNetworkCallback(null, callback);
++    }
++
++    public void unregisterNetworkCallback(NetworkCallback callback) {
++    }
+ }
+diff --git a/core/java/android/net/Network.java b/core/java/android/net/Network.java
+new file mode 100644
+index 00000000..84f827e6
+--- /dev/null
++++ b/core/java/android/net/Network.java
+@@ -0,0 +1,34 @@
++/*
++ * jbr [compat]: backport of an API missing in Android 4.2; own implementation of the public API surface (Apache-2.0).
++ */
++package android.net;
++
++import java.io.IOException;
++import java.net.InetAddress;
++import java.net.URL;
++import java.net.URLConnection;
++import java.net.UnknownHostException;
++import javax.net.SocketFactory;
++
++/** A network (API 21). This platform has one logical default network; sockets are not bound per network. */
++public class Network {
++    /** @hide */
++    public final int netId;
++
++    /** @hide */
++    public Network(int netId) {
++        this.netId = netId;
++    }
++
++    public SocketFactory getSocketFactory() { return SocketFactory.getDefault(); }
++    public URLConnection openConnection(URL url) throws IOException { return url.openConnection(); }
++    public InetAddress[] getAllByName(String host) throws UnknownHostException { return InetAddress.getAllByName(host); }
++    public InetAddress getByName(String host) throws UnknownHostException { return InetAddress.getByName(host); }
++    public void bindSocket(java.net.Socket socket) throws IOException { }
++    public void bindSocket(java.net.DatagramSocket socket) throws IOException { }
++    public long getNetworkHandle() { return netId; }
++
++    @Override public boolean equals(Object o) { return o instanceof Network && ((Network) o).netId == netId; }
++    @Override public int hashCode() { return netId * 11; }
++    @Override public String toString() { return Integer.toString(netId); }
++}
+diff --git a/core/java/android/net/NetworkCapabilities.java b/core/java/android/net/NetworkCapabilities.java
+new file mode 100644
+index 00000000..04c1b580
+--- /dev/null
++++ b/core/java/android/net/NetworkCapabilities.java
+@@ -0,0 +1,47 @@
++/*
++ * jbr [compat]: backport of an API missing in Android 4.2; own implementation of the public API surface (Apache-2.0).
++ */
++package android.net;
++
++/** Capabilities of a network (API 21), derived from the legacy NetworkInfo type. */
++public final class NetworkCapabilities {
++    public static final int NET_CAPABILITY_INTERNET = 12;
++    public static final int NET_CAPABILITY_NOT_METERED = 11;
++    public static final int NET_CAPABILITY_NOT_RESTRICTED = 13;
++    public static final int NET_CAPABILITY_TRUSTED = 14;
++    public static final int NET_CAPABILITY_NOT_VPN = 15;
++    public static final int NET_CAPABILITY_VALIDATED = 16;
++    public static final int TRANSPORT_CELLULAR = 0;
++    public static final int TRANSPORT_WIFI = 1;
++    public static final int TRANSPORT_BLUETOOTH = 2;
++    public static final int TRANSPORT_ETHERNET = 3;
++    public static final int TRANSPORT_VPN = 4;
++
++    private final int mTransport;
++    private final boolean mMetered;
++
++    /** @hide */
++    public NetworkCapabilities(int transport, boolean metered) {
++        mTransport = transport;
++        mMetered = metered;
++    }
++
++    public boolean hasTransport(int transportType) { return transportType == mTransport; }
++
++    public boolean hasCapability(int capability) {
++        switch (capability) {
++            case NET_CAPABILITY_INTERNET:
++            case NET_CAPABILITY_NOT_RESTRICTED:
++            case NET_CAPABILITY_TRUSTED:
++            case NET_CAPABILITY_NOT_VPN:
++            case NET_CAPABILITY_VALIDATED:
++                return true;
++            case NET_CAPABILITY_NOT_METERED:
++                return !mMetered;
++            default:
++                return false;
++        }
++    }
++
++    @Override public String toString() { return "[ Transports: " + mTransport + (mMetered ? " metered" : " unmetered") + " ]"; }
++}
+diff --git a/core/java/android/net/NetworkRequest.java b/core/java/android/net/NetworkRequest.java
+new file mode 100644
+index 00000000..e6f7295b
+--- /dev/null
++++ b/core/java/android/net/NetworkRequest.java
+@@ -0,0 +1,19 @@
++/*
++ * jbr [compat]: backport of an API missing in Android 4.2; own implementation of the public API surface (Apache-2.0).
++ */
++package android.net;
++
++/** A request for a network (API 21); this platform matches any connected network. */
++public class NetworkRequest {
++    NetworkRequest() {
++    }
++
++    public static class Builder {
++        public Builder() { }
++        public Builder addCapability(int capability) { return this; }
++        public Builder removeCapability(int capability) { return this; }
++        public Builder addTransportType(int transportType) { return this; }
++        public Builder removeTransportType(int transportType) { return this; }
++        public NetworkRequest build() { return new NetworkRequest(); }
++    }
++}
+diff --git a/core/java/android/os/Handler.java b/core/java/android/os/Handler.java
+index 94de4487..90916121 100644
+--- a/core/java/android/os/Handler.java
++++ b/core/java/android/os/Handler.java
+@@ -781,4 +781,20 @@ public class Handler {
+             return true;
+         }
+     }
++
++    /** jbr [compat API 28]: asynchronous-message handlers are not distinguished on this platform. */
++    public static Handler createAsync(Looper looper) {
++        return new Handler(looper);
++    }
++
++    public static Handler createAsync(Looper looper, Callback callback) {
++        return new Handler(looper, callback);
++    }
++
++    /** jbr [compat API 28]: posts with a token that removeCallbacksAndMessages(token) can cancel. */
++    public final boolean postDelayed(Runnable r, Object token, long delayMillis) {
++        Message m = Message.obtain(this, r);
++        m.obj = token;
++        return sendMessageDelayed(m, delayMillis);
++    }
+ }
+diff --git a/core/java/android/view/View.java b/core/java/android/view/View.java
+index 33d3d84e..7de423a9 100644
+--- a/core/java/android/view/View.java
++++ b/core/java/android/view/View.java
+@@ -14056,6 +14056,39 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+     public float getTransitionAlpha() { return mJbrTransitionAlpha; }
+     public void setTransitionAlpha(float alpha) { mJbrTransitionAlpha = alpha; }
+ 
++    private android.animation.StateListAnimator mJbrStateListAnimator;
++    private android.content.res.ColorStateList mJbrBackgroundTint;
++    private android.graphics.PorterDuff.Mode mJbrBackgroundTintMode = android.graphics.PorterDuff.Mode.SRC_IN;
++
++    /** jbr [compat API 21] */
++    public void setStateListAnimator(android.animation.StateListAnimator a) { mJbrStateListAnimator = a; }
++    public android.animation.StateListAnimator getStateListAnimator() { return mJbrStateListAnimator; }
++
++    /** jbr [compat API 21]: approximated with a colour filter on the background. */
++    public void setBackgroundTintList(android.content.res.ColorStateList tint) {
++        mJbrBackgroundTint = tint;
++        applyJbrBackgroundTint();
++    }
++    public android.content.res.ColorStateList getBackgroundTintList() { return mJbrBackgroundTint; }
++    public void setBackgroundTintMode(android.graphics.PorterDuff.Mode mode) {
++        mJbrBackgroundTintMode = mode;
++        applyJbrBackgroundTint();
++    }
++    public android.graphics.PorterDuff.Mode getBackgroundTintMode() { return mJbrBackgroundTintMode; }
++
++    private void applyJbrBackgroundTint() {
++        android.graphics.drawable.Drawable bg = getBackground();
++        if (bg == null) {
++            return;
++        }
++        if (mJbrBackgroundTint == null) {
++            bg.clearColorFilter();
++        } else {
++            bg.setColorFilter(mJbrBackgroundTint.getColorForState(getDrawableState(), mJbrBackgroundTint.getDefaultColor()),
++                    mJbrBackgroundTintMode != null ? mJbrBackgroundTintMode : android.graphics.PorterDuff.Mode.SRC_IN);
++        }
++    }
++
+     private float mJbrElevation;
+     private float mJbrTranslationZ;
+ 
+diff --git a/graphics/java/android/graphics/Path.java b/graphics/java/android/graphics/Path.java
+index f6b5ffc9..cca5de74 100644
+--- a/graphics/java/android/graphics/Path.java
++++ b/graphics/java/android/graphics/Path.java
+@@ -664,4 +664,9 @@ public class Path {
+                                                 int dst_path);
+     private static native void native_transform(int nPath, int matrix);
+     private static native void finalizer(int nPath);
++
++    /** jbr [compat API 21]: convexity is not tracked; reporting false is always a valid (conservative) answer. */
++    public boolean isConvex() {
++        return false;
++    }
+ }
+-- 
+2.56.1
+

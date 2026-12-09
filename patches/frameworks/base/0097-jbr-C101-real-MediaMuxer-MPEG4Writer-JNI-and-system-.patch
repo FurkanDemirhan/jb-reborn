@@ -1,0 +1,1217 @@
+From 295df588fad1396f6b3548333527efdc4b22c695 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Sun, 6 Dec 2026 19:05:51 +0300
+Subject: [PATCH] jbr [C101]: real MediaMuxer (MPEG4Writer JNI) and
+ /system/bin/screenrecord
+
+Change-Id: If43153b7d72fa495b67fa862c02ffa33d5109176
+---
+ cmds/screenrecord/Android.mk                  |  13 +
+ cmds/screenrecord/screenrecord.c              | 103 ++++
+ .../commands/screenrecord/ScreenRecord.java   | 356 ++++++++++++++
+ core/java/android/media/MediaMuxer.java       | 204 +++++++-
+ media/jni/Android.mk                          |   1 +
+ media/jni/android_media_MediaMuxer.cpp        | 439 ++++++++++++++++++
+ media/jni/android_media_MediaPlayer.cpp       |   6 +
+ 7 files changed, 1106 insertions(+), 16 deletions(-)
+ create mode 100644 cmds/screenrecord/Android.mk
+ create mode 100644 cmds/screenrecord/screenrecord.c
+ create mode 100644 cmds/screenrecord/src/com/android/commands/screenrecord/ScreenRecord.java
+ create mode 100644 media/jni/android_media_MediaMuxer.cpp
+
+diff --git a/cmds/screenrecord/Android.mk b/cmds/screenrecord/Android.mk
+new file mode 100644
+index 00000000..124acce6
+--- /dev/null
++++ b/cmds/screenrecord/Android.mk
+@@ -0,0 +1,13 @@
++# Copyright 2026 JB-Reborn Project
++LOCAL_PATH := $(call my-dir)
++
++include $(CLEAR_VARS)
++LOCAL_SRC_FILES := $(call all-subdir-java-files)
++LOCAL_MODULE := screenrecord
++include $(BUILD_JAVA_LIBRARY)
++
++include $(CLEAR_VARS)
++LOCAL_SRC_FILES := screenrecord.c
++LOCAL_MODULE := screenrecord
++LOCAL_MODULE_TAGS := optional
++include $(BUILD_EXECUTABLE)
+diff --git a/cmds/screenrecord/screenrecord.c b/cmds/screenrecord/screenrecord.c
+new file mode 100644
+index 00000000..38a735ca
+--- /dev/null
++++ b/cmds/screenrecord/screenrecord.c
+@@ -0,0 +1,103 @@
++/*
++ * Copyright 2026 JB-Reborn Project
++ *
++ * Native wrapper for /system/bin/screenrecord: spawns app_process running
++ * com.android.commands.screenrecord.ScreenRecord in its own process group,
++ * catching SIGINT/SIGHUP/SIGTERM to request a clean MP4 finalization (moov flush)
++ * over stdin pipe before exiting.
++ */
++
++#include <errno.h>
++#include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++static volatile sig_atomic_t gStop = 0;
++static int gCtrlWriteFd = -1;
++
++static void onSignal(int sig) {
++    (void)sig;
++    gStop = 1;
++    if (gCtrlWriteFd >= 0) {
++        const char ch = 'q';
++        ssize_t unused = write(gCtrlWriteFd, &ch, 1);
++        (void)unused;
++        close(gCtrlWriteFd);
++        gCtrlWriteFd = -1;
++    }
++    signal(SIGINT, SIG_DFL);
++    signal(SIGHUP, SIG_DFL);
++    signal(SIGTERM, SIG_DFL);
++}
++
++int main(int argc, char *argv[]) {
++    int pfd[2];
++    if (pipe(pfd) != 0) {
++        perror("pipe");
++        return 1;
++    }
++
++    pid_t pid = fork();
++    if (pid < 0) {
++        perror("fork");
++        return 1;
++    }
++
++    if (pid == 0) {
++        /* Run app_process in its own process group so Ctrl-C signals only the wrapper. */
++        setpgid(0, 0);
++        signal(SIGINT, SIG_IGN);
++        signal(SIGHUP, SIG_IGN);
++        close(pfd[1]);
++        dup2(pfd[0], STDIN_FILENO);
++        close(pfd[0]);
++
++        setenv("CLASSPATH", "/system/framework/screenrecord.jar", 1);
++
++        const int prefix = 3; /* app_process, /system/bin, ScreenRecord */
++        char **cargv = (char **)calloc(argc + prefix + 1, sizeof(char *));
++        if (!cargv) {
++            _exit(1);
++        }
++        int i;
++        cargv[0] = (char *)"/system/bin/app_process";
++        cargv[1] = (char *)"/system/bin";
++        cargv[2] = (char *)"com.android.commands.screenrecord.ScreenRecord";
++        for (i = 1; i < argc; ++i) {
++            cargv[prefix + i - 1] = argv[i];
++        }
++        cargv[prefix + argc - 1] = NULL;
++        execv("/system/bin/app_process", cargv);
++        perror("execv app_process");
++        _exit(127);
++    }
++
++    close(pfd[0]);
++    gCtrlWriteFd = pfd[1];
++
++    struct sigaction sa;
++    memset(&sa, 0, sizeof(sa));
++    sa.sa_handler = onSignal;
++    sigemptyset(&sa.sa_mask);
++    sigaction(SIGINT, &sa, NULL);
++    sigaction(SIGHUP, &sa, NULL);
++    sigaction(SIGTERM, &sa, NULL);
++
++    int status = 0;
++    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
++    }
++    if (gCtrlWriteFd >= 0) {
++        close(gCtrlWriteFd);
++        gCtrlWriteFd = -1;
++    }
++    if (WIFEXITED(status)) {
++        return WEXITSTATUS(status);
++    }
++    if (WIFSIGNALED(status)) {
++        return 128 + WTERMSIG(status);
++    }
++    return 1;
++}
+diff --git a/cmds/screenrecord/src/com/android/commands/screenrecord/ScreenRecord.java b/cmds/screenrecord/src/com/android/commands/screenrecord/ScreenRecord.java
+new file mode 100644
+index 00000000..c54e2c84
+--- /dev/null
++++ b/cmds/screenrecord/src/com/android/commands/screenrecord/ScreenRecord.java
+@@ -0,0 +1,356 @@
++/*
++ * Copyright 2013 The Android Open Source Project
++ * Copyright 2026 JB-Reborn Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.commands.screenrecord;
++
++import android.graphics.Rect;
++import android.hardware.display.DisplayManagerGlobal;
++import android.media.MediaCodec;
++import android.media.MediaCodecInfo;
++import android.media.MediaFormat;
++import android.media.MediaMuxer;
++import android.os.IBinder;
++import android.view.Display;
++import android.view.DisplayInfo;
++import android.view.Surface;
++import android.view.SurfaceControl;
++
++import java.io.IOException;
++import java.nio.ByteBuffer;
++
++/**
++ * jbr [C101]: /system/bin/screenrecord backed by C82/C100 MediaCodec.createInputSurface(),
++ * SurfaceControl display mirroring, and C101 MediaMuxer (MPEG4Writer).
++ */
++public final class ScreenRecord {
++    private static final int DEFAULT_BIT_RATE = 4000000;
++    private static final int MIN_BIT_RATE = 100000;
++    private static final int MAX_BIT_RATE = 100000000;
++    private static final int DEFAULT_TIME_LIMIT_SEC = 180;
++    private static final int COLOR_FormatSurface = 0x7F000789;
++    private static final String MIME_TYPE = "video/avc";
++
++    private static volatile boolean sStopRequested = false;
++
++    private static void usage() {
++        System.err.println(
++                "Usage: screenrecord [options] <filename>\n\n"
++                + "Records the device's display to a .mp4 file.\n\n"
++                + "Options:\n"
++                + "--size WIDTHxHEIGHT\n"
++                + "    Set the video size, e.g. \"480x800\". Default is the device's main display.\n"
++                + "--bit-rate RATE\n"
++                + "    Set the video bit rate, in bits per second. Default " + DEFAULT_BIT_RATE + ".\n"
++                + "--time-limit TIME\n"
++                + "    Set the maximum recording time, in seconds. Default / maximum is " + DEFAULT_TIME_LIMIT_SEC + ".\n"
++                + "--rotate\n"
++                + "    Rotate the output 90 degrees.\n"
++                + "--verbose\n"
++                + "    Display interesting information on stdout.\n"
++                + "--help\n"
++                + "    Show this message.\n");
++    }
++
++    private static int align16(int v) {
++        return Math.max(16, (v + 8) & ~15);
++    }
++
++    private static void startStopWatcher() {
++        Thread t = new Thread("screenrecord-ctrl") {
++            @Override
++            public void run() {
++                try {
++                    while (System.in.read() >= 0) {
++                        sStopRequested = true;
++                        break;
++                    }
++                    sStopRequested = true;
++                } catch (IOException ignored) {
++                    sStopRequested = true;
++                }
++            }
++        };
++        t.setDaemon(true);
++        t.start();
++    }
++
++    private static int startMuxer(MediaCodec encoder, MediaMuxer muxer, int videoW, int videoH, byte[] csdCache, boolean verbose) {
++        MediaFormat outFmt = null;
++        try {
++            outFmt = encoder.getOutputFormat();
++        } catch (IllegalStateException ignored) {
++            // 4.2.2 encoders that emit BUFFER_FLAG_CODEC_CONFIG without INFO_OUTPUT_FORMAT_CHANGED lack mOutputFormat natively.
++        }
++        if (outFmt == null) {
++            outFmt = MediaFormat.createVideoFormat(MIME_TYPE, videoW, videoH);
++        } else {
++            if (!outFmt.containsKey(MediaFormat.KEY_MIME)) outFmt.setString(MediaFormat.KEY_MIME, MIME_TYPE);
++            if (!outFmt.containsKey(MediaFormat.KEY_WIDTH)) outFmt.setInteger(MediaFormat.KEY_WIDTH, videoW);
++            if (!outFmt.containsKey(MediaFormat.KEY_HEIGHT)) outFmt.setInteger(MediaFormat.KEY_HEIGHT, videoH);
++        }
++        if (csdCache != null && !outFmt.containsKey("csd-0")) {
++            outFmt.setByteBuffer("csd-0", ByteBuffer.wrap(csdCache));
++        }
++        int trackIndex = muxer.addTrack(outFmt);
++        muxer.start();
++        if (verbose) {
++            System.out.println("Muxer started (" + outFmt + ")");
++        }
++        return trackIndex;
++    }
++
++    public static void main(String[] args) {
++        boolean verbose = false;
++        boolean rotate = false;
++        boolean sizeSpecified = false;
++        int reqWidth = 0;
++        int reqHeight = 0;
++        int bitRate = DEFAULT_BIT_RATE;
++        int timeLimitSec = DEFAULT_TIME_LIMIT_SEC;
++        String fileName = null;
++
++        for (int i = 0; i < args.length; i++) {
++            String arg = args[i];
++            if ("--help".equals(arg) || "-h".equals(arg)) {
++                usage();
++                System.exit(0);
++            } else if ("--verbose".equals(arg)) {
++                verbose = true;
++            } else if ("--rotate".equals(arg)) {
++                rotate = true;
++            } else if ("--size".equals(arg)) {
++                if (i + 1 >= args.length) {
++                    System.err.println("Missing value for --size");
++                    System.exit(2);
++                }
++                String[] parts = args[++i].split("x");
++                if (parts.length != 2) {
++                    System.err.println("Invalid size '" + args[i] + "', must be WIDTHxHEIGHT");
++                    System.exit(2);
++                }
++                try {
++                    reqWidth = Integer.parseInt(parts[0]);
++                    reqHeight = Integer.parseInt(parts[1]);
++                } catch (NumberFormatException e) {
++                    System.err.println("Invalid size '" + args[i] + "'");
++                    System.exit(2);
++                }
++                if (reqWidth <= 0 || reqHeight <= 0) {
++                    System.err.println("Invalid size " + reqWidth + "x" + reqHeight);
++                    System.exit(2);
++                }
++                sizeSpecified = true;
++            } else if ("--bit-rate".equals(arg)) {
++                if (i + 1 >= args.length) {
++                    System.err.println("Missing value for --bit-rate");
++                    System.exit(2);
++                }
++                try {
++                    bitRate = Integer.parseInt(args[++i]);
++                } catch (NumberFormatException e) {
++                    System.err.println("Invalid bit-rate '" + args[i] + "'");
++                    System.exit(2);
++                }
++                if (bitRate < MIN_BIT_RATE || bitRate > MAX_BIT_RATE) {
++                    System.err.println("Bit rate " + bitRate + "bps outside [" + MIN_BIT_RATE + "," + MAX_BIT_RATE + "]");
++                    System.exit(2);
++                }
++            } else if ("--time-limit".equals(arg)) {
++                if (i + 1 >= args.length) {
++                    System.err.println("Missing value for --time-limit");
++                    System.exit(2);
++                }
++                try {
++                    timeLimitSec = Integer.parseInt(args[++i]);
++                } catch (NumberFormatException e) {
++                    System.err.println("Invalid time-limit '" + args[i] + "'");
++                    System.exit(2);
++                }
++                if (timeLimitSec <= 0 || timeLimitSec > DEFAULT_TIME_LIMIT_SEC) {
++                    System.err.println("Time limit " + timeLimitSec + "s outside [1," + DEFAULT_TIME_LIMIT_SEC + "]");
++                    System.exit(2);
++                }
++            } else if (arg.startsWith("-")) {
++                System.err.println("Unknown option: " + arg);
++                usage();
++                System.exit(2);
++            } else {
++                if (fileName != null) {
++                    System.err.println("Multiple output files specified");
++                    System.exit(2);
++                }
++                fileName = arg;
++            }
++        }
++
++        if (fileName == null) {
++            System.err.println("Must specify output file (see --help).");
++            System.exit(2);
++        }
++
++        startStopWatcher();
++
++        int exitCode = 0;
++        MediaCodec encoder = null;
++        MediaMuxer muxer = null;
++        Surface inputSurface = null;
++        IBinder display = null;
++
++        try {
++            DisplayInfo di = DisplayManagerGlobal.getInstance().getDisplayInfo(Display.DEFAULT_DISPLAY);
++            if (di == null) {
++                throw new RuntimeException("Unable to query default display info");
++            }
++            int dispW = di.logicalWidth;
++            int dispH = di.logicalHeight;
++            int videoW = sizeSpecified ? align16(reqWidth) : align16(dispW);
++            int videoH = sizeSpecified ? align16(reqHeight) : align16(dispH);
++            if (rotate) {
++                int tmp = videoW;
++                videoW = videoH;
++                videoH = tmp;
++            }
++
++            if (verbose) {
++                System.out.println("Main display is " + dispW + "x" + dispH + " @60.0fps (orientation=" + di.rotation + ")");
++                System.out.println("Configuring recorder for " + videoW + "x" + videoH + " " + MIME_TYPE
++                        + " at " + (bitRate / 1000000.0f) + "Mbps");
++            }
++
++            MediaFormat format = MediaFormat.createVideoFormat(MIME_TYPE, videoW, videoH);
++            format.setInteger(MediaFormat.KEY_COLOR_FORMAT, COLOR_FormatSurface);
++            format.setInteger(MediaFormat.KEY_BIT_RATE, bitRate);
++            format.setInteger(MediaFormat.KEY_FRAME_RATE, 30);
++            format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
++            format.setLong("repeat-previous-frame-after", 100000L);
++
++            encoder = MediaCodec.createEncoderByType(MIME_TYPE);
++            encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
++            inputSurface = encoder.createInputSurface();
++            encoder.start();
++
++            display = SurfaceControl.createDisplay("screenrecord", false);
++            Rect layerStackRect = new Rect(0, 0, dispW, dispH);
++            // Letterbox/pillarbox aspect-preserving rect inside (videoW, videoH).
++            int srcW = rotate ? dispH : dispW;
++            int srcH = rotate ? dispW : dispH;
++            int outW, outH;
++            if (videoH * srcW > videoW * srcH) {
++                outW = videoW;
++                outH = (srcH * videoW) / srcW;
++            } else {
++                outW = (srcW * videoH) / srcH;
++                outH = videoH;
++            }
++            int offX = (videoW - outW) / 2;
++            int offY = (videoH - outH) / 2;
++            Rect displayRect = new Rect(offX, offY, offX + outW, offY + outH);
++
++            SurfaceControl.openTransaction();
++            try {
++                SurfaceControl.setDisplaySurface(display, inputSurface);
++                SurfaceControl.setDisplayProjection(display, rotate ? Surface.ROTATION_90 : Surface.ROTATION_0,
++                        layerStackRect, displayRect);
++                SurfaceControl.setDisplayLayerStack(display, di.layerStack);
++            } finally {
++                SurfaceControl.closeTransaction();
++            }
++
++            muxer = new MediaMuxer(fileName, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
++
++            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
++            int trackIndex = -1;
++            boolean muxerStarted = false;
++            boolean eosSent = false;
++            long deadlineNs = System.nanoTime() + (long) timeLimitSec * 1000000000L;
++            byte[] csdCache = null;
++
++            while (true) {
++                if (!eosSent && (sStopRequested || System.nanoTime() >= deadlineNs)) {
++                    if (verbose) {
++                        System.out.println("Stopping encoder...");
++                    }
++                    encoder.signalEndOfInputStream();
++                    eosSent = true;
++                }
++
++                int outIdx = encoder.dequeueOutputBuffer(info, 50000);
++                if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
++                    continue;
++                } else if (outIdx == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED) {
++                    continue;
++                } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
++                    if (!muxerStarted) {
++                        trackIndex = startMuxer(encoder, muxer, videoW, videoH, csdCache, verbose);
++                        muxerStarted = true;
++                    }
++                } else if (outIdx >= 0) {
++                    ByteBuffer encoded = encoder.getOutputBuffer(outIdx);
++                    if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
++                        if (!muxerStarted && info.size > 0) {
++                            csdCache = new byte[info.size];
++                            encoded.position(info.offset);
++                            encoded.limit(info.offset + info.size);
++                            encoded.get(csdCache);
++                        }
++                        info.size = 0;
++                    }
++
++                    if (info.size != 0) {
++                        if (!muxerStarted) {
++                            trackIndex = startMuxer(encoder, muxer, videoW, videoH, csdCache, verbose);
++                            muxerStarted = true;
++                        }
++                        encoded.position(info.offset);
++                        encoded.limit(info.offset + info.size);
++                        muxer.writeSampleData(trackIndex, encoded, info);
++                    }
++
++                    encoder.releaseOutputBuffer(outIdx, false);
++                    if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
++                        break;
++                    }
++                }
++            }
++
++            if (verbose) {
++                System.out.println("Recording complete: " + fileName);
++            }
++        } catch (Throwable t) {
++            System.err.println("ERROR: " + t);
++            t.printStackTrace(System.err);
++            exitCode = 1;
++        } finally {
++            if (display != null) {
++                SurfaceControl.destroyDisplay(display);
++            }
++            if (muxer != null) {
++                try { muxer.stop(); } catch (Throwable ignored) { }
++                try { muxer.release(); } catch (Throwable ignored) { }
++            }
++            if (encoder != null) {
++                try { encoder.stop(); } catch (Throwable ignored) { }
++                try { encoder.release(); } catch (Throwable ignored) { }
++            }
++            if (inputSurface != null) {
++                try { inputSurface.release(); } catch (Throwable ignored) { }
++            }
++        }
++
++        System.exit(exitCode);
++    }
++}
+diff --git a/core/java/android/media/MediaMuxer.java b/core/java/android/media/MediaMuxer.java
+index 68c15fe9..12b43b74 100644
+--- a/core/java/android/media/MediaMuxer.java
++++ b/core/java/android/media/MediaMuxer.java
+@@ -1,29 +1,201 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/*
++ * Copyright (C) 2013 The Android Open Source Project
++ * Copyright (C) 2026 JB-Reborn Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
+ 
+ package android.media;
+ 
++import java.io.FileDescriptor;
++import java.io.IOException;
++import java.io.RandomAccessFile;
++import java.nio.ByteBuffer;
++import java.util.Map;
++
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [C101]: Real API 18 MediaMuxer backed by Stagefright MPEG4Writer JNI.
+  * @hide
+  */
+ public final class MediaMuxer {
+-    public MediaMuxer(String p0, int p1) throws java.io.IOException { }
+-    public MediaMuxer(java.io.FileDescriptor p0, int p1) throws java.io.IOException { }
+-    public int addTrack(android.media.MediaFormat p0) { return 0; }
+-    public void release() {  }
+-    public void setLocation(float p0, float p1) {  }
+-    public void setOrientationHint(int p0) {  }
+-    public void start() {  }
+-    public void stop() {  }
+-    public void writeSampleData(int p0, java.nio.ByteBuffer p1, android.media.MediaCodec.BufferInfo p2) {  }
+-    /**
+-     * jbr [compat stub]. @hide
+-     */
++    static {
++        System.loadLibrary("media_jni");
++    }
++
+     public static final class OutputFormat {
++        public static final int MUXER_OUTPUT_MPEG_4 = 0;
++        public static final int MUXER_OUTPUT_WEBM = 1;
+         public static final int MUXER_OUTPUT_3GPP = 2;
+         public static final int MUXER_OUTPUT_HEIF = 3;
+-        public static final int MUXER_OUTPUT_MPEG_4 = 0;
+         public static final int MUXER_OUTPUT_OGG = 4;
+-        public static final int MUXER_OUTPUT_WEBM = 1;
++        private OutputFormat() {}
++    }
++
++    private static final int MUXER_STATE_UNINITIALIZED = -1;
++    private static final int MUXER_STATE_INITIALIZED = 0;
++    private static final int MUXER_STATE_STARTED = 1;
++    private static final int MUXER_STATE_STOPPED = 2;
++
++    private long mNativeObject;
++    private int mState = MUXER_STATE_UNINITIALIZED;
++    private int mLastTrackIndex = -1;
++
++    public MediaMuxer(String path, int format) throws IOException {
++        if (path == null) {
++            throw new IllegalArgumentException("path must not be null");
++        }
++        RandomAccessFile file = new RandomAccessFile(path, "rw");
++        try {
++            FileDescriptor fd = file.getFD();
++            mNativeObject = nativeSetup(fd, format);
++            mState = MUXER_STATE_INITIALIZED;
++        } finally {
++            file.close();
++        }
++    }
++
++    public MediaMuxer(FileDescriptor fd, int format) throws IOException {
++        if (fd == null) {
++            throw new IllegalArgumentException("fd must not be null");
++        }
++        mNativeObject = nativeSetup(fd, format);
++        mState = MUXER_STATE_INITIALIZED;
++    }
++
++    public void setOrientationHint(int degrees) {
++        if (degrees != 0 && degrees != 90 && degrees != 180 && degrees != 270) {
++            throw new IllegalArgumentException("Unsupported angle: " + degrees);
++        }
++        if (mState != MUXER_STATE_INITIALIZED) {
++            throw new IllegalStateException("Can't set rotation after start");
++        }
++        nativeSetOrientationHint(mNativeObject, degrees);
+     }
++
++    public void setLocation(float latitude, float longitude) {
++        int latitudex10000 = (int) (latitude * 10000 + 0.5);
++        int longitudex10000 = (int) (longitude * 10000 + 0.5);
++        if (latitudex10000 > 900000 || latitudex10000 < -900000) {
++            throw new IllegalArgumentException("Latitude out of range");
++        }
++        if (longitudex10000 > 1800000 || longitudex10000 < -1800000) {
++            throw new IllegalArgumentException("Longitude out of range");
++        }
++        if (mState != MUXER_STATE_INITIALIZED || mNativeObject == 0) {
++            throw new IllegalStateException("Can't set location after start");
++        }
++        nativeSetLocation(mNativeObject, latitudex10000, longitudex10000);
++    }
++
++    public int addTrack(MediaFormat format) {
++        if (format == null) {
++            throw new IllegalArgumentException("format must not be null");
++        }
++        if (mState != MUXER_STATE_INITIALIZED) {
++            throw new IllegalStateException("Muxer is not initialized");
++        }
++        Map<String, Object> formatMap = format.getMap();
++        int mapSize = formatMap.size();
++        if (mapSize <= 0) {
++            throw new IllegalArgumentException("format map is empty");
++        }
++        String[] keys = new String[mapSize];
++        Object[] values = new Object[mapSize];
++        int i = 0;
++        for (Map.Entry<String, Object> entry : formatMap.entrySet()) {
++            keys[i] = entry.getKey();
++            values[i] = entry.getValue();
++            i++;
++        }
++        int trackIndex = nativeAddTrack(mNativeObject, keys, values);
++        if (mLastTrackIndex >= trackIndex) {
++            throw new IllegalArgumentException("Invalid format");
++        }
++        mLastTrackIndex = trackIndex;
++        return trackIndex;
++    }
++
++    public void start() {
++        if (mNativeObject == 0) {
++            throw new IllegalStateException("Muxer has been released");
++        }
++        if (mState != MUXER_STATE_INITIALIZED) {
++            throw new IllegalStateException("Can't start due to wrong state.");
++        }
++        nativeStart(mNativeObject);
++        mState = MUXER_STATE_STARTED;
++    }
++
++    public void writeSampleData(int trackIndex, ByteBuffer byteBuf, MediaCodec.BufferInfo bufferInfo) {
++        if (trackIndex < 0 || trackIndex > mLastTrackIndex) {
++            throw new IllegalArgumentException("trackIndex is invalid");
++        }
++        if (byteBuf == null || bufferInfo == null) {
++            throw new IllegalArgumentException("byteBuf and bufferInfo must not be null");
++        }
++        if (bufferInfo.size < 0 || bufferInfo.offset < 0
++                || (bufferInfo.offset + bufferInfo.size) > byteBuf.capacity()
++                || bufferInfo.presentationTimeUs < 0) {
++            throw new IllegalArgumentException("bufferInfo invalid");
++        }
++        if (mNativeObject == 0) {
++            throw new IllegalStateException("Muxer has been released");
++        }
++        if (mState != MUXER_STATE_STARTED) {
++            throw new IllegalStateException("Can't write, muxer is not started");
++        }
++        nativeWriteSampleData(mNativeObject, trackIndex, byteBuf,
++                bufferInfo.offset, bufferInfo.size, bufferInfo.presentationTimeUs, bufferInfo.flags);
++    }
++
++    public void stop() {
++        if (mState != MUXER_STATE_STARTED) {
++            throw new IllegalStateException("Can't stop due to wrong state.");
++        }
++        nativeStop(mNativeObject);
++        mState = MUXER_STATE_STOPPED;
++    }
++
++    public void release() {
++        if (mState == MUXER_STATE_STARTED) {
++            try { stop(); } catch (RuntimeException ignored) { }
++        }
++        if (mNativeObject != 0) {
++            nativeRelease(mNativeObject);
++            mNativeObject = 0;
++        }
++        mState = MUXER_STATE_UNINITIALIZED;
++    }
++
++    @Override
++    protected void finalize() throws Throwable {
++        try {
++            if (mNativeObject != 0) {
++                nativeRelease(mNativeObject);
++                mNativeObject = 0;
++            }
++        } finally {
++            super.finalize();
++        }
++    }
++
++    private static native long nativeSetup(FileDescriptor fd, int format);
++    private static native void nativeRelease(long nativeObject);
++    private static native void nativeStart(long nativeObject);
++    private static native void nativeStop(long nativeObject);
++    private static native int nativeAddTrack(long nativeObject, String[] keys, Object[] values);
++    private static native void nativeSetOrientationHint(long nativeObject, int degrees);
++    private static native void nativeSetLocation(long nativeObject, int latitude, int longitude);
++    private static native void nativeWriteSampleData(long nativeObject, int trackIndex,
++            ByteBuffer byteBuf, int offset, int size, long presentationTimeUs, int flags);
+ }
+diff --git a/media/jni/Android.mk b/media/jni/Android.mk
+index 270c1b12..ac3af8d9 100644
+--- a/media/jni/Android.mk
++++ b/media/jni/Android.mk
+@@ -14,6 +14,7 @@ LOCAL_SRC_FILES:= \
+     android_media_MediaProfiles.cpp \
+     android_media_AmrInputStream.cpp \
+     android_media_ImageReader.cpp \
++    android_media_MediaMuxer.cpp \
+     android_media_Utils.cpp \
+     android_mtp_MtpDatabase.cpp \
+     android_mtp_MtpDevice.cpp \
+diff --git a/media/jni/android_media_MediaMuxer.cpp b/media/jni/android_media_MediaMuxer.cpp
+new file mode 100644
+index 00000000..2959e8bb
+--- /dev/null
++++ b/media/jni/android_media_MediaMuxer.cpp
+@@ -0,0 +1,439 @@
++/*
++ * Copyright 2013, The Android Open Source Project
++ * Copyright 2026, JB-Reborn Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++//#define LOG_NDEBUG 0
++#define LOG_TAG "MediaMuxer-JNI"
++#include <utils/Log.h>
++
++#include <limits.h>
++#include <stdint.h>
++#include <string.h>
++
++#include "android_media_Utils.h"
++#include "android_runtime/AndroidRuntime.h"
++#include "jni.h"
++#include "JNIHelp.h"
++
++#include <media/stagefright/foundation/ABuffer.h>
++#include <media/stagefright/foundation/ADebug.h>
++#include <media/stagefright/foundation/AMessage.h>
++#include <media/stagefright/MPEG4Writer.h>
++#include <media/stagefright/MediaBuffer.h>
++#include <media/stagefright/MediaDefs.h>
++#include <media/stagefright/MediaErrors.h>
++#include <media/stagefright/MediaSource.h>
++#include <media/stagefright/MetaData.h>
++#include <media/stagefright/Utils.h>
++
++#include <utils/Condition.h>
++#include <utils/List.h>
++#include <utils/Mutex.h>
++#include <utils/Vector.h>
++
++namespace android {
++
++struct JbrMuxerFields {
++    jclass bufferInfoClass;
++    jfieldID sizeID;
++    jfieldID offsetID;
++    jfieldID ptsID;
++    jfieldID flagsID;
++};
++
++static JbrMuxerFields gFields;
++
++enum {
++    BUFFER_FLAG_SYNC_FRAME   = 1,
++    BUFFER_FLAG_CODEC_CONFIG = 2,
++    BUFFER_FLAG_END_OF_STREAM = 4,
++};
++
++class JbrMuxerSource : public MediaSource {
++public:
++    JbrMuxerSource(const sp<MetaData> &meta, const sp<ABuffer> &csd0, bool isAvc)
++        : mMeta(meta),
++          mCsd0(csd0),
++          mIsAvc(isAvc),
++          mStarted(false),
++          mStopping(false),
++          mStopped(false),
++          mSentConfig(false),
++          mLastPtsUs(-1) {
++        uint32_t type = 0;
++        const void *data = NULL;
++        size_t size = 0;
++        if (mMeta->findData(kKeyAVCC, &type, &data, &size)
++                || mMeta->findData(kKeyESDS, &type, &data, &size)) {
++            mSentConfig = true;
++        }
++    }
++
++    virtual ~JbrMuxerSource() {
++        stop();
++    }
++
++    virtual status_t start(MetaData *params = NULL) {
++        Mutex::Autolock _l(mLock);
++        mStarted = true;
++        mStopping = false;
++        mStopped = false;
++        if (mIsAvc && mCsd0 != NULL && !mSentConfig && mCsd0->size() > 0) {
++            MediaBuffer *cfg = new MediaBuffer(mCsd0->size());
++            memcpy(cfg->data(), mCsd0->data(), mCsd0->size());
++            cfg->set_range(0, mCsd0->size());
++            cfg->meta_data()->setInt32(kKeyIsCodecConfig, 1);
++            mQueue.push_front(cfg);
++            mSentConfig = true;
++        }
++        return OK;
++    }
++
++    virtual status_t stop() {
++        Mutex::Autolock _l(mLock);
++        mStarted = false;
++        mStopping = true;
++        mStopped = true;
++        clearQueueLocked();
++        mCond.broadcast();
++        return OK;
++    }
++
++    void markEos() {
++        Mutex::Autolock _l(mLock);
++        mStopping = true;
++        mCond.broadcast();
++    }
++
++    virtual sp<MetaData> getFormat() {
++        return mMeta;
++    }
++
++    virtual status_t read(MediaBuffer **out, const ReadOptions *options = NULL) {
++        Mutex::Autolock _l(mLock);
++        while (mQueue.empty() && !mStopping && !mStopped) {
++            mCond.wait(mLock);
++        }
++        if (mStopped || (mQueue.empty() && mStopping)) {
++            *out = NULL;
++            return ERROR_END_OF_STREAM;
++        }
++        *out = *mQueue.begin();
++        mQueue.erase(mQueue.begin());
++        return OK;
++    }
++
++    status_t push(const uint8_t *bytes, size_t size, int64_t ptsUs, int32_t flags) {
++        Mutex::Autolock _l(mLock);
++        if (mStopped || mStopping) {
++            return INVALID_OPERATION;
++        }
++        if ((flags & BUFFER_FLAG_CODEC_CONFIG) != 0) {
++            if (mSentConfig || !mIsAvc) {
++                return OK;
++            }
++            MediaBuffer *cfg = new MediaBuffer(size);
++            memcpy(cfg->data(), bytes, size);
++            cfg->set_range(0, size);
++            cfg->meta_data()->setInt32(kKeyIsCodecConfig, 1);
++            mQueue.push_back(cfg);
++            mSentConfig = true;
++            mCond.signal();
++            return OK;
++        }
++        if ((flags & BUFFER_FLAG_END_OF_STREAM) != 0 && size == 0) {
++            return OK;
++        }
++        if (size == 0) {
++            return OK;
++        }
++        if (mLastPtsUs >= 0 && ptsUs <= mLastPtsUs) {
++            ptsUs = mLastPtsUs + 1;
++        }
++        mLastPtsUs = ptsUs;
++
++        MediaBuffer *buf = new MediaBuffer(size);
++        memcpy(buf->data(), bytes, size);
++        buf->set_range(0, size);
++        sp<MetaData> md = buf->meta_data();
++        md->setInt64(kKeyTime, ptsUs);
++        md->setInt64(kKeyDecodingTime, ptsUs);
++        if ((flags & BUFFER_FLAG_SYNC_FRAME) != 0) {
++            md->setInt32(kKeyIsSyncFrame, 1);
++        }
++        mQueue.push_back(buf);
++        mCond.signal();
++        return OK;
++    }
++
++private:
++    sp<MetaData> mMeta;
++    sp<ABuffer> mCsd0;
++    bool mIsAvc;
++    Mutex mLock;
++    Condition mCond;
++    List<MediaBuffer *> mQueue;
++    bool mStarted;
++    bool mStopping;
++    bool mStopped;
++    bool mSentConfig;
++    int64_t mLastPtsUs;
++
++    void clearQueueLocked() {
++        while (!mQueue.empty()) {
++            MediaBuffer *b = *mQueue.begin();
++            mQueue.erase(mQueue.begin());
++            b->release();
++        }
++    }
++};
++
++struct JbrMuxerContext {
++    sp<MPEG4Writer> writer;
++    Vector< sp<JbrMuxerSource> > tracks;
++    int32_t orientationHint;
++    bool hasGeo;
++    int32_t lat10000;
++    int32_t lon10000;
++    bool started;
++
++    JbrMuxerContext(int fd)
++        : writer(new MPEG4Writer(fd)),
++          orientationHint(0),
++          hasGeo(false),
++          lat10000(0),
++          lon10000(0),
++          started(false) {
++    }
++};
++
++static jlong android_media_MediaMuxer_nativeSetup(
++        JNIEnv *env, jclass clazz, jobject fileDescriptor, jint format) {
++    if (format != 0 && format != 2) {
++        jniThrowException(env, "java/lang/IllegalArgumentException",
++                          "Unsupported output format (only MPEG_4/3GPP supported)");
++        return 0;
++    }
++    int fd = jniGetFDFromFileDescriptor(env, fileDescriptor);
++    if (fd < 0) {
++        jniThrowException(env, "java/lang/IllegalArgumentException", "Invalid FileDescriptor");
++        return 0;
++    }
++    JbrMuxerContext *ctx = new JbrMuxerContext(fd);
++    return reinterpret_cast<jlong>(ctx);
++}
++
++static void android_media_MediaMuxer_nativeRelease(
++        JNIEnv *env, jclass clazz, jlong nativeObject) {
++    JbrMuxerContext *ctx = reinterpret_cast<JbrMuxerContext *>(nativeObject);
++    if (ctx == NULL) {
++        return;
++    }
++    for (size_t i = 0; i < ctx->tracks.size(); ++i) {
++        ctx->tracks[i]->stop();
++    }
++    if (ctx->started && ctx->writer != NULL) {
++        ctx->writer->stop();
++        ctx->started = false;
++    }
++    ctx->writer.clear();
++    ctx->tracks.clear();
++    delete ctx;
++}
++
++static jint android_media_MediaMuxer_nativeAddTrack(
++        JNIEnv *env, jclass clazz, jlong nativeObject,
++        jobjectArray keys, jobjectArray values) {
++    JbrMuxerContext *ctx = reinterpret_cast<JbrMuxerContext *>(nativeObject);
++    if (ctx == NULL || ctx->writer == NULL) {
++        jniThrowException(env, "java/lang/IllegalStateException", "Muxer not initialized");
++        return -1;
++    }
++
++    sp<AMessage> format;
++    if (ConvertKeyValueArraysToMessage(env, keys, values, &format) != OK || format == NULL) {
++        jniThrowException(env, "java/lang/IllegalArgumentException", "Bad MediaFormat");
++        return -1;
++    }
++
++    sp<MetaData> meta = new MetaData;
++    convertMessageToMetaData(format, meta);
++
++    AString mime;
++    bool isAvc = format->findString("mime", &mime)
++            && !strcasecmp(mime.c_str(), MEDIA_MIMETYPE_VIDEO_AVC);
++    sp<ABuffer> csd0;
++    format->findBuffer("csd-0", &csd0);
++
++    sp<JbrMuxerSource> source = new JbrMuxerSource(meta, csd0, isAvc);
++    status_t err = ctx->writer->addSource(source);
++    if (err != OK) {
++        jniThrowException(env, "java/lang/IllegalStateException", "Failed to add track");
++        return -1;
++    }
++    ctx->tracks.push_back(source);
++    return static_cast<jint>(ctx->tracks.size() - 1);
++}
++
++static void android_media_MediaMuxer_nativeSetOrientationHint(
++        JNIEnv *env, jclass clazz, jlong nativeObject, jint degrees) {
++    JbrMuxerContext *ctx = reinterpret_cast<JbrMuxerContext *>(nativeObject);
++    if (ctx != NULL) {
++        ctx->orientationHint = degrees;
++    }
++}
++
++static void android_media_MediaMuxer_nativeSetLocation(
++        JNIEnv *env, jclass clazz, jlong nativeObject, jint lat10000, jint lon10000) {
++    JbrMuxerContext *ctx = reinterpret_cast<JbrMuxerContext *>(nativeObject);
++    if (ctx != NULL) {
++        ctx->hasGeo = true;
++        ctx->lat10000 = lat10000;
++        ctx->lon10000 = lon10000;
++    }
++}
++
++static void android_media_MediaMuxer_nativeStart(
++        JNIEnv *env, jclass clazz, jlong nativeObject) {
++    JbrMuxerContext *ctx = reinterpret_cast<JbrMuxerContext *>(nativeObject);
++    if (ctx == NULL || ctx->writer == NULL) {
++        jniThrowException(env, "java/lang/IllegalStateException", "Muxer not initialized");
++        return;
++    }
++    if (ctx->tracks.isEmpty()) {
++        jniThrowException(env, "java/lang/IllegalStateException", "No tracks added");
++        return;
++    }
++    if (ctx->hasGeo) {
++        ctx->writer->setGeoData(ctx->lat10000, ctx->lon10000);
++    }
++    sp<MetaData> params = new MetaData;
++    params->setInt32(kKeyRotation, ctx->orientationHint);
++    params->setInt32(kKeyNotRealTime, 1);
++    status_t err = ctx->writer->start(params.get());
++    if (err != OK) {
++        jniThrowException(env, "java/lang/IllegalStateException", "Failed to start muxer");
++        return;
++    }
++    ctx->started = true;
++}
++
++static void android_media_MediaMuxer_nativeStop(
++        JNIEnv *env, jclass clazz, jlong nativeObject) {
++    JbrMuxerContext *ctx = reinterpret_cast<JbrMuxerContext *>(nativeObject);
++    if (ctx == NULL || ctx->writer == NULL || !ctx->started) {
++        return;
++    }
++    for (size_t i = 0; i < ctx->tracks.size(); ++i) {
++        ctx->tracks[i]->markEos();
++    }
++    status_t err = ctx->writer->stop();
++    ctx->started = false;
++    if (err != OK) {
++        jniThrowException(env, "java/lang/IllegalStateException", "Failed to stop muxer");
++    }
++}
++
++static void android_media_MediaMuxer_nativeWriteSampleData(
++        JNIEnv *env, jclass clazz, jlong nativeObject, jint trackIndex,
++        jobject byteBuf, jint offset, jint size, jlong ptsUs, jint flags) {
++    JbrMuxerContext *ctx = reinterpret_cast<JbrMuxerContext *>(nativeObject);
++    if (ctx == NULL || !ctx->started) {
++        jniThrowException(env, "java/lang/IllegalStateException", "Muxer not started");
++        return;
++    }
++    if (trackIndex < 0 || static_cast<size_t>(trackIndex) >= ctx->tracks.size()) {
++        jniThrowException(env, "java/lang/IllegalArgumentException", "Invalid track index");
++        return;
++    }
++    if (byteBuf == NULL || offset < 0 || size < 0) {
++        jniThrowException(env, "java/lang/IllegalArgumentException", "Invalid buffer arguments");
++        return;
++    }
++
++    const uint8_t *ptr = reinterpret_cast<const uint8_t *>(env->GetDirectBufferAddress(byteBuf));
++    jbyteArray arr = NULL;
++    jint arrOffset = 0;
++    if (ptr == NULL) {
++        jclass bbClass = env->GetObjectClass(byteBuf);
++        jmethodID hasArr = env->GetMethodID(bbClass, "hasArray", "()Z");
++        if (hasArr != NULL && env->CallBooleanMethod(byteBuf, hasArr)) {
++            jmethodID getArr = env->GetMethodID(bbClass, "array", "()[B");
++            jmethodID getArrOff = env->GetMethodID(bbClass, "arrayOffset", "()I");
++            arr = reinterpret_cast<jbyteArray>(env->CallObjectMethod(byteBuf, getArr));
++            arrOffset = env->CallIntMethod(byteBuf, getArrOff);
++            if (arr != NULL) {
++                jint len = env->GetArrayLength(arr);
++                if (arrOffset + offset + size > len) {
++                    env->DeleteLocalRef(arr);
++                    env->DeleteLocalRef(bbClass);
++                    jniThrowException(env, "java/lang/IllegalArgumentException", "Buffer overflow");
++                    return;
++                }
++                ptr = reinterpret_cast<const uint8_t *>(env->GetByteArrayElements(arr, NULL));
++                ptr += arrOffset;
++            }
++        }
++        env->DeleteLocalRef(bbClass);
++    } else {
++        jlong cap = env->GetDirectBufferCapacity(byteBuf);
++        if (cap < 0 || offset + size > cap) {
++            jniThrowException(env, "java/lang/IllegalArgumentException", "Direct buffer overflow");
++            return;
++        }
++    }
++
++    if (ptr == NULL) {
++        jniThrowException(env, "java/lang/IllegalArgumentException", "Unsupported ByteBuffer");
++        return;
++    }
++
++    status_t err = ctx->tracks[trackIndex]->push(ptr + offset, static_cast<size_t>(size), ptsUs, flags);
++    if (arr != NULL) {
++        env->ReleaseByteArrayElements(arr, reinterpret_cast<jbyte *>(const_cast<uint8_t *>(ptr - arrOffset)), JNI_ABORT);
++        env->DeleteLocalRef(arr);
++    }
++    if (err != OK) {
++        jniThrowException(env, "java/lang/IllegalStateException", "writeSampleData failed");
++    }
++}
++
++static JNINativeMethod gMethods[] = {
++    { "nativeSetup", "(Ljava/io/FileDescriptor;I)J",
++      (void *)android_media_MediaMuxer_nativeSetup },
++    { "nativeRelease", "(J)V",
++      (void *)android_media_MediaMuxer_nativeRelease },
++    { "nativeStart", "(J)V",
++      (void *)android_media_MediaMuxer_nativeStart },
++    { "nativeStop", "(J)V",
++      (void *)android_media_MediaMuxer_nativeStop },
++    { "nativeAddTrack", "(J[Ljava/lang/String;[Ljava/lang/Object;)I",
++      (void *)android_media_MediaMuxer_nativeAddTrack },
++    { "nativeSetOrientationHint", "(JI)V",
++      (void *)android_media_MediaMuxer_nativeSetOrientationHint },
++    { "nativeSetLocation", "(JII)V",
++      (void *)android_media_MediaMuxer_nativeSetLocation },
++    { "nativeWriteSampleData", "(JILjava/nio/ByteBuffer;IIJI)V",
++      (void *)android_media_MediaMuxer_nativeWriteSampleData },
++};
++
++}  // namespace android
++
++int register_android_media_MediaMuxer(JNIEnv *env) {
++    return android::AndroidRuntime::registerNativeMethods(
++            env, "android/media/MediaMuxer",
++            android::gMethods, NELEM(android::gMethods));
++}
+diff --git a/media/jni/android_media_MediaPlayer.cpp b/media/jni/android_media_MediaPlayer.cpp
+index 53101cd5..6c9d173d 100644
+--- a/media/jni/android_media_MediaPlayer.cpp
++++ b/media/jni/android_media_MediaPlayer.cpp
+@@ -889,6 +889,7 @@ extern int register_android_media_ResampleInputStream(JNIEnv *env);
+ extern int register_android_media_MediaProfiles(JNIEnv *env);
+ extern int register_android_media_AmrInputStream(JNIEnv *env);
+ extern int register_android_media_ImageReader(JNIEnv *env);
++extern int register_android_media_MediaMuxer(JNIEnv *env);
+ extern int register_android_mtp_MtpDatabase(JNIEnv *env);
+ extern int register_android_mtp_MtpDevice(JNIEnv *env);
+ extern int register_android_mtp_MtpServer(JNIEnv *env);
+@@ -979,6 +980,11 @@ jint JNI_OnLoad(JavaVM* vm, void* reserved)
+         goto bail;
+     }
+ 
++    if (register_android_media_MediaMuxer(env) < 0) {
++        ALOGE("ERROR: MediaMuxer native registration failed");
++        goto bail;
++    }
++
+     /* success -- return valid version number */
+     result = JNI_VERSION_1_4;
+ 
+-- 
+2.56.1
+

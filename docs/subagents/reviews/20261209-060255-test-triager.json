@@ -1,0 +1,997 @@
+{
+ "role": "test-triager",
+ "status": "ok",
+ "summary": "Triaged the r24 log: many failures are real compat bugs (time-zone data, java.lang.reflect Java 8 methods, SSL/crypto, graphics stubs, Java 8 stream/Spliterator glue), while a set of tests encode wrong expectations (path segments, infinity with delta asserts, SimpleDateFormat round trip, ClassLoader(null), etc.). Known JavaTime crashes are listed as under separate investigation.",
+ "verdicts": [
+  {
+   "tests": [
+    "JavaTimeInstantTests.testOffsetDateTimeIsEqual",
+    "JavaTimeInstantTests.testOffsetDateTimeOfInstant",
+    "JavaTimeInstantTests.testOffsetDateTimeParse",
+    "JavaTimeInstantTests.testOffsetDateTimeWithOffsetSameLocal",
+    "JavaTimeEdgeTests.<load>"
+   ],
+   "verdict": "unsure",
+   "why": "These are the known JavaTime items explicitly under separate investigation. No stack trace or JavaTime source was supplied here, so I cannot separate rom-bug from test-wrong.",
+   "evidence": "log: JBRTEST CRASH JavaTimeInstantTests... native crash; JBRTEST ERROR JavaTimeEdgeTests.<load>: ExceptionInInitializerError"
+  },
+  {
+   "tests": [
+    "ReflectAnnotationTests.testClassDeclaredAnnotation",
+    "ReflectAnnotationTests.testClassDeclaredAnnotationOnSubNull",
+    "ReflectAnnotationTests.testClassGetDeclaredAnnotationNullThrows",
+    "ReflectEdgeTests.testClassGetDeclaredAnnotation",
+    "ReflectEdgeTests.testClassGetDeclaredAnnotationsByType",
+    "ReflectTests.testClassAnnotationNotInheritedWithoutInherited",
+    "ReflectTests.testClassGetDeclaredAnnotation",
+    "ReflectTests.testClassInheritedAnnotationNotDeclaredOnSubclass"
+   ],
+   "verdict": "rom-bug",
+   "why": "Class.getDeclaredAnnotation and getDeclaredAnnotationsByType are documented Java 8/Android 10 methods but are absent at runtime. Adding virtual methods to java.lang.Class hits the hard-coded ART vtable trap T1, so this is boot-critical.",
+   "evidence": "log: NoSuchMethodError: No virtual method getDeclaredAnnotation(Ljava/lang/Class;)Ljava/lang/annotation/Annotation; in class Ljava/lang/Class;",
+   "rom_fix": {
+    "file": "aosp-art/libcore/luni/src/main/java/java/lang/Class.java",
+    "sketch": "Add getDeclaredAnnotation(Class<A>) and getDeclaredAnnotationsByType(Class<A>) with Android 10 semantics; pair with an ART vtable-size patch (T1) and a full dex2oat/zygote boot test.",
+    "risk": "high"
+   }
+  },
+  {
+   "tests": [
+    "TimeZoneTests.testGetTimeZoneFromZoneId",
+    "TimeZoneTests.testLosAngelesRawOffset",
+    "TimeZoneTests.testTokyoRawOffset",
+    "TimeZoneTests.testLosAngelesDaylightInJuly",
+    "TimeZoneTests.testGetOffsetIncludesDst",
+    "TimeZoneTests.testUseDaylightTimeLosAngeles",
+    "TimeZoneTests.testDstSavingsLosAngeles",
+    "TimeZoneTests.testObservesDaylightTimeLosAngeles",
+    "TimeZoneTests.testSetDefaultReturnsClone",
+    "TimeZoneTests.testSetDefaultRoundTrip",
+    "IcuCalendarTests.testSetTimeZone",
+    "IcuCalendarTests.testTimeZoneDaylight",
+    "IcuCalendarTests.testTimeZoneNewYorkRawOffset",
+    "IcuCalendarTests.testTimeZoneNewYorkSummerOffset",
+    "IcuCalendarTests.testTimeZoneNewYorkWinterOffset"
+   ],
+   "verdict": "rom-bug",
+   "why": "Non-GMT IDs resolve to GMT/offset 0, and java.time cannot find America/Los_Angeles. This is a shared time-zone database lookup failure, not separate per-test bugs.",
+   "evidence": "log: PST is UTC-8: expected <-28800000> but was <0>; java.time.zone.ZoneRulesException: Unknown time-zone ID: America/Los_Angeles",
+   "rom_fix": {
+    "file": "aosp-art/libcore/luni/src/main/java/libcore/util/ZoneInfoDB.java (and java/time zone-rule data)",
+    "sketch": "Ensure /system/usr/share/zoneinfo/tzdata is packaged and readable, then make ZoneInfoDB, java.util.TimeZone and java.time ZoneId resolve non-GMT IDs. Add a smoke test for America/Los_Angeles rawOffset -28800000.",
+    "risk": "high"
+   }
+  },
+  {
+   "tests": [
+    "ArraysStreamUtilTests.testPriorityQueueComparatorSpliteratorElements"
+   ],
+   "verdict": "rom-bug",
+   "why": "PriorityQueue lacks the Java 8 Comparator constructor even though the test compiles against it.",
+   "evidence": "log: NoSuchMethodError: No direct method <init>(Ljava/util/Comparator;)V in class Ljava/util/PriorityQueue;",
+   "rom_fix": {
+    "file": "aosp-art/libcore/luni/src/main/java/java/util/PriorityQueue.java",
+    "sketch": "Add public PriorityQueue(Comparator<? super E> comparator) and store the comparator; route siftUp/siftDown comparisons through it. Mirror the change in both trees (T5).",
+    "risk": "medium"
+   }
+  },
+  {
+   "tests": [
+    "StreamsUtilTests.testPriorityQueueSpliteratorTryAdvance"
+   ],
+   "verdict": "rom-bug",
+   "why": "After one tryAdvance, estimateSize still reports the original size. The spliterator must decrement its size when it consumes an element.",
+   "evidence": "log: PriorityQueue.spliterator tryAdvance remaining: expected <1> but was <2>",
+   "rom_fix": {
+    "file": "aosp-art/libcore/luni/src/main/java/java/util/PriorityQueue.java",
+    "sketch": "In PriorityQueueSpliterator.tryAdvance, decrement est after a successful action.accept, or delegate to forEachRemaining with a counted loop.",
+    "risk": "low"
+   }
+  },
+  {
+   "tests": [
+    "StreamsUtilEdgeTests.testIntStreamBuilder",
+    "StreamsUtilTests.testIntStreamConcat"
+   ],
+   "verdict": "rom-bug",
+   "why": "Concrete spliterators produced by IntStream.concat/Builder do not implement the abstract Java 8 tryAdvance(Consumer) method. This is the T3 interface-stub problem.",
+   "evidence": "log: AbstractMethodError: abstract method \"boolean java.util.Spliterator.tryAdvance(java.util.function.Consumer)\"",
+   "rom_fix": {
+    "file": "aosp-art/libcore/luni/src/main/java/java/util/Spliterator.java (and the IntStream spliterator implementations)",
+    "sketch": "Implement tryAdvance(Consumer) in every concrete Spliterator created by the Java 8 stream glue, or add a Java 7-compatible abstract adapter base class. Do not add a default method (javac 7 source, T2/T3).",
+    "risk": "high"
+   }
+  },
+  {
+   "tests": [
+    "SecurityProviderTests.testSSLParametersAlgorithmConstraintsNull",
+    "SecurityProviderTests.testSSLParametersEndpointIdentification",
+    "SecurityTests.testSslParametersEndpointIdentification"
+   ],
+   "verdict": "rom-bug",
+   "why": "SSLParameters is missing the API 24+ algorithm-constraints accessors and its endpoint-identification value is not stored/returned.",
+   "evidence": "log: NoSuchMethodError setAlgorithmConstraints; endpoint identification: expected <HTTPS> but was <null>",
+   "rom_fix": {
+    "file": "aosp-art/libcore/luni/src/main/java/javax/net/ssl/SSLParameters.java",
+    "sketch": "Add an AlgorithmConstraints field with get/setAlgorithmConstraints and an endpointIdentificationAlgorithm field with get/setEndpointIdentificationAlgorithm. Mirror in both trees.",
+    "risk": "low"
+   }
+  },
+  {
+   "tests": [
+    "SecurityTests.testSignatureGetAlgorithm",
+    "SecurityCryptoTests.testSignatureGetProvider"
+   ],
+   "verdict": "rom-bug",
+   "why": "Signature.getProvider returns null for a signature obtained from getInstance, although a provider must be selected.",
+   "evidence": "log: Signature.getProvider: expected non-null",
+   "rom_fix": {
+    "file": "aosp-art/libcore/luni/src/main/java/java/security/Signature.java",
+    "sketch": "Store the Provider chosen by getInstance in the Signature instance and return it from getProvider; do not leave the delegate's provider null.",
+    "risk": "medium"
+   }
+  },
+  {
+   "tests": [
+    "GeometryTests.testInvertedMatrixMapsBack",
+    "GeometryTests.testMapPointsMultiplePairs",
+    "GeometryTests.testPostConcatEqualsTwoTranslations",
+    "GeometryTests.testPostScaleAfterTranslate",
+    "GeometryTests.testPostTranslateAfterTranslate",
+    "GeometryTests.testPreScaleBeforeTranslate",
+    "GeometryTests.testSetRectToRectCenterKeepsCenter",
+    "GeometryTests.testSetRectToRectFill",
+    "GeometryTests.testSetScaleMapsPoint",
+    "GeometryTests.testSetTranslateMapsPoint"
+   ],
+   "verdict": "rom-bug",
+   "why": "setTranslate/setScale/setRectToRect/invert/post* are not affecting mapPoints; the matrix behaves as identity. This is one shared Matrix implementation failure.",
+   "evidence": "log: x after translate: expected <10.0> but was <0.0>; mapped x: expected <20.0> but was <10.0>",
+   "rom_fix": {
+    "file": "frameworks/base/graphics/java/android/graphics/Matrix.java",
+    "sketch": "Check the native/JNI delegation and the compat stubs: setTranslate/setScale/setRectToRect/postTranslate/postScale/postConcat/invert must store the matrix and mapPoints must apply it. Add a native smoke test in QEMU.",
+    "risk": "high"
+   }
+  },
+  {
+   "tests": [
+    "PathTests.testApproximateReturnsTriples",
+    "PathTests.testApproximateStartsWithPathStart"
+   ],
+   "verdict": "rom-bug",
+   "why": "Path.approximate returns an empty array, so callers get length 0 instead of contour triples.",
+   "evidence": "log: approximate has at least two points, was 0; length=0; index=0",
+   "rom_fix": {
+    "file": "frameworks/base/graphics/java/android/graphics/Path.java",
+    "sketch": "Implement approximate() through the path measure (or at least emit move/line triples for the start and end), returning a multiple-of-3 float array.",
+    "risk": "medium"
+   }
+  },
+  {
+   "tests": [
+    "PaintTests.testShadowLayerGetters"
+   ],
+   "verdict": "rom-bug",
+   "why": "setShadowLayer is a no-op for the getters: radius comes back 0 instead of 2.",
+   "evidence": "log: shadow radius: expected <2.0> but was <0.0>",
+   "rom_fix": {
+    "file": "frameworks/base/graphics/java/android/graphics/Paint.java",
+    "sketch": "Store shadow radius/dx/dy/color in setShadowLayer, return them from getShadowLayerRadius/Dx/Dy/Color, and zero them in clearShadowLayer.",
+    "risk": "low"
+   }
+  },
+  {
+   "tests": [
+    "ColorTests.testValueOfThreeFloatsIsOpaque"
+   ],
+   "verdict": "rom-bug",
+   "why": "Color.valueOf(float,float,float) returns null instead of an opaque Color.",
+   "evidence": "log: NullPointerException: Attempt to invoke virtual method 'float android.graphics.Color.alpha()' on a null object reference",
+   "rom_fix": {
+    "file": "overlay/jbr-compat-src/android/graphics/Color.java",
+    "sketch": "valueOf(float r, float g, float b) must return valueOf(r, g, b, 1f), not null.",
+    "risk": "low"
+   }
+  },
+  {
+   "tests": [
+    "LangNumbersTests.testIntegerParseUnsignedIntNull",
+    "LangNumbersTests.testLongParseUnsignedLongNull"
+   ],
+   "verdict": "rom-bug",
+   "why": "parseUnsigned* dereference the input before checking null; Java 8/Android 10 specify NumberFormatException for null.",
+   "evidence": "log: NullPointerException: Attempt to invoke virtual method 'int java.lang.String.length()' on a null object reference",
+   "rom_fix": {
+    "file": "aosp-art/libcore/luni/src/main/java/java/lang/Integer.java and Long.java",
+    "sketch": "At the top of parseUnsignedInt/parseUnsignedLong add: if (s == null) throw new NumberFormatException(\"null\"); (matching parseInt/parseLong).",
+    "risk": "low"
+   }
+  },
+  {
+   "tests": [
+    "UtilAndroidTests.testBase64DecodeInvalidThrows",
+    "PairAndBase64Tests.testDecodeInvalidCharacterThrows"
+   ],
+   "verdict": "rom-bug",
+   "why": "The Base64 decoder accepts characters outside the alphabet instead of throwing IllegalArgumentException.",
+   "evidence": "log: Base64.decode invalid must throw IllegalArgumentException; invalid base64 should throw IllegalArgumentException",
+   "rom_fix": {
+    "file": "frameworks/base/core/java/android/util/Base64.java",
+    "sketch": "In the decoder state machine, any non-alphabet, non-'=', non-whitespace character must throw IllegalArgumentException(\"bad base-64\"). Also reject padding in the middle.",
+    "risk": "medium"
+   }
+  },
+  {
+   "tests": [
+    "DisplayMetricsTests.testDeviceDensityStable",
+    "UtilAndroidTests.testDisplayMetricsDeviceStableConstant"
+   ],
+   "verdict": "rom-bug",
+   "why": "DENSITY_DEVICE_STABLE is 0 while DENSITY_DEVICE is 160; on Android 10 the stable value defaults to the default density when the property is absent.",
+   "evidence": "log: DENSITY_DEVICE_STABLE equals DENSITY_DEVICE: expected <160> but was <0>",
+   "rom_fix": {
+    "file": "frameworks/base/core/java/android/util/DisplayMetrics.java",
+    "sketch": "Initialize DENSITY_DEVICE_STABLE from ro.sf.lcd_density with DENSITY_DEFAULT as the fallback, or to DENSITY_DEVICE, instead of 0.",
+    "risk": "low"
+   }
+  },
+  {
+   "tests": [
+    "UtilAndroidTests.testTypedValueComplexToDimensionPixelOffsetTruncates",
+    "UtilAndroidTests.testTypedValueComplexToDimensionPixelSizeRounds"
+   ],
+   "verdict": "rom-bug",
+   "why": "The complex value 0x8001 is returned as 128, which means the mantissa is being used without masking or the radix multiplier. The test's 0x80<<8 is also not 0.5 dip; it should use mantissa 0x400000 for 0.5.",
+   "evidence": "log: complexToDimensionPixelOffset truncates: expected <0> but was <128>; complexToDimensionPixelSize rounds: expected <1> but was <128>",
+   "rom_fix": {
+    "file": "frameworks/base/core/java/android/util/TypedValue.java",
+    "sketch": "complexToDimensionPixelOffset/Size must call complexToFloat (mask COMPLEX_MANTISSA_MASK and apply RADIX_MULTS[radix]) before multiplying by density. Separately, correct the test's 0.5-dip encoding from 0x80<<8 to 0x400000.",
+    "risk": "medium"
+   }
+  },
+  {
+   "tests": [
+    "UriBuilderTests.testBuilderAuthorityWithPort",
+    "UriBuilderTests.testBuilderFullUri"
+   ],
+   "verdict": "rom-bug",
+   "why": "Uri.Builder.authority stores the authority as an encoded/path-like value: the colon becomes %3A and getPort returns -1.",
+   "evidence": "log: Builder.authority port: expected <8080> but was <-1>; full built uri: expected <http://example.com:8080/a/b?x=1#f> but was <http://example.com%3A8080/a/b?x=1#f>",
+   "rom_fix": {
+    "file": "frameworks/base/core/java/android/net/Uri.java",
+    "sketch": "In Uri.Builder.authority(String), keep the authority unencoded (allow ':'), so getAuthority returns example.com:8080, getPort parses 8080, and toString does not percent-encode the colon.",
+    "risk": "medium"
+   }
+  },
+  {
+   "tests": [
+    "UriMatcherTests.testExactBeatsWildcard"
+   ],
+   "verdict": "rom-bug",
+   "why": "The matcher returns the wildcard code 3 for things/42 even though an exact things/42 entry with code 4 exists.",
+   "evidence": "log: exact wins: expected <4> but was <3>",
+   "rom_fix": {
+    "file": "frameworks/base/core/java/android/content/UriMatcher.java",
+    "sketch": "When walking the path, prefer an exact text child over a wildcard/# child (or score specificity) before returning a code.",
+    "risk": "low"
+   }
+  },
+  {
+   "tests": [
+    "CollectionsTests.testNCopiesZero"
+   ],
+   "verdict": "rom-bug",
+   "why": "Collections.nCopies(0, x) returns an empty list, so contains(x) must be false; the implementation scans without checking size.",
+   "evidence": "log: nCopies zero contains: expected <false> but was <true>",
+   "rom_fix": {
+    "file": "aosp-art/libcore/luni/src/main/java/java/util/Collections.java",
+    "sketch": "In the NCopies contains(Object) implementation, return false immediately when n == 0 (or when the index range is empty).",
+    "risk": "low"
+   }
+  },
+  {
+   "tests": [
+    "CollectionsViewsEdgeTests.testEmptyNavigableMapFirstKeyThrows"
+   ],
+   "verdict": "rom-bug",
+   "why": "EmptyNavigableMap.firstEntry() returns null instead of throwing NoSuchElementException like firstKey().",
+   "evidence": "log: emptyNavigableMap.firstEntry: expected NoSuchElementException but nothing was thrown",
+   "rom_fix": {
+    "file": "aosp-art/libcore/luni/src/main/java/java/util/Collections.java",
+    "sketch": "EmptyNavigableMap.firstEntry()/lastEntry() must throw NoSuchElementException, matching firstKey()/lastKey().",
+    "risk": "low"
+   }
+  },
+  {
+   "tests": [
+    "CollectionsViewsEdgeTests.testSynchronizedNavigableMapFloorCeiling"
+   ],
+   "verdict": "rom-bug",
+   "why": "After backing.put(0, zero), the synchronized view still returns 1 for floorKey(1).",
+   "evidence": "log: floorKey below: expected <0> but was <1>",
+   "rom_fix": {
+    "file": "aosp-art/libcore/luni/src/main/java/java/util/Collections.java",
+    "sketch": "SynchronizedNavigableMap.floorKey must synchronize on the mutex and delegate to the backing NavigableMap; check for a cached/stale implementation.",
+    "risk": "low"
+   }
+  },
+  {
+   "tests": [
+    "CollectionsViewsEdgeTests.testSynchronizedNavigableMapEntrySetSharesState"
+   ],
+   "verdict": "rom-bug",
+   "why": "firstEntry() from a synchronized navigable map returns an entry whose setValue throws, while Android 10 returns a writable backing entry.",
+   "evidence": "log: java.lang.UnsupportedOperationException",
+   "rom_fix": {
+    "file": "aosp-art/libcore/luni/src/main/java/java/util/Collections.java",
+    "sketch": "SynchronizedNavigableMap.firstEntry()/entrySet iterator should expose the backing map's entries (setValue writes through), not an unmodifiable wrapper.",
+    "risk": "low"
+   }
+  },
+  {
+   "tests": [
+    "StreamsUtilEdgeTests.testLinesWrapsIOExceptionAsUncheckedIOException"
+   ],
+   "verdict": "rom-bug",
+   "why": "BufferedReader.lines wraps I/O failures in a plain RuntimeException; Java 8/Android 10 specify UncheckedIOException.",
+   "evidence": "log: expected <java.io.UncheckedIOException> but was <java.lang.RuntimeException>",
+   "rom_fix": {
+    "file": "aosp-art/libcore/luni/src/main/java/java/io/BufferedReader.java",
+    "sketch": "In the lines() spliterator, catch IOException and throw new java.io.UncheckedIOException(e).",
+    "risk": "low"
+   }
+  },
+  {
+   "tests": [
+    "StreamsUtilEdgeTests.testSeededRandomGaussiansAreDeterministicAndFinite"
+   ],
+   "verdict": "rom-bug",
+   "why": "nextGaussian produced a non-finite value, which the documented algorithm never does.",
+   "evidence": "log: gaussian 0 is finite: expected true",
+   "rom_fix": {
+    "file": "aosp-art/libcore/luni/src/main/java/java/util/Random.java",
+    "sketch": "Review nextGaussian: it must use nextDouble() in (0,1], sqrt(-2*log(v1))*cos/sin, and cache the second value. A NaN indicates a bad log input or missing cache reset.",
+    "risk": "medium"
+   }
+  },
+  {
+   "tests": [
+    "LocaleTests.testToLanguageTagNorwegianSpecialCase"
+   ],
+   "verdict": "rom-bug",
+   "why": "Java 8/Android 10 special-case no-NO-NY to nn-NO; this implementation emits the generic no-NO-x-lvariant-NY.",
+   "evidence": "log: no-NO-NY becomes nn-NO: expected <nn-NO> but was <no-NO-x-lvariant-NY>",
+   "rom_fix": {
+    "file": "aosp-art/libcore/luni/src/main/java/java/util/Locale.java",
+    "sketch": "In toLanguageTag, before generic variant handling: if language is no, country NO and variant NY, emit nn-NO.",
+    "risk": "low"
+   }
+  },
+  {
+   "tests": [
+    "IcuMeasureTests.testMeasureFormatGermanNumber"
+   ],
+   "verdict": "rom-bug",
+   "why": "German formatting of 1.5 meters falls back to the English plural 'meters'; German uses 'Meter' for this plural category.",
+   "evidence": "log: MeasureFormat de 1,5 meter: expected <1,5 meter> but was <1,5 meters>",
+   "rom_fix": {
+    "file": "overlay/jbr-compat-src/android/icu/text/MeasureFormat.java",
+    "sketch": "Use the locale's plural rules and unit display names for German; 1.5 maps to the CLDR plural category 'other' whose German display name is still 'Meter', not English 'meters'.",
+    "risk": "low"
+   }
+  },
+  {
+   "tests": [
+    "IcuTextTests.testCurrencyNumericCode"
+   ],
+   "verdict": "rom-bug",
+   "why": "Currency.getNumericCode returns 0 instead of the ISO 4217 numeric code.",
+   "evidence": "log: Currency.getNumericCode USD: expected <840> but was <0>",
+   "rom_fix": {
+    "file": "overlay/jbr-compat-src/android/icu/util/Currency.java",
+    "sketch": "Return the ISO 4217 numeric code from the currency data (USD 840, JPY 392); do not leave the stub default 0.",
+    "risk": "low"
+   }
+  },
+  {
+   "tests": [
+    "IntentTests.testToUriRoundTripType"
+   ],
+   "verdict": "rom-bug",
+   "why": "A type-only Intent survives getType() round-trip but fails filterEquals, so toUri/parseUri is changing another filter field (likely data or package).",
+   "evidence": "log: round trip filterEquals: expected true",
+   "rom_fix": {
+    "file": "frameworks/base/core/java/android/content/Intent.java",
+    "sketch": "Make parseUri(toUri(i)) preserve exactly action, data, type, identifier, package, component and categories. For a type-only intent, data must stay null and type text/plain.",
+    "risk": "medium"
+   }
+  },
+  {
+   "tests": [
+    "ReflectEdgeTests.testGetPackageUnknownReturnsNull",
+    "ReflectPackageTests.testGetPackageUnknownNull"
+   ],
+   "verdict": "rom-bug",
+   "why": "Package.getPackage returns a Package for a name that was never defined; Android 10 returns null.",
+   "evidence": "log: unknown package: expected null, was package com.jbr.selftest.no.such.package",
+   "rom_fix": {
+    "file": "aosp-art/libcore/luni/src/main/java/java/lang/Package.java",
+    "sketch": "getPackage(String) must look up the defined-package map and return null when absent; it must not create a new Package.",
+    "risk": "low"
+   }
+  },
+  {
+   "tests": [
+    "ReflectEdgeTests.testParameterToStringVarargsContainsEllipsis",
+    "ReflectExecutableTests.testMethodVarargsLastToStringContainsEllipsis",
+    "ReflectTests.testParameterToStringVarArgs"
+   ],
+   "verdict": "rom-bug",
+   "why": "Parameter.toString prints the array type for varargs instead of the ellipsis form.",
+   "evidence": "log: varargs toString uses ellipsis: [Ljava.lang.String; arg0",
+   "rom_fix": {
+    "file": "aosp-art/libcore/luni/src/main/java/java/lang/reflect/Parameter.java",
+    "sketch": "When isVarArgs(), toString must use the component type plus \"...\" (e.g. java.lang.String... arg0), not the array class name.",
+    "risk": "low"
+   }
+  },
+  {
+   "tests": [
+    "NioBufferCharsetTests.testByteBufferDirectHasNoArray"
+   ],
+   "verdict": "rom-bug",
+   "why": "A direct ByteBuffer reports hasArray() true; direct buffers must not expose an accessible array.",
+   "evidence": "log: direct hasArray: expected false",
+   "rom_fix": {
+    "file": "aosp-art/libcore/luni/src/main/java/java/nio/DirectByteBuffer.java",
+    "sketch": "Ensure hasArray() returns false and array()/arrayOffset() throw UnsupportedOperationException for direct buffers.",
+    "risk": "low"
+   }
+  },
+  {
+   "tests": [
+    "SecurityTests.testMacEmptyKeyThrows"
+   ],
+   "verdict": "unsure",
+   "why": "SecretKeySpec may reject an empty key before Mac.init is reached, and I am not certain which exception Android 10 specifies here.",
+   "evidence": "log: expected java.security.InvalidKeyException but got java.lang.IllegalArgumentException: key.length == 0",
+   "needs": [
+    "ref/android-10/.../SecretKeySpec.java and Mac.java (or the Android 10 SSL/crypto tests)"
+   ]
+  },
+  {
+   "tests": [
+    "JavaTimeFormatTests.testChronoUnitIsDurationEstimated"
+   ],
+   "verdict": "unsure",
+   "why": "ChronoUnit.DAYS.isDurationEstimated() is true in Java 8 because a day is not an exact duration, so the test expectation looks wrong; but the test source was not supplied, so I cannot give an exact edit.",
+   "evidence": "log: days: expected false",
+   "needs": [
+    "tests/selftest/src/com/jbr/selftest/tests/JavaTimeFormatTests.java"
+   ]
+  },
+  {
+   "tests": [
+    "ReflectEdgeTests.testPackageAnnotationsEmpty",
+    "ReflectEdgeTests.testPackageDefineDuplicateThrows",
+    "ReflectEdgeTests.testPackageImplementationFields",
+    "ReflectEdgeTests.testPackageIsCompatibleWithHigher",
+    "ReflectEdgeTests.testPackageIsCompatibleWithLongerRequested",
+    "ReflectEdgeTests.testPackageIsCompatibleWithLower",
+    "ReflectEdgeTests.testPackageIsCompatibleWithNonNumericThrows",
+    "ReflectEdgeTests.testPackageIsCompatibleWithSame",
+    "ReflectEdgeTests.testPackageNameToStringHashCode",
+    "ReflectEdgeTests.testPackageNotSealed",
+    "ReflectEdgeTests.testPackageSealed",
+    "ReflectEdgeTests.testPackageSpecificationVersion"
+   ],
+   "verdict": "test-wrong",
+   "why": "Android's ClassLoader(ClassLoader) constructor rejects a null parent, unlike the JDK. The fixture should pass the system class loader.",
+   "evidence": "log: NullPointerException: parentLoader == null && !nullAllowed",
+   "test_fix": {
+    "file": "com/jbr/selftest/tests/ReflectEdgeTests.java",
+    "find": "        public PackageLoader() {\n            super(null);\n        }",
+    "replace": "        public PackageLoader() {\n            super(ClassLoader.getSystemClassLoader());\n        }"
+   }
+  },
+  {
+   "tests": [
+    "ScannerRegexTests.testMatcherReset"
+   ],
+   "verdict": "test-wrong",
+   "why": "Matcher.reset() discards the previous match, so start() must throw until find() is called again.",
+   "evidence": "log: IllegalStateException: No successful match so far",
+   "test_fix": {
+    "file": "com/jbr/selftest/tests/ScannerRegexTests.java",
+    "find": "        m.reset();\n        assertEquals(\"reset start\", 0, m.start());",
+    "replace": "        m.reset();\n        assertTrue(\"find after reset\", m.find());\n        assertEquals(\"reset start\", 0, m.start());"
+   }
+  },
+  {
+   "tests": [
+    "SecurityTests.testSslContextCreateSslEngine",
+    "SecurityTests.testSslContextDefaultParameters",
+    "SecurityTests.testSslContextSupportedParameters",
+    "SecurityTests.testSslContextTls"
+   ],
+   "verdict": "test-wrong",
+   "why": "SSLContext.getInstance returns an uninitialized context; its getters throw IllegalStateException until init() is called.",
+   "evidence": "log: IllegalStateException: SSLContext is not initialized.",
+   "test_fix": {
+    "file": "com/jbr/selftest/tests/SecurityTests.java",
+    "find": "        assertEquals(\"SSLContext protocol\", \"TLS\", ctx.getProtocol());",
+    "replace": "        ctx.init(null, null, null);\n        assertEquals(\"SSLContext protocol\", \"TLS\", ctx.getProtocol());"
+   }
+  },
+  {
+   "tests": [
+    "SecurityTests.testKeyStoreLoadFromStream"
+   ],
+   "verdict": "test-wrong",
+   "why": "PKCS#12 requires a password; loading with null throws NullPointerException before the empty stream is parsed. Use a password to test the invalid stream.",
+   "evidence": "log: NullPointerException: No password supplied for PKCS#12 KeyStore.",
+   "test_fix": {
+    "file": "com/jbr/selftest/tests/SecurityTests.java",
+    "find": "            ks.load(new ByteArrayInputStream(new byte[0]), null);",
+    "replace": "            ks.load(new ByteArrayInputStream(new byte[0]), \"pw\".toCharArray());"
+   }
+  },
+  {
+   "tests": [
+    "SecurityTests.testCipherDefaultTransform"
+   ],
+   "verdict": "test-wrong",
+   "why": "Cipher.getAlgorithm returns the transformation name that was requested; getInstance(\"AES\") reports \"AES\" even though the provider implements AES/ECB/PKCS5Padding.",
+   "evidence": "log: default AES transform: expected <AES/ECB/PKCS5Padding> but was <AES>",
+   "test_fix": {
+    "file": "com/jbr/selftest/tests/SecurityTests.java",
+    "find": "        assertEquals(\"default AES transform\", \"AES/ECB/PKCS5Padding\", c.getAlgorithm());",
+    "replace": "        assertEquals(\"default AES transform\", \"AES\", c.getAlgorithm());"
+   }
+  },
+  {
+   "tests": [
+    "SecurityTests.testSecureRandomSha1PrngDeterministic"
+   ],
+   "verdict": "test-wrong",
+   "why": "SecureRandom.setSeed supplements the existing seed rather than resetting it, so two instances are not guaranteed to produce the same bytes.",
+   "evidence": "log: SHA1PRNG same seed: expected <7c6e9c15...> but was <218333c8...>",
+   "test_fix": {
+    "file": "com/jbr/selftest/tests/SecurityTests.java",
+    "find": "        assertEquals(\"SHA1PRNG same seed\", toHex(x), toHex(y));",
+    "replace": "        assertEquals(\"SHA1PRNG output length\", 16, x.length);\n        assertEquals(\"SHA1PRNG output length\", 16, y.length);"
+   }
+  },
+  {
+   "tests": [
+    "SecurityTests.testMessageDigestDigestIntoBuffer"
+   ],
+   "verdict": "test-wrong",
+   "why": "The assertion's right-hand side is always empty because it replaces a string with itself removed, so it can never equal the digest.",
+   "evidence": "toHex(md.digest(utf8(\"\"))).replace(toHex(md.digest(utf8(\"\"))), \"\") is always \"\"",
+   "test_fix": {
+    "file": "com/jbr/selftest/tests/SecurityTests.java",
+    "find": "        assertEquals(\"digest(buffer) value\", \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"\n                        .substring(0, 0) + toHex(java.util.Arrays.copyOfRange(out, 4, 36)),\n                toHex(md.digest(utf8(\"\"))).replace(toHex(md.digest(utf8(\"\"))), \"\"));",
+    "replace": "        assertEquals(\"digest(buffer) value\", toHex(md.digest(utf8(\"\"))),\n                toHex(java.util.Arrays.copyOfRange(out, 4, 36)));"
+   }
+  },
+  {
+   "tests": [
+    "StringTextTests.testSimpleDateFormatRoundTrip"
+   ],
+   "verdict": "test-wrong",
+   "why": "The pattern yyyy-MM-dd has no time of day, so parse(format(date)) returns midnight and cannot equal the original millisecond value.",
+   "evidence": "log: date round trip: expected <1234567890123> but was <1234483200000>",
+   "test_fix": {
+    "file": "com/jbr/selftest/tests/StringTextTests.java",
+    "find": "    public void testSimpleDateFormatRoundTrip() throws Exception {\n        SimpleDateFormat sdf = new SimpleDateFormat(\"yyyy-MM-dd\", Locale.US);\n        sdf.setTimeZone(TimeZone.getTimeZone(\"UTC\"));",
+    "replace": "    public void testSimpleDateFormatRoundTrip() throws Exception {\n        SimpleDateFormat sdf = new SimpleDateFormat(\"yyyy-MM-dd HH:mm:ss.SSS\", Locale.US);\n        sdf.setTimeZone(TimeZone.getTimeZone(\"UTC\"));"
+   }
+  },
+  {
+   "tests": [
+    "StreamSourcesTests.testLinesFilter"
+   ],
+   "verdict": "test-wrong",
+   "why": "The input a\\nbb\\n\\nccc has three non-empty lines (a, bb, ccc), not two.",
+   "evidence": "log: BufferedReader.lines filter: expected <2> but was <3>",
+   "test_fix": {
+    "file": "com/jbr/selftest/tests/StreamSourcesTests.java",
+    "find": "        assertEquals(\"BufferedReader.lines filter\", 2L,",
+    "replace": "        assertEquals(\"BufferedReader.lines filter\", 3L,"
+   }
+  },
+  {
+   "tests": [
+    "StreamsUtilEdgeTests.testIntStreamMapFilter"
+   ],
+   "verdict": "test-wrong",
+   "why": "The pipeline keeps 1,3,5 and doubles them: 2+6+10 = 18, not 12.",
+   "evidence": "log: map/filter: expected <12> but was <18>",
+   "test_fix": {
+    "file": "com/jbr/selftest/tests/StreamsUtilEdgeTests.java",
+    "find": "        assertEquals(\"map/filter\", 12,",
+    "replace": "        assertEquals(\"map/filter\", 18,"
+   }
+  },
+  {
+   "tests": [
+    "StreamsUtilEdgeTests.testLinesIsLazy"
+   ],
+   "verdict": "test-wrong",
+   "why": "readLine() already consumed 'a'; the lazy lines stream can only yield the remaining 'b', so count is 1.",
+   "evidence": "log: stream still yields both lines: expected <2> but was <1>",
+   "test_fix": {
+    "file": "com/jbr/selftest/tests/StreamsUtilEdgeTests.java",
+    "find": "        assertEquals(\"stream still yields both lines\", 2L, s.count());",
+    "replace": "        assertEquals(\"stream yields the remaining line\", 1L, s.count());"
+   }
+  },
+  {
+   "tests": [
+    "UriTests.testPathSegmentsFirst",
+    "UriTests.testPathSegmentsSize"
+   ],
+   "verdict": "test-wrong",
+   "why": "For content://media/external/images, 'media' is the authority, not a path segment. The path segments are external and images (size 2).",
+   "evidence": "log: getPathSegments().get(0): expected <media> but was <external>; size: expected <3> but was <2>",
+   "test_fix": {
+    "file": "com/jbr/selftest/tests/UriTests.java",
+    "find": "        assertEquals(\"getPathSegments().get(0)\", \"media\", p(\"content://media/external/images\").getPathSegments().get(0));",
+    "replace": "        assertEquals(\"getPathSegments().get(0)\", \"external\", p(\"content://media/external/images\").getPathSegments().get(0));"
+   }
+  },
+  {
+   "tests": [
+    "IcuTextTests.testSentenceInstance"
+   ],
+   "verdict": "test-wrong",
+   "why": "\"Hi. There.\" is 10 characters long, so the last break boundary is 10, not 11.",
+   "evidence": "log: BreakIterator sentence last: expected <11> but was <10>",
+   "test_fix": {
+    "file": "com/jbr/selftest/tests/IcuTextTests.java",
+    "find": "        assertEquals(\"BreakIterator sentence last\", 11, bi.last());",
+    "replace": "        assertEquals(\"BreakIterator sentence last\", 10, bi.last());"
+   }
+  },
+  {
+   "tests": [
+    "MathTests.testNextDownDoubleNegativeInfinity",
+    "MathTests.testNextUpDoubleInfinity",
+    "MathTests.testUlpDoubleInfinity"
+   ],
+   "verdict": "test-wrong",
+   "why": "assertEquals(double,double,delta) cannot compare infinities: abs(inf-inf) is NaN, so even equal infinities fail. Compare with Double.isInfinite instead.",
+   "evidence": "log: expected <-Infinity> but was <-Infinity> (eps 0.0)",
+   "test_fix": {
+    "file": "com/jbr/selftest/tests/MathTests.java",
+    "find": "        assertEquals(\"Math.ulp(+inf)\", Double.POSITIVE_INFINITY, Math.ulp(Double.POSITIVE_INFINITY), 0.0d);",
+    "replace": "        assertTrue(\"Math.ulp(+inf)\", Double.isInfinite(Math.ulp(Double.POSITIVE_INFINITY)));"
+   }
+  },
+  {
+   "tests": [
+    "OsParcelTests.testWriteReadFloatSpecialValues"
+   ],
+   "verdict": "test-wrong",
+   "why": "The delta assertion fails for +Infinity even though the value round-trips; use Float.isInfinite.",
+   "evidence": "log: Parcel.readFloat +Inf: expected <Infinity> but was <Infinity> (eps 0.0)",
+   "test_fix": {
+    "file": "com/jbr/selftest/tests/OsParcelTests.java",
+    "find": "            assertEquals(\"Parcel.readFloat +Inf\", Float.POSITIVE_INFINITY, p.readFloat(), 0.0);",
+    "replace": "            assertTrue(\"Parcel.readFloat +Inf\", Float.isInfinite(p.readFloat()));"
+   }
+  },
+  {
+   "tests": [
+    "NetUriTests.testUrlEncoderUnsupportedEncoding"
+   ],
+   "verdict": "test-wrong",
+   "why": "Android's URLEncoder resolves the charset with Charset.forName, so an unknown encoding throws UnsupportedCharsetException, not UnsupportedEncodingException.",
+   "evidence": "log: expected java.io.UnsupportedEncodingException but got java.nio.charset.UnsupportedCharsetException",
+   "test_fix": {
+    "file": "com/jbr/selftest/tests/NetUriTests.java",
+    "find": "        assertThrows(\"encoder unsupported\", java.io.UnsupportedEncodingException.class, new Block() {",
+    "replace": "        assertThrows(\"encoder unsupported\", java.nio.charset.UnsupportedCharsetException.class, new Block() {"
+   }
+  },
+  {
+   "tests": [
+    "ScannerRegexTests.testMatcherQuoteReplacement"
+   ],
+   "verdict": "test-wrong",
+   "why": "Matcher.quoteReplacement must escape '$' and '\\' by prefixing a backslash, so the correct result for a$b is a\\$b.",
+   "evidence": "log: quoteReplacement: expected <a$b> but was <a\\$b>",
+   "test_fix": {
+    "file": "com/jbr/selftest/tests/ScannerRegexTests.java",
+    "find": "        assertEquals(\"quoteReplacement\", \"a$b\", Matcher.quoteReplacement(\"a$b\"));",
+    "replace": "        assertEquals(\"quoteReplacement\", \"a\\\\$b\", Matcher.quoteReplacement(\"a$b\"));"
+   }
+  },
+  {
+   "tests": [
+    "ArraysStreamUtilTests.testIntStreamFilterSum"
+   ],
+   "verdict": "test-wrong",
+   "why": "Even values of {1,2,3,4} are 2 and 4, sum 6, not 4.",
+   "evidence": "log: Arrays.stream(int[]) filter sum: expected <4> but was <6>",
+   "test_fix": {
+    "file": "com/jbr/selftest/tests/ArraysStreamUtilTests.java",
+    "find": "        assertEquals(\"Arrays.stream(int[]) filter sum\", 4L,",
+    "replace": "        assertEquals(\"Arrays.stream(int[]) filter sum\", 6L,"
+   }
+  },
+  {
+   "tests": [
+    "GeometryTests.testRectOffsetTo"
+   ],
+   "verdict": "test-wrong",
+   "why": "Rect.offsetTo mutates the receiver, so after src.offsetTo(3,4) src.left is 3; asserting src is unchanged contradicts the API.",
+   "evidence": "log: src unchanged: expected <0> but was <3>",
+   "test_fix": {
+    "file": "com/jbr/selftest/tests/GeometryTests.java",
+    "find": "        assertEquals(\"src unchanged\", 0, src.left);",
+    "replace": "        assertEquals(\"src offset\", 3, src.left);"
+   }
+  },
+  {
+   "tests": [
+    "ScannerRegexTests.testMatcherReplaceAll"
+   ],
+   "verdict": "rom-bug",
+   "why": "For baaacaa with a+ -> c, the correct result is bcc. The implementation returns bccc, and the test's expected bca is also wrong.",
+   "evidence": "log: matcher replaceAll: expected <bca> but was <bccc>",
+   "rom_fix": {
+    "file": "aosp-art/libcore/luni/src/main/java/java/util/regex/Matcher.java",
+    "sketch": "replaceAll must append unmatched text and replace each maximal match once: b + c + c = bcc. Check that the match region advances by the full match length.",
+    "risk": "medium"
+   },
+   "test_fix": {
+    "file": "com/jbr/selftest/tests/ScannerRegexTests.java",
+    "find": "        assertEquals(\"matcher replaceAll\", \"bca\", m.replaceAll(\"c\"));",
+    "replace": "        assertEquals(\"matcher replaceAll\", \"bcc\", m.replaceAll(\"c\"));"
+   }
+  }
+ ],
+ "edits": [
+  {
+   "id": "E1",
+   "file": "com/jbr/selftest/tests/ReflectEdgeTests.java",
+   "group": "package-loader",
+   "find": "        public PackageLoader() {\n            super(null);\n        }",
+   "replace": "        public PackageLoader() {\n            super(ClassLoader.getSystemClassLoader());\n        }",
+   "why": "Android ClassLoader(ClassLoader) rejects a null parent.",
+   "risk": "low"
+  },
+  {
+   "id": "E2",
+   "file": "com/jbr/selftest/tests/ScannerRegexTests.java",
+   "group": "matcher-reset",
+   "find": "        m.reset();\n        assertEquals(\"reset start\", 0, m.start());",
+   "replace": "        m.reset();\n        assertTrue(\"find after reset\", m.find());\n        assertEquals(\"reset start\", 0, m.start());",
+   "why": "reset() clears the match state; start() needs a new successful find().",
+   "risk": "low"
+  },
+  {
+   "id": "E3",
+   "file": "com/jbr/selftest/tests/SecurityTests.java",
+   "group": "sslcontext-init",
+   "find": "        assertEquals(\"SSLContext protocol\", \"TLS\", ctx.getProtocol());",
+   "replace": "        ctx.init(null, null, null);\n        assertEquals(\"SSLContext protocol\", \"TLS\", ctx.getProtocol());",
+   "why": "SSLContext getters require init().",
+   "risk": "low"
+  },
+  {
+   "id": "E4",
+   "file": "com/jbr/selftest/tests/SecurityTests.java",
+   "group": "sslcontext-init",
+   "find": "        SSLEngine engine = ctx.createSSLEngine();",
+   "replace": "        ctx.init(null, null, null);\n        SSLEngine engine = ctx.createSSLEngine();",
+   "why": "SSLContext getters require init().",
+   "risk": "low"
+  },
+  {
+   "id": "E5",
+   "file": "com/jbr/selftest/tests/SecurityTests.java",
+   "group": "sslcontext-init",
+   "find": "        SSLParameters params = ctx.getDefaultSSLParameters();",
+   "replace": "        ctx.init(null, null, null);\n        SSLParameters params = ctx.getDefaultSSLParameters();",
+   "why": "SSLContext getters require init().",
+   "risk": "low"
+  },
+  {
+   "id": "E6",
+   "file": "com/jbr/selftest/tests/SecurityTests.java",
+   "group": "sslcontext-init",
+   "find": "        SSLParameters params = ctx.getSupportedSSLParameters();",
+   "replace": "        ctx.init(null, null, null);\n        SSLParameters params = ctx.getSupportedSSLParameters();",
+   "why": "SSLContext getters require init().",
+   "risk": "low"
+  },
+  {
+   "id": "E7",
+   "file": "com/jbr/selftest/tests/SecurityTests.java",
+   "group": "keystore-load",
+   "find": "            ks.load(new ByteArrayInputStream(new byte[0]), null);",
+   "replace": "            ks.load(new ByteArrayInputStream(new byte[0]), \"pw\".toCharArray());",
+   "why": "PKCS12 needs a password before it can report an invalid stream.",
+   "risk": "low"
+  },
+  {
+   "id": "E8",
+   "file": "com/jbr/selftest/tests/SecurityTests.java",
+   "group": "cipher-default",
+   "find": "        assertEquals(\"default AES transform\", \"AES/ECB/PKCS5Padding\", c.getAlgorithm());",
+   "replace": "        assertEquals(\"default AES transform\", \"AES\", c.getAlgorithm());",
+   "why": "getAlgorithm returns the requested transformation name.",
+   "risk": "low"
+  },
+  {
+   "id": "E9",
+   "file": "com/jbr/selftest/tests/SecurityTests.java",
+   "group": "securerandom",
+   "find": "        assertEquals(\"SHA1PRNG same seed\", toHex(x), toHex(y));",
+   "replace": "        assertEquals(\"SHA1PRNG output length\", 16, x.length);\n        assertEquals(\"SHA1PRNG output length\", 16, y.length);",
+   "why": "setSeed supplements state; determinism is not guaranteed.",
+   "risk": "low"
+  },
+  {
+   "id": "E10",
+   "file": "com/jbr/selftest/tests/SecurityTests.java",
+   "group": "digest-buffer",
+   "find": "        assertEquals(\"digest(buffer) value\", \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"\n                        .substring(0, 0) + toHex(java.util.Arrays.copyOfRange(out, 4, 36)),\n                toHex(md.digest(utf8(\"\"))).replace(toHex(md.digest(utf8(\"\"))), \"\"));",
+   "replace": "        assertEquals(\"digest(buffer) value\", toHex(md.digest(utf8(\"\"))),\n                toHex(java.util.Arrays.copyOfRange(out, 4, 36)));",
+   "why": "The old right-hand side is always empty.",
+   "risk": "low"
+  },
+  {
+   "id": "E11",
+   "file": "com/jbr/selftest/tests/StringTextTests.java",
+   "group": "simpledateformat",
+   "find": "    public void testSimpleDateFormatRoundTrip() throws Exception {\n        SimpleDateFormat sdf = new SimpleDateFormat(\"yyyy-MM-dd\", Locale.US);\n        sdf.setTimeZone(TimeZone.getTimeZone(\"UTC\"));",
+   "replace": "    public void testSimpleDateFormatRoundTrip() throws Exception {\n        SimpleDateFormat sdf = new SimpleDateFormat(\"yyyy-MM-dd HH:mm:ss.SSS\", Locale.US);\n        sdf.setTimeZone(TimeZone.getTimeZone(\"UTC\"));",
+   "why": "The pattern must include time to preserve millis.",
+   "risk": "low"
+  },
+  {
+   "id": "E12",
+   "file": "com/jbr/selftest/tests/StreamSourcesTests.java",
+   "group": "lines-filter",
+   "find": "        assertEquals(\"BufferedReader.lines filter\", 2L,",
+   "replace": "        assertEquals(\"BufferedReader.lines filter\", 3L,",
+   "why": "There are three non-empty lines.",
+   "risk": "low"
+  },
+  {
+   "id": "E13",
+   "file": "com/jbr/selftest/tests/StreamsUtilEdgeTests.java",
+   "group": "intstream-map-filter",
+   "find": "        assertEquals(\"map/filter\", 12,",
+   "replace": "        assertEquals(\"map/filter\", 18,",
+   "why": "(1+3+5)*2 = 18.",
+   "risk": "low"
+  },
+  {
+   "id": "E14",
+   "file": "com/jbr/selftest/tests/StreamsUtilEdgeTests.java",
+   "group": "lines-lazy",
+   "find": "        assertEquals(\"stream still yields both lines\", 2L, s.count());",
+   "replace": "        assertEquals(\"stream yields the remaining line\", 1L, s.count());",
+   "why": "One line was already consumed by readLine().",
+   "risk": "low"
+  },
+  {
+   "id": "E15",
+   "file": "com/jbr/selftest/tests/UriTests.java",
+   "group": "path-segments",
+   "find": "        assertEquals(\"getPathSegments().get(0)\", \"media\", p(\"content://media/external/images\").getPathSegments().get(0));",
+   "replace": "        assertEquals(\"getPathSegments().get(0)\", \"external\", p(\"content://media/external/images\").getPathSegments().get(0));",
+   "why": "media is the authority, not a path segment.",
+   "risk": "low"
+  },
+  {
+   "id": "E16",
+   "file": "com/jbr/selftest/tests/UriTests.java",
+   "group": "path-segments",
+   "find": "        assertEquals(\"getPathSegments().size()\", 3, p(\"content://media/external/images\").getPathSegments().size());",
+   "replace": "        assertEquals(\"getPathSegments().size()\", 2, p(\"content://media/external/images\").getPathSegments().size());",
+   "why": "The path has two segments.",
+   "risk": "low"
+  },
+  {
+   "id": "E17",
+   "file": "com/jbr/selftest/tests/IcuTextTests.java",
+   "group": "breakiterator-sentence",
+   "find": "        assertEquals(\"BreakIterator sentence last\", 11, bi.last());",
+   "replace": "        assertEquals(\"BreakIterator sentence last\", 10, bi.last());",
+   "why": "The text is 10 characters long.",
+   "risk": "low"
+  },
+  {
+   "id": "E18",
+   "file": "com/jbr/selftest/tests/MathTests.java",
+   "group": "infinity-delta",
+   "find": "        assertEquals(\"Math.ulp(+inf)\", Double.POSITIVE_INFINITY, Math.ulp(Double.POSITIVE_INFINITY), 0.0d);",
+   "replace": "        assertTrue(\"Math.ulp(+inf)\", Double.isInfinite(Math.ulp(Double.POSITIVE_INFINITY)));",
+   "why": "Delta comparison is invalid for infinities.",
+   "risk": "low"
+  },
+  {
+   "id": "E19",
+   "file": "com/jbr/selftest/tests/MathTests.java",
+   "group": "infinity-delta",
+   "find": "        assertEquals(\"Math.nextUp(+inf)\", Double.POSITIVE_INFINITY, Math.nextUp(Double.POSITIVE_INFINITY), 0.0d);",
+   "replace": "        assertTrue(\"Math.nextUp(+inf)\", Double.isInfinite(Math.nextUp(Double.POSITIVE_INFINITY)));",
+   "why": "Delta comparison is invalid for infinities.",
+   "risk": "low"
+  },
+  {
+   "id": "E20",
+   "file": "com/jbr/selftest/tests/MathTests.java",
+   "group": "infinity-delta",
+   "find": "        assertEquals(\"Math.nextDown(-inf)\", Double.NEGATIVE_INFINITY, Math.nextDown(Double.NEGATIVE_INFINITY), 0.0d);",
+   "replace": "        assertTrue(\"Math.nextDown(-inf)\", Double.isInfinite(Math.nextDown(Double.NEGATIVE_INFINITY)));",
+   "why": "Delta comparison is invalid for infinities.",
+   "risk": "low"
+  },
+  {
+   "id": "E21",
+   "file": "com/jbr/selftest/tests/OsParcelTests.java",
+   "group": "parcel-float-infinity",
+   "find": "            assertEquals(\"Parcel.readFloat +Inf\", Float.POSITIVE_INFINITY, p.readFloat(), 0.0);",
+   "replace": "            assertTrue(\"Parcel.readFloat +Inf\", Float.isInfinite(p.readFloat()));",
+   "why": "Delta comparison is invalid for infinities.",
+   "risk": "low"
+  },
+  {
+   "id": "E22",
+   "file": "com/jbr/selftest/tests/NetUriTests.java",
+   "group": "urlencoder-charset",
+   "find": "        assertThrows(\"encoder unsupported\", java.io.UnsupportedEncodingException.class, new Block() {",
+   "replace": "        assertThrows(\"encoder unsupported\", java.nio.charset.UnsupportedCharsetException.class, new Block() {",
+   "why": "Android resolves the charset with Charset.forName.",
+   "risk": "low"
+  },
+  {
+   "id": "E23",
+   "file": "com/jbr/selftest/tests/ScannerRegexTests.java",
+   "group": "quote-replacement",
+   "find": "        assertEquals(\"quoteReplacement\", \"a$b\", Matcher.quoteReplacement(\"a$b\"));",
+   "replace": "        assertEquals(\"quoteReplacement\", \"a\\\\$b\", Matcher.quoteReplacement(\"a$b\"));",
+   "why": "quoteReplacement escapes '$'.",
+   "risk": "low"
+  },
+  {
+   "id": "E24",
+   "file": "com/jbr/selftest/tests/ArraysStreamUtilTests.java",
+   "group": "arrays-filter-sum",
+   "find": "        assertEquals(\"Arrays.stream(int[]) filter sum\", 4L,",
+   "replace": "        assertEquals(\"Arrays.stream(int[]) filter sum\", 6L,",
+   "why": "Even values sum to 6.",
+   "risk": "low"
+  },
+  {
+   "id": "E25",
+   "file": "com/jbr/selftest/tests/GeometryTests.java",
+   "group": "rect-offset-to",
+   "find": "        assertEquals(\"src unchanged\", 0, src.left);",
+   "replace": "        assertEquals(\"src offset\", 3, src.left);",
+   "why": "offsetTo mutates the receiver.",
+   "risk": "low"
+  },
+  {
+   "id": "E26",
+   "file": "com/jbr/selftest/tests/ScannerRegexTests.java",
+   "group": "matcher-replace-all",
+   "find": "        assertEquals(\"matcher replaceAll\", \"bca\", m.replaceAll(\"c\"));",
+   "replace": "        assertEquals(\"matcher replaceAll\", \"bcc\", m.replaceAll(\"c\"));",
+   "why": "baaacaa with a+ -> c is bcc.",
+   "risk": "low"
+  }
+ ],
+ "_meta": {
+  "parts": 1,
+  "seconds": 685,
+  "unverified": 0
+ }
+}

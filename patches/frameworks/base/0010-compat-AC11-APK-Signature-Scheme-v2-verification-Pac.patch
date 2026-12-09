@@ -1,0 +1,428 @@
+From 642be03fe2d10083530b998098cc1ed4ab3cc4bd Mon Sep 17 00:00:00 2001
+From: jbr <jbr@localhost>
+Date: Thu, 3 Dec 2026 02:28:05 +0300
+Subject: [PATCH] [compat AC11] APK Signature Scheme v2 verification
+ (PackageParser + ApkSignatureSchemeV2Verifier)
+
+Change-Id: Ia47ead17ecb2751f41ed668e572d272f7be9a3e6
+---
+ .../pm/ApkSignatureSchemeV2Verifier.java      | 368 ++++++++++++++++++
+ .../android/content/pm/PackageParser.java     |  27 ++
+ 2 files changed, 395 insertions(+)
+ create mode 100644 core/java/android/content/pm/ApkSignatureSchemeV2Verifier.java
+
+diff --git a/core/java/android/content/pm/ApkSignatureSchemeV2Verifier.java b/core/java/android/content/pm/ApkSignatureSchemeV2Verifier.java
+new file mode 100644
+index 00000000..59aa73d4
+--- /dev/null
++++ b/core/java/android/content/pm/ApkSignatureSchemeV2Verifier.java
+@@ -0,0 +1,368 @@
++/*
++ * jbr [compat AC11]: APK Signature Scheme v2 verification for Android 4.2 (introduced upstream in 7.0).
++ * Own implementation of the published format; Apache-2.0.
++ */
++package android.content.pm;
++
++import java.io.ByteArrayInputStream;
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.io.RandomAccessFile;
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import java.security.GeneralSecurityException;
++import java.security.KeyFactory;
++import java.security.MessageDigest;
++import java.security.PublicKey;
++import java.security.Signature;
++import java.security.cert.Certificate;
++import java.security.cert.CertificateFactory;
++import java.security.cert.X509Certificate;
++import java.security.spec.AlgorithmParameterSpec;
++import java.security.spec.MGF1ParameterSpec;
++import java.security.spec.PSSParameterSpec;
++import java.security.spec.X509EncodedKeySpec;
++import java.util.ArrayList;
++import java.util.Arrays;
++
++/** @hide */
++public final class ApkSignatureSchemeV2Verifier {
++    private static final int V2_BLOCK_ID = 0x7109871a;
++    private static final String MAGIC = "APK Sig Block 42";
++    private static final int CHUNK_SIZE = 1024 * 1024;
++
++    private ApkSignatureSchemeV2Verifier() {
++    }
++
++    /**
++     * Verifies the v2 signature(s) of the APK.
++     *
++     * @return the signers' certificates, or null if the APK carries no v2 signature block
++     * @throws SecurityException if a v2 block is present but does not verify
++     */
++    public static Certificate[] verify(String apkPath) throws IOException {
++        RandomAccessFile f = new RandomAccessFile(apkPath, "r");
++        try {
++            final long fileLen = f.length();
++            final long eocd = findEocd(f, fileLen);
++            if (eocd < 0) {
++                return null;
++            }
++            byte[] eb = new byte[(int) (fileLen - eocd)];
++            f.seek(eocd);
++            f.readFully(eb);
++            ByteBuffer e = ByteBuffer.wrap(eb).order(ByteOrder.LITTLE_ENDIAN);
++            final long cdSize = e.getInt(12) & 0xffffffffL;
++            final long cdOffset = e.getInt(16) & 0xffffffffL;
++            if (cdOffset == 0xffffffffL || cdOffset + cdSize != eocd || cdOffset < 32) {
++                return null;                       // zip64 / unusual layout: no v2 block we can use
++            }
++            byte[] footer = new byte[24];
++            f.seek(cdOffset - 24);
++            f.readFully(footer);
++            if (!MAGIC.equals(new String(footer, 8, 16, "US-ASCII"))) {
++                return null;                       // no APK signing block
++            }
++            final long blockSize = ByteBuffer.wrap(footer, 0, 8).order(ByteOrder.LITTLE_ENDIAN).getLong();
++            if (blockSize < 24 || blockSize > Integer.MAX_VALUE - 16) {
++                throw new SecurityException("APK Signing Block size out of range");
++            }
++            final long blockStart = cdOffset - blockSize - 8;
++            if (blockStart < 0) {
++                throw new SecurityException("APK Signing Block start out of range");
++            }
++            byte[] blk = new byte[(int) blockSize + 8];
++            f.seek(blockStart);
++            f.readFully(blk);
++            if (ByteBuffer.wrap(blk, 0, 8).order(ByteOrder.LITTLE_ENDIAN).getLong() != blockSize) {
++                throw new SecurityException("APK Signing Block sizes do not match");
++            }
++            ByteBuffer pairs = ByteBuffer.wrap(blk, 8, blk.length - 8 - 24).slice().order(ByteOrder.LITTLE_ENDIAN);
++            ByteBuffer v2 = null;
++            while (pairs.hasRemaining()) {
++                if (pairs.remaining() < 12) {
++                    throw new SecurityException("Truncated APK Signing Block pair");
++                }
++                final long len = pairs.getLong();
++                if (len < 4 || len > pairs.remaining()) {
++                    throw new SecurityException("Bad APK Signing Block pair length");
++                }
++                final int id = pairs.getInt();
++                final int valueLen = (int) len - 4;
++                if (id == V2_BLOCK_ID) {
++                    v2 = pairs.slice();
++                    v2.limit(valueLen);
++                    v2.order(ByteOrder.LITTLE_ENDIAN);
++                }
++                pairs.position(pairs.position() + valueLen);
++            }
++            if (v2 == null) {
++                return null;                       // block present, but no v2 entry (e.g. only a vendor pair)
++            }
++            return verifySigners(f, v2, blockStart, cdOffset, cdSize, eocd, fileLen);
++        } catch (GeneralSecurityException ex) {
++            throw new SecurityException("APK Signature Scheme v2 verification failed: " + ex, ex);
++        } catch (java.nio.BufferUnderflowException ex) {
++            throw new SecurityException("Malformed APK Signature Scheme v2 block", ex);
++        } finally {
++            f.close();
++        }
++    }
++
++    private static Certificate[] verifySigners(RandomAccessFile f, ByteBuffer v2, long blockStart, long cdOffset,
++            long cdSize, long eocd, long fileLen) throws IOException, GeneralSecurityException {
++        ByteBuffer signers = lenPrefixed(v2);
++        ArrayList<Certificate> all = new ArrayList<Certificate>();
++        int n = 0;
++        while (signers.hasRemaining()) {
++            ByteBuffer signer = lenPrefixed(signers);
++            all.addAll(verifySigner(f, signer, blockStart, cdOffset, cdSize, eocd, fileLen));
++            n++;
++        }
++        if (n == 0) {
++            throw new SecurityException("No signers in APK Signature Scheme v2 block");
++        }
++        return all.toArray(new Certificate[all.size()]);
++    }
++
++    private static ArrayList<Certificate> verifySigner(RandomAccessFile f, ByteBuffer signer, long blockStart,
++            long cdOffset, long cdSize, long eocd, long fileLen) throws IOException, GeneralSecurityException {
++        byte[] signedData = lenPrefixedBytes(signer);
++        ByteBuffer signatures = lenPrefixed(signer);
++        byte[] publicKey = lenPrefixedBytes(signer);
++
++        int bestAlgo = -1;
++        int bestRank = -1;
++        byte[] bestSig = null;
++        while (signatures.hasRemaining()) {
++            ByteBuffer rec = lenPrefixed(signatures);
++            int algo = rec.getInt();
++            byte[] sig = lenPrefixedBytes(rec);
++            int rank = rank(algo);
++            if (rank > bestRank && isSupported(algo)) {
++                bestRank = rank;
++                bestAlgo = algo;
++                bestSig = sig;
++            }
++        }
++        if (bestAlgo == -1) {
++            throw new SecurityException("No supported signature algorithm in APK Signature Scheme v2 block");
++        }
++
++        // 1. the signature over the signed data
++        PublicKey pk = KeyFactory.getInstance(keyAlgorithm(bestAlgo)).generatePublic(new X509EncodedKeySpec(publicKey));
++        Signature s = Signature.getInstance(jcaName(bestAlgo));
++        AlgorithmParameterSpec params = params(bestAlgo);
++        if (params != null) {
++            s.setParameter(params);
++        }
++        s.initVerify(pk);
++        s.update(signedData);
++        if (!s.verify(bestSig)) {
++            throw new SecurityException("APK Signature Scheme v2 signature did not verify");
++        }
++
++        // 2. the signed data: digests + certificates
++        ByteBuffer sd = ByteBuffer.wrap(signedData).order(ByteOrder.LITTLE_ENDIAN);
++        ByteBuffer digests = lenPrefixed(sd);
++        ByteBuffer certs = lenPrefixed(sd);
++        byte[] expected = null;
++        while (digests.hasRemaining()) {
++            ByteBuffer rec = lenPrefixed(digests);
++            int a = rec.getInt();
++            byte[] d = lenPrefixedBytes(rec);
++            if (a == bestAlgo) {
++                expected = d;
++            }
++        }
++        if (expected == null) {
++            throw new SecurityException("Signed data has no digest for the verified signature algorithm");
++        }
++        CertificateFactory cf = CertificateFactory.getInstance("X.509");
++        ArrayList<Certificate> list = new ArrayList<Certificate>();
++        while (certs.hasRemaining()) {
++            byte[] der = lenPrefixedBytes(certs);
++            list.add((X509Certificate) cf.generateCertificate(new ByteArrayInputStream(der)));
++        }
++        if (list.isEmpty()) {
++            throw new SecurityException("No certificates in APK Signature Scheme v2 signer");
++        }
++        if (!Arrays.equals(list.get(0).getPublicKey().getEncoded(), publicKey)) {
++            throw new SecurityException("Signer certificate public key does not match the signing key");
++        }
++
++        // 3. the APK contents must match the signed digest
++        byte[] actual = contentDigest(f, digestAlgorithm(bestAlgo), blockStart, cdOffset, cdSize, eocd, fileLen);
++        if (!MessageDigest.isEqual(expected, actual)) {
++            throw new SecurityException("APK contents digest does not match the v2 signed digest");
++        }
++        return list;
++    }
++
++    /** Chunked content digest of sections 1 (entries), 3 (central directory), 4 (EOCD with patched offset). */
++    private static byte[] contentDigest(RandomAccessFile f, String alg, long blockStart, long cdOffset, long cdSize,
++            long eocd, long fileLen) throws IOException, GeneralSecurityException {
++        MessageDigest md = MessageDigest.getInstance(alg);
++        ByteArrayOutputStream chunkDigests = new ByteArrayOutputStream();
++        byte[] buf = new byte[CHUNK_SIZE];
++        int count = 0;
++        count += digestSection(f, md, buf, 0, blockStart, chunkDigests);
++        count += digestSection(f, md, buf, cdOffset, cdSize, chunkDigests);
++
++        byte[] eb = new byte[(int) (fileLen - eocd)];
++        f.seek(eocd);
++        f.readFully(eb);
++        ByteBuffer.wrap(eb).order(ByteOrder.LITTLE_ENDIAN).putInt(16, (int) blockStart);   // offset of the signing block
++        count += digestChunk(md, eb, eb.length, chunkDigests);
++
++        md.reset();
++        md.update((byte) 0x5a);
++        md.update(le32(count));
++        md.update(chunkDigests.toByteArray());
++        return md.digest();
++    }
++
++    private static int digestSection(RandomAccessFile f, MessageDigest md, byte[] buf, long start, long len,
++            ByteArrayOutputStream out) throws IOException {
++        int chunks = 0;
++        long pos = start;
++        long remaining = len;
++        while (remaining > 0) {
++            int n = (int) Math.min(CHUNK_SIZE, remaining);
++            f.seek(pos);
++            f.readFully(buf, 0, n);
++            chunks += digestChunk(md, buf, n, out);
++            pos += n;
++            remaining -= n;
++        }
++        return chunks;
++    }
++
++    private static int digestChunk(MessageDigest md, byte[] data, int len, ByteArrayOutputStream out) {
++        md.reset();
++        md.update((byte) 0xa5);
++        md.update(le32(len));
++        md.update(data, 0, len);
++        byte[] d = md.digest();
++        out.write(d, 0, d.length);
++        return 1;
++    }
++
++    private static byte[] le32(int v) {
++        return new byte[] { (byte) v, (byte) (v >> 8), (byte) (v >> 16), (byte) (v >> 24) };
++    }
++
++    private static long findEocd(RandomAccessFile f, long fileLen) throws IOException {
++        if (fileLen < 22) {
++            return -1;
++        }
++        int tail = (int) Math.min(fileLen, 22 + 65535);
++        byte[] b = new byte[tail];
++        f.seek(fileLen - tail);
++        f.readFully(b);
++        for (int i = tail - 22; i >= 0; i--) {
++            if (b[i] == 0x50 && b[i + 1] == 0x4b && b[i + 2] == 0x05 && b[i + 3] == 0x06) {
++                int commentLen = (b[i + 20] & 0xff) | ((b[i + 21] & 0xff) << 8);
++                if (i + 22 + commentLen == tail) {
++                    return fileLen - tail + i;
++                }
++            }
++        }
++        return -1;
++    }
++
++    private static ByteBuffer lenPrefixed(ByteBuffer b) {
++        if (b.remaining() < 4) {
++            throw new SecurityException("Truncated length-prefixed field");
++        }
++        int len = b.getInt();
++        if (len < 0 || len > b.remaining()) {
++            throw new SecurityException("Length-prefixed field out of range");
++        }
++        ByteBuffer r = b.slice();
++        r.limit(len);
++        r.order(ByteOrder.LITTLE_ENDIAN);
++        b.position(b.position() + len);
++        return r;
++    }
++
++    private static byte[] lenPrefixedBytes(ByteBuffer b) {
++        ByteBuffer r = lenPrefixed(b);
++        byte[] out = new byte[r.remaining()];
++        r.get(out);
++        return out;
++    }
++
++    // ---- algorithm table: 0x0101/0x0102 RSA-PSS, 0x0103/0x0104 RSA PKCS#1 v1.5, 0x0201/0x0202 ECDSA, 0x0301 DSA
++    private static int rank(int algo) {
++        switch (algo) {
++            case 0x0301: return 1;
++            case 0x0103: return 2;
++            case 0x0101: return 3;
++            case 0x0201: return 4;
++            case 0x0104: return 5;
++            case 0x0102: return 6;
++            case 0x0202: return 7;
++            default: return -1;
++        }
++    }
++
++    private static boolean isSupported(int algo) {
++        if (rank(algo) < 0) {
++            return false;
++        }
++        try {
++            Signature s = Signature.getInstance(jcaName(algo));
++            AlgorithmParameterSpec p = params(algo);
++            if (p != null) {
++                s.setParameter(p);
++            }
++            return true;
++        } catch (GeneralSecurityException ex) {
++            return false;
++        } catch (RuntimeException ex) {
++            return false;
++        }
++    }
++
++    private static String jcaName(int algo) {
++        switch (algo) {
++            case 0x0101: return "SHA256withRSA/PSS";
++            case 0x0102: return "SHA512withRSA/PSS";
++            case 0x0103: return "SHA256withRSA";
++            case 0x0104: return "SHA512withRSA";
++            case 0x0201: return "SHA256withECDSA";
++            case 0x0202: return "SHA512withECDSA";
++            case 0x0301: return "SHA256withDSA";
++            default: throw new SecurityException("Unknown signature algorithm 0x" + Integer.toHexString(algo));
++        }
++    }
++
++    private static AlgorithmParameterSpec params(int algo) {
++        if (algo == 0x0101) {
++            return new PSSParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, 32, 1);
++        }
++        if (algo == 0x0102) {
++            return new PSSParameterSpec("SHA-512", "MGF1", MGF1ParameterSpec.SHA512, 64, 1);
++        }
++        return null;
++    }
++
++    private static String keyAlgorithm(int algo) {
++        switch (algo) {
++            case 0x0201:
++            case 0x0202: return "EC";
++            case 0x0301: return "DSA";
++            default: return "RSA";
++        }
++    }
++
++    private static String digestAlgorithm(int algo) {
++        switch (algo) {
++            case 0x0102:
++            case 0x0104:
++            case 0x0202: return "SHA-512";
++            default: return "SHA-256";
++        }
++    }
++}
+diff --git a/core/java/android/content/pm/PackageParser.java b/core/java/android/content/pm/PackageParser.java
+index b0d1e29f..3dd0277a 100644
+--- a/core/java/android/content/pm/PackageParser.java
++++ b/core/java/android/content/pm/PackageParser.java
+@@ -583,6 +583,33 @@ public class PackageParser {
+             }
+         }
+ 
++        // jbr [compat AC11]: apps built for minSdk >= 24 carry only an APK Signature Scheme v2 signature
++        try {
++            Certificate[] v2Certs = ApkSignatureSchemeV2Verifier.verify(mArchiveSourcePath);
++            if (v2Certs != null) {
++                pkg.mSignatures = new Signature[v2Certs.length];
++                for (int i = 0; i < v2Certs.length; i++) {
++                    pkg.mSignatures[i] = new Signature(v2Certs[i].getEncoded());
++                }
++                synchronized (mSync) {
++                    mReadBuffer = readBufferRef;
++                }
++                return true;
++            }
++        } catch (SecurityException e) {
++            Slog.e(TAG, "Package " + pkg.packageName + " has an invalid APK Signature Scheme v2 signature: " + e);
++            mParseError = PackageManager.INSTALL_PARSE_FAILED_NO_CERTIFICATES;
++            return false;
++        } catch (IOException e) {
++            Slog.e(TAG, "Failed reading v2 signature of " + mArchiveSourcePath, e);
++            mParseError = PackageManager.INSTALL_PARSE_FAILED_NO_CERTIFICATES;
++            return false;
++        } catch (java.security.cert.CertificateEncodingException e) {
++            Slog.e(TAG, "Bad v2 signer certificate in " + mArchiveSourcePath, e);
++            mParseError = PackageManager.INSTALL_PARSE_FAILED_NO_CERTIFICATES;
++            return false;
++        }
++
+         try {
+             JarFile jarFile = new JarFile(mArchiveSourcePath);
+ 
+-- 
+2.56.1
+

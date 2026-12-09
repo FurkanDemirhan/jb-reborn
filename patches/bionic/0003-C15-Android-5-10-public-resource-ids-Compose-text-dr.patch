@@ -1,0 +1,255 @@
+From 4ee959d8ae2f97b070f98a2afc5c599011102492 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Thu, 3 Dec 2026 23:35:13 +0300
+Subject: [PATCH] C15: Android 5-10 public resource ids, Compose text
+ (drawTextRun), LayoutInflater.setFactory2, factory stubs with real bodies,
+ NetworkSecurityPolicy/VibrationEffect/ViewAnimationUtils, java.nio.file
+ (File.toPath), libc API 19-24 batch 2 + monotonic condvars, ATrace,
+ NotificationManagerService uninstall race
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Change-Id: I669e840dfd9ce31fd570336cf3bb3722e19771c4
+---
+ libc/Android.mk                 |   1 +
+ libc/bionic/jbr_compat_api21b.c | 129 ++++++++++++++++++++++++++++++++
+ libc/bionic/pthread.c           |  33 ++++++--
+ libc/include/pthread.h          |   2 +
+ 4 files changed, 159 insertions(+), 6 deletions(-)
+ create mode 100644 libc/bionic/jbr_compat_api21b.c
+
+diff --git a/libc/Android.mk b/libc/Android.mk
+index e6f2c78..bb9db96 100644
+--- a/libc/Android.mk
++++ b/libc/Android.mk
+@@ -213,6 +213,7 @@ libc_common_src_files := \
+ 	string/__strlen_chk.c \
+ 	bionic/jbr_fortify.c \
+ 	bionic/jbr_compat_api21.c \
++	bionic/jbr_compat_api21b.c \
+ 	string/__strncat_chk.c \
+ 	string/__strncpy_chk.c \
+ 	wchar/wcpcpy.c \
+diff --git a/libc/bionic/jbr_compat_api21b.c b/libc/bionic/jbr_compat_api21b.c
+new file mode 100644
+index 0000000..70e8dff
+--- /dev/null
++++ b/libc/bionic/jbr_compat_api21b.c
+@@ -0,0 +1,129 @@
++/*
++ * jbr [compat API 19-24]: second batch of libc symbols imported by NDK libraries of newer apps (scripts/native-gap.py over the
++ * corpus extension: VLC, Organic Maps, Material Files, Home Assistant, AnkiDroid, Conversations ...). Functions that 4.2's headers
++ * declare as macros/inline are defined under their real symbol names with asm labels.
++ */
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/stat.h>
++#include <sys/statfs.h>
++#include <sys/syscall.h>
++#include <sys/types.h>
++
++/* ARM EABI syscall numbers missing from the 4.2 headers */
++#ifndef __NR_epoll_create1
++#define __NR_epoll_create1 357
++#endif
++#ifndef __NR_inotify_init1
++#define __NR_inotify_init1 360
++#endif
++#ifndef __NR_timerfd_create
++#define __NR_timerfd_create 350
++#endif
++#ifndef __NR_timerfd_settime
++#define __NR_timerfd_settime 353
++#endif
++#ifndef __NR_utimensat
++#define __NR_utimensat 348
++#endif
++#ifndef __NR_sendfile64
++#define __NR_sendfile64 239
++#endif
++
++int epoll_create1(int flags) { return syscall(__NR_epoll_create1, flags); }
++int inotify_init1(int flags) { return syscall(__NR_inotify_init1, flags); }
++int timerfd_create(int clockid, int flags) { return syscall(__NR_timerfd_create, clockid, flags); }
++int timerfd_settime(int fd, int flags, const void* new_value, void* old_value) { return syscall(__NR_timerfd_settime, fd, flags, new_value, old_value); }
++int futimens(int fd, const struct timespec times[2]) { return syscall(__NR_utimensat, fd, NULL, times, 0); }
++ssize_t sendfile64(int out_fd, int in_fd, off64_t* offset, size_t count) { return syscall(__NR_sendfile64, out_fd, in_fd, offset, count); }
++
++/* struct stat is already the 64-bit layout on bionic: the *64 names are aliases */
++int jbr_stat64(const char* path, struct stat* st) __asm__("stat64");
++int jbr_stat64(const char* path, struct stat* st) { return stat(path, st); }
++int jbr_lstat64(const char* path, struct stat* st) __asm__("lstat64");
++int jbr_lstat64(const char* path, struct stat* st) { return lstat(path, st); }
++int jbr_fstat64(int fd, struct stat* st) __asm__("fstat64");
++int jbr_fstat64(int fd, struct stat* st) { return fstat(fd, st); }
++struct dirent* jbr_readdir64(DIR* d) __asm__("readdir64");
++struct dirent* jbr_readdir64(DIR* d) { return readdir(d); }
++int jbr_mkstemp64(char* tmpl) __asm__("mkstemp64");
++int jbr_mkstemp64(char* tmpl) { return mkstemp(tmpl); }
++
++int jbr_getpagesize(void) __asm__("getpagesize");
++int jbr_getpagesize(void) { return 4096; }
++int jbr_sigemptyset(sigset_t* set) __asm__("sigemptyset");
++int jbr_sigemptyset(sigset_t* set) { if (!set) { errno = EINVAL; return -1; } memset(set, 0, sizeof(*set)); return 0; }
++int jbr_sigfillset(sigset_t* set) __asm__("sigfillset");
++int jbr_sigfillset(sigset_t* set) { if (!set) { errno = EINVAL; return -1; } memset(set, 0xff, sizeof(*set)); return 0; }
++int jbr_sigaddset(sigset_t* set, int sig) __asm__("sigaddset");
++int jbr_sigaddset(sigset_t* set, int sig) {
++    if (!set || sig < 1 || sig > (int) (8 * sizeof(*set))) { errno = EINVAL; return -1; }
++    ((unsigned long*) set)[(sig - 1) / (8 * sizeof(long))] |= 1UL << ((sig - 1) % (8 * sizeof(long))); return 0;
++}
++int jbr_sigdelset(sigset_t* set, int sig) __asm__("sigdelset");
++int jbr_sigdelset(sigset_t* set, int sig) {
++    if (!set || sig < 1 || sig > (int) (8 * sizeof(*set))) { errno = EINVAL; return -1; }
++    ((unsigned long*) set)[(sig - 1) / (8 * sizeof(long))] &= ~(1UL << ((sig - 1) % (8 * sizeof(long)))); return 0;
++}
++int jbr_sigismember(const sigset_t* set, int sig) __asm__("sigismember");
++int jbr_sigismember(const sigset_t* set, int sig) {
++    if (!set || sig < 1 || sig > (int) (8 * sizeof(*set))) { errno = EINVAL; return -1; }
++    return (((const unsigned long*) set)[(sig - 1) / (8 * sizeof(long))] >> ((sig - 1) % (8 * sizeof(long)))) & 1;
++}
++
++/* GNU strerror_r returns the message pointer */
++char* __gnu_strerror_r(int err, char* buf, size_t n) { strerror_r(err, buf, n); return buf; }
++
++/* CMSG_NXTHDR helper of the API 21+ headers: __cmsg_nxthdr(struct msghdr*, struct cmsghdr*). 4.2's <sys/socket.h> has a static
++ * inline with the same name and another signature, so this file does not include it: same-layout structs instead. */
++struct jbr_cmsghdr { size_t cmsg_len; int cmsg_level; int cmsg_type; };
++struct jbr_msghdr { void* msg_name; int msg_namelen; void* msg_iov; size_t msg_iovlen; void* msg_control; size_t msg_controllen; unsigned msg_flags; };
++struct jbr_cmsghdr* __cmsg_nxthdr(struct jbr_msghdr* msg, struct jbr_cmsghdr* cmsg) {
++    const size_t a = sizeof(long);
++    struct jbr_cmsghdr* next = (struct jbr_cmsghdr*) (((unsigned char*) cmsg) + ((cmsg->cmsg_len + a - 1) & ~(a - 1)));
++    size_t used = (size_t) (((unsigned char*) (next + 1)) - (unsigned char*) msg->msg_control);
++    return used > msg->msg_controllen ? NULL : next;
++}
++
++/* getline (POSIX 2008) */
++ssize_t getline(char** lineptr, size_t* n, FILE* stream) {
++    size_t len = 0; int c;
++    if (!lineptr || !n || !stream) { errno = EINVAL; return -1; }
++    if (!*lineptr || *n == 0) { *n = 128; *lineptr = malloc(*n); if (!*lineptr) { errno = ENOMEM; return -1; } }
++    while ((c = fgetc(stream)) != EOF) {
++        if (len + 2 > *n) { size_t nn = *n * 2; char* p = realloc(*lineptr, nn); if (!p) { errno = ENOMEM; return -1; } *lineptr = p; *n = nn; }
++        (*lineptr)[len++] = (char) c;
++        if (c == '\n') break;
++    }
++    if (len == 0) return -1;
++    (*lineptr)[len] = 0;
++    return (ssize_t) len;
++}
++
++/* mntent: minimal setmntent/endmntent (getmntent exists on 4.2) */
++FILE* setmntent(const char* path, const char* mode) { return fopen(path, mode); }
++int endmntent(FILE* fp) { if (fp) fclose(fp); return 1; }
++
++/* statvfs: Android 10's 32-bit struct layout, filled from statfs */
++struct jbr_statvfs {
++    unsigned long f_bsize, f_frsize, f_blocks, f_bfree, f_bavail, f_files, f_ffree, f_favail, f_fsid, f_flag, f_namemax;
++    unsigned int __f_reserved[6];
++};
++static int jbr_fill_statvfs(const struct statfs* sf, struct jbr_statvfs* r) {
++    memset(r, 0, sizeof(*r));
++    r->f_bsize = sf->f_bsize; r->f_frsize = sf->f_frsize ? sf->f_frsize : sf->f_bsize;
++    r->f_blocks = sf->f_blocks; r->f_bfree = sf->f_bfree; r->f_bavail = sf->f_bavail;
++    r->f_files = sf->f_files; r->f_ffree = sf->f_ffree; r->f_favail = sf->f_ffree;
++    r->f_fsid = sf->f_fsid.__val[0]; r->f_flag = 0; r->f_namemax = sf->f_namelen;   /* 4.2 kernel headers have no f_flags */
++    return 0;
++}
++int statvfs(const char* path, struct jbr_statvfs* r) { struct statfs sf; if (statfs(path, &sf) != 0) return -1; return jbr_fill_statvfs(&sf, r); }
++int fstatvfs(int fd, struct jbr_statvfs* r) { struct statfs sf; if (fstatfs(fd, &sf) != 0) return -1; return jbr_fill_statvfs(&sf, r); }
++int statvfs64(const char* path, struct jbr_statvfs* r) { return statvfs(path, r); }
++int fstatvfs64(int fd, struct jbr_statvfs* r) { return fstatvfs(fd, r); }
+diff --git a/libc/bionic/pthread.c b/libc/bionic/pthread.c
+index da3a551..3941491 100644
+--- a/libc/bionic/pthread.c
++++ b/libc/bionic/pthread.c
+@@ -1587,7 +1587,7 @@ int pthread_condattr_getpshared(pthread_condattr_t *attr, int *pshared)
+     if (attr == NULL || pshared == NULL)
+         return EINVAL;
+ 
+-    *pshared = *attr;
++    *pshared = *attr & 1;   /* jbr: bit 1 holds the clock (pthread_condattr_setclock) */
+     return 0;
+ }
+ 
+@@ -1600,7 +1600,24 @@ int pthread_condattr_setpshared(pthread_condattr_t *attr, int pshared)
+         pshared != PTHREAD_PROCESS_PRIVATE)
+         return EINVAL;
+ 
+-    *attr = pshared;
++    *attr = (*attr & 2) | pshared;
++    return 0;
++}
++
++/* jbr [compat API 21]: CLOCK_MONOTONIC condition variables (bit 1 of the attr and of cond->value) */
++int pthread_condattr_setclock(pthread_condattr_t *attr, clockid_t clock)
++{
++    if (attr == NULL) return EINVAL;
++    if (clock == CLOCK_MONOTONIC) *attr |= 2;
++    else if (clock == CLOCK_REALTIME) *attr &= ~2;
++    else return EINVAL;
++    return 0;
++}
++
++int pthread_condattr_getclock(const pthread_condattr_t *attr, clockid_t *clock)
++{
++    if (attr == NULL || clock == NULL) return EINVAL;
++    *clock = (*attr & 2) ? CLOCK_MONOTONIC : CLOCK_REALTIME;
+     return 0;
+ }
+ 
+@@ -1617,8 +1634,9 @@ int pthread_condattr_destroy(pthread_condattr_t *attr)
+  * The rest is a counter.
+  */
+ #define COND_SHARED_MASK        0x0001
+-#define COND_COUNTER_INCREMENT  0x0002
+-#define COND_COUNTER_MASK       (~COND_SHARED_MASK)
++#define COND_CLOCK_MASK         0x0002   /* jbr: CLOCK_MONOTONIC condition variable */
++#define COND_COUNTER_INCREMENT  0x0004
++#define COND_COUNTER_MASK       (~(COND_SHARED_MASK | COND_CLOCK_MASK))
+ 
+ #define COND_IS_SHARED(c)  (((c)->value & COND_SHARED_MASK) != 0)
+ 
+@@ -1638,8 +1656,10 @@ int pthread_cond_init(pthread_cond_t *cond,
+ 
+     cond->value = 0;
+ 
+-    if (attr != NULL && *attr == PTHREAD_PROCESS_SHARED)
++    if (attr != NULL && (*attr & 1) == PTHREAD_PROCESS_SHARED)
+         cond->value |= COND_SHARED_MASK;
++    if (attr != NULL && (*attr & 2))
++        cond->value |= COND_CLOCK_MASK;
+ 
+     return 0;
+ }
+@@ -1743,7 +1763,8 @@ int pthread_cond_timedwait(pthread_cond_t *cond,
+                            pthread_mutex_t * mutex,
+                            const struct timespec *abstime)
+ {
+-    return __pthread_cond_timedwait(cond, mutex, abstime, CLOCK_REALTIME);
++    return __pthread_cond_timedwait(cond, mutex, abstime,
++            (cond->value & COND_CLOCK_MASK) ? CLOCK_MONOTONIC : CLOCK_REALTIME);
+ }
+ 
+ 
+diff --git a/libc/include/pthread.h b/libc/include/pthread.h
+index 2015ac0..cf28467 100644
+--- a/libc/include/pthread.h
++++ b/libc/include/pthread.h
+@@ -173,6 +173,8 @@ int pthread_condattr_init(pthread_condattr_t *attr);
+ int pthread_condattr_getpshared(pthread_condattr_t *attr, int *pshared);
+ int pthread_condattr_setpshared(pthread_condattr_t* attr, int pshared);
+ int pthread_condattr_destroy(pthread_condattr_t *attr);
++int pthread_condattr_setclock(pthread_condattr_t *attr, clockid_t clock);   /* jbr [compat API 21] */
++int pthread_condattr_getclock(const pthread_condattr_t *attr, clockid_t *clock);   /* jbr [compat API 21] */
+ 
+ int pthread_cond_init(pthread_cond_t *cond,
+                       const pthread_condattr_t *attr);
+-- 
+2.56.1
+

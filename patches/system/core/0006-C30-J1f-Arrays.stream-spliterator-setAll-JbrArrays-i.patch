@@ -1,0 +1,91 @@
+From c40d9ccb273bdf28df7d01236222f08ca4692d27 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Fri, 4 Dec 2026 06:03:47 +0300
+Subject: [PATCH] C30: J1f Arrays.stream/spliterator/setAll (+ JbrArrays in
+ java8.jar: Stream.of, sorted()), toolbox chmod symbolic modes
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Change-Id: I01379998ab91469bbe4078dc13b6ac357627df49
+---
+ toolbox/chmod.c | 58 +++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 56 insertions(+), 2 deletions(-)
+
+diff --git a/toolbox/chmod.c b/toolbox/chmod.c
+index 2a524e9..0a20410 100644
+--- a/toolbox/chmod.c
++++ b/toolbox/chmod.c
+@@ -54,6 +54,44 @@ static int usage()
+     return 10;
+ }
+ 
++
++/* jbr [compat]: symbolic modes, toybox syntax subset: clause[,clause...], clause = [ugoa]*[+-=][rwxXst]*.
++ * shortcut: an empty "who" means "a" (toybox masks with the umask) */
++static int jbr_symbolic(const char* spec, mode_t cur, mode_t* out)
++{
++    mode_t m = cur & 07777;
++    const char* p = spec;
++    while (*p) {
++        int who = 0;
++        for (; *p == 'u' || *p == 'g' || *p == 'o' || *p == 'a'; p++)
++            who |= *p == 'u' ? 04700 : *p == 'g' ? 02070 : *p == 'o' ? 01007 : 07777;
++        if (who == 0) who = 07777;
++        if (*p != '+' && *p != '-' && *p != '=') return -1;
++        while (*p == '+' || *p == '-' || *p == '=') {
++            char op = *p++;
++            mode_t bits = 0;
++            for (; *p && *p != ',' && *p != '+' && *p != '-' && *p != '='; p++) {
++                switch (*p) {
++                case 'r': bits |= 0444; break;
++                case 'w': bits |= 0222; break;
++                case 'x': bits |= 0111; break;
++                case 'X': if (S_ISDIR(cur) || (cur & 0111)) bits |= 0111; break;
++                case 's': bits |= 06000; break;
++                case 't': bits |= 01000; break;
++                default: return -1;
++                }
++            }
++            bits &= who;
++            if (op == '+') m |= bits;
++            else if (op == '-') m &= ~bits;
++            else m = (m & ~(who & 07777)) | bits;
++        }
++        if (*p == ',') p++;
++    }
++    *out = m;
++    return 0;
++}
++
+ int chmod_main(int argc, char **argv)
+ {
+     int i;
+@@ -81,8 +119,24 @@ int chmod_main(int argc, char **argv)
+             mode = (mode<<3) | (*s-'0');
+         }
+         else {
+-            fprintf(stderr, "Bad mode\n");
+-            return 10;
++            /* jbr [compat]: not octal -> symbolic mode, applied per file */
++            if (recursive) {
++                fprintf(stderr, "Bad mode (symbolic modes are not supported with -R)\n");
++                return 10;
++            }
++            for (i = 2; i < argc; i++) {
++                struct stat st;
++                mode_t nm;
++                if (stat(argv[i], &st) < 0 || jbr_symbolic(argv[1], st.st_mode, &nm) < 0) {
++                    fprintf(stderr, "Bad mode or file %s\n", argv[i]);
++                    return 10;
++                }
++                if (chmod(argv[i], nm) < 0) {
++                    fprintf(stderr, "Unable to chmod %s: %s\n", argv[i], strerror(errno));
++                    return 10;
++                }
++            }
++            return 0;
+         }
+         s++;
+     }
+-- 
+2.56.1
+

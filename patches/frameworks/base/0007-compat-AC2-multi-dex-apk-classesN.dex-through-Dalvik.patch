@@ -1,0 +1,257 @@
+From f12a2a8666d407b64eff3f240310956983df7e76 Mon Sep 17 00:00:00 2001
+From: jbr <jbr@localhost>
+Date: Wed, 2 Dec 2026 23:09:44 +0300
+Subject: [PATCH] [compat AC2] multi-dex: <apk>!classesN.dex through Dalvik
+ JarFile/DexFile, dexopt, installd, PackageManagerService and DexPathList
+
+Change-Id: I3046a759b482b4da227076dee724349f67f2db48
+---
+ cmds/installd/commands.c                      | 102 ++++++++++++++++--
+ .../server/pm/PackageManagerService.java      |  45 ++++++++
+ 2 files changed, 140 insertions(+), 7 deletions(-)
+
+diff --git a/cmds/installd/commands.c b/cmds/installd/commands.c
+index 387f33d1..5a68d27b 100644
+--- a/cmds/installd/commands.c
++++ b/cmds/installd/commands.c
+@@ -449,6 +449,18 @@ int move_dex(const char *src, const char *dst)
+     if (create_cache_path(src_dex, src)) return -1;
+     if (create_cache_path(dst_dex, dst)) return -1;
+ 
++    /* jbr [compat multi-dex]: move the extra dex files along (missing ones are fine) */
++    {
++        int i;
++        for (i = 2; i <= 99; i++) {
++            char s_in[PKG_PATH_MAX], d_in[PKG_PATH_MAX], s_dex[PKG_PATH_MAX], d_dex[PKG_PATH_MAX];
++            snprintf(s_in, sizeof(s_in), "%s!classes%d.dex", src, i);
++            snprintf(d_in, sizeof(d_in), "%s!classes%d.dex", dst, i);
++            if (create_cache_path(s_dex, s_in) || create_cache_path(d_dex, d_in)) break;
++            if (rename(s_dex, d_dex) < 0 && errno == ENOENT) break;
++        }
++    }
++
+     ALOGV("move %s -> %s\n", src_dex, dst_dex);
+     if (rename(src_dex, dst_dex) < 0) {
+         ALOGE("Couldn't move %s: %s\n", src_dex, strerror(errno));
+@@ -465,6 +477,21 @@ int rm_dex(const char *path)
+     if (validate_apk_path(path)) return -1;
+     if (create_cache_path(dex_path, path)) return -1;
+ 
++    /* jbr [compat multi-dex]: drop the optimised extra dex files too (missing ones are fine) */
++    {
++        int i;
++        for (i = 2; i <= 99; i++) {
++            char extra_src[PKG_PATH_MAX];
++            char extra_dex[PKG_PATH_MAX];
++            snprintf(extra_src, sizeof(extra_src), "%s!classes%d.dex", path, i);
++            if (create_cache_path(extra_dex, extra_src) == 0) {
++                if (unlink(extra_dex) < 0 && errno == ENOENT) {
++                    break;
++                }
++            }
++        }
++    }
++
+     ALOGV("unlink %s\n", dex_path);
+     if (unlink(dex_path) < 0) {
+         ALOGE("Couldn't unlink %s: %s\n", dex_path, strerror(errno));
+@@ -512,6 +539,18 @@ int get_size(const char *pkgname, int persona, const char *apkpath,
+             codesize += stat_size(&s);
+         }
+     }
++    {   /* jbr [compat multi-dex] */
++        int i;
++        for (i = 2; i <= 99; i++) {
++            char extra_src[PKG_PATH_MAX];
++            snprintf(extra_src, sizeof(extra_src), "%s!classes%d.dex", apkpath, i);
++            if (create_cache_path(path, extra_src) == 0 && stat(path, &s) == 0) {
++                codesize += stat_size(&s);
++            } else {
++                break;
++            }
++        }
++    }
+ 
+         /* add in size of any libraries */
+     if (!create_pkg_path_in_dir(path, &android_app_lib_dir, pkgname, PKG_DIR_POSTFIX)) {
+@@ -594,12 +633,51 @@ done:
+ }
+ 
+ 
++/*
++ * jbr [compat multi-dex]: "<apk>!classesN.dex" names an extra dex of an apk.  Splits it into the apk path (in
++ * zipbuf) and a validated entry name; returns NULL for the plain primary dex, "" for an invalid entry.
++ */
++static const char *split_dex_entry(char zipbuf[PKG_PATH_MAX], const char *src)
++{
++    const char *bang = strchr(src, '!');
++    const char *e;
++    int n = 0;
++    if (bang == NULL) {
++        return NULL;
++    }
++    if ((size_t)(bang - src) >= PKG_PATH_MAX) {
++        return "";
++    }
++    memcpy(zipbuf, src, bang - src);
++    zipbuf[bang - src] = '\0';
++    e = bang + 1;
++    /* only "classes<digits>.dex" */
++    if (strncmp(e, "classes", 7) != 0) return "";
++    e += 7;
++    while (*e >= '0' && *e <= '9') { e++; n++; }
++    if (n == 0 || strcmp(e, ".dex") != 0) return "";
++    return bang + 1;
++}
++
+ /* a simpler version of dexOptGenerateCacheFileName() */
+-int create_cache_path(char path[PKG_PATH_MAX], const char *src)
++int create_cache_path(char path[PKG_PATH_MAX], const char *src_in)
+ {
+     char *tmp;
+     int srclen;
+     int dstlen;
++    char zipbuf[PKG_PATH_MAX];
++    char postfix[64];
++    const char *src = src_in;
++    const char *entry = split_dex_entry(zipbuf, src_in);
++
++    strcpy(postfix, DALVIK_CACHE_POSTFIX);
++    if (entry != NULL) {
++        if (entry[0] == '\0') {
++            return -1;
++        }
++        src = zipbuf;
++        snprintf(postfix, sizeof(postfix), "/%s", entry);
++    }
+ 
+     srclen = strlen(src);
+ 
+@@ -613,7 +691,7 @@ int create_cache_path(char path[PKG_PATH_MAX], const char *src)
+     }
+ 
+     dstlen = srclen + strlen(DALVIK_CACHE_PREFIX) + 
+-        strlen(DALVIK_CACHE_POSTFIX) + 1;
++        strlen(postfix) + 1;
+     
+     if (dstlen > PKG_PATH_MAX) {
+         return -1;
+@@ -622,7 +700,7 @@ int create_cache_path(char path[PKG_PATH_MAX], const char *src)
+     sprintf(path,"%s%s%s",
+             DALVIK_CACHE_PREFIX,
+             src + 1, /* skip the leading / */
+-            DALVIK_CACHE_POSTFIX);
++            postfix);
+     
+     for(tmp = path + strlen(DALVIK_CACHE_PREFIX); *tmp; tmp++) {
+         if (*tmp == '/') {
+@@ -686,9 +764,11 @@ int dexopt(const char *apk_path, uid_t uid, int is_public)
+     struct utimbuf ut;
+     struct stat apk_stat, dex_stat;
+     char dex_path[PKG_PATH_MAX];
++    char zip_path[PKG_PATH_MAX];
+     char dexopt_flags[PROPERTY_VALUE_MAX];
+     char *end;
+     int res, zip_fd=-1, odex_fd=-1;
++    const char *entry;
+ 
+         /* Before anything else: is there a .odex file?  If so, we have
+          * pre-optimized the apk and there is nothing to do here.
+@@ -700,9 +780,17 @@ int dexopt(const char *apk_path, uid_t uid, int is_public)
+     /* platform-specific flags affecting optimization and verification */
+     property_get("dalvik.vm.dexopt-flags", dexopt_flags, "");
+ 
+-    strcpy(dex_path, apk_path);
++    /* jbr [compat multi-dex]: "<apk>!classesN.dex" optimises an extra dex of the apk */
++    entry = split_dex_entry(zip_path, apk_path);
++    if (entry == NULL) {
++        strcpy(zip_path, apk_path);
++    } else if (entry[0] == '\0') {
++        return -1;
++    }
++
++    strcpy(dex_path, zip_path);
+     end = strrchr(dex_path, '.');
+-    if (end != NULL) {
++    if (entry == NULL && end != NULL) {
+         strcpy(end, ".odex");
+         if (stat(dex_path, &dex_stat) == 0) {
+             return 0;
+@@ -714,9 +802,9 @@ int dexopt(const char *apk_path, uid_t uid, int is_public)
+     }
+ 
+     memset(&apk_stat, 0, sizeof(apk_stat));
+-    stat(apk_path, &apk_stat);
++    stat(zip_path, &apk_stat);
+ 
+-    zip_fd = open(apk_path, O_RDONLY, 0);
++    zip_fd = open(zip_path, O_RDONLY, 0);
+     if (zip_fd < 0) {
+         ALOGE("dexopt cannot open '%s' for input\n", apk_path);
+         return -1;
+diff --git a/services/java/com/android/server/pm/PackageManagerService.java b/services/java/com/android/server/pm/PackageManagerService.java
+index 2238f176..35576e63 100644
+--- a/services/java/com/android/server/pm/PackageManagerService.java
++++ b/services/java/com/android/server/pm/PackageManagerService.java
+@@ -3540,6 +3540,17 @@ public class PackageManagerService extends IPackageManager.Stub {
+                 Slog.w(TAG, "Exception when doing dexopt : ", e);
+                 ret = -1;
+             }
++            if (ret >= 0) {
++                // jbr [compat multi-dex]: also optimise classes2.dex, classes3.dex, ... (app processes cannot write dalvik-cache)
++                final int extra = optimizeExtraDexLI(path, UserHandle.getSharedAppGid(pkg.applicationInfo.uid),
++                        !isForwardLocked(pkg), performed);
++                if (extra < 0) {
++                    ret = -1;
++                } else if (extra > 0) {
++                    performed = true;
++                    pkg.mDidDexOpt = true;
++                }
++            }
+             if (ret < 0) {
+                 //error from installer
+                 return DEX_OPT_FAILED;
+@@ -3549,6 +3560,40 @@ public class PackageManagerService extends IPackageManager.Stub {
+         return performed ? DEX_OPT_PERFORMED : DEX_OPT_SKIPPED;
+     }
+ 
++    /**
++     * jbr [compat multi-dex]: optimise the extra dex files (classes2.dex, ...) of an apk through installd
++     * ("<apk>!classesN.dex"). Existing up-to-date cache files are kept unless {@code force} is set.
++     * Returns the number optimised, or -1 on failure.
++     */
++    private int optimizeExtraDexLI(String apkPath, int gid, boolean isPublic, boolean force) {
++        java.util.zip.ZipFile zip = null;
++        int done = 0;
++        try {
++            zip = new java.util.zip.ZipFile(apkPath);
++            for (int i = 2; zip.getEntry("classes" + i + ".dex") != null; i++) {
++                File cache = new File("/data/dalvik-cache/" + apkPath.substring(1).replace('/', '@')
++                        + "@classes" + i + ".dex");
++                if (force || !cache.exists() || cache.length() == 0) {
++                    Log.i(TAG, "Running dexopt on extra dex classes" + i + ".dex of " + apkPath);
++                    if (mInstaller.dexopt(apkPath + "!classes" + i + ".dex", gid, isPublic) < 0) {
++                        return -1;
++                    }
++                    done++;
++                }
++            }
++        } catch (IOException e) {
++            // not a readable zip: nothing extra to optimise
++        } finally {
++            if (zip != null) {
++                try {
++                    zip.close();
++                } catch (IOException e) {
++                }
++            }
++        }
++        return done;
++    }
++
+     private boolean verifyPackageUpdateLPr(PackageSetting oldPkg, PackageParser.Package newPkg) {
+         if ((oldPkg.pkgFlags&ApplicationInfo.FLAG_SYSTEM) == 0) {
+             Slog.w(TAG, "Unable to update from " + oldPkg.name
+-- 
+2.56.1
+

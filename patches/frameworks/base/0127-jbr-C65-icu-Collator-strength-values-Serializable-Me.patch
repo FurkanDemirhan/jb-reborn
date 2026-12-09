@@ -1,0 +1,133 @@
+From 57da59868fd814197c5d2e7bce5d8a0a2a55d984 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Wed, 9 Dec 2026 01:04:19 +0300
+Subject: [PATCH] jbr [C65]: icu Collator strength values, Serializable
+ MessageFormat nodes, PluralRules keywords per language,
+ AlarmManager.setAlarmClock remembers the alarm clock, LinkProperties
+ domains/MTU copied+cleared
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Change-Id: Ie66998d6b39db1e4fcc8248f6d51c31647f11e71
+---
+ core/java/android/app/AlarmManager.java       |  2 +-
+ core/java/android/icu/text/Collator.java      | 11 ++++++++---
+ core/java/android/icu/text/MessageFormat.java |  3 ++-
+ core/java/android/icu/text/PluralRules.java   | 15 ++++++++++-----
+ core/java/android/net/LinkProperties.java     |  4 +++-
+ 5 files changed, 24 insertions(+), 11 deletions(-)
+
+diff --git a/core/java/android/app/AlarmManager.java b/core/java/android/app/AlarmManager.java
+index 09845183..f416906a 100644
+--- a/core/java/android/app/AlarmManager.java
++++ b/core/java/android/app/AlarmManager.java
+@@ -376,7 +376,7 @@ public class AlarmManager
+      * @hide
+      */
+     /** jbr [compat API 21]: an alarm clock is an exact RTC_WAKEUP alarm here (no clock UI indicator). */
+-    public void setAlarmClock(AlarmClockInfo info, android.app.PendingIntent operation) { set(RTC_WAKEUP, info.getTriggerTime(), operation); }
++    public void setAlarmClock(AlarmClockInfo info, android.app.PendingIntent operation) { mJbrNextAlarmClock = info; set(RTC_WAKEUP, info.getTriggerTime(), operation); }
+ 
+     public void setExact(int p0, long p1, android.app.PendingIntent p2) { set(p0, p1, p2);   /* 4.2 alarms are exact */ }
+     /**
+diff --git a/core/java/android/icu/text/Collator.java b/core/java/android/icu/text/Collator.java
+index a2a2dffa..10a6eb52 100644
+--- a/core/java/android/icu/text/Collator.java
++++ b/core/java/android/icu/text/Collator.java
+@@ -9,7 +9,7 @@ import java.util.Locale;
+ 
+ public class Collator implements Comparator<Object>, Cloneable {
+     public static final int PRIMARY = java.text.Collator.PRIMARY, SECONDARY = java.text.Collator.SECONDARY,
+-            TERTIARY = java.text.Collator.TERTIARY, QUATERNARY = 3, IDENTICAL = java.text.Collator.IDENTICAL;
++            TERTIARY = java.text.Collator.TERTIARY, QUATERNARY = 3, IDENTICAL = 15;   // ICU values; java.text has PRIMARY 0..IDENTICAL 3
+     public static final int NO_DECOMPOSITION = java.text.Collator.NO_DECOMPOSITION, CANONICAL_DECOMPOSITION = java.text.Collator.CANONICAL_DECOMPOSITION;
+ 
+     private final java.text.Collator mC;
+@@ -24,8 +24,13 @@ public class Collator implements Comparator<Object>, Cloneable {
+     public int compare(String a, String b) { return mC.compare(a, b); }
+     public int compare(Object a, Object b) { return mC.compare((String) a, (String) b); }
+     public boolean equals(String a, String b) { return mC.equals(a, b); }
+-    public void setStrength(int s) { mC.setStrength(s == QUATERNARY ? IDENTICAL : s); }
+-    public int getStrength() { return mC.getStrength(); }
++    private int mStrength = TERTIARY;
++    public void setStrength(int s) {
++        if (s != PRIMARY && s != SECONDARY && s != TERTIARY && s != QUATERNARY && s != IDENTICAL) throw new IllegalArgumentException("Incorrect comparison level.");
++        mStrength = s;
++        mC.setStrength(s == PRIMARY ? java.text.Collator.PRIMARY : s == SECONDARY ? java.text.Collator.SECONDARY : s == TERTIARY ? java.text.Collator.TERTIARY : java.text.Collator.IDENTICAL);
++    }
++    public int getStrength() { return mStrength; }
+     public void setDecomposition(int d) { mC.setDecomposition(d); }
+     public int getDecomposition() { return mC.getDecomposition(); }
+     @Override public Object clone() { return new Collator((java.text.Collator) mC.clone(), mLocale); }
+diff --git a/core/java/android/icu/text/MessageFormat.java b/core/java/android/icu/text/MessageFormat.java
+index 9bfc77a9..7fd98fbc 100644
+--- a/core/java/android/icu/text/MessageFormat.java
++++ b/core/java/android/icu/text/MessageFormat.java
+@@ -22,7 +22,8 @@ public class MessageFormat extends UFormat {
+     private static final long serialVersionUID = 1L;
+     private static final int T_TEXT = 0, T_ARG = 1, T_POUND = 2;
+ 
+-    private static final class Node {
++    private static final class Node implements java.io.Serializable {
++        private static final long serialVersionUID = 1L;
+         int kind; String text;                        // TEXT
+         String name, type, style;                     // ARG
+         List<Node> sub = null;                        // unused placeholder for simple types
+diff --git a/core/java/android/icu/text/PluralRules.java b/core/java/android/icu/text/PluralRules.java
+index 5b93fcfd..d8971bc8 100644
+--- a/core/java/android/icu/text/PluralRules.java
++++ b/core/java/android/icu/text/PluralRules.java
+@@ -131,12 +131,17 @@ public class PluralRules implements java.io.Serializable {
+ 
+     public Set<String> getKeywords() {
+         Set<String> s = new LinkedHashSet<String>();
+-        String[] all = { KEYWORD_ZERO, KEYWORD_ONE, KEYWORD_TWO, KEYWORD_FEW, KEYWORD_MANY, KEYWORD_OTHER };
+         String l = mLang;
+-        if (mType == PluralType.ORDINAL) s.addAll(l.equals("en") ? Arrays.asList(KEYWORD_ONE, KEYWORD_TWO, KEYWORD_FEW, KEYWORD_OTHER) : Arrays.asList(KEYWORD_OTHER));
+-        else if (l.equals("ar")) s.addAll(Arrays.asList(all));
+-        else if (l.equals("ru") || l.equals("uk") || l.equals("pl") || l.equals("be")) s.addAll(Arrays.asList(KEYWORD_ONE, KEYWORD_FEW, KEYWORD_MANY, KEYWORD_OTHER));
+-        else if (l.equals("ja") || l.equals("zh") || l.equals("ko") || l.equals("vi") || l.equals("th") || l.equals("id")) s.add(KEYWORD_OTHER);
++        if (mType == PluralType.ORDINAL) { s.addAll(l.equals("en") ? Arrays.asList(KEYWORD_ONE, KEYWORD_TWO, KEYWORD_FEW, KEYWORD_OTHER) : Arrays.asList(KEYWORD_OTHER)); }
++        else if (l.equals("ar")) s.addAll(Arrays.asList(KEYWORD_ZERO, KEYWORD_ONE, KEYWORD_TWO, KEYWORD_FEW, KEYWORD_MANY, KEYWORD_OTHER));
++        else if (l.equals("ru") || l.equals("uk") || l.equals("pl") || l.equals("be") || l.equals("cs") || l.equals("sk") || l.equals("lt")) s.addAll(l.equals("cs") || l.equals("sk") ? Arrays.asList(KEYWORD_ONE, KEYWORD_FEW, KEYWORD_MANY, KEYWORD_OTHER) : l.equals("lt") ? Arrays.asList(KEYWORD_ONE, KEYWORD_FEW, KEYWORD_MANY, KEYWORD_OTHER) : Arrays.asList(KEYWORD_ONE, KEYWORD_FEW, KEYWORD_MANY, KEYWORD_OTHER));
++        else if (l.equals("ro")) s.addAll(Arrays.asList(KEYWORD_ONE, KEYWORD_FEW, KEYWORD_OTHER));
++        else if (l.equals("lv")) s.addAll(Arrays.asList(KEYWORD_ZERO, KEYWORD_ONE, KEYWORD_OTHER));
++        else if (l.equals("sl")) s.addAll(Arrays.asList(KEYWORD_ONE, KEYWORD_TWO, KEYWORD_FEW, KEYWORD_OTHER));
++        else if (l.equals("ga")) s.addAll(Arrays.asList(KEYWORD_ONE, KEYWORD_TWO, KEYWORD_FEW, KEYWORD_MANY, KEYWORD_OTHER));
++        else if (l.equals("he") || l.equals("iw")) s.addAll(Arrays.asList(KEYWORD_ONE, KEYWORD_TWO, KEYWORD_OTHER));
++        else if (l.equals("fr") || l.equals("es") || l.equals("it") || l.equals("ca")) s.addAll(Arrays.asList(KEYWORD_ONE, KEYWORD_MANY, KEYWORD_OTHER));
++        else if (l.equals("ja") || l.equals("zh") || l.equals("ko") || l.equals("vi") || l.equals("th") || l.equals("id") || l.equals("ms") || l.equals("my") || l.equals("lo") || l.equals("km")) s.add(KEYWORD_OTHER);
+         else { s.add(KEYWORD_ONE); s.add(KEYWORD_OTHER); }
+         return Collections.unmodifiableSet(s);
+     }
+diff --git a/core/java/android/net/LinkProperties.java b/core/java/android/net/LinkProperties.java
+index e29b4f74..8741926e 100644
+--- a/core/java/android/net/LinkProperties.java
++++ b/core/java/android/net/LinkProperties.java
+@@ -78,6 +78,7 @@ public class LinkProperties implements Parcelable {
+ 
+     // copy constructor instead of clone
+     public LinkProperties(LinkProperties source) {
++        if (source != null) { mJbrDomains = source.mJbrDomains; mJbrMtu = source.mJbrMtu; }
+         if (source != null) {
+             mIfaceName = source.getInterfaceName();
+             for (LinkAddress l : source.getLinkAddresses()) mLinkAddresses.add(l);
+@@ -114,7 +115,7 @@ public class LinkProperties implements Parcelable {
+ 
+     // jbr [compat API 21-29]: the A10 names for the same data, plus domains/MTU (not part of 4.2.2)
+     private String mJbrDomains;
+-    private int mJbrMtu;
++    private int mJbrMtu;   // copied by the copy constructor, reset by clear()
+ 
+     public java.util.List<InetAddress> getDnsServers() { return Collections.unmodifiableList(new ArrayList<InetAddress>(mDnses)); }
+     public void setDnsServers(Collection<InetAddress> dnsServers) { mDnses.clear(); if (dnsServers != null) for (InetAddress d : dnsServers) addDns(d); }
+@@ -154,6 +155,7 @@ public class LinkProperties implements Parcelable {
+     }
+ 
+     public void clear() {
++        mJbrDomains = null; mJbrMtu = 0;
+         mIfaceName = null;
+         mLinkAddresses.clear();
+         mDnses.clear();
+-- 
+2.56.1
+

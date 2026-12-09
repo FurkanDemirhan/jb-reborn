@@ -1,0 +1,828 @@
+From 814e7e32934124a8d4905019fd12a5bfbdf6df1b Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Thu, 3 Dec 2026 16:23:37 +0300
+Subject: [PATCH] [G1] libGLESv3: real OpenGL ES 3.0 entry points over an ES
+ 2.0 driver; libEGL accepts ES3 contexts/configs (persist.jbr.gles3)
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Change-Id: I84df48efcf2519de8b662a44ed83c00f2945381a
+---
+ opengl/libs/EGL/eglApi.cpp          |  62 ++-
+ opengl/libs/GLES3stub/Android.mk    |   8 +-
+ opengl/libs/GLES3stub/gles3_emu.cpp | 572 ++++++++++++++++++++++++++++
+ opengl/libs/GLES3stub/gles3_stubs.c | 111 ------
+ 4 files changed, 636 insertions(+), 117 deletions(-)
+ create mode 100644 opengl/libs/GLES3stub/gles3_emu.cpp
+ delete mode 100644 opengl/libs/GLES3stub/gles3_stubs.c
+
+diff --git a/opengl/libs/EGL/eglApi.cpp b/opengl/libs/EGL/eglApi.cpp
+index 23e89da..6e0eb0a 100644
+--- a/opengl/libs/EGL/eglApi.cpp
++++ b/opengl/libs/EGL/eglApi.cpp
+@@ -41,6 +41,24 @@
+ 
+ #include "egl_impl.h"
+ #include "egl_tls.h"
++
++// ----------------------------------------------------------------------------
++// jbr [G1]: OpenGL ES 3 -> ES 2 emulation (docs/spikes/G1-gles3-on-gles2.md).  When persist.jbr.gles3=1 libEGL accepts ES 3 contexts and
++// advertises EGL_OPENGL_ES3_BIT_KHR on every ES 2 config; the driver only ever sees ES 2 requests, libGLESv3 emulates the rest.
++static bool jbrGles3Enabled() {
++    static int enabled = -1;
++    if (enabled < 0) {
++        char v[PROPERTY_VALUE_MAX];
++        property_get("persist.jbr.gles3", v, "0");
++        enabled = (v[0] == '1') ? 1 : 0;
++    }
++    return enabled == 1;
++}
++#define JBR_EGL_OPENGL_ES3_BIT 0x00000040
++#define JBR_EGL_CONTEXT_MINOR_VERSION 0x30FB
++#define JBR_EGL_CONTEXT_FLAGS 0x30FC
++#define JBR_EGL_CONTEXT_PROFILE_MASK 0x30FD
++
+ #include "glestrace.h"
+ #include "hooks.h"
+ 
+@@ -257,8 +275,23 @@ EGLBoolean eglChooseConfig( EGLDisplay dpy, const EGLint *attrib_list,
+             }
+         }
+ 
+-        res = cnx->egl.eglChooseConfig(
+-                dp->disp.dpy, attrib_list, configs, config_size, num_config);
++        if (attrib_list && jbrGles3Enabled()) {
++            // jbr [G1]: a request for ES3-renderable configs is answered with the ES2 ones
++            size_t n = 0;
++            while (attrib_list[n] != EGL_NONE) n += 2;
++            EGLint* mapped = new EGLint[n + 1];
++            memcpy(mapped, attrib_list, (n + 1) * sizeof(EGLint));
++            for (size_t i = 0; i < n; i += 2) {
++                if (mapped[i] == EGL_RENDERABLE_TYPE && (mapped[i + 1] & JBR_EGL_OPENGL_ES3_BIT)) {
++                    mapped[i + 1] = (mapped[i + 1] & ~JBR_EGL_OPENGL_ES3_BIT) | EGL_OPENGL_ES2_BIT;
++                }
++            }
++            res = cnx->egl.eglChooseConfig(dp->disp.dpy, mapped, configs, config_size, num_config);
++            delete[] mapped;
++        } else {
++            res = cnx->egl.eglChooseConfig(
++                    dp->disp.dpy, attrib_list, configs, config_size, num_config);
++        }
+     }
+     return res;
+ }
+@@ -272,8 +305,12 @@ EGLBoolean eglGetConfigAttrib(EGLDisplay dpy, EGLConfig config,
+     const egl_display_ptr dp = validate_display_connection(dpy, cnx);
+     if (!dp) return EGL_FALSE;
+     
+-    return cnx->egl.eglGetConfigAttrib(
++    EGLBoolean r = cnx->egl.eglGetConfigAttrib(
+             dp->disp.dpy, config, attribute, value);
++    if (r == EGL_TRUE && attribute == EGL_RENDERABLE_TYPE && value && (*value & EGL_OPENGL_ES2_BIT) && jbrGles3Enabled()) {
++        *value |= JBR_EGL_OPENGL_ES3_BIT;   // jbr [G1]
++    }
++    return r;
+ }
+ 
+ // ----------------------------------------------------------------------------
+@@ -444,6 +481,25 @@ EGLContext eglCreateContext(EGLDisplay dpy, EGLConfig config,
+             egl_context_t* const c = get_context(share_list);
+             share_list = c->context;
+         }
++        // jbr [G1]: ES 3 (and its minor/flags/profile attributes) is presented to the driver as ES 2
++        struct JbrAttribs { EGLint* p; JbrAttribs() : p(NULL) {} ~JbrAttribs() { delete[] p; } } jbrHolder;
++        EGLint* jbrAttribs = NULL;
++        if (attrib_list && jbrGles3Enabled()) {
++            size_t n = 0;
++            while (attrib_list[n] != EGL_NONE) n += 2;
++            jbrAttribs = new EGLint[n + 1];
++            jbrHolder.p = jbrAttribs;
++            size_t o = 0;
++            for (size_t i = 0; i < n; i += 2) {
++                EGLint a = attrib_list[i], v = attrib_list[i + 1];
++                if (a == JBR_EGL_CONTEXT_MINOR_VERSION || a == JBR_EGL_CONTEXT_FLAGS || a == JBR_EGL_CONTEXT_PROFILE_MASK) continue;
++                if (a == EGL_CONTEXT_CLIENT_VERSION && v >= 3) v = 2;
++                jbrAttribs[o++] = a;
++                jbrAttribs[o++] = v;
++            }
++            jbrAttribs[o] = EGL_NONE;
++            attrib_list = jbrAttribs;
++        }
+         EGLContext context = cnx->egl.eglCreateContext(
+                 dp->disp.dpy, config, share_list, attrib_list);
+         if (context != EGL_NO_CONTEXT) {
+diff --git a/opengl/libs/GLES3stub/Android.mk b/opengl/libs/GLES3stub/Android.mk
+index 3f4db38..aa0e046 100644
+--- a/opengl/libs/GLES3stub/Android.mk
++++ b/opengl/libs/GLES3stub/Android.mk
+@@ -1,8 +1,10 @@
+ LOCAL_PATH := $(call my-dir)
+ include $(CLEAR_VARS)
+-LOCAL_SRC_FILES := gles3_stubs.c
+-LOCAL_SHARED_LIBRARIES := libGLESv2
++# jbr [G1]: OpenGL ES 3.0 emulated on an ES 2.0 driver (see gles3_emu.cpp, docs/spikes/G1-gles3-on-gles2.md)
++LOCAL_SRC_FILES := gles3_emu.cpp
++LOCAL_SHARED_LIBRARIES := libGLESv2 libEGL libcutils libdl libstlport
+ LOCAL_MODULE := libGLESv3
++include external/stlport/libstlport.mk
+ LOCAL_MODULE_TAGS := optional
+-LOCAL_CFLAGS += -fvisibility=default
++LOCAL_CFLAGS += -fvisibility=hidden -Wno-error
+ include $(BUILD_SHARED_LIBRARY)
+diff --git a/opengl/libs/GLES3stub/gles3_emu.cpp b/opengl/libs/GLES3stub/gles3_emu.cpp
+new file mode 100644
+index 0000000..57e727a
+--- /dev/null
++++ b/opengl/libs/GLES3stub/gles3_emu.cpp
+@@ -0,0 +1,572 @@
++/*
++ * jbr [G1] libGLESv3: OpenGL ES 3.0 on top of an OpenGL ES 2.0 driver (docs/spikes/G1-gles3-on-gles2.md).
++ *
++ * Every ES 3.0 entry point is implemented here in terms of the vendor's ES 2.0 library (libGLESv2.so, loaded by handle: bionic has no
++ * RTLD_NEXT) and its extensions.  Strategy per feature: (A) direct mapping, (B) extension when the driver has it, otherwise an emulation
++ * built on glGet* state queries (VAOs, buffer maps, samplers, sync objects, sized formats), (C) not emulatable -> GL_INVALID_OPERATION.
++ * ES 2.0 entry points are NOT re-exported (they resolve through the DT_NEEDED dependency on libGLESv2) except the few whose ES 3.0
++ * semantics differ (sized texture/renderbuffer formats, version/extension strings, READ/DRAW framebuffer targets).
++ *
++ * GL_VERSION reports "OpenGL ES 2.0 ..." unless persist.jbr.gles3.version=3: apps that created an ES 3 context and fall back to ES 2
++ * after reading the version keep working; apps that need ES 3 must be given 3.0, and then also need GLSL ES 3.00 -> 1.00 translation
++ * (G1.2, not written yet): shader compilation of "#version 300 es" sources fails until then.
++ */
++#define LOG_TAG "libGLESv3"
++#include <dlfcn.h>
++#include <pthread.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include <map>
++#include <set>
++#include <string>
++#include <vector>
++
++#include <EGL/egl.h>
++#include <GLES2/gl2.h>
++#include <GLES2/gl2ext.h>
++#include <cutils/log.h>
++#include <cutils/properties.h>
++
++#define API extern "C" __attribute__((visibility("default")))
++
++// ---- ES 3.0 types and enums (the 4.2.2 headers stop at ES 2.0)
++typedef int64_t GLint64;
++typedef uint64_t GLuint64;
++typedef struct __GLsync* GLsync;
++#define GL_READ_BUFFER_ES3                 0x0C02
++#define GL_MAJOR_VERSION_ES3               0x821B
++#define GL_MINOR_VERSION_ES3               0x821C
++#define GL_NUM_EXTENSIONS_ES3              0x821D
++#define GL_COLOR_ES3                       0x1800
++#define GL_DEPTH_ES3                       0x1801
++#define GL_STENCIL_ES3                     0x1802
++#define GL_DEPTH_STENCIL_ES3               0x84F9
++#define GL_READ_FRAMEBUFFER_ES3            0x8CA8
++#define GL_DRAW_FRAMEBUFFER_ES3            0x8CA9
++#define GL_TEXTURE_3D_ES3                  0x806F
++#define GL_MAP_READ_BIT_ES3                0x0001
++#define GL_MAP_WRITE_BIT_ES3               0x0002
++#define GL_MAP_INVALIDATE_RANGE_BIT_ES3    0x0004
++#define GL_MAP_INVALIDATE_BUFFER_BIT_ES3   0x0008
++#define GL_MAP_FLUSH_EXPLICIT_BIT_ES3      0x0010
++#define GL_SYNC_STATUS_ES3                 0x9114
++#define GL_UNSIGNALED_ES3                  0x9118
++#define GL_SIGNALED_ES3                    0x9119
++#define GL_ALREADY_SIGNALED_ES3            0x911A
++#define GL_CONDITION_SATISFIED_ES3         0x911C
++#define GL_VERTEX_ARRAY_BINDING_ES3        0x85B5
++#define GL_BUFFER_MAP_POINTER_ES3          0x88BD
++#define GL_ANY_SAMPLES_PASSED_ES3          0x8C2F
++#define GL_QUERY_RESULT_ES3                0x8866
++#define GL_QUERY_RESULT_AVAILABLE_ES3      0x8867
++#define GL_CURRENT_QUERY_ES3               0x8865
++#define GL_R8_ES3                          0x8229
++#define GL_RG8_ES3                         0x822B
++#define GL_RGB8_ES3                        0x8051
++#define GL_RGBA8_ES3                       0x8058
++#define GL_SRGB8_ES3                       0x8C41
++#define GL_SRGB8_ALPHA8_ES3                0x8C43
++#define GL_RGBA16F_ES3                     0x881A
++#define GL_RGB16F_ES3                      0x881B
++#define GL_RGBA32F_ES3                     0x8814
++#define GL_RGB32F_ES3                      0x8815
++#define GL_R16F_ES3                        0x822D
++#define GL_R32F_ES3                        0x822E
++#define GL_DEPTH_COMPONENT24_ES3           0x81A6
++#define GL_DEPTH_COMPONENT32F_ES3          0x8CAC
++#define GL_DEPTH24_STENCIL8_ES3            0x88F0
++#define GL_UNSIGNED_INT_24_8_ES3           0x84FA
++#define GL_RED_ES3                         0x1903
++#define GL_RG_ES3                          0x8227
++
++static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
++struct Lock { Lock() { pthread_mutex_lock(&gLock); } ~Lock() { pthread_mutex_unlock(&gLock); } };
++
++// ---- the real ES 2.0 library and extension entry points
++static void* es2() {
++    static void* h = 0;
++    if (!h) h = dlopen("libGLESv2.so", RTLD_NOW);
++    return h;
++}
++#define REAL(var, name) do { if (!(var)) (var) = (__typeof__(var)) dlsym(es2(), name); } while (0)
++#define EXT(var, name) do { if (!(var)) (var) = (__typeof__(var)) eglGetProcAddress(name); } while (0)
++
++static const char* realGetString(GLenum n) {
++    static const GLubyte* (*f)(GLenum) = 0; REAL(f, "glGetString"); return f ? (const char*) f(n) : "";
++}
++static void realGetIntegerv(GLenum n, GLint* v) { static void (*f)(GLenum, GLint*) = 0; REAL(f, "glGetIntegerv"); if (f) f(n, v); }
++static void realGetFloatv(GLenum n, GLfloat* v) { static void (*f)(GLenum, GLfloat*) = 0; REAL(f, "glGetFloatv"); if (f) f(n, v); }
++static GLenum realGetError() { static GLenum (*f)(void) = 0; REAL(f, "glGetError"); return f ? f() : 0; }
++
++static std::string gExtensions;
++static bool gExtInit = false;
++static bool hasExt(const char* name) {
++    Lock l;
++    if (!gExtInit) { gExtensions = std::string(" ") + realGetString(GL_EXTENSIONS) + " "; gExtInit = true; }
++    return gExtensions.find(std::string(" ") + name + " ") != std::string::npos;
++}
++
++// ---- per-context emulation state (keyed by the current EGL context)
++struct Attrib { GLint enabled, size, type, normalized, stride, buffer; GLvoid* pointer; GLuint divisor; };
++struct Vao { Attrib a[16]; GLint elementBuffer; };
++struct Sampler { GLint wrapS, wrapT, wrapR, minF, magF; Sampler() : wrapS(GL_REPEAT), wrapT(GL_REPEAT), wrapR(GL_REPEAT), minF(GL_NEAREST_MIPMAP_LINEAR), magF(GL_LINEAR) {} };
++struct MapInfo { void* mem; GLintptr offset; GLsizeiptr length; GLbitfield access; };
++struct Ctx {
++    std::map<GLuint, Vao> vaos; GLuint nextVao, curVao;
++    std::map<GLuint, Sampler> samplers; GLuint nextSampler; GLuint unitSampler[32];
++    std::map<GLenum, MapInfo> maps;
++    std::set<GLuint> queries; GLuint nextQuery;
++    std::set<GLsync> syncs;
++    Ctx() : nextVao(1), curVao(0), nextSampler(1), nextQuery(1) { memset(unitSampler, 0, sizeof(unitSampler)); }
++};
++static std::map<EGLContext, Ctx*> gCtx;
++static Ctx& ctx() {
++    EGLContext c = eglGetCurrentContext();
++    std::map<EGLContext, Ctx*>::iterator i = gCtx.find(c);
++    if (i != gCtx.end()) return *i->second;
++    Ctx* n = new Ctx(); gCtx[c] = n; return *n;
++}
++static void fail(GLenum err) {   // "not emulatable": record a GL error through a harmless invalid call
++    static void (*f)(GLenum, GLuint) = 0; REAL(f, "glBindTexture");
++    if (err == GL_INVALID_ENUM && f) f(0xFFFF, 0);          // glBindTexture(bad target) -> GL_INVALID_ENUM
++    else if (f) { static void (*g)(GLsizei, GLuint*) = 0; REAL(g, "glGenTextures"); if (g) g(-1, 0); }   // negative count -> GL_INVALID_VALUE
++}
++static void failOp() { static void (*f)(GLenum) = 0; REAL(f, "glClear"); if (f) f(0xFFFFFFFFu); fail(GL_INVALID_VALUE); }
++
++// ================================================================= version / strings / queries
++API const GLubyte* glGetString(GLenum name) {
++    static std::string version, glsl;
++    if (name == GL_VERSION || name == GL_SHADING_LANGUAGE_VERSION) {
++        Lock l;
++        if (version.empty()) {
++            char v[PROPERTY_VALUE_MAX]; property_get("persist.jbr.gles3.version", v, "2");
++            std::string drv = realGetString(GL_VERSION);
++            if (v[0] == '3') { version = "OpenGL ES 3.0 jbr-gles3-emu (" + drv + ")"; glsl = "OpenGL ES GLSL ES 3.00 jbr-gles3-emu"; }
++            else { version = "OpenGL ES 2.0 jbr-gles3-emu (" + drv + ")"; glsl = realGetString(GL_SHADING_LANGUAGE_VERSION); }
++        }
++        return (const GLubyte*) (name == GL_VERSION ? version.c_str() : glsl.c_str());
++    }
++    return (const GLubyte*) realGetString(name);
++}
++static std::vector<std::string>& extList() {
++    static std::vector<std::string> v; static bool init = false;
++    if (!init) { std::string s = realGetString(GL_EXTENSIONS); size_t p = 0; while (p < s.size()) { size_t e = s.find(' ', p); if (e == std::string::npos) e = s.size(); if (e > p) v.push_back(s.substr(p, e - p)); p = e + 1; } init = true; }
++    return v;
++}
++API const GLubyte* glGetStringi(GLenum name, GLuint index) {
++    Lock l;
++    if (name != GL_EXTENSIONS) { fail(GL_INVALID_ENUM); return 0; }
++    std::vector<std::string>& v = extList();
++    if (index >= v.size()) { fail(GL_INVALID_VALUE); return 0; }
++    return (const GLubyte*) v[index].c_str();
++}
++API void glGetIntegerv(GLenum pname, GLint* data) {
++    switch (pname) {
++    case GL_MAJOR_VERSION_ES3: { char v[PROPERTY_VALUE_MAX]; property_get("persist.jbr.gles3.version", v, "2"); *data = (v[0] == '3') ? 3 : 2; return; }
++    case GL_MINOR_VERSION_ES3: *data = 0; return;
++    case GL_NUM_EXTENSIONS_ES3: { Lock l; *data = (GLint) extList().size(); return; }
++    case GL_VERTEX_ARRAY_BINDING_ES3: { Lock l; *data = (GLint) ctx().curVao; return; }
++    case GL_READ_BUFFER_ES3: *data = GL_BACK; return;
++    default: realGetIntegerv(pname, data);
++    }
++}
++API void glGetInteger64v(GLenum pname, GLint64* data) { GLint v[4] = {0, 0, 0, 0}; glGetIntegerv(pname, v); *data = v[0]; }
++API void glGetIntegeri_v(GLenum target, GLuint index, GLint* data) { (void) index; glGetIntegerv(target, data); }
++API void glGetBufferParameteri64v(GLenum target, GLenum pname, GLint64* params) {
++    static void (*f)(GLenum, GLenum, GLint*) = 0; REAL(f, "glGetBufferParameteriv"); GLint v = 0; if (f) f(target, pname, &v); *params = v;
++}
++API void glGetInternalformativ(GLenum target, GLenum internalformat, GLenum pname, GLsizei bufSize, GLint* params) {
++    (void) target; (void) internalformat; (void) pname; if (bufSize > 0) params[0] = 0;       // multisample sample counts: none
++}
++
++// ================================================================= sized formats (glTexImage2D & friends)
++struct Fmt { GLenum internal, format, type; };
++static bool sizedFormat(GLenum internal, GLenum* format, GLenum* type) {
++    static const Fmt table[] = {
++        { GL_R8_ES3, GL_LUMINANCE, GL_UNSIGNED_BYTE }, { GL_RG8_ES3, GL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE },
++        { GL_RGB8_ES3, GL_RGB, GL_UNSIGNED_BYTE }, { GL_RGBA8_ES3, GL_RGBA, GL_UNSIGNED_BYTE },
++        { GL_SRGB8_ES3, GL_RGB, GL_UNSIGNED_BYTE }, { GL_SRGB8_ALPHA8_ES3, GL_RGBA, GL_UNSIGNED_BYTE },
++        { GL_RGB565, GL_RGB, GL_UNSIGNED_SHORT_5_6_5 }, { GL_RGBA4, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4 }, { GL_RGB5_A1, GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1 },
++        { GL_DEPTH_COMPONENT16, GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT }, { GL_DEPTH_COMPONENT24_ES3, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT },
++        { GL_DEPTH24_STENCIL8_ES3, 0x84F9 /*GL_DEPTH_STENCIL_OES*/, GL_UNSIGNED_INT_24_8_ES3 },
++        { GL_RGBA16F_ES3, GL_RGBA, 0x8D61 /*GL_HALF_FLOAT_OES*/ }, { GL_RGB16F_ES3, GL_RGB, 0x8D61 }, { GL_R16F_ES3, GL_LUMINANCE, 0x8D61 },
++        { GL_RGBA32F_ES3, GL_RGBA, GL_FLOAT }, { GL_RGB32F_ES3, GL_RGB, GL_FLOAT }, { GL_R32F_ES3, GL_LUMINANCE, GL_FLOAT },
++    };
++    for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) if (table[i].internal == internal) { *format = table[i].format; *type = table[i].type; return true; }
++    return false;
++}
++static GLenum es2Format(GLenum f) { return f == GL_RED_ES3 ? GL_LUMINANCE : (f == GL_RG_ES3 ? GL_LUMINANCE_ALPHA : f); }
++API void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const GLvoid* pixels) {
++    static void (*f)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const GLvoid*) = 0; REAL(f, "glTexImage2D");
++    GLenum fm, ty;
++    if (sizedFormat((GLenum) internalformat, &fm, &ty)) { internalformat = (GLint) fm; format = es2Format(format == GL_RED_ES3 || format == GL_RG_ES3 ? format : fm); if (type == GL_UNSIGNED_BYTE && ty != GL_UNSIGNED_BYTE) type = ty; }
++    else { internalformat = (GLint) es2Format((GLenum) internalformat); format = es2Format(format); }
++    f(target, level, internalformat, width, height, border, format, type, pixels);
++}
++API void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid* pixels) {
++    static void (*f)(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const GLvoid*) = 0; REAL(f, "glTexSubImage2D");
++    f(target, level, xoffset, yoffset, width, height, es2Format(format), type, pixels);
++}
++API void glRenderbufferStorage(GLenum target, GLenum internalformat, GLsizei width, GLsizei height) {
++    static void (*f)(GLenum, GLenum, GLsizei, GLsizei) = 0; REAL(f, "glRenderbufferStorage");
++    switch (internalformat) {
++    case GL_RGBA8_ES3: if (hasExt("GL_OES_rgb8_rgba8")) break; internalformat = GL_RGBA4; break;
++    case GL_RGB8_ES3: if (hasExt("GL_OES_rgb8_rgba8")) break; internalformat = GL_RGB565; break;
++    case GL_DEPTH_COMPONENT24_ES3: if (!hasExt("GL_OES_depth24")) internalformat = GL_DEPTH_COMPONENT16; break;
++    case GL_DEPTH_COMPONENT32F_ES3: internalformat = GL_DEPTH_COMPONENT16; break;
++    case GL_DEPTH24_STENCIL8_ES3: if (!hasExt("GL_OES_packed_depth_stencil")) internalformat = GL_STENCIL_INDEX8; break;
++    default: break;
++    }
++    f(target, internalformat, width, height);
++}
++API void glTexStorage2D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height) {
++    GLenum fm = 0, ty = 0;
++    if (!sizedFormat(internalformat, &fm, &ty)) { fm = es2Format(internalformat); ty = GL_UNSIGNED_BYTE; }
++    for (GLsizei i = 0; i < levels; i++) {
++        glTexImage2D(target, i, (GLint) fm, width, height, 0, fm, ty, 0);
++        if (width > 1) width >>= 1; if (height > 1) height >>= 1;
++    }
++}
++
++// ================================================================= 3D textures (GL_OES_texture_3D)
++API void glTexImage3D(GLenum target, GLint level, GLint internalformat, GLsizei w, GLsizei h, GLsizei d, GLint border, GLenum format, GLenum type, const GLvoid* pixels) {
++    static void (*f)(GLenum, GLint, GLenum, GLsizei, GLsizei, GLsizei, GLint, GLenum, GLenum, const GLvoid*) = 0; EXT(f, "glTexImage3DOES");
++    if (!f) { failOp(); return; }
++    GLenum fm, ty; if (sizedFormat((GLenum) internalformat, &fm, &ty)) { internalformat = (GLint) fm; format = es2Format(fm); if (type == GL_UNSIGNED_BYTE) type = ty; }
++    f(target, level, (GLenum) internalformat, w, h, d, border, es2Format(format), type, pixels);
++}
++API void glTexSubImage3D(GLenum target, GLint level, GLint x, GLint y, GLint z, GLsizei w, GLsizei h, GLsizei d, GLenum format, GLenum type, const GLvoid* pixels) {
++    static void (*f)(GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLenum, GLenum, const GLvoid*) = 0; EXT(f, "glTexSubImage3DOES");
++    if (!f) { failOp(); return; }
++    f(target, level, x, y, z, w, h, d, es2Format(format), type, pixels);
++}
++API void glCopyTexSubImage3D(GLenum target, GLint level, GLint xo, GLint yo, GLint zo, GLint x, GLint y, GLsizei w, GLsizei h) {
++    static void (*f)(GLenum, GLint, GLint, GLint, GLint, GLint, GLint, GLsizei, GLsizei) = 0; EXT(f, "glCopyTexSubImage3DOES");
++    if (!f) { failOp(); return; } f(target, level, xo, yo, zo, x, y, w, h);
++}
++API void glCompressedTexImage3D(GLenum target, GLint level, GLenum fmt, GLsizei w, GLsizei h, GLsizei d, GLint border, GLsizei size, const GLvoid* data) {
++    static void (*f)(GLenum, GLint, GLenum, GLsizei, GLsizei, GLsizei, GLint, GLsizei, const GLvoid*) = 0; EXT(f, "glCompressedTexImage3DOES");
++    if (!f) { failOp(); return; } f(target, level, fmt, w, h, d, border, size, data);
++}
++API void glCompressedTexSubImage3D(GLenum target, GLint level, GLint x, GLint y, GLint z, GLsizei w, GLsizei h, GLsizei d, GLenum fmt, GLsizei size, const GLvoid* data) {
++    static void (*f)(GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLenum, GLsizei, const GLvoid*) = 0; EXT(f, "glCompressedTexSubImage3DOES");
++    if (!f) { failOp(); return; } f(target, level, x, y, z, w, h, d, fmt, size, data);
++}
++API void glTexStorage3D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei w, GLsizei h, GLsizei d) {
++    GLenum fm = 0, ty = 0; if (!sizedFormat(internalformat, &fm, &ty)) { fm = es2Format(internalformat); ty = GL_UNSIGNED_BYTE; }
++    for (GLsizei i = 0; i < levels; i++) { glTexImage3D(target, i, (GLint) fm, w, h, d, 0, fm, ty, 0); if (w > 1) w >>= 1; if (h > 1) h >>= 1; if (d > 1) d >>= 1; }
++}
++
++// ================================================================= framebuffers
++static GLenum fbTarget(GLenum t) { return (t == GL_READ_FRAMEBUFFER_ES3 || t == GL_DRAW_FRAMEBUFFER_ES3) ? (GLenum) GL_FRAMEBUFFER : t; }
++API void glBindFramebuffer(GLenum target, GLuint fb) {
++    static void (*f)(GLenum, GLuint) = 0; REAL(f, "glBindFramebuffer");
++    // NV_framebuffer_blit has separate READ/DRAW bindings; plain ES 2 has one
++    if (hasExt("GL_NV_framebuffer_blit")) f(target, fb); else f(fbTarget(target), fb);
++}
++API GLenum glCheckFramebufferStatus(GLenum target) { static GLenum (*f)(GLenum) = 0; REAL(f, "glCheckFramebufferStatus"); return f(fbTarget(target)); }
++API void glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level) {
++    static void (*f)(GLenum, GLenum, GLenum, GLuint, GLint) = 0; REAL(f, "glFramebufferTexture2D");
++    if (hasExt("GL_NV_framebuffer_blit")) f(target, attachment, textarget, texture, level); else f(fbTarget(target), attachment, textarget, texture, level);
++}
++API void glFramebufferRenderbuffer(GLenum target, GLenum attachment, GLenum rbtarget, GLuint rb) {
++    static void (*f)(GLenum, GLenum, GLenum, GLuint) = 0; REAL(f, "glFramebufferRenderbuffer");
++    if (hasExt("GL_NV_framebuffer_blit")) f(target, attachment, rbtarget, rb); else f(fbTarget(target), attachment, rbtarget, rb);
++}
++API void glFramebufferTextureLayer(GLenum target, GLenum attachment, GLuint texture, GLint level, GLint layer) {
++    static void (*f)(GLenum, GLenum, GLenum, GLuint, GLint, GLint) = 0; EXT(f, "glFramebufferTexture3DOES");
++    if (!f) { failOp(); return; } f(fbTarget(target), attachment, GL_TEXTURE_3D_ES3, texture, level, layer);
++}
++API void glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLbitfield mask, GLenum filter) {
++    static void (*f)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum) = 0;
++    EXT(f, "glBlitFramebufferNV"); if (!f) EXT(f, "glBlitFramebufferANGLE");
++    if (!f) { failOp(); return; }            // class B without an extension: a quad-blit fallback is future work (G1.3)
++    f(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
++}
++API void glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height) {
++    static void (*f)(GLenum, GLsizei, GLenum, GLsizei, GLsizei) = 0; EXT(f, "glRenderbufferStorageMultisampleEXT"); if (!f) EXT(f, "glRenderbufferStorageMultisampleIMG");
++    if (f && samples > 0) f(target, samples, internalformat, width, height); else glRenderbufferStorage(target, internalformat, width, height);
++}
++API void glReadBuffer(GLenum mode) { (void) mode; }     // ES 2: always the current framebuffer's colour attachment
++API void glDrawBuffers(GLsizei n, const GLenum* bufs) {
++    static void (*f)(GLsizei, const GLenum*) = 0; EXT(f, "glDrawBuffersEXT"); if (!f) EXT(f, "glDrawBuffersNV");
++    if (f) { f(n, bufs); return; }
++    if (n > 1) failOp();                     // MRT needs GL_EXT_draw_buffers
++}
++API void glInvalidateFramebuffer(GLenum target, GLsizei n, const GLenum* attachments) {
++    static void (*f)(GLenum, GLsizei, const GLenum*) = 0; EXT(f, "glDiscardFramebufferEXT"); if (f) f(fbTarget(target), n, attachments);
++}
++API void glInvalidateSubFramebuffer(GLenum target, GLsizei n, const GLenum* attachments, GLint x, GLint y, GLsizei w, GLsizei h) {
++    (void) x; (void) y; (void) w; (void) h; glInvalidateFramebuffer(target, n, attachments);
++}
++static void clearWith(GLbitfield bits, const GLfloat* color, GLfloat depth, GLint stencil) {
++    static void (*cc)(GLfloat, GLfloat, GLfloat, GLfloat) = 0; REAL(cc, "glClearColor");
++    static void (*cd)(GLfloat) = 0; REAL(cd, "glClearDepthf");
++    static void (*cs)(GLint) = 0; REAL(cs, "glClearStencil");
++    static void (*clr)(GLbitfield) = 0; REAL(clr, "glClear");
++    GLfloat oc[4]; GLfloat od; GLint os; realGetFloatv(GL_COLOR_CLEAR_VALUE, oc); realGetFloatv(GL_DEPTH_CLEAR_VALUE, &od); realGetIntegerv(GL_STENCIL_CLEAR_VALUE, &os);
++    if (bits & GL_COLOR_BUFFER_BIT) cc(color[0], color[1], color[2], color[3]);
++    if (bits & GL_DEPTH_BUFFER_BIT) cd(depth);
++    if (bits & GL_STENCIL_BUFFER_BIT) cs(stencil);
++    clr(bits);
++    cc(oc[0], oc[1], oc[2], oc[3]); cd(od); cs(os);
++}
++API void glClearBufferfv(GLenum buffer, GLint drawbuffer, const GLfloat* value) {
++    if (drawbuffer != 0) { failOp(); return; }
++    if (buffer == GL_COLOR_ES3) clearWith(GL_COLOR_BUFFER_BIT, value, 0, 0); else if (buffer == GL_DEPTH_ES3) clearWith(GL_DEPTH_BUFFER_BIT, 0, value[0], 0); else fail(GL_INVALID_ENUM);
++}
++API void glClearBufferiv(GLenum buffer, GLint drawbuffer, const GLint* value) {
++    if (drawbuffer != 0) { failOp(); return; }
++    if (buffer == GL_STENCIL_ES3) clearWith(GL_STENCIL_BUFFER_BIT, 0, 0, value[0]);
++    else if (buffer == GL_COLOR_ES3) { GLfloat c[4] = { (GLfloat) value[0], (GLfloat) value[1], (GLfloat) value[2], (GLfloat) value[3] }; clearWith(GL_COLOR_BUFFER_BIT, c, 0, 0); }
++    else fail(GL_INVALID_ENUM);
++}
++API void glClearBufferuiv(GLenum buffer, GLint drawbuffer, const GLuint* value) {
++    if (buffer != GL_COLOR_ES3 || drawbuffer != 0) { failOp(); return; }
++    GLfloat c[4] = { (GLfloat) value[0], (GLfloat) value[1], (GLfloat) value[2], (GLfloat) value[3] }; clearWith(GL_COLOR_BUFFER_BIT, c, 0, 0);
++}
++API void glClearBufferfi(GLenum buffer, GLint drawbuffer, GLfloat depth, GLint stencil) {
++    if (buffer != GL_DEPTH_STENCIL_ES3 || drawbuffer != 0) { failOp(); return; }
++    clearWith(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, 0, depth, stencil);
++}
++
++// ================================================================= draws, uniforms, vertex attributes
++API void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const GLvoid* indices) {
++    (void) start; (void) end; static void (*f)(GLenum, GLsizei, GLenum, const GLvoid*) = 0; REAL(f, "glDrawElements"); f(mode, count, type, indices);
++}
++API void glUniform1ui(GLint l, GLuint v0) { static void (*f)(GLint, GLint) = 0; REAL(f, "glUniform1i"); f(l, (GLint) v0); }
++API void glUniform2ui(GLint l, GLuint v0, GLuint v1) { static void (*f)(GLint, GLint, GLint) = 0; REAL(f, "glUniform2i"); f(l, (GLint) v0, (GLint) v1); }
++API void glUniform3ui(GLint l, GLuint v0, GLuint v1, GLuint v2) { static void (*f)(GLint, GLint, GLint, GLint) = 0; REAL(f, "glUniform3i"); f(l, (GLint) v0, (GLint) v1, (GLint) v2); }
++API void glUniform4ui(GLint l, GLuint v0, GLuint v1, GLuint v2, GLuint v3) { static void (*f)(GLint, GLint, GLint, GLint, GLint) = 0; REAL(f, "glUniform4i"); f(l, (GLint) v0, (GLint) v1, (GLint) v2, (GLint) v3); }
++API void glUniform1uiv(GLint l, GLsizei n, const GLuint* v) { static void (*f)(GLint, GLsizei, const GLint*) = 0; REAL(f, "glUniform1iv"); f(l, n, (const GLint*) v); }
++API void glUniform2uiv(GLint l, GLsizei n, const GLuint* v) { static void (*f)(GLint, GLsizei, const GLint*) = 0; REAL(f, "glUniform2iv"); f(l, n, (const GLint*) v); }
++API void glUniform3uiv(GLint l, GLsizei n, const GLuint* v) { static void (*f)(GLint, GLsizei, const GLint*) = 0; REAL(f, "glUniform3iv"); f(l, n, (const GLint*) v); }
++API void glUniform4uiv(GLint l, GLsizei n, const GLuint* v) { static void (*f)(GLint, GLsizei, const GLint*) = 0; REAL(f, "glUniform4iv"); f(l, n, (const GLint*) v); }
++API void glGetUniformuiv(GLuint program, GLint location, GLuint* params) { static void (*f)(GLuint, GLint, GLint*) = 0; REAL(f, "glGetUniformiv"); f(program, location, (GLint*) params); }
++API GLint glGetFragDataLocation(GLuint program, const GLchar* name) { (void) program; (void) name; return -1; }
++// non-square matrices: ES 2 has none (needs shader translation, G1.2)
++API void glUniformMatrix2x3fv(GLint, GLsizei, GLboolean, const GLfloat*) { failOp(); }
++API void glUniformMatrix3x2fv(GLint, GLsizei, GLboolean, const GLfloat*) { failOp(); }
++API void glUniformMatrix2x4fv(GLint, GLsizei, GLboolean, const GLfloat*) { failOp(); }
++API void glUniformMatrix4x2fv(GLint, GLsizei, GLboolean, const GLfloat*) { failOp(); }
++API void glUniformMatrix3x4fv(GLint, GLsizei, GLboolean, const GLfloat*) { failOp(); }
++API void glUniformMatrix4x3fv(GLint, GLsizei, GLboolean, const GLfloat*) { failOp(); }
++// integer vertex attributes become float attributes
++API void glVertexAttribI4i(GLuint i, GLint x, GLint y, GLint z, GLint w) { static void (*f)(GLuint, GLfloat, GLfloat, GLfloat, GLfloat) = 0; REAL(f, "glVertexAttrib4f"); f(i, (GLfloat) x, (GLfloat) y, (GLfloat) z, (GLfloat) w); }
++API void glVertexAttribI4ui(GLuint i, GLuint x, GLuint y, GLuint z, GLuint w) { static void (*f)(GLuint, GLfloat, GLfloat, GLfloat, GLfloat) = 0; REAL(f, "glVertexAttrib4f"); f(i, (GLfloat) x, (GLfloat) y, (GLfloat) z, (GLfloat) w); }
++API void glVertexAttribI4iv(GLuint i, const GLint* v) { glVertexAttribI4i(i, v[0], v[1], v[2], v[3]); }
++API void glVertexAttribI4uiv(GLuint i, const GLuint* v) { glVertexAttribI4ui(i, v[0], v[1], v[2], v[3]); }
++API void glVertexAttribIPointer(GLuint index, GLint size, GLenum type, GLsizei stride, const GLvoid* pointer) {
++    static void (*f)(GLuint, GLint, GLenum, GLboolean, GLsizei, const GLvoid*) = 0; REAL(f, "glVertexAttribPointer");
++    f(index, size, type, GL_FALSE, stride, pointer);        // values are converted to float by the GPU (no raw integers)
++}
++API void glGetVertexAttribIiv(GLuint i, GLenum pname, GLint* p) { static void (*f)(GLuint, GLenum, GLint*) = 0; REAL(f, "glGetVertexAttribiv"); f(i, pname, p); }
++API void glGetVertexAttribIuiv(GLuint i, GLenum pname, GLuint* p) { static void (*f)(GLuint, GLenum, GLint*) = 0; REAL(f, "glGetVertexAttribiv"); f(i, pname, (GLint*) p); }
++
++// ---- instancing
++static std::map<GLuint, GLuint> gDivisor;      // attribute index -> divisor when the driver has no instanced arrays
++API void glVertexAttribDivisor(GLuint index, GLuint divisor) {
++    static void (*f)(GLuint, GLuint) = 0; EXT(f, "glVertexAttribDivisorEXT"); if (!f) EXT(f, "glVertexAttribDivisorANGLE");
++    if (f) { f(index, divisor); return; }
++    Lock l; gDivisor[index] = divisor;
++}
++API void glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei instances) {
++    static void (*f)(GLenum, GLint, GLsizei, GLsizei) = 0; EXT(f, "glDrawArraysInstancedEXT"); if (!f) EXT(f, "glDrawArraysInstancedANGLE");
++    if (f) { f(mode, first, count, instances); return; }
++    static void (*draw)(GLenum, GLint, GLsizei) = 0; REAL(draw, "glDrawArrays");
++    for (GLsizei i = 0; i < instances; i++) draw(mode, first, count);       // per-instance attributes are not advanced (class B limit)
++}
++API void glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices, GLsizei instances) {
++    static void (*f)(GLenum, GLsizei, GLenum, const GLvoid*, GLsizei) = 0; EXT(f, "glDrawElementsInstancedEXT"); if (!f) EXT(f, "glDrawElementsInstancedANGLE");
++    if (f) { f(mode, count, type, indices, instances); return; }
++    static void (*draw)(GLenum, GLsizei, GLenum, const GLvoid*) = 0; REAL(draw, "glDrawElements");
++    for (GLsizei i = 0; i < instances; i++) draw(mode, count, type, indices);
++}
++
++// ================================================================= vertex array objects
++static void saveVao(Vao& v) {
++    static void (*getAttrib)(GLuint, GLenum, GLint*) = 0; REAL(getAttrib, "glGetVertexAttribiv");
++    static void (*getPtr)(GLuint, GLenum, GLvoid**) = 0; REAL(getPtr, "glGetVertexAttribPointerv");
++    for (GLuint i = 0; i < 16; i++) {
++        Attrib& a = v.a[i];
++        getAttrib(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &a.enabled); getAttrib(i, GL_VERTEX_ATTRIB_ARRAY_SIZE, &a.size);
++        getAttrib(i, GL_VERTEX_ATTRIB_ARRAY_TYPE, &a.type); getAttrib(i, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &a.normalized);
++        getAttrib(i, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &a.stride); getAttrib(i, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &a.buffer);
++        getPtr(i, GL_VERTEX_ATTRIB_ARRAY_POINTER, &a.pointer);
++    }
++    realGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &v.elementBuffer);
++}
++static void loadVao(const Vao& v) {
++    static void (*ptr)(GLuint, GLint, GLenum, GLboolean, GLsizei, const GLvoid*) = 0; REAL(ptr, "glVertexAttribPointer");
++    static void (*en)(GLuint) = 0; REAL(en, "glEnableVertexAttribArray");
++    static void (*dis)(GLuint) = 0; REAL(dis, "glDisableVertexAttribArray");
++    static void (*bind)(GLenum, GLuint) = 0; REAL(bind, "glBindBuffer");
++    GLint arrayBuf; realGetIntegerv(GL_ARRAY_BUFFER_BINDING, &arrayBuf);
++    for (GLuint i = 0; i < 16; i++) {
++        const Attrib& a = v.a[i];
++        bind(GL_ARRAY_BUFFER, (GLuint) a.buffer);
++        if (a.size > 0) ptr(i, a.size, (GLenum) a.type, (GLboolean) a.normalized, a.stride, a.pointer);
++        if (a.enabled) en(i); else dis(i);
++    }
++    bind(GL_ARRAY_BUFFER, (GLuint) arrayBuf);
++    bind(GL_ELEMENT_ARRAY_BUFFER, (GLuint) v.elementBuffer);
++}
++API void glGenVertexArrays(GLsizei n, GLuint* arrays) {
++    static void (*f)(GLsizei, GLuint*) = 0; EXT(f, "glGenVertexArraysOES");
++    if (f) { f(n, arrays); return; }
++    Lock l; Ctx& c = ctx();
++    for (GLsizei i = 0; i < n; i++) { arrays[i] = c.nextVao++; Vao v; memset(&v, 0, sizeof(v)); c.vaos[arrays[i]] = v; }
++}
++API void glBindVertexArray(GLuint array) {
++    static void (*f)(GLuint) = 0; EXT(f, "glBindVertexArrayOES");
++    if (f) { f(array); return; }
++    Lock l; Ctx& c = ctx();
++    if (array == c.curVao) return;
++    Vao saved; memset(&saved, 0, sizeof(saved));
++    saveVao(saved); c.vaos[c.curVao] = saved;                          // the outgoing VAO (0 = default state)
++    std::map<GLuint, Vao>::iterator it = c.vaos.find(array);
++    if (it != c.vaos.end()) loadVao(it->second);
++    c.curVao = array;
++}
++API void glDeleteVertexArrays(GLsizei n, const GLuint* arrays) {
++    static void (*f)(GLsizei, const GLuint*) = 0; EXT(f, "glDeleteVertexArraysOES");
++    if (f) { f(n, arrays); return; }
++    Lock l; Ctx& c = ctx(); for (GLsizei i = 0; i < n; i++) { if (arrays[i] == c.curVao) c.curVao = 0; c.vaos.erase(arrays[i]); }
++}
++API GLboolean glIsVertexArray(GLuint array) {
++    static GLboolean (*f)(GLuint) = 0; EXT(f, "glIsVertexArrayOES"); if (f) return f(array);
++    Lock l; return ctx().vaos.count(array) ? GL_TRUE : GL_FALSE;
++}
++
++// ================================================================= buffers
++API void* glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access) {
++    Lock l; Ctx& c = ctx();
++    if (access & GL_MAP_READ_BIT_ES3) {                                // reading back a buffer needs GL_OES_mapbuffer
++        static void* (*f)(GLenum, GLenum) = 0; EXT(f, "glMapBufferOES");
++        if (!f) { failOp(); return 0; }
++        char* p = (char*) f(target, 0x88BA /*GL_WRITE_ONLY_OES*/); if (p) p += offset; return p;
++    }
++    if (length < 0 || c.maps.count(target)) { failOp(); return 0; }
++    MapInfo m; m.mem = malloc(length ? length : 1); m.offset = offset; m.length = length; m.access = access;
++    if (!m.mem) { fail(GL_INVALID_VALUE); return 0; }
++    c.maps[target] = m; return m.mem;                                  // write-only mapping: uploaded by glUnmapBuffer / glFlushMappedBufferRange
++}
++API void glFlushMappedBufferRange(GLenum target, GLintptr offset, GLsizeiptr length) {
++    Lock l; Ctx& c = ctx(); std::map<GLenum, MapInfo>::iterator it = c.maps.find(target);
++    if (it == c.maps.end()) return;
++    static void (*sub)(GLenum, GLintptr, GLsizeiptr, const GLvoid*) = 0; REAL(sub, "glBufferSubData");
++    sub(target, it->second.offset + offset, length, (const char*) it->second.mem + offset);
++}
++API GLboolean glUnmapBuffer(GLenum target) {
++    Lock l; Ctx& c = ctx(); std::map<GLenum, MapInfo>::iterator it = c.maps.find(target);
++    if (it == c.maps.end()) {
++        static GLboolean (*f)(GLenum) = 0; EXT(f, "glUnmapBufferOES"); return f ? f(target) : GL_FALSE;
++    }
++    if (!(it->second.access & GL_MAP_FLUSH_EXPLICIT_BIT_ES3)) {
++        static void (*sub)(GLenum, GLintptr, GLsizeiptr, const GLvoid*) = 0; REAL(sub, "glBufferSubData");
++        sub(target, it->second.offset, it->second.length, it->second.mem);
++    }
++    free(it->second.mem); c.maps.erase(it); return GL_TRUE;
++}
++API void glGetBufferPointerv(GLenum target, GLenum pname, GLvoid** params) {
++    Lock l; Ctx& c = ctx(); std::map<GLenum, MapInfo>::iterator it = c.maps.find(target);
++    *params = (pname == GL_BUFFER_MAP_POINTER_ES3 && it != c.maps.end()) ? it->second.mem : 0;
++}
++API void glCopyBufferSubData(GLenum, GLenum, GLintptr, GLintptr, GLsizeiptr) { failOp(); }   // needs a readback: not emulatable on ES 2
++API void glBindBufferRange(GLenum, GLuint, GLuint, GLintptr, GLsizeiptr) { failOp(); }       // uniform / transform feedback buffers
++API void glBindBufferBase(GLenum, GLuint, GLuint) { failOp(); }
++
++// ================================================================= queries (occlusion), sync objects, samplers
++API void glGenQueries(GLsizei n, GLuint* ids) {
++    static void (*f)(GLsizei, GLuint*) = 0; EXT(f, "glGenQueriesEXT"); if (f) { f(n, ids); return; }
++    Lock l; Ctx& c = ctx(); for (GLsizei i = 0; i < n; i++) { ids[i] = c.nextQuery++; c.queries.insert(ids[i]); }
++}
++API void glDeleteQueries(GLsizei n, const GLuint* ids) {
++    static void (*f)(GLsizei, const GLuint*) = 0; EXT(f, "glDeleteQueriesEXT"); if (f) { f(n, ids); return; }
++    Lock l; Ctx& c = ctx(); for (GLsizei i = 0; i < n; i++) c.queries.erase(ids[i]);
++}
++API GLboolean glIsQuery(GLuint id) {
++    static GLboolean (*f)(GLuint) = 0; EXT(f, "glIsQueryEXT"); if (f) return f(id);
++    Lock l; return ctx().queries.count(id) ? GL_TRUE : GL_FALSE;
++}
++API void glBeginQuery(GLenum target, GLuint id) { static void (*f)(GLenum, GLuint) = 0; EXT(f, "glBeginQueryEXT"); if (f) f(target == GL_ANY_SAMPLES_PASSED_ES3 ? 0x8C2F : target, id); }
++API void glEndQuery(GLenum target) { static void (*f)(GLenum) = 0; EXT(f, "glEndQueryEXT"); if (f) f(target); }
++API void glGetQueryiv(GLenum target, GLenum pname, GLint* params) { static void (*f)(GLenum, GLenum, GLint*) = 0; EXT(f, "glGetQueryivEXT"); if (f) f(target, pname, params); else *params = 0; }
++API void glGetQueryObjectuiv(GLuint id, GLenum pname, GLuint* params) {
++    static void (*f)(GLuint, GLenum, GLuint*) = 0; EXT(f, "glGetQueryObjectuivEXT");
++    if (f) f(id, pname, params); else *params = (pname == GL_QUERY_RESULT_AVAILABLE_ES3) ? 1 : 0;
++}
++
++// sync objects: GL is single-queue here, so a fence is "signalled" after a glFinish
++API GLsync glFenceSync(GLenum, GLbitfield) {
++    static void (*fl)(void) = 0; REAL(fl, "glFlush"); fl();
++    Lock l; static uintptr_t next = 1; GLsync s = (GLsync) (next++ << 4); ctx().syncs.insert(s); return s;
++}
++API GLboolean glIsSync(GLsync s) { Lock l; return ctx().syncs.count(s) ? GL_TRUE : GL_FALSE; }
++API void glDeleteSync(GLsync s) { Lock l; ctx().syncs.erase(s); }
++API GLenum glClientWaitSync(GLsync, GLbitfield, GLuint64) { static void (*f)(void) = 0; REAL(f, "glFinish"); f(); return GL_ALREADY_SIGNALED_ES3; }
++API void glWaitSync(GLsync, GLbitfield, GLuint64) { }
++API void glGetSynciv(GLsync, GLenum pname, GLsizei bufSize, GLsizei* length, GLint* values) {
++    if (length) *length = 1; if (bufSize > 0) values[0] = (pname == GL_SYNC_STATUS_ES3) ? GL_SIGNALED_ES3 : 0;
++}
++
++// sampler objects: parameters are copied onto the texture bound to the unit when the sampler is bound
++API void glGenSamplers(GLsizei n, GLuint* ids) { Lock l; Ctx& c = ctx(); for (GLsizei i = 0; i < n; i++) { ids[i] = c.nextSampler++; c.samplers[ids[i]] = Sampler(); } }
++API void glDeleteSamplers(GLsizei n, const GLuint* ids) { Lock l; Ctx& c = ctx(); for (GLsizei i = 0; i < n; i++) c.samplers.erase(ids[i]); }
++API GLboolean glIsSampler(GLuint id) { Lock l; return ctx().samplers.count(id) ? GL_TRUE : GL_FALSE; }
++static void applySampler(const Sampler& s) {
++    static void (*tp)(GLenum, GLenum, GLint) = 0; REAL(tp, "glTexParameteri");
++    tp(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, s.wrapS); tp(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, s.wrapT);
++    tp(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, s.minF); tp(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, s.magF);
++}
++API void glBindSampler(GLuint unit, GLuint sampler) {
++    Lock l; Ctx& c = ctx(); if (unit >= 32) { fail(GL_INVALID_VALUE); return; }
++    c.unitSampler[unit] = sampler;
++    std::map<GLuint, Sampler>::iterator it = c.samplers.find(sampler);
++    if (it == c.samplers.end()) return;
++    GLint active; realGetIntegerv(GL_ACTIVE_TEXTURE, &active);
++    static void (*at)(GLenum) = 0; REAL(at, "glActiveTexture");
++    at(GL_TEXTURE0 + unit); applySampler(it->second); at((GLenum) active);
++}
++static void setSampler(GLuint id, GLenum pname, GLint v) {
++    Lock l; std::map<GLuint, Sampler>::iterator it = ctx().samplers.find(id); if (it == ctx().samplers.end()) return;
++    switch (pname) { case GL_TEXTURE_WRAP_S: it->second.wrapS = v; break; case GL_TEXTURE_WRAP_T: it->second.wrapT = v; break;
++                     case GL_TEXTURE_MIN_FILTER: it->second.minF = v; break; case GL_TEXTURE_MAG_FILTER: it->second.magF = v; break; default: break; }
++}
++API void glSamplerParameteri(GLuint id, GLenum pname, GLint v) { setSampler(id, pname, v); }
++API void glSamplerParameteriv(GLuint id, GLenum pname, const GLint* v) { setSampler(id, pname, v[0]); }
++API void glSamplerParameterf(GLuint id, GLenum pname, GLfloat v) { setSampler(id, pname, (GLint) v); }
++API void glSamplerParameterfv(GLuint id, GLenum pname, const GLfloat* v) { setSampler(id, pname, (GLint) v[0]); }
++API void glGetSamplerParameteriv(GLuint id, GLenum pname, GLint* p) {
++    Lock l; std::map<GLuint, Sampler>::iterator it = ctx().samplers.find(id); *p = 0; if (it == ctx().samplers.end()) return;
++    switch (pname) { case GL_TEXTURE_WRAP_S: *p = it->second.wrapS; break; case GL_TEXTURE_WRAP_T: *p = it->second.wrapT; break;
++                     case GL_TEXTURE_MIN_FILTER: *p = it->second.minF; break; case GL_TEXTURE_MAG_FILTER: *p = it->second.magF; break; default: break; }
++}
++API void glGetSamplerParameterfv(GLuint id, GLenum pname, GLfloat* p) { GLint v; glGetSamplerParameteriv(id, pname, &v); *p = (GLfloat) v; }
++
++// ================================================================= not emulatable (class C) and program binaries
++API void glBeginTransformFeedback(GLenum) { failOp(); }
++API void glEndTransformFeedback(void) { failOp(); }
++API void glTransformFeedbackVaryings(GLuint, GLsizei, const GLchar* const*, GLenum) { failOp(); }
++API void glGetTransformFeedbackVarying(GLuint, GLuint, GLsizei, GLsizei* length, GLsizei* size, GLenum* type, GLchar* name) { if (length) *length = 0; if (size) *size = 0; if (type) *type = 0; if (name) name[0] = 0; failOp(); }
++API void glBindTransformFeedback(GLenum, GLuint) { failOp(); }
++API void glDeleteTransformFeedbacks(GLsizei, const GLuint*) { }
++API void glGenTransformFeedbacks(GLsizei n, GLuint* ids) { for (GLsizei i = 0; i < n; i++) ids[i] = 0; failOp(); }
++API GLboolean glIsTransformFeedback(GLuint) { return GL_FALSE; }
++API void glPauseTransformFeedback(void) { failOp(); }
++API void glResumeTransformFeedback(void) { failOp(); }
++API void glGetUniformIndices(GLuint, GLsizei n, const GLchar* const*, GLuint* indices) { for (GLsizei i = 0; i < n; i++) indices[i] = 0xFFFFFFFFu; }
++API void glGetActiveUniformsiv(GLuint, GLsizei, const GLuint*, GLenum, GLint*) { failOp(); }
++API GLuint glGetUniformBlockIndex(GLuint, const GLchar*) { return 0xFFFFFFFFu; }
++API void glGetActiveUniformBlockiv(GLuint, GLuint, GLenum, GLint*) { failOp(); }
++API void glGetActiveUniformBlockName(GLuint, GLuint, GLsizei, GLsizei* length, GLchar* name) { if (length) *length = 0; if (name) name[0] = 0; failOp(); }
++API void glUniformBlockBinding(GLuint, GLuint, GLuint) { failOp(); }
++API void glGetProgramBinary(GLuint program, GLsizei bufSize, GLsizei* length, GLenum* binaryFormat, GLvoid* binary) {
++    static void (*f)(GLuint, GLsizei, GLsizei*, GLenum*, GLvoid*) = 0; EXT(f, "glGetProgramBinaryOES"); if (!f) { if (length) *length = 0; failOp(); return; } f(program, bufSize, length, binaryFormat, binary);
++}
++API void glProgramBinary(GLuint program, GLenum binaryFormat, const GLvoid* binary, GLsizei length) {
++    static void (*f)(GLuint, GLenum, const GLvoid*, GLint) = 0; EXT(f, "glProgramBinaryOES"); if (!f) { failOp(); return; } f(program, binaryFormat, binary, length);
++}
++API void glProgramParameteri(GLuint, GLenum, GLint) { }
+diff --git a/opengl/libs/GLES3stub/gles3_stubs.c b/opengl/libs/GLES3stub/gles3_stubs.c
+deleted file mode 100644
+index c22d7ce..0000000
+--- a/opengl/libs/GLES3stub/gles3_stubs.c
++++ /dev/null
+@@ -1,111 +0,0 @@
+-/*
+- * libGLESv3 for a platform without OpenGL ES 3 (jbr [compat API 18]): NDK apps that link -lGLESv3 but fall back to
+- * ES 2 at run time (they query GL_VERSION) must still be able to load.  Every ES 3.0 entry point is a stub that returns 0;
+- * the ES 2 entry points come through the DT_NEEDED dependency on libGLESv2.  glGetString/EGL keep reporting ES 2.
+- * Generated by hand from the ES 3.0 function list; no header needed because only the symbol names matter.
+- */
+-#define JBR_STUB(name) int name(void) { return 0; }
+-JBR_STUB(glReadBuffer)
+-JBR_STUB(glDrawRangeElements)
+-JBR_STUB(glTexImage3D)
+-JBR_STUB(glTexSubImage3D)
+-JBR_STUB(glCopyTexSubImage3D)
+-JBR_STUB(glCompressedTexImage3D)
+-JBR_STUB(glCompressedTexSubImage3D)
+-JBR_STUB(glGenQueries)
+-JBR_STUB(glDeleteQueries)
+-JBR_STUB(glIsQuery)
+-JBR_STUB(glBeginQuery)
+-JBR_STUB(glEndQuery)
+-JBR_STUB(glGetQueryiv)
+-JBR_STUB(glGetQueryObjectuiv)
+-JBR_STUB(glUnmapBuffer)
+-JBR_STUB(glGetBufferPointerv)
+-JBR_STUB(glDrawBuffers)
+-JBR_STUB(glUniformMatrix2x3fv)
+-JBR_STUB(glUniformMatrix3x2fv)
+-JBR_STUB(glUniformMatrix2x4fv)
+-JBR_STUB(glUniformMatrix4x2fv)
+-JBR_STUB(glUniformMatrix3x4fv)
+-JBR_STUB(glUniformMatrix4x3fv)
+-JBR_STUB(glBlitFramebuffer)
+-JBR_STUB(glRenderbufferStorageMultisample)
+-JBR_STUB(glFramebufferTextureLayer)
+-JBR_STUB(glMapBufferRange)
+-JBR_STUB(glFlushMappedBufferRange)
+-JBR_STUB(glBindVertexArray)
+-JBR_STUB(glDeleteVertexArrays)
+-JBR_STUB(glGenVertexArrays)
+-JBR_STUB(glIsVertexArray)
+-JBR_STUB(glGetIntegeri_v)
+-JBR_STUB(glBeginTransformFeedback)
+-JBR_STUB(glEndTransformFeedback)
+-JBR_STUB(glBindBufferRange)
+-JBR_STUB(glBindBufferBase)
+-JBR_STUB(glTransformFeedbackVaryings)
+-JBR_STUB(glGetTransformFeedbackVarying)
+-JBR_STUB(glVertexAttribIPointer)
+-JBR_STUB(glGetVertexAttribIiv)
+-JBR_STUB(glGetVertexAttribIuiv)
+-JBR_STUB(glVertexAttribI4i)
+-JBR_STUB(glVertexAttribI4ui)
+-JBR_STUB(glVertexAttribI4iv)
+-JBR_STUB(glVertexAttribI4uiv)
+-JBR_STUB(glGetUniformuiv)
+-JBR_STUB(glGetFragDataLocation)
+-JBR_STUB(glUniform1ui)
+-JBR_STUB(glUniform2ui)
+-JBR_STUB(glUniform3ui)
+-JBR_STUB(glUniform4ui)
+-JBR_STUB(glUniform1uiv)
+-JBR_STUB(glUniform2uiv)
+-JBR_STUB(glUniform3uiv)
+-JBR_STUB(glUniform4uiv)
+-JBR_STUB(glClearBufferiv)
+-JBR_STUB(glClearBufferuiv)
+-JBR_STUB(glClearBufferfv)
+-JBR_STUB(glClearBufferfi)
+-JBR_STUB(glGetStringi)
+-JBR_STUB(glCopyBufferSubData)
+-JBR_STUB(glGetUniformIndices)
+-JBR_STUB(glGetActiveUniformsiv)
+-JBR_STUB(glGetUniformBlockIndex)
+-JBR_STUB(glGetActiveUniformBlockiv)
+-JBR_STUB(glGetActiveUniformBlockName)
+-JBR_STUB(glUniformBlockBinding)
+-JBR_STUB(glDrawArraysInstanced)
+-JBR_STUB(glDrawElementsInstanced)
+-JBR_STUB(glFenceSync)
+-JBR_STUB(glIsSync)
+-JBR_STUB(glDeleteSync)
+-JBR_STUB(glClientWaitSync)
+-JBR_STUB(glWaitSync)
+-JBR_STUB(glGetInteger64v)
+-JBR_STUB(glGetSynciv)
+-JBR_STUB(glGetInteger64i_v)
+-JBR_STUB(glGetBufferParameteri64v)
+-JBR_STUB(glGenSamplers)
+-JBR_STUB(glDeleteSamplers)
+-JBR_STUB(glIsSampler)
+-JBR_STUB(glBindSampler)
+-JBR_STUB(glSamplerParameteri)
+-JBR_STUB(glSamplerParameteriv)
+-JBR_STUB(glSamplerParameterf)
+-JBR_STUB(glSamplerParameterfv)
+-JBR_STUB(glGetSamplerParameteriv)
+-JBR_STUB(glGetSamplerParameterfv)
+-JBR_STUB(glVertexAttribDivisor)
+-JBR_STUB(glBindTransformFeedback)
+-JBR_STUB(glDeleteTransformFeedbacks)
+-JBR_STUB(glGenTransformFeedbacks)
+-JBR_STUB(glIsTransformFeedback)
+-JBR_STUB(glPauseTransformFeedback)
+-JBR_STUB(glResumeTransformFeedback)
+-JBR_STUB(glGetProgramBinary)
+-JBR_STUB(glProgramBinary)
+-JBR_STUB(glProgramParameteri)
+-JBR_STUB(glInvalidateFramebuffer)
+-JBR_STUB(glInvalidateSubFramebuffer)
+-JBR_STUB(glTexStorage2D)
+-JBR_STUB(glTexStorage3D)
+-JBR_STUB(glGetInternalformativ)
+-- 
+2.56.1
+

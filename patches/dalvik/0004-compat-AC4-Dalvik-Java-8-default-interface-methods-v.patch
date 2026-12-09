@@ -1,0 +1,79 @@
+From dd24dd7fa1cfaf22fbeba23cf4b5baa775280ff7 Mon Sep 17 00:00:00 2001
+From: jbr <jbr@localhost>
+Date: Thu, 3 Dec 2026 00:33:11 +0300
+Subject: [PATCH] [compat AC4] Dalvik: Java 8 default interface methods (vtable
+ copies in createIftable, verifier skip)
+
+Change-Id: I0cbfe21c855fc0fde288fdfa3f58e40564183d89
+---
+ vm/analysis/DexVerify.cpp |  5 +++++
+ vm/oo/Class.cpp           | 30 ++++++++++++++++++++++++++++--
+ 2 files changed, 33 insertions(+), 2 deletions(-)
+
+diff --git a/vm/analysis/DexVerify.cpp b/vm/analysis/DexVerify.cpp
+index c47c301..b723048 100644
+--- a/vm/analysis/DexVerify.cpp
++++ b/vm/analysis/DexVerify.cpp
+@@ -234,6 +234,11 @@ static bool scanTryCatchBlocks(const Method* meth, InsnFlags* insnFlags)
+  */
+ static bool verifyMethod(Method* meth)
+ {
++    /* jbr [compat default methods]: vtable copies of interface default methods are verified with their interface */
++    if (dvmIsMirandaMethod(meth)) {
++        return true;
++    }
++
+     bool result = false;
+ 
+     /*
+diff --git a/vm/oo/Class.cpp b/vm/oo/Class.cpp
+index 85ac9a7..24806f7 100644
+--- a/vm/oo/Class.cpp
++++ b/vm/oo/Class.cpp
+@@ -3293,6 +3293,19 @@ static bool createIftable(ClassObject* clazz)
+                     }
+                 }
+ 
++                /*
++                 * jbr [compat default methods]: with several candidates for one slot prefer a method that has code over
++                 * an abstract one, and the default of the more specific interface over its super-interface's.
++                 */
++                if (mir < mirandaCount) {
++                    Method* cur = mirandaList[mir];
++                    if ((dvmIsAbstractMethod(cur) && !dvmIsAbstractMethod(imeth)) ||
++                        (!dvmIsAbstractMethod(cur) && !dvmIsAbstractMethod(imeth) &&
++                         cur->clazz != imeth->clazz && dvmInstanceof(imeth->clazz, cur->clazz))) {
++                        mirandaList[mir] = imeth;
++                    }
++                }
++
+                 /* point the iftable at a phantom slot index */
+                 clazz->iftable[i].methodIndexArray[methIdx] =
+                     clazz->vtableCount + mir;
+@@ -3403,8 +3416,21 @@ static bool createIftable(ClassObject* clazz)
+         meth = clazz->virtualMethods + oldMethodCount;
+         for (int i = 0; i < mirandaCount; i++, meth++) {
+             dvmLinearReadWrite(clazz->classLoader, clazz->virtualMethods);
+-            cloneMethod(meth, mirandaList[i]);
+-            meth->clazz = clazz;
++            if (!dvmIsAbstractMethod(mirandaList[i]) && !dvmIsNativeMethod(mirandaList[i]) &&
++                    mirandaList[i]->insns != NULL) {
++                /*
++                 * jbr [compat default methods]: a Java 8 default method. The vtable slot gets a copy that keeps the
++                 * code and stays attached to the declaring interface (method->clazz->pDvmDex resolves its constant
++                 * pool). The register map is not shared (the copy would be freed with this class), and the writable
++                 * flag is cleared (the code is owned by the interface).
++                 */
++                memcpy(meth, mirandaList[i], sizeof(Method));
++                meth->registerMap = NULL;
++                CLEAR_METHOD_FLAG(meth, METHOD_ISWRITABLE);
++            } else {
++                cloneMethod(meth, mirandaList[i]);
++                meth->clazz = clazz;
++            }
+             meth->accessFlags |= ACC_MIRANDA;
+             meth->methodIndex = (u2) (oldVtableCount + i);
+             dvmLinearReadOnly(clazz->classLoader, clazz->virtualMethods);
+-- 
+2.56.1
+

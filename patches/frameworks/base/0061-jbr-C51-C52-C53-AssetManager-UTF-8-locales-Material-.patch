@@ -1,0 +1,320 @@
+From a1274f8d5fe62392d1fa76de1c47ca481cbf687e Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Sat, 5 Dec 2026 00:33:24 +0300
+Subject: [PATCH] jbr [C51+C52+C53]: AssetManager UTF-8 locales,
+ Material/LibreTube compat, live NetworkCallback
+
+Change-Id: Ifc196c9fe8dfc669079fc1be7cdd1128d3865532
+---
+ core/java/android/animation/AnimatorSet.java  |  8 +-
+ .../android/content/res/ColorStateList.java   |  5 ++
+ core/java/android/content/res/Resources.java  |  2 +-
+ .../icu/text/RelativeDateTimeFormatter.java   | 63 ++++++++++++++++
+ .../java/android/net/ConnectivityManager.java | 73 +++++++++++++++++--
+ core/java/android/view/View.java              |  6 +-
+ .../accessibility/AccessibilityNodeInfo.java  |  7 +-
+ libs/androidfw/ResourceTypes.cpp              |  5 +-
+ 8 files changed, 152 insertions(+), 17 deletions(-)
+ create mode 100644 core/java/android/icu/text/RelativeDateTimeFormatter.java
+
+diff --git a/core/java/android/animation/AnimatorSet.java b/core/java/android/animation/AnimatorSet.java
+index 9ba6d070..836c319d 100644
+--- a/core/java/android/animation/AnimatorSet.java
++++ b/core/java/android/animation/AnimatorSet.java
+@@ -129,9 +129,10 @@ public final class AnimatorSet extends Animator {
+     public void playTogether(Animator... items) {
+         if (items != null) {
+             mNeedsSort = true;
+-            Builder builder = play(items[0]);
+-            for (int i = 1; i < items.length; ++i) {
+-                builder.with(items[i]);
++            Builder builder = null;
++            for (Animator anim : items) {   // jbr [C52]: null entries are skipped (Android 10 tolerates them)
++                if (anim == null) continue;
++                if (builder == null) builder = play(anim); else builder.with(anim);
+             }
+         }
+     }
+@@ -146,6 +147,7 @@ public final class AnimatorSet extends Animator {
+             mNeedsSort = true;
+             Builder builder = null;
+             for (Animator anim : items) {
++                if (anim == null) continue;   // jbr [C52]
+                 if (builder == null) {
+                     builder = play(anim);
+                 } else {
+diff --git a/core/java/android/content/res/ColorStateList.java b/core/java/android/content/res/ColorStateList.java
+index 8102c324..b9c37a58 100644
+--- a/core/java/android/content/res/ColorStateList.java
++++ b/core/java/android/content/res/ColorStateList.java
+@@ -66,6 +66,8 @@ public class ColorStateList implements Parcelable {
+     private int[][] mStateSpecs; // must be parallel to mColors
+     private int[] mColors;      // must be parallel to mStateSpecs
+     private int mDefaultColor = 0xffff0000;
++    /** jbr [C52]: some item used a ?attr colour/alpha -> theme dependent, Resources must not cache it per resource id. */
++    boolean mJbrThemed;
+ 
+     private static final int[][] EMPTY = new int[][] { new int[0] };
+     private static final SparseArray<WeakReference<ColorStateList>> sCache =
+@@ -214,6 +216,7 @@ public class ColorStateList implements Parcelable {
+                     if (colorRes == 0) {
+                         final String sv = attrs.getAttributeValue(i);
+                         if (sv != null && sv.startsWith("?")) {
++                            mJbrThemed = true;   // jbr [C52]
+                             // jbr [compat API 23]: android:color="?attr/x" resolved through the inflating theme
+                             // (Resources.sJbrTheme); 4.2 read the attribute id as "no color" -> default red
+                             color = jbrThemeColor(r, sv, color);
+@@ -223,6 +226,8 @@ public class ColorStateList implements Parcelable {
+                         haveColor = true;
+                     }
+                 } else if (stateResId == com.android.internal.R.attr.alpha) {
++                    final String av = attrs.getAttributeValue(i);   // jbr [C52]
++                    if (av != null && av.startsWith("?")) mJbrThemed = true;
+                     alphaMod = jbrAlpha(r, attrs, i);   // jbr [compat API 23] (C46: refs and ?attr allowed)
+                 } else {
+                     stateSpec[j++] = attrs.getAttributeBooleanValue(i, false)
+diff --git a/core/java/android/content/res/Resources.java b/core/java/android/content/res/Resources.java
+index 33431674..e8ab666d 100755
+--- a/core/java/android/content/res/Resources.java
++++ b/core/java/android/content/res/Resources.java
+@@ -2260,7 +2260,7 @@ public class Resources {
+                     + Integer.toHexString(id) + ": .xml extension required");
+         }
+ 
+-        if (csl != null) {
++        if (csl != null && !csl.mJbrThemed) {   // jbr [C52]: theme-dependent lists are not cached per id
+             if (mPreloading) {
+                 if (verifyPreloadConfig(value, "color")) {
+                     sPreloadedColorStateLists.put(key, csl);
+diff --git a/core/java/android/icu/text/RelativeDateTimeFormatter.java b/core/java/android/icu/text/RelativeDateTimeFormatter.java
+new file mode 100644
+index 00000000..1ae7363b
+--- /dev/null
++++ b/core/java/android/icu/text/RelativeDateTimeFormatter.java
+@@ -0,0 +1,63 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++
++package android.icu.text;
++
++import android.icu.util.ULocale;
++
++import java.util.Locale;
++
++/**
++ * jbr [C52, compat API 24], hand-written subset: "in 3 days" / "3 days ago" / "yesterday".
++ * shortcut: English only (any locale); use the ICU data in external/icu4c via JNI if apps need translated output.
++ */
++public final class RelativeDateTimeFormatter {
++    public enum Style { LONG, SHORT, NARROW }
++    public enum Direction { LAST_2, LAST, THIS, NEXT, NEXT_2, PLAIN }
++    public enum RelativeUnit { SECONDS, MINUTES, HOURS, DAYS, WEEKS, MONTHS, YEARS }
++    public enum AbsoluteUnit { SUNDAY, MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY, SATURDAY, DAY, WEEK, MONTH, YEAR, NOW }
++
++    private RelativeDateTimeFormatter() { }
++
++    public static RelativeDateTimeFormatter getInstance() { return new RelativeDateTimeFormatter(); }
++    public static RelativeDateTimeFormatter getInstance(Locale locale) { return new RelativeDateTimeFormatter(); }
++    public static RelativeDateTimeFormatter getInstance(ULocale locale) { return new RelativeDateTimeFormatter(); }
++
++    public String format(double quantity, Direction direction, RelativeUnit unit) {
++        if (direction != Direction.LAST && direction != Direction.NEXT) {
++            throw new IllegalArgumentException("direction must be LAST or NEXT");
++        }
++        String n = quantity == Math.rint(quantity) && !Double.isInfinite(quantity)
++                ? java.text.NumberFormat.getInstance(Locale.US).format((long) quantity) : java.text.NumberFormat.getInstance(Locale.US).format(quantity);
++        String u = unit.name().toLowerCase(Locale.US);
++        if (quantity == 1) u = u.substring(0, u.length() - 1);
++        return direction == Direction.NEXT ? "in " + n + " " + u : n + " " + u + " ago";
++    }
++
++    public String format(Direction direction, AbsoluteUnit unit) {
++        if (unit == AbsoluteUnit.NOW) return "now";
++        if (unit == AbsoluteUnit.DAY) {
++            switch (direction) {
++                case LAST_2: return "2 days ago";
++                case LAST: return "yesterday";
++                case THIS: return "today";
++                case NEXT: return "tomorrow";
++                case NEXT_2: return "in 2 days";
++                default: return "day";
++            }
++        }
++        String u = unit.name().substring(0, 1) + unit.name().substring(1).toLowerCase(Locale.US);
++        if (unit.ordinal() > AbsoluteUnit.SATURDAY.ordinal()) u = u.toLowerCase(Locale.US);
++        switch (direction) {
++            case LAST: return "last " + u;
++            case THIS: return "this " + u;
++            case NEXT: return "next " + u;
++            default: return u;
++        }
++    }
++}
+diff --git a/core/java/android/net/ConnectivityManager.java b/core/java/android/net/ConnectivityManager.java
+index a2956c02..7b80223c 100644
+--- a/core/java/android/net/ConnectivityManager.java
++++ b/core/java/android/net/ConnectivityManager.java
+@@ -986,23 +986,80 @@ public class ConnectivityManager {
+         public void onCapabilitiesChanged(Network network, NetworkCapabilities networkCapabilities) { }
+     }
+ 
+-    public void registerNetworkCallback(NetworkRequest request, final NetworkCallback callback) {
+-        final Network n = getActiveNetwork();
+-        if (n != null && callback != null) {
+-            new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
+-                public void run() {
++    // jbr [C53]: live callbacks driven by the CONNECTIVITY_ACTION broadcast (sticky: the receiver also gets the current state)
++    private static final java.util.HashMap<NetworkCallback, android.content.BroadcastReceiver> sJbrCallbacks =
++            new java.util.HashMap<NetworkCallback, android.content.BroadcastReceiver>();
++
++    public void registerNetworkCallback(NetworkRequest request, NetworkCallback callback) {
++        registerNetworkCallback(request, callback, null);
++    }
++
++    public void registerNetworkCallback(NetworkRequest request, final NetworkCallback callback, android.os.Handler handler) {
++        if (callback == null) throw new IllegalArgumentException("null NetworkCallback");
++        final Context app = android.app.ActivityThread.currentApplication();
++        if (app == null) {   // no application (system process / early init): one-shot like before
++            final Network n = getActiveNetwork();
++            if (n != null) {
++                new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
++                    public void run() {
++                        callback.onAvailable(n);
++                        callback.onCapabilitiesChanged(n, getNetworkCapabilities(n));
++                    }
++                });
++            }
++            return;
++        }
++        android.content.BroadcastReceiver r = new android.content.BroadcastReceiver() {
++            private Network mLast;
++            private NetworkCapabilities mLastCaps;
++            @Override public void onReceive(Context c, android.content.Intent i) {
++                Network n = getActiveNetwork();
++                int last = mLast == null ? -1 : mLast.netId, now = n == null ? -1 : n.netId;
++                if (last != -1 && last != now) callback.onLost(mLast);
++                NetworkCapabilities caps = n == null ? null : getNetworkCapabilities(n);
++                if (now != -1 && last != now) {
+                     callback.onAvailable(n);
+-                    callback.onCapabilitiesChanged(n, getNetworkCapabilities(n));
++                    callback.onCapabilitiesChanged(n, caps);
++                } else if (now != -1 && caps != null && mLastCaps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
++                        != mLastCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) {
++                    callback.onCapabilitiesChanged(n, caps);
+                 }
+-            });
++                mLast = n;
++                mLastCaps = caps;
++            }
++        };
++        synchronized (sJbrCallbacks) {
++            if (sJbrCallbacks.containsKey(callback)) throw new IllegalArgumentException("NetworkCallback was already registered");
++            sJbrCallbacks.put(callback, r);
+         }
++        app.registerReceiver(r, new android.content.IntentFilter(CONNECTIVITY_ACTION), null, handler);
+     }
+ 
+     public void registerDefaultNetworkCallback(NetworkCallback callback) {
+-        registerNetworkCallback(null, callback);
++        registerNetworkCallback(null, callback, null);
++    }
++
++    public void registerDefaultNetworkCallback(NetworkCallback callback, android.os.Handler handler) {
++        registerNetworkCallback(null, callback, handler);
++    }
++
++    public void requestNetwork(NetworkRequest request, NetworkCallback callback) {
++        registerNetworkCallback(request, callback, null);
+     }
+ 
+     public void unregisterNetworkCallback(NetworkCallback callback) {
++        android.content.BroadcastReceiver r;
++        synchronized (sJbrCallbacks) {
++            r = sJbrCallbacks.remove(callback);
++        }
++        Context app = android.app.ActivityThread.currentApplication();
++        if (r != null && app != null) {
++            try {
++                app.unregisterReceiver(r);
++            } catch (IllegalArgumentException e) {
++                // already gone
++            }
++        }
+     }
+ 
+ 
+diff --git a/core/java/android/view/View.java b/core/java/android/view/View.java
+index d790ffd6..b77b0259 100644
+--- a/core/java/android/view/View.java
++++ b/core/java/android/view/View.java
+@@ -8508,7 +8508,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+             } else if (mParent != null) {
+                 mParent.invalidateChild(this, null);
+             }
+-            dispatchVisibilityChanged(this, (flags & VISIBILITY_MASK));
++            if (mAttachInfo != null) {   // jbr [C52]: as Android 10 -- never from View.<init> (subclass fields not set yet)
++                dispatchVisibilityChanged(this, (flags & VISIBILITY_MASK));
++            }
+         }
+ 
+         if ((changed & WILL_NOT_CACHE_DRAWING) != 0) {
+@@ -11787,7 +11789,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+     /**
+      * @return true if layout direction has been resolved.
+      */
+-    private boolean isLayoutDirectionResolved() {
++    public boolean isLayoutDirectionResolved() {   // jbr [C52]: public since API 19
+         return (mPrivateFlags2 & PFLAG2_LAYOUT_DIRECTION_RESOLVED) == PFLAG2_LAYOUT_DIRECTION_RESOLVED;
+     }
+ 
+diff --git a/core/java/android/view/accessibility/AccessibilityNodeInfo.java b/core/java/android/view/accessibility/AccessibilityNodeInfo.java
+index 5d859f99..5c4ac914 100644
+--- a/core/java/android/view/accessibility/AccessibilityNodeInfo.java
++++ b/core/java/android/view/accessibility/AccessibilityNodeInfo.java
+@@ -1691,6 +1691,7 @@ public class AccessibilityNodeInfo implements Parcelable {
+      * Clears the state of this instance.
+      */
+     private void clear() {
++        mJbrExtras = null;   // jbr [C52]
+         mSealed = false;
+         mSourceNodeId = ROOT_NODE_ID;
+         mParentNodeId = ROOT_NODE_ID;
+@@ -2128,7 +2129,11 @@ public class AccessibilityNodeInfo implements Parcelable {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.os.Bundle getExtras() { return null; }
++    private android.os.Bundle mJbrExtras;   // jbr [C52]
++    public android.os.Bundle getExtras() {
++        if (mJbrExtras == null) mJbrExtras = new android.os.Bundle();
++        return mJbrExtras;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/libs/androidfw/ResourceTypes.cpp b/libs/androidfw/ResourceTypes.cpp
+index dfef47e9..2b807d14 100644
+--- a/libs/androidfw/ResourceTypes.cpp
++++ b/libs/androidfw/ResourceTypes.cpp
+@@ -2028,10 +2028,11 @@ bool ResTable_config::match(const ResTable_config& settings) const {
+ 
+ void ResTable_config::getLocale(char str[6]) const {
+     memset(str, 0, 6);
+-    if (language[0]) {
++    // jbr [C51]: packed 3-letter language / 3-digit region (high bit set) is not representable here and not UTF-8
++    if (language[0] && !(language[0] & 0x80)) {
+         str[0] = language[0];
+         str[1] = language[1];
+-        if (country[0]) {
++        if (country[0] && !(country[0] & 0x80)) {
+             str[2] = '_';
+             str[3] = country[0];
+             str[4] = country[1];
+-- 
+2.56.1
+

@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""ks: list / check / apply / config for kernel-patches (see ../README.md). No dependencies beyond python3 + patch(1)."""
+import os, re, subprocess, sys, tempfile, shutil
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+def meta(feature):
+    d = {}
+    for l in open(os.path.join(ROOT, "features", feature, "META")):
+        if ":" in l and not l.startswith("#"):
+            k, v = l.split(":", 1); d[k.strip()] = v.strip()
+    return d
+
+def features():
+    return sorted(f for f in os.listdir(os.path.join(ROOT, "features")) if os.path.exists(os.path.join(ROOT, "features", f, "META")))
+
+def kver(tree):
+    v = {}
+    for l in open(os.path.join(tree, "Makefile")):
+        m = re.match(r"^(VERSION|PATCHLEVEL|SUBLEVEL)\s*=\s*(\d+)", l)
+        if m: v[m.group(1)] = m.group(2)
+        if len(v) == 3: break
+    return "%s.%s" % (v["VERSION"], v["PATCHLEVEL"]), "%s.%s.%s" % (v["VERSION"], v["PATCHLEVEL"], v["SUBLEVEL"])
+
+def profile(name):
+    feats, frags = [], []
+    for l in open(os.path.join(ROOT, "profiles", name + ".series")):
+        l = l.split("#")[0].strip()
+        if not l: continue
+        if l.startswith("config:"): frags.append(l[7:].strip())
+        else: feats.append(l)
+    return feats, frags
+
+def patches(feature, line):
+    d = os.path.join(ROOT, "features", feature, line)
+    return sorted(os.path.join(d, f) for f in os.listdir(d) if f.endswith(".patch")) if os.path.isdir(d) else []
+
+def try_patch(tree, p, dry):
+    cmd = ["patch", "-p1", "-N", "-s"] + (["--dry-run"] if dry else []) + ["-d", tree, "-i", p]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out, err = proc.communicate()
+    txt = (out + err).decode("utf-8", errors="replace").strip()
+    return proc.returncode == 0, txt.split("\n")[0:2]
+
+def cmd_list():
+    for f in features():
+        m = meta(f)
+        print("%-16s %-9s %-10s kernels: %-18s %s" % (f, m.get("category", "?"), m.get("status", "?"), m.get("kernels", "-"), m.get("summary", "")))
+
+def cmd_check_apply(tree, prof, apply):
+    line, full = kver(tree)
+    print("tree %s = Linux %s (line %s)" % (tree, full, line))
+    feats = profile(prof)[0] if prof else features()
+    tmp = None
+    if not apply:   # check: patches of one feature depend on each other -> test on a scratch copy of only the touched files is overkill; use --dry-run per patch in order, stop the feature at first failure
+        pass
+    for f in feats:
+        ps = patches(f, line)
+        if not ps:
+            print("  %-16s no patches for %s (kernels: %s)" % (f, line, meta(f).get("kernels", "-"))); continue
+        ok = True
+        for p in ps:
+            good, msg = try_patch(tree, p, dry=not apply)
+            print("  %-16s %-40s %s" % (f, os.path.basename(p), "OK" if good else "CONFLICT " + " ".join(msg)))
+            if not good: ok = False; break
+        print("  %-16s -> %s" % (f, "fits" if ok else "does NOT fit this tree"))
+
+def cmd_config(prof):
+    for fr in profile(prof)[1]:
+        print("# --- %s" % fr)
+        sys.stdout.write(open(os.path.join(ROOT, "config", fr + ".config")).read())
+
+def main(a):
+    if not a or a[0] == "list": return cmd_list()
+    prof = a[a.index("--profile") + 1] if "--profile" in a else None
+    if a[0] in ("check", "apply"): return cmd_check_apply(a[1], prof, a[0] == "apply")
+    if a[0] == "config": return cmd_config(prof or a[1])
+    sys.exit(__doc__)
+main(sys.argv[1:])

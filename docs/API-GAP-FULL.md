@@ -1,0 +1,569 @@
+# Full API gap: Android 10 public API vs the built ART image (scripts/api-gap-full.py, generated)
+
+built classes 13946; A10 classes 4517; **missing classes 386, classes with missing members 439 (4145 member names)**
+
+Name-level check (overloads are not distinguished). Known deliberate gaps: see docs/STUB-AUDIT.md (android.icu.number, java.lang.invoke, ...).
+
+## Missing classes
+
+- `android.app`: FragmentHostCallback
+- `android.app.slice`: Slice, SliceItem, SliceManager, SliceMetrics, SliceProvider, SliceSpec
+- `android.app.slice.Slice`: Builder
+- `android.hardware.biometrics`: BiometricPrompt
+- `android.hardware.biometrics.BiometricPrompt`: AuthenticationCallback, AuthenticationResult, Builder, CryptoObject
+- `android.hardware.camera2`: CameraConstrainedHighSpeedCaptureSession, DngCreator
+- `android.hardware.camera2.params`: InputConfiguration, MandatoryStreamCombination, OisSample, OutputConfiguration, RecommendedStreamConfigurationMap, SessionConfiguration
+- `android.hardware.camera2.params.MandatoryStreamCombination`: MandatoryStreamInformation
+- `android.hardware.fingerprint.FingerprintManager`: AuthenticationCallback, AuthenticationResult, CryptoObject
+- `android.icu.lang`: UCharacterCategory, UCharacterDirection, UCharacterEnums, UProperty, UScript
+- `android.icu.lang.UCharacter`: BidiPairedBracketType, DecompositionType, EastAsianWidth, GraphemeClusterBreak, HangulSyllableType, IndicPositionalCategory, IndicSyllabicCategory, JoiningGroup, JoiningType, LineBreak, NumericType, SentenceBreak, UnicodeBlock, VerticalOrientation, WordBreak
+- `android.icu.lang.UCharacterEnums`: ECharacterCategory, ECharacterDirection
+- `android.icu.lang.UProperty`: NameChoice
+- `android.icu.lang.UScript`: ScriptUsage
+- `android.icu.math`: BigDecimal, MathContext
+- `android.icu.text`: AlphabeticIndex, Bidi, BidiClassifier, BidiRun, CaseMap, CollationElementIterator, CollationKey, CurrencyPluralInfo, DateFormatSymbols, DateIntervalFormat, DateIntervalInfo, Edits, IDNA, LocaleDisplayNames, MessagePattern, Normalizer, Normalizer2, NumberingSystem, PluralFormat, Replaceable, RuleBasedCollator, ScientificNumberFormatter, SearchIterator, SelectFormat, SimpleDateFormat, StringPrepParseException, StringSearch, SymbolTable, TimeZoneFormat, TimeZoneNames, Transliterator, UCharacterIterator, UnicodeFilter, UnicodeMatcher, UnicodeSet, UnicodeSetIterator, UnicodeSetSpanner
+- `android.icu.text.AlphabeticIndex`: Bucket, ImmutableIndex, Record
+- `android.icu.text.AlphabeticIndex.Bucket`: LabelType
+- `android.icu.text.CaseMap`: Fold, Lower, Title, Upper
+- `android.icu.text.CollationKey`: BoundMode
+- `android.icu.text.Collator`: ReorderCodes
+- `android.icu.text.DateFormat`: BooleanAttribute, Field
+- `android.icu.text.DateIntervalInfo`: PatternInfo
+- `android.icu.text.DateTimePatternGenerator`: PatternInfo
+- `android.icu.text.DisplayContext`: Type
+- `android.icu.text.Edits`: Iterator
+- `android.icu.text.IDNA`: Error, Info
+- `android.icu.text.LocaleDisplayNames`: DialectHandling, UiListItem
+- `android.icu.text.MessageFormat`: Field
+- `android.icu.text.MessagePattern`: ApostropheMode, ArgType, Part
+- `android.icu.text.MessagePattern.Part`: Type
+- `android.icu.text.Normalizer`: QuickCheckResult
+- `android.icu.text.Normalizer2`: Mode
+- `android.icu.text.NumberFormat`: Field
+- `android.icu.text.RelativeDateTimeFormatter`: RelativeDateTimeUnit
+- `android.icu.text.SearchIterator`: ElementComparisonType
+- `android.icu.text.TimeZoneFormat`: GMTOffsetPatternType, ParseOption, Style, TimeType
+- `android.icu.text.TimeZoneNames`: NameType
+- `android.icu.text.Transliterator`: Position
+- `android.icu.text.UnicodeSet`: ComparisonStyle, EntryRange, SpanCondition
+- `android.icu.text.UnicodeSetSpanner`: CountMethod, TrimOption
+- `android.icu.util`: BuddhistCalendar, ChineseCalendar, CopticCalendar, CurrencyAmount, DateInterval, EthiopicCalendar, Freezable, HebrewCalendar, ICUUncheckedIOException, IllformedLocaleException, IndianCalendar, IslamicCalendar, JapaneseCalendar, LocaleData, Output, RangeValueIterator, TaiwanCalendar, TimeUnit, UniversalTimeScale, ValueIterator, VersionInfo
+- `android.icu.util.Calendar`: WeekData
+- `android.icu.util.Currency`: CurrencyUsage
+- `android.icu.util.IslamicCalendar`: CalculationType
+- `android.icu.util.LocaleData`: MeasurementSystem, PaperSize
+- `android.icu.util.RangeValueIterator`: Element
+- `android.icu.util.TimeZone`: SystemTimeZoneType
+- `android.icu.util.ULocale`: Builder, Category
+- `android.icu.util.ValueIterator`: Element
+- `android.media.AudioTrack`: MetricsConstants, OnRoutingChangedListener, StreamEventCallback
+- `android.media.audiofx`: DynamicsProcessing, LoudnessEnhancer
+- `android.media.audiofx.DynamicsProcessing`: BandBase, BandStage, Channel, Config, Eq, EqBand, Limiter, Mbc, MbcBand, Stage
+- `android.media.audiofx.DynamicsProcessing.Config`: Builder
+- `android.media.audiofx.Visualizer`: MeasurementPeakRms
+- `android.media.tv`: TvContentRating, TvContract, TvInputInfo, TvInputService, TvRecordingClient, TvTrackInfo, TvView
+- `android.media.tv.TvContract`: BaseTvColumns, Channels, PreviewPrograms, Programs, RecordedPrograms, WatchNextPrograms
+- `android.media.tv.TvContract.Channels`: Logo
+- `android.media.tv.TvContract.Programs`: Genres
+- `android.media.tv.TvInputInfo`: Builder
+- `android.media.tv.TvInputManager`: TvInputCallback
+- `android.media.tv.TvInputService`: HardwareSession, RecordingSession, Session
+- `android.media.tv.TvRecordingClient`: RecordingCallback
+- `android.media.tv.TvTrackInfo`: Builder
+- `android.media.tv.TvView`: OnUnhandledInputEventListener, TimeShiftPositionCallback, TvInputCallback
+- `android.net.wifi.aware`: AttachCallback, Characteristics, DiscoverySession, DiscoverySessionCallback, IdentityChangedListener, ParcelablePeerHandle, PeerHandle, PublishConfig, PublishDiscoverySession, SubscribeConfig, SubscribeDiscoverySession, WifiAwareNetworkInfo, WifiAwareNetworkSpecifier, WifiAwareSession
+- `android.net.wifi.aware.PublishConfig`: Builder
+- `android.net.wifi.aware.SubscribeConfig`: Builder
+- `android.net.wifi.aware.WifiAwareNetworkSpecifier`: Builder
+- `android.net.wifi.rtt`: CivicLocationKeys, RangingRequest, RangingResult, RangingResultCallback, ResponderLocation
+- `android.net.wifi.rtt.RangingRequest`: Builder
+- `android.nfc.cardemulation`: CardEmulation, HostApduService, HostNfcFService, NfcFCardEmulation, OffHostApduService
+- `android.provider.DocumentsContract`: Path
+- `android.provider.Telephony`: CarrierId, ServiceStateTable
+- `android.renderscript`: ScriptIntrinsic3DLUT, ScriptIntrinsicBLAS, ScriptIntrinsicHistogram, ScriptIntrinsicResize
+- `android.renderscript.Allocation`: OnBufferAvailableListener
+- `android.renderscript.RenderScript`: ContextType
+- `android.renderscript.Script`: InvokeID, LaunchOptions
+- `android.renderscript.ScriptGroup`: Binding, Builder2, Closure, Future, Input
+- `android.service.autofill`: AutofillService, BatchUpdates, CharSequenceTransformation, CustomDescription, Dataset, DateTransformation, DateValueSanitizer, FieldClassification, FillCallback, FillContext, FillEventHistory, FillRequest, FillResponse, ImageTransformation, LuhnChecksumValidator, OnClickAction, RegexValidator, Sanitizer, SaveCallback, SaveInfo, SaveRequest, TextValueSanitizer, Transformation, UserData, Validator, Validators, VisibilitySetterAction
+- `android.service.autofill.BatchUpdates`: Builder
+- `android.service.autofill.CharSequenceTransformation`: Builder
+- `android.service.autofill.CustomDescription`: Builder
+- `android.service.autofill.Dataset`: Builder
+- `android.service.autofill.FieldClassification`: Match
+- `android.service.autofill.FillEventHistory`: Event
+- `android.service.autofill.FillResponse`: Builder
+- `android.service.autofill.ImageTransformation`: Builder
+- `android.service.autofill.SaveInfo`: Builder
+- `android.service.autofill.UserData`: Builder
+- `android.service.autofill.VisibilitySetterAction`: Builder
+- `android.service.carrier`: CarrierIdentifier, CarrierMessagingClientService, CarrierMessagingService, CarrierService, MessagePdu
+- `android.service.carrier.CarrierMessagingService`: ResultCallback, SendMmsResult, SendMultipartSmsResult, SendSmsResult
+- `android.system`: Int64Ref, StructTimespec
+- `android.telephony.SmsManager`: FinancialSmsCallback
+- `android.telephony.euicc`: DownloadableSubscription, EuiccInfo
+- `android.telephony.mbms`: DownloadProgressListener, DownloadRequest, DownloadStatusListener, FileInfo, FileServiceInfo, GroupCall, GroupCallCallback, MbmsDownloadReceiver, MbmsDownloadSessionCallback, MbmsErrors, MbmsGroupCallSessionCallback, MbmsStreamingSessionCallback, ServiceInfo, StreamingService, StreamingServiceCallback, StreamingServiceInfo
+- `android.telephony.mbms.DownloadRequest`: Builder
+- `android.telephony.mbms.MbmsErrors`: DownloadErrors, GeneralErrors, GroupCallErrors, InitializationErrors, StreamingErrors
+- `dalvik.system`: DelegateLastClassLoader, InMemoryDexClassLoader
+- `java.awt.font.NumericShaper`: Range
+- `java.lang`: BootstrapMethodError
+- `java.lang.Character`: UnicodeScript
+- `java.lang.annotation`: Native, Repeatable
+- `java.lang.invoke`: CallSite, ConstantCallSite, LambdaConversionException, MethodHandle, MethodHandles, MethodType, MutableCallSite, VolatileCallSite, WrongMethodTypeException
+- `java.lang.invoke.MethodHandles`: Lookup
+- `java.lang.reflect`: MalformedParametersException, Parameter
+- `java.net`: ProtocolFamily, SocketOption, StandardProtocolFamily, StandardSocketOptions
+- `java.nio.channels`: AcceptPendingException, AlreadyBoundException, AsynchronousByteChannel, AsynchronousChannel, AsynchronousChannelGroup, AsynchronousFileChannel, AsynchronousServerSocketChannel, AsynchronousSocketChannel, CompletionHandler, IllegalChannelGroupException, InterruptedByTimeoutException, MembershipKey, MulticastChannel, NetworkChannel, ReadPendingException, ShutdownChannelGroupException, WritePendingException
+- `java.nio.channels.spi`: AsynchronousChannelProvider
+- `java.security`: AlgorithmConstraints, CryptoPrimitive, DomainLoadStoreParameter, PKCS12Attribute
+- `java.security.KeyStore.Entry`: Attribute
+- `java.security.cert`: CertPathChecker, PKIXReason, PKIXRevocationChecker
+- `java.security.cert.CertPathValidatorException`: BasicReason, Reason
+- `java.security.cert.PKIXRevocationChecker`: Option
+- `java.time.chrono`: HijrahChronology, HijrahDate, HijrahEra, JapaneseChronology, JapaneseDate, JapaneseEra
+- `java.util.Calendar`: Builder
+- `java.util.Locale`: FilteringMode, LanguageRange
+- `javax.net.ssl`: ExtendedSSLSession, SNIHostName, SNIMatcher, SNIServerName, StandardConstants
+
+## Missing members (class: names)
+
+- `android.R.attr` (408): f:accessibilityHeading, f:accessibilityLiveRegion, f:accessibilityPaneTitle, f:accessibilityTraversalAfter, f:accessibilityTraversalBefore, f:actionBarPopupTheme, f:actionBarTheme, f:actionModeFindDrawable, f:actionModeShareDrawable, f:actionModeWebSearchDrawable, f:actionOverflowMenuStyle, f:addPrintersActivity, f:advancedPrintOptionsActivity, f:allowAudioPlaybackCapture, f:allowEmbedded, f:allowUndo, f:alphabeticModifiers, f:amPmBackgroundColor, f:amPmTextColor, f:ambientShadowAlpha, f:apduServiceBanner, f:appCategory, f:appComponentFactory, f:autoRemoveFromRecents, f:autoSizeMaxTextSize, f:autoSizeMinTextSize, f:autoSizePresetSizes, f:autoSizeStepGranularity, f:autoSizeTextType, f:autoVerify, f:autofillHints, f:autofilledHighlight, f:backgroundTint, f:backgroundTintMode, f:backupInForeground, f:banner, f:bitmap, f:breakStrategy, f:buttonBarNegativeButtonStyle, f:buttonBarNeutralButtonStyle ...
+- `android.bluetooth.BluetoothAssignedNumbers` (130): f:AAMP_OF_AMERICA, f:ACE_SENSOR, f:ADIDAS, f:ADVANCED_PANMOBIL_SYSTEMS, f:AIROHA_TECHNOLOGY, f:ALPWISE, f:AMICCOM_ELECTRONICS, f:APLIX, f:ARCHOS, f:ARP_DEVICES, f:AUSTCO_COMMUNICATION_SYSTEMS, f:AUTONET_MOBILE, f:A_AND_D_ENGINEERING, f:A_AND_R_CAMBRIDGE, f:BAND_XI_INTERNATIONAL, f:BDE_TECHNOLOGY, f:BEATS_ELECTRONICS, f:BEAUTIFUL_ENTERPRISE, f:BEKEY, f:BINAURIC, f:BIOSENTRONICS, f:BLUERADIOS, f:BLUETREK_TECHNOLOGIES, f:BOSE, f:BRIARTEK, f:CAEN_RFID, f:CINETIX, f:CLARINOX_TECHNOLOGIES, f:COLORFY, f:CONNECTBLUE, f:CREATIVE_TECHNOLOGY, f:DANLERS, f:DELORME_PUBLISHING_COMPANY, f:DEXCOM, f:DIALOG_SEMICONDUCTOR, f:ECOTEST, f:ELGATO_SYSTEMS, f:EQUINOX_AG, f:EVLUMA, f:FUNAI_ELECTRIC ...
+- `android.media.MediaCodecInfo.CodecProfileLevel` (126): f:AACObjectERScalable, f:AACObjectXHE, f:AV1Level2, f:AV1Level21, f:AV1Level22, f:AV1Level23, f:AV1Level3, f:AV1Level31, f:AV1Level32, f:AV1Level33, f:AV1Level4, f:AV1Level41, f:AV1Level42, f:AV1Level43, f:AV1Level5, f:AV1Level51, f:AV1Level52, f:AV1Level53, f:AV1Level6, f:AV1Level61, f:AV1Level62, f:AV1Level63, f:AV1Level7, f:AV1Level71, f:AV1Level72, f:AV1Level73, f:AV1ProfileMain10, f:AV1ProfileMain10HDR10, f:AV1ProfileMain10HDR10Plus, f:AV1ProfileMain8, f:AVCLevel52, f:AVCLevel6, f:AVCLevel61, f:AVCLevel62, f:AVCProfileConstrainedBaseline, f:AVCProfileConstrainedHigh, f:DolbyVisionLevelFhd24, f:DolbyVisionLevelFhd30, f:DolbyVisionLevelFhd60, f:DolbyVisionLevelHd24 ...
+- `android.app.admin.DevicePolicyManager` (122): m:@RequiresPermission, f:ACTION_ADMIN_POLICY_COMPLIANCE, f:ACTION_APPLICATION_DELEGATION_SCOPES_CHANGED, f:ACTION_DEVICE_ADMIN_SERVICE, f:ACTION_DEVICE_OWNER_CHANGED, f:ACTION_GET_PROVISIONING_MODE, f:ACTION_MANAGED_PROFILE_PROVISIONED, f:ACTION_PROFILE_OWNER_CHANGED, f:ACTION_PROVISIONING_SUCCESSFUL, f:ACTION_PROVISION_MANAGED_DEVICE, f:ACTION_PROVISION_MANAGED_PROFILE, f:ACTION_SET_NEW_PARENT_PROFILE_PASSWORD, f:ACTION_SYSTEM_UPDATE_POLICY_CHANGED, f:DELEGATION_APP_RESTRICTIONS, f:DELEGATION_BLOCK_UNINSTALL, f:DELEGATION_CERT_INSTALL, f:DELEGATION_CERT_SELECTION, f:DELEGATION_ENABLE_SYSTEM_APP, f:DELEGATION_INSTALL_EXISTING_PACKAGE, f:DELEGATION_KEEP_UNINSTALLED_PACKAGES, f:DELEGATION_NETWORK_LOGGING, f:DELEGATION_PACKAGE_ACCESS, f:DELEGATION_PERMISSION_GRANT, f:ENCRYPTION_STATUS_ACTIVE_DEFAULT_KEY, f:ENCRYPTION_STATUS_ACTIVE_PER_USER, f:EXTRA_DELEGATION_SCOPES, f:EXTRA_PASSWORD_COMPLEXITY, f:EXTRA_PROVISIONING_ACCOUNT_TO_MIGRATE, f:EXTRA_PROVISIONING_ADMIN_EXTRAS_BUNDLE, f:EXTRA_PROVISIONING_DEVICE_ADMIN_COMPONENT_NAME, f:EXTRA_PROVISIONING_DEVICE_ADMIN_MINIMUM_VERSION_CODE, f:EXTRA_PROVISIONING_DEVICE_ADMIN_PACKAGE_CHECKSUM, f:EXTRA_PROVISIONING_DEVICE_ADMIN_PACKAGE_DOWNLOAD_COOKIE_HEADER, f:EXTRA_PROVISIONING_DEVICE_ADMIN_PACKAGE_DOWNLOAD_LOCATION, f:EXTRA_PROVISIONING_DEVICE_ADMIN_PACKAGE_NAME, f:EXTRA_PROVISIONING_DEVICE_ADMIN_SIGNATURE_CHECKSUM, f:EXTRA_PROVISIONING_DISCLAIMERS, f:EXTRA_PROVISIONING_DISCLAIMER_CONTENT, f:EXTRA_PROVISIONING_DISCLAIMER_HEADER, f:EXTRA_PROVISIONING_EMAIL_ADDRESS ...
+- `android.media.ExifInterface` (118): f:TAG_APERTURE_VALUE, f:TAG_ARTIST, f:TAG_BITS_PER_SAMPLE, f:TAG_BRIGHTNESS_VALUE, f:TAG_CFA_PATTERN, f:TAG_COLOR_SPACE, f:TAG_COMPONENTS_CONFIGURATION, f:TAG_COMPRESSED_BITS_PER_PIXEL, f:TAG_COMPRESSION, f:TAG_CONTRAST, f:TAG_COPYRIGHT, f:TAG_CUSTOM_RENDERED, f:TAG_DATETIME_DIGITIZED, f:TAG_DATETIME_ORIGINAL, f:TAG_DEFAULT_CROP_SIZE, f:TAG_DEVICE_SETTING_DESCRIPTION, f:TAG_DIGITAL_ZOOM_RATIO, f:TAG_DNG_VERSION, f:TAG_EXIF_VERSION, f:TAG_EXPOSURE_BIAS_VALUE, f:TAG_EXPOSURE_INDEX, f:TAG_EXPOSURE_MODE, f:TAG_EXPOSURE_PROGRAM, f:TAG_FILE_SOURCE, f:TAG_FLASHPIX_VERSION, f:TAG_FLASH_ENERGY, f:TAG_FOCAL_LENGTH_IN_35MM_FILM, f:TAG_FOCAL_PLANE_RESOLUTION_UNIT, f:TAG_FOCAL_PLANE_X_RESOLUTION, f:TAG_FOCAL_PLANE_Y_RESOLUTION, f:TAG_F_NUMBER, f:TAG_GAIN_CONTROL, f:TAG_GPS_AREA_INFORMATION, f:TAG_GPS_DEST_BEARING, f:TAG_GPS_DEST_BEARING_REF, f:TAG_GPS_DEST_DISTANCE, f:TAG_GPS_DEST_DISTANCE_REF, f:TAG_GPS_DEST_LATITUDE, f:TAG_GPS_DEST_LATITUDE_REF, f:TAG_GPS_DEST_LONGITUDE ...
+- `android.icu.text.DateFormat` (100): m:getAvailableLocales, m:getBooleanAttribute, m:getCalendar, m:getContext, m:getInstance, m:getNumberFormat, m:getPatternInstance, m:getTimeZone, m:isCalendarLenient, m:isLenient, m:setBooleanAttribute, m:setCalendar, m:setCalendarLenient, m:setNumberFormat, f:ABBR_GENERIC_TZ, f:ABBR_MONTH, f:ABBR_MONTH_DAY, f:ABBR_MONTH_WEEKDAY_DAY, f:ABBR_QUARTER, f:ABBR_SPECIFIC_TZ, f:ABBR_UTC_TZ, f:ABBR_WEEKDAY, f:AM_PM_FIELD, f:AM_PM_MIDNIGHT_NOON_FIELD, f:DATE_FIELD, f:DAY, f:DAY_OF_WEEK_FIELD, f:DAY_OF_WEEK_IN_MONTH_FIELD, f:DAY_OF_YEAR_FIELD, f:DOW_LOCAL_FIELD, f:ERA_FIELD, f:EXTENDED_YEAR_FIELD, f:FLEXIBLE_DAY_PERIOD_FIELD, f:FRACTIONAL_SECOND_FIELD, f:GENERIC_TZ, f:HOUR, f:HOUR0_FIELD, f:HOUR1_FIELD, f:HOUR24, f:HOUR24_MINUTE ...
+- `android.media.MediaFormat` (96): f:COLOR_RANGE_FULL, f:COLOR_RANGE_LIMITED, f:COLOR_STANDARD_BT2020, f:COLOR_STANDARD_BT601_NTSC, f:COLOR_STANDARD_BT601_PAL, f:COLOR_STANDARD_BT709, f:COLOR_TRANSFER_HLG, f:COLOR_TRANSFER_LINEAR, f:COLOR_TRANSFER_SDR_VIDEO, f:COLOR_TRANSFER_ST2084, f:KEY_AAC_DRC_ATTENUATION_FACTOR, f:KEY_AAC_DRC_BOOST_FACTOR, f:KEY_AAC_DRC_EFFECT_TYPE, f:KEY_AAC_DRC_HEAVY_COMPRESSION, f:KEY_AAC_DRC_TARGET_REFERENCE_LEVEL, f:KEY_AAC_ENCODED_TARGET_LEVEL, f:KEY_AAC_MAX_OUTPUT_CHANNEL_COUNT, f:KEY_AAC_SBR_MODE, f:KEY_AUDIO_SESSION_ID, f:KEY_BITRATE_MODE, f:KEY_CAPTURE_RATE, f:KEY_COLOR_RANGE, f:KEY_COLOR_STANDARD, f:KEY_COLOR_TRANSFER, f:KEY_COMPLEXITY, f:KEY_CREATE_INPUT_SURFACE_SUSPENDED, f:KEY_GRID_COLUMNS, f:KEY_GRID_ROWS, f:KEY_HAPTIC_CHANNEL_COUNT, f:KEY_HDR10_PLUS_INFO, f:KEY_HDR_STATIC_INFO, f:KEY_INTRA_REFRESH_PERIOD, f:KEY_IS_AUTOSELECT, f:KEY_IS_DEFAULT, f:KEY_IS_FORCED_SUBTITLE, f:KEY_LANGUAGE, f:KEY_LATENCY, f:KEY_LEVEL, f:KEY_MAX_B_FRAMES, f:KEY_MAX_FPS_TO_ENCODER ...
+- `android.content.pm.PackageManager` (94): m:@RequiresPermission, f:CERT_INPUT_RAW_X509, f:CERT_INPUT_SHA256, f:COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED, f:FEATURE_ACTIVITIES_ON_SECONDARY_DISPLAYS, f:FEATURE_APP_WIDGETS, f:FEATURE_AUDIO_OUTPUT, f:FEATURE_AUDIO_PRO, f:FEATURE_AUTOFILL, f:FEATURE_AUTOMOTIVE, f:FEATURE_BACKUP, f:FEATURE_BLUETOOTH_LE, f:FEATURE_CAMERA_AR, f:FEATURE_CAMERA_CAPABILITY_MANUAL_POST_PROCESSING, f:FEATURE_CAMERA_CAPABILITY_MANUAL_SENSOR, f:FEATURE_CAMERA_CAPABILITY_RAW, f:FEATURE_CAMERA_EXTERNAL, f:FEATURE_CAMERA_LEVEL_FULL, f:FEATURE_CANT_SAVE_STATE, f:FEATURE_COMPANION_DEVICE_SETUP, f:FEATURE_CONNECTION_SERVICE, f:FEATURE_CONSUMER_IR, f:FEATURE_DEVICE_ADMIN, f:FEATURE_EMBEDDED, f:FEATURE_ETHERNET, f:FEATURE_FACE, f:FEATURE_FINGERPRINT, f:FEATURE_FREEFORM_WINDOW_MANAGEMENT, f:FEATURE_GAMEPAD, f:FEATURE_HIFI_SENSORS, f:FEATURE_HOME_SCREEN, f:FEATURE_INPUT_METHODS, f:FEATURE_IPSEC_TUNNELS, f:FEATURE_IRIS, f:FEATURE_LEANBACK, f:FEATURE_LEANBACK_ONLY, f:FEATURE_LIVE_TV, f:FEATURE_MANAGED_USERS, f:FEATURE_MIDI, f:FEATURE_NFC_BEAM ...
+- `android.icu.util.Calendar` (82): m:complete, m:computeFields, m:computeGregorianFields, m:computeGregorianMonthStart, m:computeJulianDay, m:computeMillisInDay, m:computeTime, m:computeZoneOffset, m:fieldName, m:floorDivide, m:getAvailableLocales, m:getDateTimeFormat, m:getFieldCount, m:getFieldResolutionTable, m:getGregorianDayOfMonth, m:getGregorianDayOfYear, m:getGregorianMonth, m:getGregorianYear, m:getKeywordValuesForLocale, m:getLimit, m:getRepeatedWallTimeOption, m:getSkippedWallTimeOption, m:getStamp, m:getWeekData, m:getWeekDataForRegion, m:gregorianMonthLength, m:gregorianPreviousMonthLength, m:handleComputeFields, m:handleComputeJulianDay, m:handleComputeMonthStart, m:handleCreateFields, m:handleGetDateFormat, m:handleGetExtendedYear, m:handleGetLimit, m:handleGetMonthLength, m:handleGetYearLength, m:internalGet, m:internalGetTimeInMillis, m:internalSet, m:isEquivalentTo ...
+- `android.content.Intent` (74): f:ACTION_APPLICATION_PREFERENCES, f:ACTION_APPLICATION_RESTRICTIONS_CHANGED, f:ACTION_CARRIER_SETUP, f:ACTION_DEFINE, f:ACTION_GET_RESTRICTION_ENTRIES, f:ACTION_INSTALL_FAILURE, f:ACTION_LOCKED_BOOT_COMPLETED, f:ACTION_MANAGED_PROFILE_ADDED, f:ACTION_MANAGED_PROFILE_AVAILABLE, f:ACTION_MANAGED_PROFILE_REMOVED, f:ACTION_MANAGED_PROFILE_UNAVAILABLE, f:ACTION_MANAGED_PROFILE_UNLOCKED, f:ACTION_MY_PACKAGE_SUSPENDED, f:ACTION_MY_PACKAGE_UNSUSPENDED, f:ACTION_PACKAGES_SUSPENDED, f:ACTION_PACKAGES_UNSUSPENDED, f:ACTION_PROCESS_TEXT, f:ACTION_QUICK_VIEW, f:ACTION_SHOW_APP_INFO, f:ACTION_TRANSLATE, f:ACTION_USER_UNLOCKED, f:ACTION_VIEW_LOCUS, f:ACTION_VIEW_PERMISSION_USAGE, f:CATEGORY_APP_FILES, f:CATEGORY_LEANBACK_LAUNCHER, f:CATEGORY_SECONDARY_HOME, f:CATEGORY_TYPED_OPENABLE, f:CATEGORY_VOICE, f:CATEGORY_VR_HOME, f:EXTRA_ALTERNATE_INTENTS, f:EXTRA_ASSIST_CONTEXT, f:EXTRA_ASSIST_INPUT_DEVICE_ID, f:EXTRA_ASSIST_INPUT_HINT_KEYBOARD, f:EXTRA_ASSIST_PACKAGE, f:EXTRA_ASSIST_UID, f:EXTRA_AUTO_LAUNCH_SINGLE_CHOICE, f:EXTRA_CHOOSER_REFINEMENT_INTENT_SENDER, f:EXTRA_CHOOSER_TARGETS, f:EXTRA_CHOSEN_COMPONENT, f:EXTRA_CHOSEN_COMPONENT_INTENT_SENDER ...
+- `android.view.KeyEvent` (69): f:KEYCODE_11, f:KEYCODE_12, f:KEYCODE_ALL_APPS, f:KEYCODE_BRIGHTNESS_DOWN, f:KEYCODE_BRIGHTNESS_UP, f:KEYCODE_COPY, f:KEYCODE_CUT, f:KEYCODE_DPAD_DOWN_LEFT, f:KEYCODE_DPAD_DOWN_RIGHT, f:KEYCODE_DPAD_UP_LEFT, f:KEYCODE_DPAD_UP_RIGHT, f:KEYCODE_HELP, f:KEYCODE_LAST_CHANNEL, f:KEYCODE_MEDIA_AUDIO_TRACK, f:KEYCODE_MEDIA_SKIP_BACKWARD, f:KEYCODE_MEDIA_SKIP_FORWARD, f:KEYCODE_MEDIA_STEP_BACKWARD, f:KEYCODE_MEDIA_STEP_FORWARD, f:KEYCODE_MEDIA_TOP_MENU, f:KEYCODE_NAVIGATE_IN, f:KEYCODE_NAVIGATE_NEXT, f:KEYCODE_NAVIGATE_OUT, f:KEYCODE_NAVIGATE_PREVIOUS, f:KEYCODE_PAIRING, f:KEYCODE_PASTE, f:KEYCODE_PROFILE_SWITCH, f:KEYCODE_REFRESH, f:KEYCODE_SLEEP, f:KEYCODE_SOFT_SLEEP, f:KEYCODE_STEM_1, f:KEYCODE_STEM_2, f:KEYCODE_STEM_3, f:KEYCODE_STEM_PRIMARY, f:KEYCODE_SYSTEM_NAVIGATION_DOWN, f:KEYCODE_SYSTEM_NAVIGATION_LEFT, f:KEYCODE_SYSTEM_NAVIGATION_RIGHT, f:KEYCODE_SYSTEM_NAVIGATION_UP, f:KEYCODE_THUMBS_DOWN, f:KEYCODE_THUMBS_UP, f:KEYCODE_TV_ANTENNA_CABLE ...
+- `android.app.Notification` (68): m:getLargeIcon, f:BADGE_ICON_LARGE, f:BADGE_ICON_NONE, f:BADGE_ICON_SMALL, f:CATEGORY_ALARM, f:CATEGORY_CALL, f:CATEGORY_EMAIL, f:CATEGORY_ERROR, f:CATEGORY_EVENT, f:CATEGORY_MESSAGE, f:CATEGORY_NAVIGATION, f:CATEGORY_PROGRESS, f:CATEGORY_PROMO, f:CATEGORY_RECOMMENDATION, f:CATEGORY_REMINDER, f:CATEGORY_SERVICE, f:CATEGORY_SOCIAL, f:CATEGORY_STATUS, f:CATEGORY_SYSTEM, f:CATEGORY_TRANSPORT, f:COLOR_DEFAULT, f:EXTRA_AUDIO_CONTENTS_URI, f:EXTRA_BACKGROUND_IMAGE_URI, f:EXTRA_BIG_TEXT, f:EXTRA_CHANNEL_GROUP_ID, f:EXTRA_CHANNEL_ID, f:EXTRA_CHRONOMETER_COUNT_DOWN, f:EXTRA_COLORIZED, f:EXTRA_COMPACT_ACTIONS, f:EXTRA_CONVERSATION_TITLE, f:EXTRA_HISTORIC_MESSAGES, f:EXTRA_INFO_TEXT, f:EXTRA_IS_GROUP_CONVERSATION, f:EXTRA_LARGE_ICON, f:EXTRA_LARGE_ICON_BIG, f:EXTRA_MEDIA_SESSION, f:EXTRA_MESSAGES, f:EXTRA_MESSAGING_PERSON, f:EXTRA_NOTIFICATION_ID, f:EXTRA_NOTIFICATION_TAG ...
+- `android.os.UserManager` (65): f:ALLOW_PARENT_PROFILE_APP_LINKING, f:DISALLOW_ADD_MANAGED_PROFILE, f:DISALLOW_ADD_USER, f:DISALLOW_ADJUST_VOLUME, f:DISALLOW_AIRPLANE_MODE, f:DISALLOW_AMBIENT_DISPLAY, f:DISALLOW_APPS_CONTROL, f:DISALLOW_AUTOFILL, f:DISALLOW_BLUETOOTH, f:DISALLOW_BLUETOOTH_SHARING, f:DISALLOW_CONFIG_BLUETOOTH, f:DISALLOW_CONFIG_BRIGHTNESS, f:DISALLOW_CONFIG_CELL_BROADCASTS, f:DISALLOW_CONFIG_CREDENTIALS, f:DISALLOW_CONFIG_DATE_TIME, f:DISALLOW_CONFIG_LOCALE, f:DISALLOW_CONFIG_LOCATION, f:DISALLOW_CONFIG_MOBILE_NETWORKS, f:DISALLOW_CONFIG_PRIVATE_DNS, f:DISALLOW_CONFIG_SCREEN_TIMEOUT, f:DISALLOW_CONFIG_TETHERING, f:DISALLOW_CONFIG_VPN, f:DISALLOW_CONFIG_WIFI, f:DISALLOW_CONTENT_CAPTURE, f:DISALLOW_CONTENT_SUGGESTIONS, f:DISALLOW_CREATE_WINDOWS, f:DISALLOW_CROSS_PROFILE_COPY_PASTE, f:DISALLOW_DATA_ROAMING, f:DISALLOW_DEBUGGING_FEATURES, f:DISALLOW_FACTORY_RESET, f:DISALLOW_FUN, f:DISALLOW_INSTALL_APPS, f:DISALLOW_INSTALL_UNKNOWN_SOURCES, f:DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY, f:DISALLOW_MODIFY_ACCOUNTS, f:DISALLOW_MOUNT_PHYSICAL_MEDIA, f:DISALLOW_NETWORK_RESET, f:DISALLOW_OUTGOING_BEAM, f:DISALLOW_OUTGOING_CALLS, f:DISALLOW_PRINTING ...
+- `android.telephony.TelephonyManager` (62): m:@RequiresPermission, m:setPreferredOpportunisticDataSubscription, m:updateAvailableNetworks, f:ACTION_CARRIER_MESSAGING_CLIENT_SERVICE, f:ACTION_CONFIGURE_VOICEMAIL, f:ACTION_NETWORK_COUNTRY_CHANGED, f:ACTION_RESPOND_VIA_MESSAGE, f:ACTION_SECRET_CODE, f:ACTION_SHOW_VOICEMAIL_NOTIFICATION, f:ACTION_SUBSCRIPTION_CARRIER_IDENTITY_CHANGED, f:ACTION_SUBSCRIPTION_SPECIFIC_CARRIER_IDENTITY_CHANGED, f:APPTYPE_CSIM, f:APPTYPE_ISIM, f:APPTYPE_RUIM, f:APPTYPE_SIM, f:APPTYPE_USIM, f:AUTHTYPE_EAP_AKA, f:AUTHTYPE_EAP_SIM, f:CDMA_ROAMING_MODE_AFFILIATED, f:CDMA_ROAMING_MODE_ANY, f:CDMA_ROAMING_MODE_HOME, f:CDMA_ROAMING_MODE_RADIO_DEFAULT, f:EXTRA_CALL_VOICEMAIL_INTENT, f:EXTRA_CARRIER_ID, f:EXTRA_CARRIER_NAME, f:EXTRA_HIDE_PUBLIC_SETTINGS, f:EXTRA_IS_REFRESH, f:EXTRA_LAUNCH_VOICEMAIL_SETTINGS_INTENT, f:EXTRA_NETWORK_COUNTRY, f:EXTRA_NOTIFICATION_COUNT, f:EXTRA_PHONE_ACCOUNT_HANDLE, f:EXTRA_SPECIFIC_CARRIER_ID, f:EXTRA_SPECIFIC_CARRIER_NAME, f:EXTRA_SUBSCRIPTION_ID, f:EXTRA_VOICEMAIL_NUMBER, f:METADATA_HIDE_VOICEMAIL_SETTINGS_MENU, f:MULTISIM_ALLOWED, f:MULTISIM_NOT_SUPPORTED_BY_CARRIER, f:MULTISIM_NOT_SUPPORTED_BY_HARDWARE, f:NETWORK_TYPE_GSM ...
+- `android.icu.lang.UCharacter` (61): m:codePointBefore, m:codePointCount, m:foldCase, m:getAge, m:getBidiPairedBracket, m:getCharFromExtendedName, m:getCharFromName, m:getCharFromNameAlias, m:getCodePoint, m:getCombiningClass, m:getDirection, m:getExtendedName, m:getExtendedNameIterator, m:getHanNumericValue, m:getIntPropertyMaxValue, m:getIntPropertyMinValue, m:getIntPropertyValue, m:getMirror, m:getName, m:getNameAlias, m:getNameIterator, m:getPropertyEnum, m:getPropertyName, m:getPropertyValueEnum, m:getPropertyValueName, m:getTypeIterator, m:getUnicodeNumericValue, m:getUnicodeVersion, m:hasBinaryProperty, m:isBMP, m:isBaseForm, m:isIdentifierIgnorable, m:isJavaIdentifierPart, m:isJavaIdentifierStart, m:isLegal, m:isPrintable, m:isSupplementary, m:isSurrogatePair, m:isUAlphabetic, m:isULowercase ...
+- `android.icu.text.DecimalFormatSymbols` (58): m:forNumberingSystem, m:getAvailableLocales, m:getCurrency, m:getCurrencySymbol, m:getDecimalSeparatorString, m:getDigit, m:getDigits, m:getExponentMultiplicationSign, m:getExponentSeparator, m:getGroupingSeparatorString, m:getInternationalCurrencySymbol, m:getLocale, m:getMinusSignString, m:getMonetaryDecimalSeparator, m:getMonetaryDecimalSeparatorString, m:getMonetaryGroupingSeparator, m:getMonetaryGroupingSeparatorString, m:getPadEscape, m:getPatternForCurrencySpacing, m:getPatternSeparator, m:getPerMill, m:getPerMillString, m:getPercentString, m:getPlusSign, m:getPlusSignString, m:getSignificantDigit, m:getULocale, m:setCurrency, m:setCurrencySymbol, m:setDecimalSeparatorString, m:setDigit, m:setDigitStrings, m:setExponentMultiplicationSign, m:setExponentSeparator, m:setGroupingSeparatorString, m:setInfinity, m:setInternationalCurrencySymbol, m:setMinusSign, m:setMinusSignString, m:setMonetaryDecimalSeparator ...
+- `android.icu.util.ULocale` (56): m:acceptLanguage, m:canonicalize, m:createCanonical, m:forLanguageTag, m:getAvailableLocales, m:getCharacterOrientation, m:getDisplayCountry, m:getDisplayKeyword, m:getDisplayKeywordValue, m:getDisplayLanguage, m:getDisplayLanguageWithDialect, m:getDisplayName, m:getDisplayNameWithDialect, m:getDisplayScript, m:getDisplayVariant, m:getExtension, m:getExtensionKeys, m:getFallback, m:getISO3Country, m:getISO3Language, m:getISOCountries, m:getISOLanguages, m:getKeywordValue, m:getKeywords, m:getLineOrientation, m:getUnicodeLocaleAttributes, m:getUnicodeLocaleKeys, m:getUnicodeLocaleType, m:isRightToLeft, m:minimizeSubtags, m:setKeywordValue, m:toLegacyKey, m:toLegacyType, m:toUnicodeLocaleKey, m:toUnicodeLocaleType, f:CANADA, f:CANADA_FRENCH, f:CHINA, f:CHINESE, f:FRANCE ...
+- `android.Manifest.permission` (55): f:ACCEPT_HANDOVER, f:ACCESS_BACKGROUND_LOCATION, f:ACCESS_MEDIA_LOCATION, f:ACCESS_NOTIFICATION_POLICY, f:ACTIVITY_RECOGNITION, f:ANSWER_PHONE_CALLS, f:BIND_AUTOFILL_SERVICE, f:BIND_CALL_REDIRECTION_SERVICE, f:BIND_CARRIER_MESSAGING_CLIENT_SERVICE, f:BIND_CARRIER_MESSAGING_SERVICE, f:BIND_CARRIER_SERVICES, f:BIND_CHOOSER_TARGET_SERVICE, f:BIND_CONDITION_PROVIDER_SERVICE, f:BIND_DREAM_SERVICE, f:BIND_INCALL_SERVICE, f:BIND_MIDI_DEVICE_SERVICE, f:BIND_NFC_SERVICE, f:BIND_NOTIFICATION_LISTENER_SERVICE, f:BIND_PRINT_SERVICE, f:BIND_QUICK_SETTINGS_TILE, f:BIND_SCREENING_SERVICE, f:BIND_TELECOM_CONNECTION_SERVICE, f:BIND_TV_INPUT, f:BIND_VISUAL_VOICEMAIL_SERVICE, f:BIND_VOICE_INTERACTION, f:BIND_VR_LISTENER_SERVICE, f:BLUETOOTH_PRIVILEGED, f:BODY_SENSORS, f:CALL_COMPANION_APP, f:CAPTURE_AUDIO_OUTPUT, f:FOREGROUND_SERVICE, f:GET_ACCOUNTS_PRIVILEGED, f:INSTALL_SHORTCUT, f:INSTANT_APP_FOREGROUND_SERVICE, f:LOCATION_HARDWARE, f:MANAGE_OWN_CALLS, f:MEDIA_CONTENT_CONTROL, f:NFC_TRANSACTION_EVENT, f:READ_PHONE_NUMBERS, f:READ_VOICEMAIL ...
+- `android.telephony.SmsManager` (53): m:@RequiresPermission, m:createAppSpecificSmsToken, m:createAppSpecificSmsTokenWithPackageInfo, m:downloadMultimediaMessage, m:getCarrierConfigValues, m:getDefaultSmsSubscriptionId, m:getSmsManagerForSubscriptionId, m:getSubscriptionId, m:injectSmsPdu, m:sendMultimediaMessage, f:EXTRA_MMS_DATA, f:EXTRA_MMS_HTTP_STATUS, f:MMS_CONFIG_ALIAS_ENABLED, f:MMS_CONFIG_ALIAS_MAX_CHARS, f:MMS_CONFIG_ALIAS_MIN_CHARS, f:MMS_CONFIG_ALLOW_ATTACH_AUDIO, f:MMS_CONFIG_APPEND_TRANSACTION_ID, f:MMS_CONFIG_EMAIL_GATEWAY_NUMBER, f:MMS_CONFIG_GROUP_MMS_ENABLED, f:MMS_CONFIG_HTTP_PARAMS, f:MMS_CONFIG_HTTP_SOCKET_TIMEOUT, f:MMS_CONFIG_MAX_IMAGE_HEIGHT, f:MMS_CONFIG_MAX_IMAGE_WIDTH, f:MMS_CONFIG_MAX_MESSAGE_SIZE, f:MMS_CONFIG_MESSAGE_TEXT_MAX_SIZE, f:MMS_CONFIG_MMS_DELIVERY_REPORT_ENABLED, f:MMS_CONFIG_MMS_ENABLED, f:MMS_CONFIG_MMS_READ_REPORT_ENABLED, f:MMS_CONFIG_MULTIPART_SMS_ENABLED, f:MMS_CONFIG_NAI_SUFFIX, f:MMS_CONFIG_NOTIFY_WAP_MMSC_ENABLED, f:MMS_CONFIG_RECIPIENT_LIMIT, f:MMS_CONFIG_SEND_MULTIPART_SMS_AS_SEPARATE_MESSAGES, f:MMS_CONFIG_SHOW_CELL_BROADCAST_APP_LINKS, f:MMS_CONFIG_SMS_DELIVERY_REPORT_ENABLED, f:MMS_CONFIG_SMS_TO_MMS_TEXT_LENGTH_THRESHOLD, f:MMS_CONFIG_SMS_TO_MMS_TEXT_THRESHOLD, f:MMS_CONFIG_SUBJECT_MAX_LENGTH, f:MMS_CONFIG_SUPPORT_HTTP_CHARSET_HEADER, f:MMS_CONFIG_SUPPORT_MMS_CONTENT_DISPOSITION ...
+- `android.icu.util.MeasureUnit` (50): f:ACRE_FOOT, f:ASTRONOMICAL_UNIT, f:BUSHEL, f:CENTILITER, f:CENTURY, f:CUBIC_CENTIMETER, f:CUBIC_FOOT, f:CUBIC_INCH, f:CUBIC_KILOMETER, f:CUBIC_METER, f:CUBIC_MILE, f:CUBIC_YARD, f:CUP_METRIC, f:DECILITER, f:DECIMETER, f:FATHOM, f:FOODCALORIE, f:FURLONG, f:GALLON_IMPERIAL, f:GIGAWATT, f:G_FORCE, f:HECTOLITER, f:KARAT, f:LIGHT_YEAR, f:LITER_PER_100KILOMETERS, f:MEGALITER, f:MEGAWATT, f:METER_PER_SECOND_SQUARED, f:METRIC_TON, f:MICROGRAM, f:MICROMETER, f:MILE_PER_GALLON_IMPERIAL, f:MILE_SCANDINAVIAN, f:MILLIGRAM_PER_DECILITER, f:MILLIMOLE_PER_LITER, f:MILLIWATT, f:NANOMETER, f:OUNCE_TROY, f:PARSEC, f:PART_PER_MILLION ...
+- `android.view.View` (50): m:@android.view.ViewDebug.ExportedProperty, f:ACCESSIBILITY_LIVE_REGION_ASSERTIVE, f:ACCESSIBILITY_LIVE_REGION_NONE, f:ACCESSIBILITY_LIVE_REGION_POLITE, f:AUTOFILL_FLAG_INCLUDE_NOT_IMPORTANT_VIEWS, f:AUTOFILL_HINT_CREDIT_CARD_EXPIRATION_DATE, f:AUTOFILL_HINT_CREDIT_CARD_EXPIRATION_DAY, f:AUTOFILL_HINT_CREDIT_CARD_EXPIRATION_MONTH, f:AUTOFILL_HINT_CREDIT_CARD_EXPIRATION_YEAR, f:AUTOFILL_HINT_CREDIT_CARD_NUMBER, f:AUTOFILL_HINT_CREDIT_CARD_SECURITY_CODE, f:AUTOFILL_HINT_EMAIL_ADDRESS, f:AUTOFILL_HINT_NAME, f:AUTOFILL_HINT_PASSWORD, f:AUTOFILL_HINT_PHONE, f:AUTOFILL_HINT_POSTAL_ADDRESS, f:AUTOFILL_HINT_POSTAL_CODE, f:AUTOFILL_HINT_USERNAME, f:AUTOFILL_TYPE_DATE, f:AUTOFILL_TYPE_LIST, f:AUTOFILL_TYPE_NONE, f:AUTOFILL_TYPE_TEXT, f:AUTOFILL_TYPE_TOGGLE, f:DRAG_FLAG_GLOBAL_PERSISTABLE_URI_PERMISSION, f:DRAG_FLAG_GLOBAL_PREFIX_URI_PERMISSION, f:DRAG_FLAG_GLOBAL_URI_READ, f:DRAG_FLAG_GLOBAL_URI_WRITE, f:DRAG_FLAG_OPAQUE, f:FOCUSABLE_AUTO, f:IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS, f:IMPORTANT_FOR_AUTOFILL_AUTO, f:IMPORTANT_FOR_AUTOFILL_NO, f:IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS, f:IMPORTANT_FOR_AUTOFILL_YES, f:IMPORTANT_FOR_AUTOFILL_YES_EXCLUDE_DESCENDANTS, f:SCROLL_AXIS_HORIZONTAL, f:SCROLL_AXIS_NONE, f:SCROLL_AXIS_VERTICAL, f:SCROLL_INDICATOR_BOTTOM, f:SCROLL_INDICATOR_END ...
+- `android.icu.text.DecimalFormat` (49): m:applyLocalizedPattern, m:areSignificantDigitsUsed, m:getCurrencyPluralInfo, m:getCurrencyUsage, m:getFormatWidth, m:getGroupingSize, m:getMathContext, m:getMathContextICU, m:getMaximumSignificantDigits, m:getMinimumExponentDigits, m:getMinimumSignificantDigits, m:getMultiplier, m:getNegativePrefix, m:getNegativeSuffix, m:getPadCharacter, m:getPadPosition, m:getParseMaxDigits, m:getPositiveSuffix, m:getRoundingIncrement, m:getSecondaryGroupingSize, m:isDecimalPatternMatchRequired, m:isDecimalSeparatorAlwaysShown, m:isExponentSignAlwaysShown, m:isParseBigDecimal, m:isScientificNotation, m:setCurrencyPluralInfo, m:setCurrencyUsage, m:setDecimalPatternMatchRequired, m:setExponentSignAlwaysShown, m:setFormatWidth, m:setGroupingSize, m:setMathContext, m:setMathContextICU, m:setMaximumSignificantDigits, m:setMinimumExponentDigits, m:setMinimumSignificantDigits, m:setPadCharacter, m:setPadPosition, m:setParseBigDecimal, m:setParseMaxDigits ...
+- `android.provider.Settings` (48): f:ACTION_APP_NOTIFICATION_BUBBLE_SETTINGS, f:ACTION_APP_NOTIFICATION_SETTINGS, f:ACTION_APP_SEARCH_SETTINGS, f:ACTION_APP_USAGE_SETTINGS, f:ACTION_BATTERY_SAVER_SETTINGS, f:ACTION_CAPTIONING_SETTINGS, f:ACTION_CAST_SETTINGS, f:ACTION_CHANNEL_NOTIFICATION_SETTINGS, f:ACTION_DATA_USAGE_SETTINGS, f:ACTION_FINGERPRINT_ENROLL, f:ACTION_HARD_KEYBOARD_SETTINGS, f:ACTION_HOME_SETTINGS, f:ACTION_IGNORE_BACKGROUND_DATA_RESTRICTIONS_SETTINGS, f:ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS, f:ACTION_MANAGE_DEFAULT_APPS_SETTINGS, f:ACTION_MANAGE_OVERLAY_PERMISSION, f:ACTION_MANAGE_UNKNOWN_APP_SOURCES, f:ACTION_MANAGE_WRITE_SETTINGS, f:ACTION_NFC_PAYMENT_SETTINGS, f:ACTION_NIGHT_DISPLAY_SETTINGS, f:ACTION_NOTIFICATION_ASSISTANT_SETTINGS, f:ACTION_NOTIFICATION_LISTENER_SETTINGS, f:ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS, f:ACTION_PRINT_SETTINGS, f:ACTION_PROCESS_WIFI_EASY_CONNECT_URI, f:ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, f:ACTION_REQUEST_SET_AUTOFILL_SERVICE, f:ACTION_SHOW_REGULATORY_INFO, f:ACTION_STORAGE_VOLUME_ACCESS_SETTINGS, f:ACTION_USAGE_ACCESS_SETTINGS, f:ACTION_VOICE_CONTROL_AIRPLANE_MODE, f:ACTION_VOICE_CONTROL_BATTERY_SAVER_MODE, f:ACTION_VOICE_CONTROL_DO_NOT_DISTURB_MODE, f:ACTION_VOICE_INPUT_SETTINGS, f:ACTION_VPN_SETTINGS, f:ACTION_VR_LISTENER_SETTINGS, f:ACTION_WEBVIEW_SETTINGS, f:ACTION_ZEN_MODE_PRIORITY_SETTINGS, f:EXTRA_ACCOUNT_TYPES, f:EXTRA_AIRPLANE_MODE_ENABLED ...
+- `android.hardware.Sensor` (46): f:REPORTING_MODE_CONTINUOUS, f:REPORTING_MODE_ONE_SHOT, f:REPORTING_MODE_ON_CHANGE, f:REPORTING_MODE_SPECIAL_TRIGGER, f:STRING_TYPE_ACCELEROMETER, f:STRING_TYPE_ACCELEROMETER_UNCALIBRATED, f:STRING_TYPE_AMBIENT_TEMPERATURE, f:STRING_TYPE_GAME_ROTATION_VECTOR, f:STRING_TYPE_GEOMAGNETIC_ROTATION_VECTOR, f:STRING_TYPE_GRAVITY, f:STRING_TYPE_GYROSCOPE, f:STRING_TYPE_GYROSCOPE_UNCALIBRATED, f:STRING_TYPE_HEART_BEAT, f:STRING_TYPE_HEART_RATE, f:STRING_TYPE_LIGHT, f:STRING_TYPE_LINEAR_ACCELERATION, f:STRING_TYPE_LOW_LATENCY_OFFBODY_DETECT, f:STRING_TYPE_MAGNETIC_FIELD, f:STRING_TYPE_MAGNETIC_FIELD_UNCALIBRATED, f:STRING_TYPE_MOTION_DETECT, f:STRING_TYPE_ORIENTATION, f:STRING_TYPE_POSE_6DOF, f:STRING_TYPE_PRESSURE, f:STRING_TYPE_PROXIMITY, f:STRING_TYPE_RELATIVE_HUMIDITY, f:STRING_TYPE_ROTATION_VECTOR, f:STRING_TYPE_SIGNIFICANT_MOTION, f:STRING_TYPE_STATIONARY_DETECT, f:STRING_TYPE_STEP_COUNTER, f:STRING_TYPE_STEP_DETECTOR, f:STRING_TYPE_TEMPERATURE, f:TYPE_ACCELEROMETER_UNCALIBRATED, f:TYPE_DEVICE_PRIVATE_BASE, f:TYPE_GAME_ROTATION_VECTOR, f:TYPE_GEOMAGNETIC_ROTATION_VECTOR, f:TYPE_GYROSCOPE_UNCALIBRATED, f:TYPE_HEART_BEAT, f:TYPE_HEART_RATE, f:TYPE_LOW_LATENCY_OFFBODY_DETECT, f:TYPE_MAGNETIC_FIELD_UNCALIBRATED ...
+- `android.app.AppOpsManager` (42): m:startWatchingMode, m:stopWatchingMode, m:unsafeCheckOp, m:unsafeCheckOpNoThrow, m:unsafeCheckOpRaw, m:unsafeCheckOpRawNoThrow, f:MODE_FOREGROUND, f:OPSTR_ADD_VOICEMAIL, f:OPSTR_ANSWER_PHONE_CALLS, f:OPSTR_BODY_SENSORS, f:OPSTR_CALL_PHONE, f:OPSTR_CAMERA, f:OPSTR_COARSE_LOCATION, f:OPSTR_FINE_LOCATION, f:OPSTR_GET_USAGE_STATS, f:OPSTR_MOCK_LOCATION, f:OPSTR_MONITOR_HIGH_POWER_LOCATION, f:OPSTR_MONITOR_LOCATION, f:OPSTR_PICTURE_IN_PICTURE, f:OPSTR_PROCESS_OUTGOING_CALLS, f:OPSTR_READ_CALENDAR, f:OPSTR_READ_CALL_LOG, f:OPSTR_READ_CELL_BROADCASTS, f:OPSTR_READ_CONTACTS, f:OPSTR_READ_EXTERNAL_STORAGE, f:OPSTR_READ_PHONE_NUMBERS, f:OPSTR_READ_PHONE_STATE, f:OPSTR_READ_SMS, f:OPSTR_RECEIVE_MMS, f:OPSTR_RECEIVE_SMS, f:OPSTR_RECEIVE_WAP_PUSH, f:OPSTR_RECORD_AUDIO, f:OPSTR_SEND_SMS, f:OPSTR_SYSTEM_ALERT_WINDOW, f:OPSTR_USE_FINGERPRINT, f:OPSTR_USE_SIP, f:OPSTR_WRITE_CALENDAR, f:OPSTR_WRITE_CALL_LOG, f:OPSTR_WRITE_CONTACTS, f:OPSTR_WRITE_EXTERNAL_STORAGE ...
+- `android.mtp.MtpConstants` (38): f:FORMAT_DEFINED, f:FORMAT_DNG, f:OPERATION_CLOSE_SESSION, f:OPERATION_COPY_OBJECT, f:OPERATION_DELETE_OBJECT, f:OPERATION_FORMAT_STORE, f:OPERATION_GET_DEVICE_INFO, f:OPERATION_GET_DEVICE_PROP_DESC, f:OPERATION_GET_DEVICE_PROP_VALUE, f:OPERATION_GET_NUM_OBJECTS, f:OPERATION_GET_OBJECT, f:OPERATION_GET_OBJECT_HANDLES, f:OPERATION_GET_OBJECT_INFO, f:OPERATION_GET_OBJECT_PROPS_SUPPORTED, f:OPERATION_GET_OBJECT_PROP_DESC, f:OPERATION_GET_OBJECT_PROP_VALUE, f:OPERATION_GET_OBJECT_REFERENCES, f:OPERATION_GET_PARTIAL_OBJECT, f:OPERATION_GET_PARTIAL_OBJECT_64, f:OPERATION_GET_STORAGE_INFO, f:OPERATION_GET_STORAGE_I_DS, f:OPERATION_GET_THUMB, f:OPERATION_INITIATE_CAPTURE, f:OPERATION_INITIATE_OPEN_CAPTURE, f:OPERATION_MOVE_OBJECT, f:OPERATION_OPEN_SESSION, f:OPERATION_POWER_DOWN, f:OPERATION_RESET_DEVICE, f:OPERATION_RESET_DEVICE_PROP_VALUE, f:OPERATION_SELF_TEST, f:OPERATION_SEND_OBJECT, f:OPERATION_SEND_OBJECT_INFO, f:OPERATION_SET_DEVICE_PROP_VALUE, f:OPERATION_SET_OBJECT_PROP_VALUE, f:OPERATION_SET_OBJECT_PROTECTION, f:OPERATION_SET_OBJECT_REFERENCES, f:OPERATION_SKIP, f:OPERATION_TERMINATE_OPEN_CAPTURE
+- `android.icu.text.DateTimePatternGenerator` (37): m:addPattern, m:cloneAsThawed, m:freeze, m:getAppendItemFormat, m:getAppendItemName, m:getBaseSkeleton, m:getBaseSkeletons, m:getDateTimeFormat, m:getDecimal, m:getEmptyInstance, m:getSkeleton, m:getSkeletons, m:isFrozen, m:replaceFieldTypes, m:setAppendItemFormat, m:setAppendItemName, m:setDateTimeFormat, m:setDecimal, f:DAY, f:DAYPERIOD, f:DAY_OF_WEEK_IN_MONTH, f:DAY_OF_YEAR, f:ERA, f:FRACTIONAL_SECOND, f:HOUR, f:MATCH_ALL_FIELDS_LENGTH, f:MATCH_HOUR_FIELD_LENGTH, f:MATCH_NO_OPTIONS, f:MINUTE, f:MONTH, f:QUARTER, f:SECOND, f:WEEKDAY, f:WEEK_OF_MONTH, f:WEEK_OF_YEAR, f:YEAR, f:ZONE
+- `android.content.Context` (34): m:@CheckResult, m:@RequiresPermission, m:@android.view.ViewDebug.ExportedProperty, f:BATTERY_SERVICE, f:BIND_EXTERNAL_SERVICE, f:BIND_INCLUDE_CAPABILITIES, f:BIND_NOT_PERCEPTIBLE, f:BIOMETRIC_SERVICE, f:CAPTIONING_SERVICE, f:CARRIER_CONFIG_SERVICE, f:COMPANION_DEVICE_SERVICE, f:CONSUMER_IR_SERVICE, f:CROSS_PROFILE_APPS_SERVICE, f:EUICC_SERVICE, f:FINGERPRINT_SERVICE, f:HARDWARE_PROPERTIES_SERVICE, f:IPSEC_SERVICE, f:LAUNCHER_APPS_SERVICE, f:MEDIA_PROJECTION_SERVICE, f:MEDIA_SESSION_SERVICE, f:MIDI_SERVICE, f:MODE_NO_LOCALIZED_COLLATORS, f:PRINT_SERVICE, f:RECEIVER_VISIBLE_TO_INSTANT_APPS, f:RESTRICTIONS_SERVICE, f:SHORTCUT_SERVICE, f:STORAGE_STATS_SERVICE, f:SYSTEM_HEALTH_SERVICE, f:TELEPHONY_SUBSCRIPTION_SERVICE, f:TEXT_CLASSIFICATION_SERVICE, f:TV_INPUT_SERVICE, f:USAGE_STATS_SERVICE, f:WIFI_AWARE_SERVICE, f:WIFI_RTT_RANGING_SERVICE
+- `android.hardware.camera2.CameraMetadata` (34): f:CONTROL_AE_MODE_ON_EXTERNAL_FLASH, f:CONTROL_AE_PRECAPTURE_TRIGGER_CANCEL, f:CONTROL_AF_SCENE_CHANGE_DETECTED, f:CONTROL_AF_SCENE_CHANGE_NOT_DETECTED, f:CONTROL_CAPTURE_INTENT_MOTION_TRACKING, f:DISTORTION_CORRECTION_MODE_FAST, f:DISTORTION_CORRECTION_MODE_HIGH_QUALITY, f:DISTORTION_CORRECTION_MODE_OFF, f:EDGE_MODE_ZERO_SHUTTER_LAG, f:INFO_SUPPORTED_HARDWARE_LEVEL_3, f:INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL, f:LENS_FACING_EXTERNAL, f:LENS_POSE_REFERENCE_GYROSCOPE, f:LENS_POSE_REFERENCE_PRIMARY_CAMERA, f:LOGICAL_MULTI_CAMERA_SENSOR_SYNC_TYPE_APPROXIMATE, f:LOGICAL_MULTI_CAMERA_SENSOR_SYNC_TYPE_CALIBRATED, f:NOISE_REDUCTION_MODE_MINIMAL, f:NOISE_REDUCTION_MODE_ZERO_SHUTTER_LAG, f:REQUEST_AVAILABLE_CAPABILITIES_CONSTRAINED_HIGH_SPEED_VIDEO, f:REQUEST_AVAILABLE_CAPABILITIES_DEPTH_OUTPUT, f:REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA, f:REQUEST_AVAILABLE_CAPABILITIES_MONOCHROME, f:REQUEST_AVAILABLE_CAPABILITIES_MOTION_TRACKING, f:REQUEST_AVAILABLE_CAPABILITIES_PRIVATE_REPROCESSING, f:REQUEST_AVAILABLE_CAPABILITIES_SECURE_IMAGE_DATA, f:REQUEST_AVAILABLE_CAPABILITIES_YUV_REPROCESSING, f:SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_MONO, f:SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_NIR, f:STATISTICS_OIS_DATA_MODE_OFF, f:STATISTICS_OIS_DATA_MODE_ON, f:TONEMAP_MODE_GAMMA_VALUE, f:TONEMAP_MODE_PRESET_CURVE, f:TONEMAP_PRESET_CURVE_REC709, f:TONEMAP_PRESET_CURVE_SRGB
+- `android.provider.CallLog.Calls` (34): f:ANSWERED_EXTERNALLY_TYPE, f:BLOCKED_TYPE, f:BLOCK_REASON, f:BLOCK_REASON_BLOCKED_NUMBER, f:BLOCK_REASON_CALL_SCREENING_SERVICE, f:BLOCK_REASON_DIRECT_TO_VOICEMAIL, f:BLOCK_REASON_NOT_BLOCKED, f:BLOCK_REASON_NOT_IN_CONTACTS, f:BLOCK_REASON_PAY_PHONE, f:BLOCK_REASON_RESTRICTED_NUMBER, f:BLOCK_REASON_UNKNOWN_NUMBER, f:CACHED_PHOTO_URI, f:CALL_SCREENING_APP_NAME, f:CALL_SCREENING_COMPONENT_NAME, f:DATA_USAGE, f:EXTRA_CALL_TYPE_FILTER, f:FEATURES, f:FEATURES_HD_CALL, f:FEATURES_PULLED_EXTERNALLY, f:FEATURES_RTT, f:FEATURES_VIDEO, f:FEATURES_WIFI, f:LAST_MODIFIED, f:NUMBER_PRESENTATION, f:PHONE_ACCOUNT_COMPONENT_NAME, f:PHONE_ACCOUNT_ID, f:POST_DIAL_DIGITS, f:PRESENTATION_ALLOWED, f:PRESENTATION_PAYPHONE, f:PRESENTATION_RESTRICTED, f:PRESENTATION_UNKNOWN, f:REJECTED_TYPE, f:TRANSCRIPTION, f:VIA_NUMBER
+- `android.icu.util.TimeZone` (29): m:cloneAsThawed, m:countEquivalentIDs, m:freeze, m:getAvailableIDs, m:getCanonicalID, m:getDSTSavings, m:getEquivalentID, m:getFrozenTimeZone, m:getIDForWindowsID, m:getRegion, m:getTZDataVersion, m:getWindowsID, m:hasSameRules, m:isFrozen, m:observesDaylightTime, m:setID, m:setRawOffset, m:useDaylightTime, f:GENERIC_LOCATION, f:LONG, f:LONG_GENERIC, f:LONG_GMT, f:SHORT, f:SHORT_COMMONLY_USED, f:SHORT_GENERIC, f:SHORT_GMT, f:TIMEZONE_ICU, f:TIMEZONE_JDK, f:UNKNOWN_ZONE_ID
+- `android.media.tv.TvInputManager` (29): m:getBlockedRatings, m:getInputState, m:getTvInputInfo, m:isRatingBlocked, m:registerCallback, m:unregisterCallback, m:updateTvInputInfo, f:ACTION_BLOCKED_RATINGS_CHANGED, f:ACTION_PARENTAL_CONTROLS_ENABLED_CHANGED, f:ACTION_QUERY_CONTENT_RATING_SYSTEMS, f:ACTION_SETUP_INPUTS, f:ACTION_VIEW_RECORDING_SCHEDULES, f:INPUT_STATE_CONNECTED, f:INPUT_STATE_CONNECTED_STANDBY, f:INPUT_STATE_DISCONNECTED, f:META_DATA_CONTENT_RATING_SYSTEMS, f:RECORDING_ERROR_INSUFFICIENT_SPACE, f:RECORDING_ERROR_RESOURCE_BUSY, f:RECORDING_ERROR_UNKNOWN, f:TIME_SHIFT_INVALID_TIME, f:TIME_SHIFT_STATUS_AVAILABLE, f:TIME_SHIFT_STATUS_UNAVAILABLE, f:TIME_SHIFT_STATUS_UNKNOWN, f:TIME_SHIFT_STATUS_UNSUPPORTED, f:VIDEO_UNAVAILABLE_REASON_AUDIO_ONLY, f:VIDEO_UNAVAILABLE_REASON_BUFFERING, f:VIDEO_UNAVAILABLE_REASON_TUNING, f:VIDEO_UNAVAILABLE_REASON_UNKNOWN, f:VIDEO_UNAVAILABLE_REASON_WEAK_SIGNAL
+- `android.renderscript.FieldPacker` (29): m:subBoolean, m:subByte2, m:subByte3, m:subByte4, m:subDouble2, m:subDouble3, m:subDouble4, m:subF32, m:subF64, m:subFloat2, m:subFloat3, m:subFloat4, m:subI16, m:subI32, m:subI64, m:subI8, m:subInt2, m:subInt3, m:subInt4, m:subLong2, m:subLong3, m:subLong4, m:subMatrix2f, m:subMatrix3f, m:subMatrix4f, m:subShort2, m:subShort3, m:subShort4, m:subalign
+- `android.system.OsConstants` (29): f:AF_NETLINK, f:AF_PACKET, f:ARPHRD_ETHER, f:ETH_P_ALL, f:ETH_P_ARP, f:ETH_P_IP, f:ETH_P_IPV6, f:F_DUPFD_CLOEXEC, f:ICMP6_ECHO_REPLY, f:ICMP6_ECHO_REQUEST, f:ICMP_ECHO, f:ICMP_ECHOREPLY, f:NETLINK_INET_DIAG, f:NETLINK_ROUTE, f:O_CLOEXEC, f:O_DSYNC, f:RTMGRP_NEIGH, f:SOCK_CLOEXEC, f:SOCK_NONBLOCK, f:ST_MANDLOCK, f:ST_NOATIME, f:ST_NODEV, f:ST_NODIRATIME, f:ST_NOEXEC, f:ST_NOSUID, f:ST_RDONLY, f:ST_RELATIME, f:ST_SYNCHRONOUS, f:TCP_USER_TIMEOUT
+- `android.net.NetworkCapabilities` (27): m:describeContents, m:getLinkDownstreamBandwidthKbps, m:getLinkUpstreamBandwidthKbps, m:getSignalStrength, m:getTransportInfo, m:writeToParcel, f:CREATOR, f:NET_CAPABILITY_CAPTIVE_PORTAL, f:NET_CAPABILITY_CBS, f:NET_CAPABILITY_DUN, f:NET_CAPABILITY_EIMS, f:NET_CAPABILITY_FOREGROUND, f:NET_CAPABILITY_FOTA, f:NET_CAPABILITY_IA, f:NET_CAPABILITY_IMS, f:NET_CAPABILITY_MCX, f:NET_CAPABILITY_MMS, f:NET_CAPABILITY_NOT_CONGESTED, f:NET_CAPABILITY_NOT_ROAMING, f:NET_CAPABILITY_NOT_SUSPENDED, f:NET_CAPABILITY_RCS, f:NET_CAPABILITY_SUPL, f:NET_CAPABILITY_WIFI_P2P, f:NET_CAPABILITY_XCAP, f:SIGNAL_STRENGTH_UNSPECIFIED, f:TRANSPORT_LOWPAN, f:TRANSPORT_WIFI_AWARE
+- `android.media.AudioManager` (24): f:ACTION_HDMI_AUDIO_PLUG, f:ACTION_HEADSET_PLUG, f:ACTION_MICROPHONE_MUTE_CHANGED, f:ACTION_SPEAKERPHONE_STATE_CHANGED, f:ADJUST_MUTE, f:ADJUST_TOGGLE_MUTE, f:ADJUST_UNMUTE, f:AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE, f:AUDIOFOCUS_NONE, f:AUDIOFOCUS_REQUEST_DELAYED, f:AUDIO_SESSION_ID_GENERATE, f:ERROR, f:ERROR_DEAD_OBJECT, f:EXTRA_AUDIO_PLUG_STATE, f:EXTRA_ENCODINGS, f:EXTRA_MAX_CHANNEL_COUNT, f:FX_KEYPRESS_INVALID, f:GET_DEVICES_ALL, f:GET_DEVICES_INPUTS, f:GET_DEVICES_OUTPUTS, f:PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED, f:PROPERTY_SUPPORT_MIC_NEAR_ULTRASOUND, f:PROPERTY_SUPPORT_SPEAKER_NEAR_ULTRASOUND, f:STREAM_ACCESSIBILITY
+- `android.view.PointerIcon` (24): m:create, f:TYPE_ALIAS, f:TYPE_ALL_SCROLL, f:TYPE_ARROW, f:TYPE_CELL, f:TYPE_CONTEXT_MENU, f:TYPE_COPY, f:TYPE_CROSSHAIR, f:TYPE_DEFAULT, f:TYPE_GRAB, f:TYPE_GRABBING, f:TYPE_HAND, f:TYPE_HELP, f:TYPE_HORIZONTAL_DOUBLE_ARROW, f:TYPE_NO_DROP, f:TYPE_NULL, f:TYPE_TEXT, f:TYPE_TOP_LEFT_DIAGONAL_DOUBLE_ARROW, f:TYPE_TOP_RIGHT_DIAGONAL_DOUBLE_ARROW, f:TYPE_VERTICAL_DOUBLE_ARROW, f:TYPE_VERTICAL_TEXT, f:TYPE_WAIT, f:TYPE_ZOOM_IN, f:TYPE_ZOOM_OUT
+- `android.provider.DocumentsContract` (23): m:copyDocument, m:createWebLinkIntent, m:ejectRoot, m:findDocumentPath, m:getDocumentMetadata, m:isChildDocument, m:isRootUri, m:isRootsUri, m:moveDocument, m:removeDocument, f:ACTION_DOCUMENT_SETTINGS, f:EXTRA_EXCLUDE_SELF, f:EXTRA_INITIAL_URI, f:EXTRA_PROMPT, f:METADATA_EXIF, f:METADATA_TREE_COUNT, f:METADATA_TREE_SIZE, f:METADATA_TYPES, f:QUERY_ARG_DISPLAY_NAME, f:QUERY_ARG_EXCLUDE_MEDIA, f:QUERY_ARG_FILE_SIZE_OVER, f:QUERY_ARG_LAST_MODIFIED_AFTER, f:QUERY_ARG_MIME_TYPES
+- `android.icu.text.NumberFormat` (22): m:getAvailableLocales, m:getContext, m:getCurrency, m:getMaximumIntegerDigits, m:getMinimumIntegerDigits, m:getPattern, m:getRoundingMode, m:getScientificInstance, m:isParseIntegerOnly, m:isParseStrict, m:parseCurrency, m:setContext, m:setCurrency, m:setParseStrict, f:ACCOUNTINGCURRENCYSTYLE, f:CASHCURRENCYSTYLE, f:FRACTION_FIELD, f:INTEGER_FIELD, f:ISOCURRENCYSTYLE, f:PLURALCURRENCYSTYLE, f:SCIENTIFICSTYLE, f:STANDARDCURRENCYSTYLE
+- `android.icu.text.Collator` (21): m:cloneAsThawed, m:freeze, m:getAvailableLocales, m:getAvailableULocales, m:getCollationKey, m:getDisplayName, m:getEquivalentReorderCodes, m:getFunctionalEquivalent, m:getKeywordValues, m:getKeywordValuesForLocale, m:getKeywords, m:getMaxVariable, m:getReorderCodes, m:getTailoredSet, m:getUCAVersion, m:getVariableTop, m:getVersion, m:isFrozen, m:setMaxVariable, m:setReorderCodes, f:FULL_DECOMPOSITION
+- `android.view.accessibility.AccessibilityEvent` (21): f:CONTENT_CHANGE_TYPE_CONTENT_DESCRIPTION, f:CONTENT_CHANGE_TYPE_PANE_APPEARED, f:CONTENT_CHANGE_TYPE_PANE_DISAPPEARED, f:CONTENT_CHANGE_TYPE_PANE_TITLE, f:CONTENT_CHANGE_TYPE_SUBTREE, f:CONTENT_CHANGE_TYPE_TEXT, f:CONTENT_CHANGE_TYPE_UNDEFINED, f:TYPE_ASSIST_READING_CONTEXT, f:TYPE_VIEW_CONTEXT_CLICKED, f:TYPE_WINDOWS_CHANGED, f:WINDOWS_CHANGE_ACCESSIBILITY_FOCUSED, f:WINDOWS_CHANGE_ACTIVE, f:WINDOWS_CHANGE_ADDED, f:WINDOWS_CHANGE_BOUNDS, f:WINDOWS_CHANGE_CHILDREN, f:WINDOWS_CHANGE_FOCUSED, f:WINDOWS_CHANGE_LAYER, f:WINDOWS_CHANGE_PARENT, f:WINDOWS_CHANGE_PIP, f:WINDOWS_CHANGE_REMOVED, f:WINDOWS_CHANGE_TITLE
+- `android.app.NotificationManager` (20): f:ACTION_APP_BLOCK_STATE_CHANGED, f:ACTION_AUTOMATIC_ZEN_RULE, f:ACTION_INTERRUPTION_FILTER_CHANGED, f:ACTION_NOTIFICATION_CHANNEL_BLOCK_STATE_CHANGED, f:ACTION_NOTIFICATION_CHANNEL_GROUP_BLOCK_STATE_CHANGED, f:ACTION_NOTIFICATION_POLICY_ACCESS_GRANTED_CHANGED, f:ACTION_NOTIFICATION_POLICY_CHANGED, f:EXTRA_AUTOMATIC_RULE_ID, f:EXTRA_BLOCKED_STATE, f:EXTRA_NOTIFICATION_CHANNEL_GROUP_ID, f:EXTRA_NOTIFICATION_CHANNEL_ID, f:IMPORTANCE_DEFAULT, f:IMPORTANCE_HIGH, f:IMPORTANCE_LOW, f:IMPORTANCE_MAX, f:IMPORTANCE_MIN, f:IMPORTANCE_NONE, f:IMPORTANCE_UNSPECIFIED, f:META_DATA_AUTOMATIC_RULE_TYPE, f:META_DATA_RULE_INSTANCE_LIMIT
+- `android.view.accessibility.AccessibilityNodeInfo` (20): f:ACTION_ARGUMENT_COLUMN_INT, f:ACTION_ARGUMENT_EXTEND_SELECTION_BOOLEAN, f:ACTION_ARGUMENT_MOVE_WINDOW_X, f:ACTION_ARGUMENT_MOVE_WINDOW_Y, f:ACTION_ARGUMENT_PROGRESS_VALUE, f:ACTION_ARGUMENT_ROW_INT, f:ACTION_ARGUMENT_SELECTION_END_INT, f:ACTION_ARGUMENT_SELECTION_START_INT, f:ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, f:ACTION_COLLAPSE, f:ACTION_COPY, f:ACTION_CUT, f:ACTION_DISMISS, f:ACTION_EXPAND, f:ACTION_PASTE, f:ACTION_SET_SELECTION, f:ACTION_SET_TEXT, f:EXTRA_DATA_TEXT_CHARACTER_LOCATION_ARG_LENGTH, f:EXTRA_DATA_TEXT_CHARACTER_LOCATION_ARG_START_INDEX, f:EXTRA_DATA_TEXT_CHARACTER_LOCATION_KEY
+- `android.content.pm.ActivityInfo` (19): f:COLOR_MODE_DEFAULT, f:COLOR_MODE_HDR, f:COLOR_MODE_WIDE_COLOR_GAMUT, f:CONFIG_COLOR_MODE, f:DOCUMENT_LAUNCH_ALWAYS, f:DOCUMENT_LAUNCH_INTO_EXISTING, f:DOCUMENT_LAUNCH_NEVER, f:DOCUMENT_LAUNCH_NONE, f:FLAG_AUTO_REMOVE_FROM_RECENTS, f:FLAG_ENABLE_VR_MODE, f:FLAG_RELINQUISH_TASK_IDENTITY, f:FLAG_RESUME_WHILE_PAUSING, f:PERSIST_ACROSS_REBOOTS, f:PERSIST_NEVER, f:PERSIST_ROOT_ONLY, f:SCREEN_ORIENTATION_FULL_USER, f:SCREEN_ORIENTATION_LOCKED, f:SCREEN_ORIENTATION_USER_LANDSCAPE, f:SCREEN_ORIENTATION_USER_PORTRAIT
+- `android.media.AudioFormat` (18): m:@IntRange, f:ENCODING_AAC_ELD, f:ENCODING_AAC_HE_V1, f:ENCODING_AAC_HE_V2, f:ENCODING_AAC_LC, f:ENCODING_AAC_XHE, f:ENCODING_AC3, f:ENCODING_AC4, f:ENCODING_DOLBY_MAT, f:ENCODING_DOLBY_TRUEHD, f:ENCODING_DTS, f:ENCODING_DTS_HD, f:ENCODING_E_AC3, f:ENCODING_E_AC3_JOC, f:ENCODING_IEC61937, f:ENCODING_MP3, f:ENCODING_PCM_FLOAT, f:SAMPLE_RATE_UNSPECIFIED
+- `android.provider.AlarmClock` (18): f:ACTION_DISMISS_ALARM, f:ACTION_DISMISS_TIMER, f:ACTION_SET_TIMER, f:ACTION_SHOW_ALARMS, f:ACTION_SHOW_TIMERS, f:ACTION_SNOOZE_ALARM, f:ALARM_SEARCH_MODE_ALL, f:ALARM_SEARCH_MODE_LABEL, f:ALARM_SEARCH_MODE_NEXT, f:ALARM_SEARCH_MODE_TIME, f:EXTRA_ALARM_SEARCH_MODE, f:EXTRA_ALARM_SNOOZE_DURATION, f:EXTRA_DAYS, f:EXTRA_IS_PM, f:EXTRA_LENGTH, f:EXTRA_RINGTONE, f:EXTRA_VIBRATE, f:VALUE_RINGTONE_SILENT
+- `android.bluetooth.BluetoothDevice` (17): m:@RequiresPermission, f:DEVICE_TYPE_CLASSIC, f:DEVICE_TYPE_DUAL, f:DEVICE_TYPE_LE, f:DEVICE_TYPE_UNKNOWN, f:PHY_LE_1M, f:PHY_LE_1M_MASK, f:PHY_LE_2M, f:PHY_LE_2M_MASK, f:PHY_LE_CODED, f:PHY_LE_CODED_MASK, f:PHY_OPTION_NO_PREFERRED, f:PHY_OPTION_S2, f:PHY_OPTION_S8, f:TRANSPORT_AUTO, f:TRANSPORT_BREDR, f:TRANSPORT_LE
+- `android.content.ContentResolver` (17): f:ANY_CURSOR_ITEM_TYPE, f:EXTRA_HONORED_ARGS, f:EXTRA_REFRESH_SUPPORTED, f:EXTRA_TOTAL_COUNT, f:NOTIFY_SKIP_NOTIFY_FOR_DESCENDANTS, f:NOTIFY_SYNC_TO_NETWORK, f:QUERY_ARG_LIMIT, f:QUERY_ARG_OFFSET, f:QUERY_ARG_SORT_COLLATION, f:QUERY_ARG_SORT_COLUMNS, f:QUERY_ARG_SORT_DIRECTION, f:QUERY_ARG_SQL_SELECTION, f:QUERY_ARG_SQL_SELECTION_ARGS, f:QUERY_ARG_SQL_SORT_ORDER, f:QUERY_SORT_DIRECTION_ASCENDING, f:QUERY_SORT_DIRECTION_DESCENDING, f:SYNC_EXTRAS_REQUIRE_CHARGING
+- `android.content.res.Configuration` (17): f:COLOR_MODE_HDR_MASK, f:COLOR_MODE_HDR_NO, f:COLOR_MODE_HDR_SHIFT, f:COLOR_MODE_HDR_UNDEFINED, f:COLOR_MODE_HDR_YES, f:COLOR_MODE_UNDEFINED, f:COLOR_MODE_WIDE_COLOR_GAMUT_MASK, f:COLOR_MODE_WIDE_COLOR_GAMUT_NO, f:COLOR_MODE_WIDE_COLOR_GAMUT_UNDEFINED, f:COLOR_MODE_WIDE_COLOR_GAMUT_YES, f:MNC_ZERO, f:SCREENLAYOUT_ROUND_MASK, f:SCREENLAYOUT_ROUND_NO, f:SCREENLAYOUT_ROUND_UNDEFINED, f:SCREENLAYOUT_ROUND_YES, f:UI_MODE_TYPE_VR_HEADSET, f:UI_MODE_TYPE_WATCH
+- `android.content.pm.ApplicationInfo` (16): f:CATEGORY_AUDIO, f:CATEGORY_GAME, f:CATEGORY_IMAGE, f:CATEGORY_MAPS, f:CATEGORY_NEWS, f:CATEGORY_PRODUCTIVITY, f:CATEGORY_SOCIAL, f:CATEGORY_UNDEFINED, f:CATEGORY_VIDEO, f:FLAG_EXTRACT_NATIVE_LIBS, f:FLAG_FULL_BACKUP_ONLY, f:FLAG_HARDWARE_ACCELERATED, f:FLAG_IS_GAME, f:FLAG_MULTIARCH, f:FLAG_SUSPENDED, f:FLAG_USES_CLEARTEXT_TRAFFIC
+- `android.hardware.fingerprint.FingerprintManager` (16): m:@RequiresPermission, f:FINGERPRINT_ACQUIRED_GOOD, f:FINGERPRINT_ACQUIRED_IMAGER_DIRTY, f:FINGERPRINT_ACQUIRED_INSUFFICIENT, f:FINGERPRINT_ACQUIRED_PARTIAL, f:FINGERPRINT_ACQUIRED_TOO_FAST, f:FINGERPRINT_ACQUIRED_TOO_SLOW, f:FINGERPRINT_ERROR_CANCELED, f:FINGERPRINT_ERROR_LOCKOUT, f:FINGERPRINT_ERROR_LOCKOUT_PERMANENT, f:FINGERPRINT_ERROR_NO_FINGERPRINTS, f:FINGERPRINT_ERROR_NO_SPACE, f:FINGERPRINT_ERROR_TIMEOUT, f:FINGERPRINT_ERROR_UNABLE_TO_PROCESS, f:FINGERPRINT_ERROR_USER_CANCELED, f:FINGERPRINT_ERROR_VENDOR
+- `android.util.DisplayMetrics` (16): f:DENSITY_140, f:DENSITY_180, f:DENSITY_200, f:DENSITY_220, f:DENSITY_260, f:DENSITY_280, f:DENSITY_300, f:DENSITY_340, f:DENSITY_360, f:DENSITY_400, f:DENSITY_420, f:DENSITY_440, f:DENSITY_450, f:DENSITY_560, f:DENSITY_600, f:DENSITY_XXXHIGH
+- `android.accessibilityservice.AccessibilityServiceInfo` (15): f:CAPABILITY_CAN_CONTROL_MAGNIFICATION, f:CAPABILITY_CAN_PERFORM_GESTURES, f:CAPABILITY_CAN_REQUEST_ENHANCED_WEB_ACCESSIBILITY, f:CAPABILITY_CAN_REQUEST_FILTER_KEY_EVENTS, f:CAPABILITY_CAN_REQUEST_FINGERPRINT_GESTURES, f:CAPABILITY_CAN_REQUEST_TOUCH_EXPLORATION, f:CAPABILITY_CAN_RETRIEVE_WINDOW_CONTENT, f:FLAG_ENABLE_ACCESSIBILITY_VOLUME, f:FLAG_REPORT_VIEW_IDS, f:FLAG_REQUEST_ACCESSIBILITY_BUTTON, f:FLAG_REQUEST_ENHANCED_WEB_ACCESSIBILITY, f:FLAG_REQUEST_FILTER_KEY_EVENTS, f:FLAG_REQUEST_FINGERPRINT_GESTURES, f:FLAG_REQUEST_SHORTCUT_WARNING_DIALOG_SPOKEN_FEEDBACK, f:FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+- `android.media.MediaCodecInfo.CodecCapabilities` (15): f:COLOR_Format32bitABGR8888, f:COLOR_FormatRGBAFlexible, f:COLOR_FormatRGBFlexible, f:COLOR_FormatSurface, f:COLOR_FormatYUV420Flexible, f:COLOR_FormatYUV422Flexible, f:COLOR_FormatYUV444Flexible, f:FEATURE_AdaptivePlayback, f:FEATURE_DynamicTimestamp, f:FEATURE_FrameParsing, f:FEATURE_IntraRefresh, f:FEATURE_MultipleFrames, f:FEATURE_PartialFrame, f:FEATURE_SecurePlayback, f:FEATURE_TunneledPlayback
+- `android.os.PowerManager` (15): f:ACTION_DEVICE_IDLE_MODE_CHANGED, f:ACTION_POWER_SAVE_MODE_CHANGED, f:LOCATION_MODE_ALL_DISABLED_WHEN_SCREEN_OFF, f:LOCATION_MODE_FOREGROUND_ONLY, f:LOCATION_MODE_GPS_DISABLED_WHEN_SCREEN_OFF, f:LOCATION_MODE_NO_CHANGE, f:LOCATION_MODE_THROTTLE_REQUESTS_WHEN_SCREEN_OFF, f:RELEASE_FLAG_WAIT_FOR_NO_PROXIMITY, f:THERMAL_STATUS_CRITICAL, f:THERMAL_STATUS_EMERGENCY, f:THERMAL_STATUS_LIGHT, f:THERMAL_STATUS_MODERATE, f:THERMAL_STATUS_NONE, f:THERMAL_STATUS_SEVERE, f:THERMAL_STATUS_SHUTDOWN
+- `android.view.WindowManager.LayoutParams` (15): f:FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS, f:FLAG_LAYOUT_ATTACHED_IN_DECOR, f:FLAG_LAYOUT_IN_OVERSCAN, f:FLAG_LOCAL_FOCUS_MODE, f:FLAG_TRANSLUCENT_NAVIGATION, f:FLAG_TRANSLUCENT_STATUS, f:ROTATION_ANIMATION_CHANGED, f:ROTATION_ANIMATION_CROSSFADE, f:ROTATION_ANIMATION_JUMPCUT, f:ROTATION_ANIMATION_ROTATE, f:ROTATION_ANIMATION_SEAMLESS, f:TYPE_ACCESSIBILITY_OVERLAY, f:TYPE_APPLICATION_OVERLAY, f:TYPE_DRAWN_APPLICATION, f:TYPE_PRIVATE_PRESENTATION
+- `android.app.Application.ActivityLifecycleCallbacks` (14): m:onActivityPostCreated, m:onActivityPostDestroyed, m:onActivityPostPaused, m:onActivityPostResumed, m:onActivityPostSaveInstanceState, m:onActivityPostStarted, m:onActivityPostStopped, m:onActivityPreCreated, m:onActivityPreDestroyed, m:onActivityPrePaused, m:onActivityPreResumed, m:onActivityPreSaveInstanceState, m:onActivityPreStarted, m:onActivityPreStopped
+- `android.media.MediaPlayer` (14): m:addOnRoutingChangedListener, m:removeOnRoutingChangedListener, f:MEDIA_INFO_AUDIO_NOT_PLAYING, f:MEDIA_INFO_SUBTITLE_TIMED_OUT, f:MEDIA_INFO_UNSUPPORTED_SUBTITLE, f:MEDIA_INFO_VIDEO_NOT_PLAYING, f:PREPARE_DRM_STATUS_PREPARATION_ERROR, f:PREPARE_DRM_STATUS_PROVISIONING_NETWORK_ERROR, f:PREPARE_DRM_STATUS_PROVISIONING_SERVER_ERROR, f:PREPARE_DRM_STATUS_SUCCESS, f:SEEK_CLOSEST, f:SEEK_CLOSEST_SYNC, f:SEEK_NEXT_SYNC, f:SEEK_PREVIOUS_SYNC
+- `android.net.ConnectivityManager` (14): m:@RequiresPermission, f:ACTION_CAPTIVE_PORTAL_SIGN_IN, f:ACTION_RESTRICT_BACKGROUND_CHANGED, f:EXTRA_CAPTIVE_PORTAL, f:EXTRA_CAPTIVE_PORTAL_URL, f:EXTRA_NETWORK, f:EXTRA_NETWORK_REQUEST, f:MULTIPATH_PREFERENCE_HANDOVER, f:MULTIPATH_PREFERENCE_PERFORMANCE, f:MULTIPATH_PREFERENCE_RELIABILITY, f:RESTRICT_BACKGROUND_STATUS_DISABLED, f:RESTRICT_BACKGROUND_STATUS_ENABLED, f:RESTRICT_BACKGROUND_STATUS_WHITELISTED, f:TYPE_VPN
+- `android.provider.VoicemailContract.Status` (14): f:CONFIGURATION_STATE_CONFIGURING, f:CONFIGURATION_STATE_DISABLED, f:CONFIGURATION_STATE_FAILED, f:DATA_CHANNEL_STATE_BAD_CONFIGURATION, f:DATA_CHANNEL_STATE_COMMUNICATION_ERROR, f:DATA_CHANNEL_STATE_NO_CONNECTION_CELLULAR_REQUIRED, f:DATA_CHANNEL_STATE_SERVER_CONNECTION_ERROR, f:DATA_CHANNEL_STATE_SERVER_ERROR, f:PHONE_ACCOUNT_COMPONENT_NAME, f:PHONE_ACCOUNT_ID, f:QUOTA_OCCUPIED, f:QUOTA_TOTAL, f:QUOTA_UNAVAILABLE, f:SOURCE_TYPE
+- `android.accounts.AccountManager` (13): m:@RequiresPermission, f:ACTION_ACCOUNT_REMOVED, f:ERROR_CODE_BAD_AUTHENTICATION, f:KEY_ACCOUNT_SESSION_BUNDLE, f:KEY_ACCOUNT_STATUS_TOKEN, f:KEY_LAST_AUTHENTICATED_TIME, f:PACKAGE_NAME_KEY_LEGACY_NOT_VISIBLE, f:PACKAGE_NAME_KEY_LEGACY_VISIBLE, f:VISIBILITY_NOT_VISIBLE, f:VISIBILITY_UNDEFINED, f:VISIBILITY_USER_MANAGED_NOT_VISIBLE, f:VISIBILITY_USER_MANAGED_VISIBLE, f:VISIBILITY_VISIBLE
+- `android.content.pm.PermissionInfo` (13): f:FLAG_HARD_RESTRICTED, f:FLAG_IMMUTABLY_RESTRICTED, f:FLAG_INSTALLED, f:FLAG_SOFT_RESTRICTED, f:PROTECTION_FLAG_APPOP, f:PROTECTION_FLAG_INSTALLER, f:PROTECTION_FLAG_INSTANT, f:PROTECTION_FLAG_PRE23, f:PROTECTION_FLAG_PREINSTALLED, f:PROTECTION_FLAG_PRIVILEGED, f:PROTECTION_FLAG_RUNTIME_ONLY, f:PROTECTION_FLAG_SETUP, f:PROTECTION_FLAG_VERIFIER
+- `android.provider.MediaStore.MediaColumns` (13): f:BUCKET_DISPLAY_NAME, f:BUCKET_ID, f:DATE_EXPIRES, f:DATE_TAKEN, f:DOCUMENT_ID, f:DURATION, f:INSTANCE_ID, f:IS_PENDING, f:ORIENTATION, f:ORIGINAL_DOCUMENT_ID, f:OWNER_PACKAGE_NAME, f:RELATIVE_PATH, f:VOLUME_NAME
+- `android.app.Notification.Action` (12): m:getDataOnlyRemoteInputs, f:SEMANTIC_ACTION_ARCHIVE, f:SEMANTIC_ACTION_CALL, f:SEMANTIC_ACTION_DELETE, f:SEMANTIC_ACTION_MARK_AS_READ, f:SEMANTIC_ACTION_MARK_AS_UNREAD, f:SEMANTIC_ACTION_MUTE, f:SEMANTIC_ACTION_NONE, f:SEMANTIC_ACTION_REPLY, f:SEMANTIC_ACTION_THUMBS_DOWN, f:SEMANTIC_ACTION_THUMBS_UP, f:SEMANTIC_ACTION_UNMUTE
+- `android.app.SearchManager` (12): f:SUGGEST_COLUMN_AUDIO_CHANNEL_CONFIG, f:SUGGEST_COLUMN_CONTENT_TYPE, f:SUGGEST_COLUMN_DURATION, f:SUGGEST_COLUMN_IS_LIVE, f:SUGGEST_COLUMN_PRODUCTION_YEAR, f:SUGGEST_COLUMN_PURCHASE_PRICE, f:SUGGEST_COLUMN_RATING_SCORE, f:SUGGEST_COLUMN_RATING_STYLE, f:SUGGEST_COLUMN_RENTAL_PRICE, f:SUGGEST_COLUMN_RESULT_CARD_IMAGE, f:SUGGEST_COLUMN_VIDEO_HEIGHT, f:SUGGEST_COLUMN_VIDEO_WIDTH
+- `android.graphics.ImageFormat` (12): f:DEPTH16, f:DEPTH_JPEG, f:DEPTH_POINT_CLOUD, f:FLEX_RGBA_8888, f:FLEX_RGB_888, f:HEIC, f:PRIVATE, f:RAW12, f:RAW_PRIVATE, f:Y8, f:YUV_422_888, f:YUV_444_888
+- `android.graphics.Paint` (12): m:@Size, f:EMBEDDED_BITMAP_TEXT_FLAG, f:END_HYPHEN_EDIT_INSERT_ARMENIAN_HYPHEN, f:END_HYPHEN_EDIT_INSERT_HYPHEN, f:END_HYPHEN_EDIT_INSERT_MAQAF, f:END_HYPHEN_EDIT_INSERT_UCAS_HYPHEN, f:END_HYPHEN_EDIT_INSERT_ZWJ_AND_HYPHEN, f:END_HYPHEN_EDIT_NO_EDIT, f:END_HYPHEN_EDIT_REPLACE_WITH_HYPHEN, f:START_HYPHEN_EDIT_INSERT_HYPHEN, f:START_HYPHEN_EDIT_INSERT_ZWJ, f:START_HYPHEN_EDIT_NO_EDIT
+- `android.icu.text.BreakIterator` (12): m:getAvailableLocales, m:getRuleStatusVec, f:WORD_IDEO, f:WORD_IDEO_LIMIT, f:WORD_KANA, f:WORD_KANA_LIMIT, f:WORD_LETTER, f:WORD_LETTER_LIMIT, f:WORD_NONE, f:WORD_NONE_LIMIT, f:WORD_NUMBER, f:WORD_NUMBER_LIMIT
+- `android.icu.text.MessageFormat` (12): m:getApostropheMode, m:getArgumentNames, m:getFormatByArgumentName, m:getFormats, m:getFormatsByArgumentIndex, m:parseToMap, m:setFormat, m:setFormatByArgumentIndex, m:setFormatByArgumentName, m:setFormats, m:setFormatsByArgumentIndex, m:setFormatsByArgumentName
+- `android.net.wifi.WifiManager` (12): m:@RequiresPermission, f:ACTION_REQUEST_SCAN_ALWAYS_AVAILABLE, f:ACTION_WIFI_NETWORK_SUGGESTION_POST_CONNECTION, f:EXTRA_NETWORK_SUGGESTION, f:EXTRA_RESULTS_UPDATED, f:STATUS_NETWORK_SUGGESTIONS_ERROR_ADD_DUPLICATE, f:STATUS_NETWORK_SUGGESTIONS_ERROR_ADD_EXCEEDS_MAX_PER_APP, f:STATUS_NETWORK_SUGGESTIONS_ERROR_APP_DISALLOWED, f:STATUS_NETWORK_SUGGESTIONS_ERROR_INTERNAL, f:STATUS_NETWORK_SUGGESTIONS_ERROR_REMOVE_INVALID, f:STATUS_NETWORK_SUGGESTIONS_SUCCESS, f:WIFI_MODE_FULL_LOW_LATENCY
+- `android.nfc.NfcAdapter` (12): f:ACTION_TRANSACTION_DETECTED, f:EXTRA_AID, f:EXTRA_DATA, f:EXTRA_READER_PRESENCE_CHECK_DELAY, f:EXTRA_SECURE_ELEMENT_NAME, f:FLAG_READER_NFC_A, f:FLAG_READER_NFC_B, f:FLAG_READER_NFC_BARCODE, f:FLAG_READER_NFC_F, f:FLAG_READER_NFC_V, f:FLAG_READER_NO_PLATFORM_SOUNDS, f:FLAG_READER_SKIP_NDEF_CHECK
+- `android.os.Build.VERSION_CODES` (12): f:JELLY_BEAN_MR2, f:KITKAT, f:KITKAT_WATCH, f:LOLLIPOP, f:LOLLIPOP_MR1, f:M, f:N, f:N_MR1, f:O, f:O_MR1, f:P, f:Q
+- `android.preference.PreferenceDataStore` (12): m:getBoolean, m:getFloat, m:getInt, m:getLong, m:getString, m:getStringSet, m:putBoolean, m:putFloat, m:putInt, m:putLong, m:putString, m:putStringSet
+- `android.provider.VoicemailContract.Voicemails` (12): f:ARCHIVED, f:BACKED_UP, f:DELETED, f:DIRTY, f:DIRTY_RETAIN, f:IS_OMTP_VOICEMAIL, f:LAST_MODIFIED, f:NEW, f:PHONE_ACCOUNT_COMPONENT_NAME, f:PHONE_ACCOUNT_ID, f:RESTORED, f:TRANSCRIPTION
+- `android.renderscript.Allocation` (12): m:copy1DRangeTo, m:copy1DRangeToUnchecked, m:copy2DRangeTo, m:copy3DRangeFrom, m:copy3DRangeTo, m:createAllocations, m:getByteBuffer, m:getStride, m:getTimeStamp, m:setAutoPadding, m:setOnBufferAvailableListener, f:USAGE_SHARED
+- `android.telephony.euicc.EuiccManager` (12): m:@RequiresPermission, m:createForCardId, m:getEuiccInfo, m:startResolutionActivity, f:ACTION_MANAGE_EMBEDDED_SUBSCRIPTIONS, f:ACTION_NOTIFY_CARRIER_SETUP_INCOMPLETE, f:EMBEDDED_SUBSCRIPTION_RESULT_ERROR, f:EMBEDDED_SUBSCRIPTION_RESULT_OK, f:EMBEDDED_SUBSCRIPTION_RESULT_RESOLVABLE_ERROR, f:EXTRA_EMBEDDED_SUBSCRIPTION_DETAILED_CODE, f:EXTRA_EMBEDDED_SUBSCRIPTION_DOWNLOADABLE_SUBSCRIPTION, f:META_DATA_CARRIER_ICON
+- `android.media.AudioTrack` (11): m:@IntRange, m:addOnRoutingChangedListener, m:registerStreamEventCallback, m:removeOnRoutingChangedListener, m:unregisterStreamEventCallback, f:ERROR_DEAD_OBJECT, f:PERFORMANCE_MODE_LOW_LATENCY, f:PERFORMANCE_MODE_NONE, f:PERFORMANCE_MODE_POWER_SAVING, f:WRITE_BLOCKING, f:WRITE_NON_BLOCKING
+- `android.media.MediaMetadataRetriever` (11): m:close, f:METADATA_KEY_CAPTURE_FRAMERATE, f:METADATA_KEY_EXIF_LENGTH, f:METADATA_KEY_EXIF_OFFSET, f:METADATA_KEY_HAS_IMAGE, f:METADATA_KEY_IMAGE_COUNT, f:METADATA_KEY_IMAGE_HEIGHT, f:METADATA_KEY_IMAGE_PRIMARY, f:METADATA_KEY_IMAGE_ROTATION, f:METADATA_KEY_IMAGE_WIDTH, f:METADATA_KEY_VIDEO_FRAME_COUNT
+- `android.text.Html` (11): f:FROM_HTML_MODE_COMPACT, f:FROM_HTML_MODE_LEGACY, f:FROM_HTML_OPTION_USE_CSS_COLORS, f:FROM_HTML_SEPARATOR_LINE_BREAK_BLOCKQUOTE, f:FROM_HTML_SEPARATOR_LINE_BREAK_DIV, f:FROM_HTML_SEPARATOR_LINE_BREAK_HEADING, f:FROM_HTML_SEPARATOR_LINE_BREAK_LIST, f:FROM_HTML_SEPARATOR_LINE_BREAK_LIST_ITEM, f:FROM_HTML_SEPARATOR_LINE_BREAK_PARAGRAPH, f:TO_HTML_PARAGRAPH_LINES_CONSECUTIVE, f:TO_HTML_PARAGRAPH_LINES_INDIVIDUAL
+- `android.view.Display` (11): f:FLAG_PRESENTATION, f:FLAG_PRIVATE, f:FLAG_ROUND, f:INVALID_DISPLAY, f:STATE_DOZE, f:STATE_DOZE_SUSPEND, f:STATE_OFF, f:STATE_ON, f:STATE_ON_SUSPEND, f:STATE_UNKNOWN, f:STATE_VR
+- `android.view.MotionEvent` (11): f:ACTION_BUTTON_PRESS, f:ACTION_BUTTON_RELEASE, f:AXIS_RELATIVE_X, f:AXIS_RELATIVE_Y, f:AXIS_SCROLL, f:BUTTON_STYLUS_PRIMARY, f:BUTTON_STYLUS_SECONDARY, f:CLASSIFICATION_AMBIGUOUS_GESTURE, f:CLASSIFICATION_DEEP_PRESS, f:CLASSIFICATION_NONE, f:FLAG_WINDOW_IS_PARTIALLY_OBSCURED
+- `android.content.pm.ServiceInfo` (10): f:FLAG_EXTERNAL_SERVICE, f:FLAG_USE_APP_ZYGOTE, f:FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE, f:FOREGROUND_SERVICE_TYPE_DATA_SYNC, f:FOREGROUND_SERVICE_TYPE_LOCATION, f:FOREGROUND_SERVICE_TYPE_MANIFEST, f:FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK, f:FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION, f:FOREGROUND_SERVICE_TYPE_NONE, f:FOREGROUND_SERVICE_TYPE_PHONE_CALL
+- `android.provider.MediaStore` (10): f:ACTION_REVIEW, f:ACTION_REVIEW_SECURE, f:EXTRA_BRIGHTNESS, f:EXTRA_MEDIA_GENRE, f:EXTRA_MEDIA_PLAYLIST, f:EXTRA_MEDIA_RADIO_CHANNEL, f:META_DATA_STILL_IMAGE_CAMERA_PREWARM_SERVICE, f:VOLUME_EXTERNAL, f:VOLUME_EXTERNAL_PRIMARY, f:VOLUME_INTERNAL
+- `android.telephony.MbmsDownloadSession` (10): m:addProgressListener, m:addStatusListener, m:cancelDownload, m:create, m:download, m:listPendingDownloads, m:removeProgressListener, m:removeStatusListener, m:requestDownloadState, m:resetDownloadKnowledge
+- `android.text.Layout` (10): f:BREAK_STRATEGY_BALANCED, f:BREAK_STRATEGY_HIGH_QUALITY, f:BREAK_STRATEGY_SIMPLE, f:DEFAULT_LINESPACING_ADDITION, f:DEFAULT_LINESPACING_MULTIPLIER, f:HYPHENATION_FREQUENCY_FULL, f:HYPHENATION_FREQUENCY_NONE, f:HYPHENATION_FREQUENCY_NORMAL, f:JUSTIFICATION_MODE_INTER_WORD, f:JUSTIFICATION_MODE_NONE
+- `android.view.ViewParent` (10): m:canResolveLayoutDirection, m:canResolveTextAlignment, m:canResolveTextDirection, m:getLayoutDirection, m:getTextAlignment, m:getTextDirection, m:isLayoutDirectionResolved, m:isTextAlignmentResolved, m:isTextDirectionResolved, m:keyboardNavigationClusterSearch
+- `android.view.textclassifier.TextClassifier` (10): m:classifyText, m:destroy, m:detectLanguage, m:generateLinks, m:getMaxGenerateLinksTextLength, m:isDestroyed, m:onSelectionEvent, m:onTextClassifierEvent, m:suggestConversationActions, m:suggestSelection
+- `android.webkit.WebSettings` (10): f:FORCE_DARK_AUTO, f:FORCE_DARK_OFF, f:FORCE_DARK_ON, f:MENU_ITEM_NONE, f:MENU_ITEM_PROCESS_TEXT, f:MENU_ITEM_SHARE, f:MENU_ITEM_WEB_SEARCH, f:MIXED_CONTENT_ALWAYS_ALLOW, f:MIXED_CONTENT_COMPATIBILITY_MODE, f:MIXED_CONTENT_NEVER_ALLOW
+- `android.app.admin.DeviceAdminReceiver` (9): f:ACTION_CHOOSE_PRIVATE_KEY_ALIAS, f:ACTION_LOCK_TASK_ENTERING, f:ACTION_LOCK_TASK_EXITING, f:ACTION_NETWORK_LOGS_AVAILABLE, f:ACTION_PROFILE_PROVISIONING_COMPLETE, f:BUGREPORT_FAILURE_FAILED_COMPLETING, f:BUGREPORT_FAILURE_FILE_NO_LONGER_AVAILABLE, f:EXTRA_LOCK_TASK_PACKAGE, f:EXTRA_TRANSFER_OWNERSHIP_ADMIN_EXTRAS_BUNDLE
+- `android.hardware.camera2.CameraCaptureSession` (9): m:captureBurstRequests, m:captureSingleRequest, m:finalizeOutputConfigurations, m:getInputSurface, m:isReprocessable, m:prepare, m:setRepeatingBurstRequests, m:setSingleRepeatingRequest, m:updateOutputConfiguration
+- `android.media.MediaCodec` (9): f:BUFFER_FLAG_KEY_FRAME, f:BUFFER_FLAG_PARTIAL_FRAME, f:CRYPTO_MODE_AES_CBC, f:PARAMETER_KEY_HDR10_PLUS_INFO, f:PARAMETER_KEY_OFFSET_TIME, f:PARAMETER_KEY_REQUEST_SYNC_FRAME, f:PARAMETER_KEY_SUSPEND, f:PARAMETER_KEY_SUSPEND_TIME, f:PARAMETER_KEY_VIDEO_BITRATE
+- `android.media.MediaCodec.CryptoException` (9): f:ERROR_FRAME_TOO_LARGE, f:ERROR_INSUFFICIENT_OUTPUT_PROTECTION, f:ERROR_INSUFFICIENT_SECURITY, f:ERROR_KEY_EXPIRED, f:ERROR_LOST_STATE, f:ERROR_NO_KEY, f:ERROR_RESOURCE_BUSY, f:ERROR_SESSION_NOT_OPENED, f:ERROR_UNSUPPORTED_OPERATION
+- `android.net.LinkProperties` (9): m:getDnsServers, m:getDomains, m:getMtu, m:getPrivateDnsServerName, m:isPrivateDnsActive, m:setDnsServers, m:setDomains, m:setLinkAddresses, m:setMtu
+- `android.os.BatteryManager` (9): f:ACTION_CHARGING, f:ACTION_DISCHARGING, f:BATTERY_PROPERTY_CAPACITY, f:BATTERY_PROPERTY_CHARGE_COUNTER, f:BATTERY_PROPERTY_CURRENT_AVERAGE, f:BATTERY_PROPERTY_CURRENT_NOW, f:BATTERY_PROPERTY_ENERGY_COUNTER, f:BATTERY_PROPERTY_STATUS, f:EXTRA_BATTERY_LOW
+- `android.provider.DocumentsProvider` (9): m:copyDocument, m:createWebLinkIntent, m:ejectRoot, m:findDocumentPath, m:getDocumentMetadata, m:getDocumentStreamTypes, m:moveDocument, m:openTypedDocument, m:removeDocument
+- `android.provider.Telephony.Sms.Intents` (9): f:ACTION_CHANGE_DEFAULT, f:ACTION_DEFAULT_SMS_PACKAGE_CHANGED, f:ACTION_EXTERNAL_PROVIDER_CHANGE, f:EXTRA_IS_DEFAULT_SMS_APP, f:EXTRA_PACKAGE_NAME, f:RESULT_SMS_DUPLICATED, f:SECRET_CODE_ACTION, f:SMS_DELIVER_ACTION, f:WAP_PUSH_DELIVER_ACTION
+- `android.accessibilityservice.AccessibilityService` (8): m:@RequiresPermission, f:GLOBAL_ACTION_LOCK_SCREEN, f:GLOBAL_ACTION_POWER_DIALOG, f:GLOBAL_ACTION_TAKE_SCREENSHOT, f:GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN, f:SHOW_MODE_AUTO, f:SHOW_MODE_HIDDEN, f:SHOW_MODE_IGNORE_HARD_KEYBOARD
+- `android.content.pm.PackageInstaller.SessionInfo` (8): m:isCommitted, m:isStagedSessionApplied, m:isStagedSessionFailed, m:isStagedSessionReady, f:STAGED_SESSION_ACTIVATION_FAILED, f:STAGED_SESSION_NO_ERROR, f:STAGED_SESSION_UNKNOWN, f:STAGED_SESSION_VERIFICATION_FAILED
+- `android.icu.util.Currency` (8): m:fromJavaCurrency, m:getAvailableCurrencies, m:getAvailableCurrencyCodes, m:getAvailableLocales, m:getAvailableULocales, m:getKeywordValuesForLocale, m:isAvailable, m:toJavaCurrency
+- `android.media.CamcorderProfile` (8): f:QUALITY_2160P, f:QUALITY_HIGH_SPEED_1080P, f:QUALITY_HIGH_SPEED_2160P, f:QUALITY_HIGH_SPEED_480P, f:QUALITY_HIGH_SPEED_720P, f:QUALITY_HIGH_SPEED_HIGH, f:QUALITY_HIGH_SPEED_LOW, f:QUALITY_TIME_LAPSE_2160P
+- `android.provider.DocumentsContract.Document` (8): f:FLAG_PARTIAL, f:FLAG_SUPPORTS_COPY, f:FLAG_SUPPORTS_METADATA, f:FLAG_SUPPORTS_MOVE, f:FLAG_SUPPORTS_REMOVE, f:FLAG_SUPPORTS_SETTINGS, f:FLAG_VIRTUAL_DOCUMENT, f:FLAG_WEB_LINKABLE
+- `android.provider.Settings.Secure` (8): f:ACCESSIBILITY_DISPLAY_INVERSION_ENABLED, f:LOCATION_MODE, f:LOCATION_MODE_BATTERY_SAVING, f:LOCATION_MODE_HIGH_ACCURACY, f:LOCATION_MODE_OFF, f:LOCATION_MODE_SENSORS_ONLY, f:RTT_CALLING_MODE, f:SKIP_FIRST_USE_HINTS
+- `android.renderscript.Script` (8): m:createInvokeID, m:getVarB, m:getVarD, m:getVarF, m:getVarI, m:getVarJ, m:getVarV, m:reduce
+- `android.speech.tts.TextToSpeech` (8): f:ERROR_INVALID_REQUEST, f:ERROR_NETWORK, f:ERROR_NETWORK_TIMEOUT, f:ERROR_NOT_INSTALLED_YET, f:ERROR_OUTPUT, f:ERROR_SERVICE, f:ERROR_SYNTHESIS, f:STOPPED
+- `android.view.Window` (8): f:DECOR_CAPTION_SHADE_AUTO, f:DECOR_CAPTION_SHADE_DARK, f:DECOR_CAPTION_SHADE_LIGHT, f:FEATURE_ACTIVITY_TRANSITIONS, f:FEATURE_CONTENT_TRANSITIONS, f:FEATURE_SWIPE_TO_DISMISS, f:NAVIGATION_BAR_BACKGROUND_TRANSITION_NAME, f:STATUS_BAR_BACKGROUND_TRANSITION_NAME
+- `android.graphics.Insets` (7): m:add, m:describeContents, m:max, m:min, m:subtract, m:writeToParcel, f:CREATOR
+- `android.provider.ContactsContract.Intents` (7): f:ACTION_VOICE_SEND_MESSAGE_TO_CONTACTS, f:CONTACTS_DATABASE_CREATED, f:EXTRA_RECIPIENT_CONTACT_CHAT_ID, f:EXTRA_RECIPIENT_CONTACT_NAME, f:EXTRA_RECIPIENT_CONTACT_URI, f:METADATA_ACCOUNT_TYPE, f:METADATA_MIMETYPE
+- `android.renderscript.RenderScript` (7): m:createMultiContext, m:getMinorVersion, m:releaseAllContexts, m:sendMessage, f:CREATE_FLAG_LOW_LATENCY, f:CREATE_FLAG_LOW_POWER, f:CREATE_FLAG_NONE
+- `android.view.InputDevice` (7): m:hasKeys, f:SOURCE_BLUETOOTH_STYLUS, f:SOURCE_CLASS_NONE, f:SOURCE_HDMI, f:SOURCE_MOUSE_RELATIVE, f:SOURCE_ROTARY_ENCODER, f:SOURCE_TOUCH_NAVIGATION
+- `android.view.autofill.AutofillManager` (7): m:getAvailableFieldClassificationAlgorithms, m:getDefaultFieldClassificationAlgorithm, m:getNextAutofillId, m:getUserData, m:isFieldClassificationEnabled, m:notifyViewClicked, m:setUserData
+- `android.Manifest.permission_group` (6): f:ACTIVITY_RECOGNITION, f:CALL_LOG, f:CONTACTS, f:PHONE, f:SENSORS, f:SMS
+- `android.app.ActivityManager` (6): m:@RequiresPermission, f:ACTION_REPORT_HEAP_LIMIT, f:LOCK_TASK_MODE_LOCKED, f:LOCK_TASK_MODE_NONE, f:LOCK_TASK_MODE_PINNED, f:META_HOME_ALTERNATE
+- `android.app.ActivityManager.RunningAppProcessInfo` (6): f:IMPORTANCE_CACHED, f:IMPORTANCE_FOREGROUND_SERVICE, f:IMPORTANCE_GONE, f:IMPORTANCE_PERCEPTIBLE_PRE_26, f:IMPORTANCE_TOP_SLEEPING, f:IMPORTANCE_TOP_SLEEPING_PRE_28
+- `android.appwidget.AppWidgetManager` (6): f:ACTION_APPWIDGET_HOST_RESTORED, f:ACTION_APPWIDGET_RESTORED, f:EXTRA_APPWIDGET_OLD_IDS, f:EXTRA_APPWIDGET_PREVIEW, f:EXTRA_APPWIDGET_PROVIDER_PROFILE, f:EXTRA_HOST_ID
+- `android.bluetooth.BluetoothProfile` (6): m:@RequiresPermission, f:GATT, f:GATT_SERVER, f:HEARING_AID, f:HID_DEVICE, f:SAP
+- `android.hardware.camera2.CameraDevice` (6): m:createCaptureSessionByOutputConfigurations, m:createConstrainedHighSpeedCaptureSession, m:createReprocessCaptureRequest, m:createReprocessableCaptureSession, m:createReprocessableCaptureSessionByConfigurations, m:isSessionConfigurationSupported
+- `android.location.LocationManager` (6): m:@RequiresPermission, m:registerGnssNavigationMessageCallback, m:unregisterGnssMeasurementsCallback, m:unregisterGnssNavigationMessageCallback, f:EXTRA_PROVIDER_NAME, f:MODE_CHANGED_ACTION
+- `android.provider.Telephony.Carriers` (6): f:CARRIER_ID, f:MVNO_MATCH_DATA, f:MVNO_TYPE, f:NETWORK_TYPE_BITMASK, f:SIM_APN_URI, f:SUBSCRIPTION_ID
+- `android.telephony.CellInfo` (6): f:CONNECTION_NONE, f:CONNECTION_PRIMARY_SERVING, f:CONNECTION_SECONDARY_SERVING, f:CONNECTION_UNKNOWN, f:UNAVAILABLE, f:UNAVAILABLE_LONG
+- `android.view.HapticFeedbackConstants` (6): f:CLOCK_TICK, f:CONTEXT_CLICK, f:KEYBOARD_PRESS, f:KEYBOARD_RELEASE, f:TEXT_HANDLE_MOVE, f:VIRTUAL_KEY_RELEASE
+- `android.webkit.WebViewClient` (6): f:ERROR_UNSAFE_RESOURCE, f:SAFE_BROWSING_THREAT_BILLING, f:SAFE_BROWSING_THREAT_MALWARE, f:SAFE_BROWSING_THREAT_PHISHING, f:SAFE_BROWSING_THREAT_UNKNOWN, f:SAFE_BROWSING_THREAT_UNWANTED_SOFTWARE
+- `dalvik.bytecode.Opcodes` (6): f:OP_CONST_METHOD_HANDLE, f:OP_CONST_METHOD_TYPE, f:OP_INVOKE_CUSTOM, f:OP_INVOKE_CUSTOM_RANGE, f:OP_INVOKE_POLYMORPHIC, f:OP_INVOKE_POLYMORPHIC_RANGE
+- `java.lang.invoke.MethodHandleInfo` (6): m:getMethodType, m:refKindIsField, m:refKindIsValid, m:refKindName, m:referenceKindToString, m:reflectAs
+- `java.util.Calendar` (6): f:LONG_FORMAT, f:LONG_STANDALONE, f:NARROW_FORMAT, f:NARROW_STANDALONE, f:SHORT_FORMAT, f:SHORT_STANDALONE
+- `java.util.zip.ZipEntry` (6): m:getCreationTime, m:getLastAccessTime, m:getLastModifiedTime, m:setCreationTime, m:setLastAccessTime, m:setLastModifiedTime
+- `javax.net.ssl.SSLParameters` (6): m:getAlgorithmConstraints, m:getSNIMatchers, m:getServerNames, m:setAlgorithmConstraints, m:setSNIMatchers, m:setServerNames
+- `android.app.job.JobInfo` (5): m:getClipData, m:getClipGrantFlags, m:getMinFlexMillis, m:getMinPeriodMillis, m:getRequiredNetwork
+- `android.hardware.camera2.CameraCharacteristics` (5): m:getAvailablePhysicalCameraRequestKeys, m:getAvailableSessionKeys, m:getKeysNeedingPermission, m:getPhysicalCameraIds, m:getRecommendedStreamConfigurationMap
+- `android.hardware.display.DisplayManager` (5): f:VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, f:VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY, f:VIRTUAL_DISPLAY_FLAG_PRESENTATION, f:VIRTUAL_DISPLAY_FLAG_PUBLIC, f:VIRTUAL_DISPLAY_FLAG_SECURE
+- `android.icu.text.RelativeDateTimeFormatter` (5): m:combineDateAndTime, m:formatNumeric, m:getCapitalizationContext, m:getFormatStyle, m:getNumberFormat
+- `android.icu.util.GregorianCalendar` (5): m:handleComputeMonthStart, m:handleGetExtendedYear, m:handleGetLimit, f:invertGregorian, f:isGregorian
+- `android.net.NetworkRequest` (5): m:describeContents, m:hasCapability, m:hasTransport, m:writeToParcel, f:CREATOR
+- `android.net.wifi.ScanResult` (5): f:CHANNEL_WIDTH_160MHZ, f:CHANNEL_WIDTH_20MHZ, f:CHANNEL_WIDTH_40MHZ, f:CHANNEL_WIDTH_80MHZ, f:CHANNEL_WIDTH_80MHZ_PLUS_MHZ
+- `android.provider.Settings.Global` (5): f:APPLY_RAMPING_RINGER, f:BOOT_COUNT, f:CONTACT_METADATA_SYNC_ENABLED, f:DEVICE_NAME, f:WIFI_DEVICE_OWNER_CONFIGS_LOCKDOWN
+- `android.renderscript.Element` (5): m:F16, m:F16_2, m:F16_3, m:F16_4, m:YUV
+- `android.security.KeyChain` (5): f:ACTION_KEYCHAIN_CHANGED, f:ACTION_KEY_ACCESS_CHANGED, f:ACTION_TRUST_STORE_CHANGED, f:EXTRA_KEY_ACCESSIBLE, f:EXTRA_KEY_ALIAS
+- `android.speech.tts.TextToSpeech.Engine` (5): f:EXTRA_SAMPLE_TEXT, f:KEY_FEATURE_NETWORK_RETRIES_COUNT, f:KEY_FEATURE_NETWORK_TIMEOUT_MS, f:KEY_FEATURE_NOT_INSTALLED, f:KEY_PARAM_SESSION_ID
+- `android.system.Os` (5): m:getxattr, m:if_nametoindex, m:listxattr, m:removexattr, m:setxattr
+- `android.app.WallpaperManager` (4): m:@RequiresPermission, f:ACTION_CROP_AND_SET_WALLPAPER, f:FLAG_LOCK, f:FLAG_SYSTEM
+- `android.database.Cursor` (4): m:getNotificationUri, m:getNotificationUris, m:setExtras, m:setNotificationUris
+- `android.icu.text.DisplayContext` (4): m:type, m:value, f:NO_SUBSTITUTE, f:SUBSTITUTE
+- `android.icu.text.PluralRules` (4): m:getAllKeywordValues, m:getSamples, m:parseDescription, f:DEFAULT
+- `android.media.MediaRecorder` (4): m:addOnRoutingChangedListener, m:removeOnRoutingChangedListener, f:MEDIA_RECORDER_INFO_MAX_FILESIZE_APPROACHING, f:MEDIA_RECORDER_INFO_NEXT_OUTPUT_FILE_STARTED
+- `android.media.MediaRouter.RouteInfo` (4): f:DEVICE_TYPE_BLUETOOTH, f:DEVICE_TYPE_SPEAKER, f:DEVICE_TYPE_TV, f:DEVICE_TYPE_UNKNOWN
+- `android.media.audiofx.Virtualizer` (4): f:VIRTUALIZATION_MODE_AUTO, f:VIRTUALIZATION_MODE_BINAURAL, f:VIRTUALIZATION_MODE_OFF, f:VIRTUALIZATION_MODE_TRANSAURAL
+- `android.net.Network` (4): m:describeContents, m:fromNetworkHandle, m:writeToParcel, f:CREATOR
+- `android.net.wifi.aware.WifiAwareManager` (4): m:attach, m:getCharacteristics, f:WIFI_AWARE_DATA_PATH_ROLE_INITIATOR, f:WIFI_AWARE_DATA_PATH_ROLE_RESPONDER
+- `android.os.storage.StorageVolume` (4): m:createAccessIntent, m:createOpenDocumentTreeIntent, m:getState, m:getUuid
+- `android.provider.ContactsContract.CommonDataKinds.Callable` (4): f:ENTERPRISE_CONTENT_FILTER_URI, f:EXTRA_ADDRESS_BOOK_INDEX, f:EXTRA_ADDRESS_BOOK_INDEX_COUNTS, f:EXTRA_ADDRESS_BOOK_INDEX_TITLES
+- `android.provider.ContactsContract.Data` (4): f:EXTRA_ADDRESS_BOOK_INDEX, f:EXTRA_ADDRESS_BOOK_INDEX_COUNTS, f:EXTRA_ADDRESS_BOOK_INDEX_TITLES, f:VISIBLE_CONTACTS_ONLY
+- `android.provider.ContactsContract.DataColumns` (4): f:CARRIER_PRESENCE, f:CARRIER_PRESENCE_VT_CAPABLE, f:PREFERRED_PHONE_ACCOUNT_COMPONENT_NAME, f:PREFERRED_PHONE_ACCOUNT_ID
+- `android.renderscript.Type` (4): m:createX, m:createXY, m:createXYZ, m:getYuv
+- `android.telephony.ServiceState` (4): f:DUPLEX_MODE_FDD, f:DUPLEX_MODE_TDD, f:DUPLEX_MODE_UNKNOWN, f:UNKNOWN_ID
+- `android.webkit.WebView` (4): m:@android.view.ViewDebug.ExportedProperty, f:RENDERER_PRIORITY_BOUND, f:RENDERER_PRIORITY_IMPORTANT, f:RENDERER_PRIORITY_WAIVED
+- `android.widget.TextView` (4): m:@Size, m:@android.view.ViewDebug.ExportedProperty, f:AUTO_SIZE_TEXT_TYPE_NONE, f:AUTO_SIZE_TEXT_TYPE_UNIFORM
+- `java.util.Locale` (4): m:filter, m:filterTags, m:lookup, m:lookupTag
+- `java.util.concurrent.atomic.AtomicLong` (4): m:accumulateAndGet, m:getAndAccumulate, m:getAndUpdate, m:updateAndGet
+- `java.util.concurrent.atomic.AtomicLongArray` (4): m:accumulateAndGet, m:getAndAccumulate, m:getAndUpdate, m:updateAndGet
+- `java.util.concurrent.atomic.AtomicLongFieldUpdater` (4): m:accumulateAndGet, m:getAndAccumulate, m:getAndUpdate, m:updateAndGet
+- `java.util.concurrent.atomic.AtomicReference` (4): m:accumulateAndGet, m:getAndAccumulate, m:getAndUpdate, m:updateAndGet
+- `java.util.concurrent.atomic.AtomicReferenceArray` (4): m:accumulateAndGet, m:getAndAccumulate, m:getAndUpdate, m:updateAndGet
+- `java.util.concurrent.atomic.AtomicReferenceFieldUpdater` (4): m:accumulateAndGet, m:getAndAccumulate, m:getAndUpdate, m:updateAndGet
+- `android.app.AlarmManager` (3): m:@RequiresPermission, m:getNextAlarmClock, f:ACTION_NEXT_ALARM_CLOCK_CHANGED
+- `android.app.Notification.WearableExtender` (3): m:addAction, m:addActions, m:getActions
+- `android.app.job.JobInfo.Builder` (3): m:@RequiresPermission, m:setClipData, m:setRequiredNetwork
+- `android.appwidget.AppWidgetProviderInfo` (3): f:WIDGET_CATEGORY_SEARCHBOX, f:WIDGET_FEATURE_HIDE_FROM_PICKER, f:WIDGET_FEATURE_RECONFIGURABLE
+- `android.graphics.ColorSpace.Rgb` (3): m:@Size, m:getEotf, m:getOetf
+- `android.graphics.drawable.LayerDrawable` (3): f:INSET_UNDEFINED, f:PADDING_MODE_NEST, f:PADDING_MODE_STACK
+- `android.icu.text.MeasureFormat` (3): m:formatMeasurePerUnit, m:getCurrencyFormat, m:getNumberFormat
+- `android.media.AudioRecord` (3): f:ERROR_DEAD_OBJECT, f:READ_BLOCKING, f:READ_NON_BLOCKING
+- `android.media.MediaRecorder.AudioSource` (3): f:REMOTE_SUBMIX, f:UNPROCESSED, f:VOICE_PERFORMANCE
+- `android.media.MediaRecorder.OutputFormat` (3): f:MPEG_2_TS, f:OGG, f:WEBM
+- `android.media.audiofx.Visualizer` (3): m:getMeasurementPeakRms, f:MEASUREMENT_MODE_NONE, f:MEASUREMENT_MODE_PEAK_RMS
+- `android.net.LinkAddress` (3): m:@IntRange, m:getFlags, m:getScope
+- `android.net.LocalSocket` (3): f:SOCKET_DGRAM, f:SOCKET_SEQPACKET, f:SOCKET_STREAM
+- `android.net.wifi.WifiConfiguration.KeyMgmt` (3): f:OWE, f:SAE, f:SUITE_B_192
+- `android.net.wifi.WifiInfo` (3): m:@IntRange, f:FREQUENCY_UNITS, f:LINK_SPEED_UNKNOWN
+- `android.net.wifi.p2p.WifiP2pConfig` (3): f:GROUP_OWNER_BAND_2GHZ, f:GROUP_OWNER_BAND_5GHZ, f:GROUP_OWNER_BAND_AUTO
+- `android.net.wifi.p2p.WifiP2pManager` (3): m:@RequiresPermission, f:EXTRA_P2P_DEVICE_LIST, f:EXTRA_WIFI_P2P_GROUP
+- `android.os.LocaleList` (3): m:@IntRange, m:@Size, m:isPseudoLocale
+- `android.os.Process` (3): f:INVALID_UID, f:ROOT_UID, f:THREAD_PRIORITY_VIDEO
+- `android.os.storage.StorageManager` (3): f:ACTION_MANAGE_STORAGE, f:EXTRA_REQUESTED_BYTES, f:EXTRA_UUID
+- `android.provider.ContactsContract.CommonDataKinds.Email` (3): f:EXTRA_ADDRESS_BOOK_INDEX, f:EXTRA_ADDRESS_BOOK_INDEX_COUNTS, f:EXTRA_ADDRESS_BOOK_INDEX_TITLES
+- `android.provider.ContactsContract.CommonDataKinds.Event` (3): f:EXTRA_ADDRESS_BOOK_INDEX, f:EXTRA_ADDRESS_BOOK_INDEX_COUNTS, f:EXTRA_ADDRESS_BOOK_INDEX_TITLES
+- `android.provider.ContactsContract.CommonDataKinds.GroupMembership` (3): f:EXTRA_ADDRESS_BOOK_INDEX, f:EXTRA_ADDRESS_BOOK_INDEX_COUNTS, f:EXTRA_ADDRESS_BOOK_INDEX_TITLES
+- `android.provider.ContactsContract.CommonDataKinds.Identity` (3): f:EXTRA_ADDRESS_BOOK_INDEX, f:EXTRA_ADDRESS_BOOK_INDEX_COUNTS, f:EXTRA_ADDRESS_BOOK_INDEX_TITLES
+- `android.provider.ContactsContract.CommonDataKinds.Im` (3): f:EXTRA_ADDRESS_BOOK_INDEX, f:EXTRA_ADDRESS_BOOK_INDEX_COUNTS, f:EXTRA_ADDRESS_BOOK_INDEX_TITLES
+- `android.provider.ContactsContract.CommonDataKinds.Nickname` (3): f:EXTRA_ADDRESS_BOOK_INDEX, f:EXTRA_ADDRESS_BOOK_INDEX_COUNTS, f:EXTRA_ADDRESS_BOOK_INDEX_TITLES
+- `android.provider.ContactsContract.CommonDataKinds.Note` (3): f:EXTRA_ADDRESS_BOOK_INDEX, f:EXTRA_ADDRESS_BOOK_INDEX_COUNTS, f:EXTRA_ADDRESS_BOOK_INDEX_TITLES
+- `android.provider.ContactsContract.CommonDataKinds.Organization` (3): f:EXTRA_ADDRESS_BOOK_INDEX, f:EXTRA_ADDRESS_BOOK_INDEX_COUNTS, f:EXTRA_ADDRESS_BOOK_INDEX_TITLES
+- `android.provider.ContactsContract.CommonDataKinds.Phone` (3): f:EXTRA_ADDRESS_BOOK_INDEX, f:EXTRA_ADDRESS_BOOK_INDEX_COUNTS, f:EXTRA_ADDRESS_BOOK_INDEX_TITLES
+- `android.provider.ContactsContract.CommonDataKinds.Photo` (3): f:EXTRA_ADDRESS_BOOK_INDEX, f:EXTRA_ADDRESS_BOOK_INDEX_COUNTS, f:EXTRA_ADDRESS_BOOK_INDEX_TITLES
+- `android.provider.ContactsContract.CommonDataKinds.Relation` (3): f:EXTRA_ADDRESS_BOOK_INDEX, f:EXTRA_ADDRESS_BOOK_INDEX_COUNTS, f:EXTRA_ADDRESS_BOOK_INDEX_TITLES
+- `android.provider.ContactsContract.CommonDataKinds.SipAddress` (3): f:EXTRA_ADDRESS_BOOK_INDEX, f:EXTRA_ADDRESS_BOOK_INDEX_COUNTS, f:EXTRA_ADDRESS_BOOK_INDEX_TITLES
+- `android.provider.ContactsContract.CommonDataKinds.StructuredName` (3): f:EXTRA_ADDRESS_BOOK_INDEX, f:EXTRA_ADDRESS_BOOK_INDEX_COUNTS, f:EXTRA_ADDRESS_BOOK_INDEX_TITLES
+- `android.provider.ContactsContract.CommonDataKinds.StructuredPostal` (3): f:EXTRA_ADDRESS_BOOK_INDEX, f:EXTRA_ADDRESS_BOOK_INDEX_COUNTS, f:EXTRA_ADDRESS_BOOK_INDEX_TITLES
+- `android.provider.ContactsContract.CommonDataKinds.Website` (3): f:EXTRA_ADDRESS_BOOK_INDEX, f:EXTRA_ADDRESS_BOOK_INDEX_COUNTS, f:EXTRA_ADDRESS_BOOK_INDEX_TITLES
+- `android.provider.ContactsContract.Contacts` (3): f:EXTRA_ADDRESS_BOOK_INDEX, f:EXTRA_ADDRESS_BOOK_INDEX_COUNTS, f:EXTRA_ADDRESS_BOOK_INDEX_TITLES
+- `android.provider.ContactsContract.Directory` (3): f:CALLER_PACKAGE_PARAM_KEY, f:ENTERPRISE_DEFAULT, f:ENTERPRISE_LOCAL_INVISIBLE
+- `android.provider.ContactsContract.ProviderStatus` (3): f:DATABASE_CREATION_TIMESTAMP, f:STATUS_BUSY, f:STATUS_EMPTY
+- `android.provider.DocumentsContract.Root` (3): f:COLUMN_CAPACITY_BYTES, f:COLUMN_QUERY_ARGS, f:FLAG_SUPPORTS_EJECT
+- `android.provider.Telephony.BaseMmsColumns` (3): f:CREATOR, f:MESSAGE_BOX_FAILED, f:SUBSCRIPTION_ID
+- `android.renderscript.Sampler` (3): m:MIRRORED_REPEAT_LINEAR, m:MIRRORED_REPEAT_LINEAR_MIP_LINEAR, m:MIRRORED_REPEAT_NEAREST
+- `android.speech.tts.SynthesisCallback` (3): m:hasFinished, m:hasStarted, m:rangeStart
+- `android.system.StructStat` (3): f:st_atim, f:st_ctim, f:st_mtim
+- `android.telephony.PhoneStateListener` (3): f:LISTEN_ACTIVE_DATA_SUBSCRIPTION_ID_CHANGE, f:LISTEN_EMERGENCY_NUMBER_LIST, f:LISTEN_USER_MOBILE_DATA_STATE
+- `android.text.TextUtils` (3): f:SAFE_STRING_FLAG_FIRST_LINE, f:SAFE_STRING_FLAG_SINGLE_LINE, f:SAFE_STRING_FLAG_TRIM
+- `android.text.style.EasyEditSpan` (3): f:EXTRA_TEXT_CHANGED_TYPE, f:TEXT_DELETED, f:TEXT_MODIFIED
+- `android.text.style.QuoteSpan` (3): f:STANDARD_COLOR, f:STANDARD_GAP_WIDTH_PX, f:STANDARD_STRIPE_WIDTH_PX
+- `android.view.ActionMode` (3): f:DEFAULT_HIDE_DURATION, f:TYPE_FLOATING, f:TYPE_PRIMARY
+- `android.view.ViewDebug` (3): m:flagMapping, m:indexMapping, m:mapping
+- `android.view.ViewGroup` (3): m:@android.view.ViewDebug.ExportedProperty, f:LAYOUT_MODE_CLIP_BOUNDS, f:LAYOUT_MODE_OPTICAL_BOUNDS
+- `android.view.accessibility.AccessibilityManager` (3): f:FLAG_CONTENT_CONTROLS, f:FLAG_CONTENT_ICONS, f:FLAG_CONTENT_TEXT
+- `android.view.autofill.AutofillValue` (3): m:describeContents, m:writeToParcel, f:CREATOR
+- `android.view.inputmethod.InputConnection` (3): f:CURSOR_UPDATE_IMMEDIATE, f:CURSOR_UPDATE_MONITOR, f:INPUT_CONTENT_GRANT_READ_URI_PERMISSION
+- `android.view.textclassifier.TextClassifierEvent.Builder` (3): m:setActionIndices, m:setEntityTypes, m:setScores
+- `java.lang.reflect.AnnotatedElement` (3): m:getAnnotationsByType, m:getDeclaredAnnotation, m:getDeclaredAnnotationsByType
+- `android.app.Activity` (2): m:onGetDirectActions, m:onPerformDirectAction
+- `android.app.ActivityOptions` (2): f:EXTRA_USAGE_TIME_REPORT, f:EXTRA_USAGE_TIME_REPORT_PACKAGES
+- `android.app.FragmentContainer` (2): m:onFindViewById, m:onHasView
+- `android.app.Service` (2): f:STOP_FOREGROUND_DETACH, f:STOP_FOREGROUND_REMOVE
+- `android.app.admin.FreezePeriod` (2): m:getEnd, m:getStart
+- `android.app.backup.BackupAgent` (2): f:FLAG_CLIENT_SIDE_ENCRYPTION_ENABLED, f:FLAG_DEVICE_TO_DEVICE_TRANSFER
+- `android.app.job.JobParameters` (2): m:getClipData, m:getClipGrantFlags
+- `android.bluetooth.BluetoothManager` (2): m:@RequiresPermission, m:openGattServer
+- `android.content.ServiceConnection` (2): m:onBindingDied, m:onNullBinding
+- `android.content.res.Resources` (2): m:getFont, f:ID_NULL
+- `android.graphics.Color` (2): m:@IntRange, m:@Size
+- `android.graphics.ColorSpace` (2): m:@IntRange, m:@Size
+- `android.graphics.PixelFormat` (2): f:RGBA_1010102, f:RGBA_F16
+- `android.graphics.text.LineBreaker.ParagraphConstraints` (2): m:@FloatRange, m:@IntRange
+- `android.hardware.camera2.CameraCaptureSession.StateCallback` (2): m:onCaptureQueueEmpty, m:onSurfacePrepared
+- `android.hardware.camera2.CaptureRequest.Builder` (2): m:getPhysicalCameraKey, m:setPhysicalCameraKey
+- `android.hardware.camera2.params.StreamConfigurationMap` (2): m:getHighResolutionOutputSizes, m:getValidOutputFormatsForInput
+- `android.media.MediaPlayer.TrackInfo` (2): f:MEDIA_TRACK_TYPE_METADATA, f:MEDIA_TRACK_TYPE_SUBTITLE
+- `android.media.MediaRecorder.AudioEncoder` (2): f:OPUS, f:VORBIS
+- `android.media.MediaRecorder.VideoEncoder` (2): f:HEVC, f:VP8
+- `android.media.MediaRouter` (2): f:CALLBACK_FLAG_PERFORM_ACTIVE_SCAN, f:CALLBACK_FLAG_UNFILTERED_EVENTS
+- `android.media.RemoteControlClient` (2): f:FLAG_KEY_MEDIA_POSITION_UPDATE, f:FLAG_KEY_MEDIA_RATING
+- `android.net.ConnectivityManager.NetworkCallback` (2): m:onBlockedStatusChanged, m:onLinkPropertiesChanged
+- `android.net.RouteInfo` (2): m:getInterface, m:hasGateway
+- `android.os.DropBoxManager` (2): m:@RequiresPermission, f:EXTRA_DROPPED_COUNT
+- `android.os.Environment` (2): f:MEDIA_EJECTING, f:MEDIA_UNKNOWN
+- `android.os.FileUtils` (2): m:closeQuietly, m:copy
+- `android.provider.CalendarContract` (2): f:ACTION_VIEW_MANAGED_PROFILE_CALENDAR_EVENT, f:EXTRA_EVENT_ID
+- `android.provider.ContactsContract.ContactsColumns` (2): f:CONTACT_LAST_UPDATED_TIMESTAMP, f:IN_DEFAULT_DIRECTORY
+- `android.provider.ContactsContract.Intents.Insert` (2): f:EXTRA_ACCOUNT, f:EXTRA_DATA_SET
+- `android.provider.ContactsContract.PhoneLookupColumns` (2): f:CONTACT_ID, f:DATA_ID
+- `android.provider.ContactsContract.RawContactsColumns` (2): f:BACKUP_ID, f:METADATA_DIRTY
+- `android.provider.Telephony.TextBasedSmsColumns` (2): f:CREATOR, f:SUBSCRIPTION_ID
+- `android.provider.VoicemailContract` (2): f:ACTION_SYNC_VOICEMAIL, f:EXTRA_PHONE_ACCOUNT_HANDLE
+- `android.renderscript.Type.Builder` (2): m:setYuvFormat, m:setZ
+- `android.service.voice.VoiceInteractionSession` (2): m:performDirectAction, m:requestDirectActions
+- `android.telephony.MbmsGroupCallSession` (2): m:create, m:startGroupCall
+- `android.telephony.MbmsStreamingSession` (2): m:create, m:startStreaming
+- `android.telephony.PhoneNumberUtils` (2): f:BCD_EXTENDED_TYPE_CALLED_PARTY, f:BCD_EXTENDED_TYPE_EF_ADN
+- `android.telephony.SubscriptionPlan.Builder` (2): m:createNonrecurring, m:createRecurring
+- `android.text.PrecomputedText` (2): m:@FloatRange, m:@IntRange
+- `android.util.TypedValue` (2): f:DATA_NULL_EMPTY, f:DATA_NULL_UNDEFINED
+- `android.view.MenuItem` (2): m:getIconTintBlendMode, m:setIconTintBlendMode
+- `android.view.ViewTreeObserver` (2): m:addOnSystemGestureExclusionRectsChangedListener, m:removeOnSystemGestureExclusionRectsChangedListener
+- `android.view.inspector.PropertyMapper` (2): m:mapIntEnum, m:mapIntFlag
+- `android.view.textclassifier.TextClassification` (2): m:@FloatRange, m:@IntRange
+- `android.view.textclassifier.TextClassification.Request` (2): m:@IntRange, m:getReferenceTime
+- `android.view.textclassifier.TextLanguage` (2): m:@FloatRange, m:@IntRange
+- `android.view.textclassifier.TextSelection` (2): m:@FloatRange, m:@IntRange
+- `android.webkit.WebViewDatabase` (2): m:getHttpAuthUsernamePassword, m:setHttpAuthUsernamePassword
+- `android.widget.TimePicker` (2): m:getHour, m:getMinute
+- `java.lang.Class` (2): m:getDeclaredAnnotation, m:toGenericString
+- `java.lang.reflect.Executable` (2): m:getGenericExceptionTypes, m:getParameters
+- `java.util.GregorianCalendar` (2): m:from, m:toZonedDateTime
+- `java.util.concurrent.atomic.AtomicInteger` (2): m:accumulateAndGet, m:getAndAccumulate
+- `java.util.concurrent.atomic.AtomicIntegerArray` (2): m:accumulateAndGet, m:getAndAccumulate
+- `java.util.concurrent.atomic.AtomicIntegerFieldUpdater` (2): m:accumulateAndGet, m:getAndAccumulate
+- `java.util.regex.Pattern` (2): m:asPredicate, f:UNICODE_CHARACTER_CLASS
+- `javax.net.ssl.SSLEngine` (2): m:getHandshakeApplicationProtocolSelector, m:setHandshakeApplicationProtocolSelector
+- `javax.net.ssl.SSLSocket` (2): m:getHandshakeApplicationProtocolSelector, m:setHandshakeApplicationProtocolSelector
+- `android.accounts.AbstractAccountAuthenticator` (1): f:KEY_CUSTOM_TOKEN_EXPIRY
+- `android.animation.Animator` (1): f:DURATION_INFINITE
+- `android.animation.ValueAnimator.AnimatorUpdateListener` (1): m:value
+- `android.app.FragmentController` (1): m:createController
+- `android.app.Instrumentation` (1): m:getProcessName
+- `android.app.KeyguardManager` (1): m:@RequiresPermission
+- `android.app.KeyguardManager.KeyguardLock` (1): m:@RequiresPermission
+- `android.app.Notification.BubbleMetadata` (1): m:@Dimension
+- `android.app.Notification.Builder` (1): m:setActions
+- `android.app.PendingIntent` (1): f:FLAG_IMMUTABLE
+- `android.app.UiModeManager` (1): f:ENABLE_CAR_MODE_ALLOW_SLEEP
+- `android.bluetooth.BluetoothAdapter` (1): m:@RequiresPermission
+- `android.bluetooth.BluetoothHeadset` (1): f:VENDOR_RESULT_CODE_COMMAND_ANDROID
+- `android.bluetooth.le.BluetoothLeScanner` (1): m:@RequiresPermission
+- `android.content.IntentFilter` (1): f:MATCH_CATEGORY_SCHEME_SPECIFIC_PART
+- `android.content.pm.PackageInstaller` (1): m:@RequiresPermission
+- `android.content.pm.PackageInstaller.SessionParams` (1): f:RESTRICTED_PERMISSIONS_ALL
+- `android.content.pm.SharedLibraryInfo` (1): m:@IntRange
+- `android.content.pm.ShortcutInfo` (1): m:getLocusId
+- `android.database.sqlite.SQLiteDatabase.OpenParams` (1): m:@IntRange
+- `android.drm.DrmManagerClient` (1): m:close
+- `android.graphics.ColorSpace.Connector` (1): m:@Size
+- `android.graphics.ColorSpace.Model` (1): m:@IntRange
+- `android.graphics.Outline` (1): m:offset
+- `android.graphics.Path` (1): m:@Size
+- `android.graphics.RenderNode` (1): m:@FloatRange
+- `android.graphics.Typeface` (1): m:@IntRange
+- `android.graphics.Typeface.CustomFallbackBuilder` (1): m:@IntRange
+- `android.graphics.drawable.AdaptiveIconDrawable` (1): m:setOpacity
+- `android.graphics.drawable.AnimatedVectorDrawable` (1): m:reset
+- `android.graphics.drawable.Drawable` (1): m:@IntRange
+- `android.graphics.drawable.Icon` (1): m:setTintBlendMode
+- `android.graphics.drawable.RippleDrawable` (1): f:RADIUS_AUTO
+- `android.graphics.fonts.Font` (1): m:@IntRange
+- `android.graphics.fonts.FontFamily` (1): m:@IntRange
+- `android.graphics.fonts.FontStyle` (1): m:@IntRange
+- `android.graphics.text.LineBreaker.Result` (1): m:@IntRange
+- `android.graphics.text.MeasuredText` (1): m:@FloatRange
+- `android.hardware.Camera` (1): f:CAMERA_ERROR_EVICTED
+- `android.hardware.SensorManager` (1): f:SENSOR_STATUS_NO_CONTACT
+- `android.hardware.biometrics.BiometricManager` (1): m:@RequiresPermission
+- `android.hardware.camera2.CameraCaptureSession.CaptureCallback` (1): m:onCaptureBufferLost
+- `android.hardware.camera2.CameraManager` (1): m:@RequiresPermission
+- `android.hardware.camera2.CameraManager.AvailabilityCallback` (1): m:onCameraAccessPrioritiesChanged
+- `android.hardware.camera2.CaptureFailure` (1): m:getPhysicalCameraId
+- `android.hardware.camera2.CaptureRequest` (1): m:isReprocess
+- `android.hardware.camera2.TotalCaptureResult` (1): m:getPhysicalCameraResults
+- `android.inputmethodservice.InputMethodService` (1): f:BACK_DISPOSITION_ADJUST_NOTHING
+- `android.location.GnssClock` (1): m:@FloatRange
+- `android.media.ImageReader` (1): m:discardFreeBuffers
+- `android.media.MediaCas.EventListener` (1): m:onSessionEvent
+- `android.media.MediaExtractor` (1): f:SAMPLE_FLAG_PARTIAL_FRAME
+- `android.media.MediaRecorder.VideoSource` (1): f:SURFACE
+- `android.media.MediaTimestamp` (1): m:@FloatRange
+- `android.net.IpPrefix` (1): m:@IntRange
+- `android.net.NetworkRequest.Builder` (1): m:setNetworkSpecifier
+- `android.net.VpnService` (1): f:SERVICE_META_DATA_SUPPORTS_ALWAYS_ON
+- `android.net.wifi.WifiConfiguration.GroupCipher` (1): f:GCMP_256
+- `android.net.wifi.WifiConfiguration.PairwiseCipher` (1): f:GCMP_256
+- `android.net.wifi.rtt.WifiRttManager` (1): m:@RequiresPermission
+- `android.os.Build` (1): m:@RequiresPermission
+- `android.os.PatternMatcher` (1): f:PATTERN_ADVANCED_GLOB
+- `android.os.RecoverySystem` (1): m:@RequiresPermission
+- `android.os.SystemClock` (1): m:currentGnssTimeClock
+- `android.os.Vibrator` (1): m:@RequiresPermission
+- `android.print.PageRange` (1): m:@IntRange
+- `android.print.PrintAttributes` (1): m:@IntRange
+- `android.print.PrintAttributes.MediaSize` (1): m:@IntRange
+- `android.print.PrintAttributes.Resolution` (1): m:@IntRange
+- `android.print.PrintDocumentInfo` (1): m:@IntRange
+- `android.print.PrintJobInfo` (1): m:@IntRange
+- `android.print.pdf.PrintedPdfDocument` (1): m:@IntRange
+- `android.provider.CalendarContract.SyncColumns` (1): f:MUTATORS
+- `android.provider.ContactsContract.ContactOptionsColumns` (1): f:PINNED
+- `android.provider.ContactsContract.Contacts.AggregationSuggestions.Builder` (1): m:addNameParameter
+- `android.provider.ContactsContract.DisplayNameSources` (1): f:STRUCTURED_PHONETIC_NAME
+- `android.provider.ContactsContract.QuickContact` (1): f:EXTRA_PRIORITIZED_MIMETYPE
+- `android.provider.FontsContract.FontInfo` (1): m:@IntRange
+- `android.provider.MediaStore.Audio.AlbumColumns` (1): f:ARTIST_ID
+- `android.provider.MediaStore.Audio.AudioColumns` (1): f:IS_AUDIOBOOK
+- `android.provider.MediaStore.Audio.Media` (1): f:ENTRY_CONTENT_TYPE
+- `android.provider.Telephony.Mms.Part` (1): f:CONTENT_URI
+- `android.provider.Telephony.MmsSms.PendingMessages` (1): f:SUBSCRIPTION_ID
+- `android.provider.Telephony.ThreadsColumns` (1): f:ARCHIVED
+- `android.renderscript.AllocationAdapter` (1): m:setX
+- `android.renderscript.Element.DataKind` (1): f:PIXEL_YUV
+- `android.renderscript.Element.DataType` (1): f:FLOAT_16
+- `android.renderscript.Sampler.Value` (1): f:MIRRORED_REPEAT
+- `android.renderscript.ScriptIntrinsicColorMatrix` (1): m:setAdd
+- `android.service.notification.ConditionProviderService` (1): m:notifyConditions
+- `android.service.notification.NotificationListenerService.Ranking` (1): m:getSmartActions
+- `android.service.voice.VoiceInteractionSession.AssistState` (1): m:@IntRange
+- `android.speech.RecognizerIntent` (1): f:EXTRA_PREFER_OFFLINE
+- `android.telecom.TelecomManager` (1): m:@RequiresPermission
+- `android.telephony.CellIdentityNr` (1): m:@IntRange
+- `android.telephony.CellSignalStrength` (1): m:@IntRange
+- `android.telephony.CellSignalStrengthCdma` (1): m:@IntRange
+- `android.telephony.CellSignalStrengthGsm` (1): m:@IntRange
+- `android.telephony.CellSignalStrengthLte` (1): m:@IntRange
+- `android.telephony.CellSignalStrengthNr` (1): m:@IntRange
+- `android.telephony.CellSignalStrengthTdscdma` (1): m:@IntRange
+- `android.telephony.CellSignalStrengthWcdma` (1): m:@IntRange
+- `android.telephony.SubscriptionManager` (1): m:@RequiresPermission
+- `android.telephony.SubscriptionPlan` (1): m:cycleIterator
+- `android.text.style.BulletSpan` (1): m:getColor
+- `android.text.style.DynamicDrawableSpan` (1): f:ALIGN_CENTER
+- `android.text.style.TextAppearanceSpan` (1): m:getTypeface
+- `android.text.style.TypefaceSpan` (1): m:getTypeface
+- `android.transition.Transition` (1): m:setMatchOrder
+- `android.util.AttributeSet` (1): m:getAttributeNamespace
+- `android.util.StatsLog` (1): m:@RequiresPermission
+- `android.view.Menu` (1): f:SUPPORTED_MODIFIERS_MASK
+- `android.view.SurfaceHolder` (1): m:lockHardwareCanvas
+- `android.view.SurfaceHolder.Callback2` (1): m:surfaceRedrawNeededAsync
+- `android.view.ViewConfiguration` (1): m:@FloatRange
+- `android.view.WindowInsets` (1): m:inset
+- `android.view.accessibility.AccessibilityNodeProvider` (1): f:HOST_VIEW_ID
+- `android.view.inputmethod.EditorInfo` (1): f:IME_FLAG_NO_PERSONALIZED_LEARNING
+- `android.view.inputmethod.InputMethodManager` (1): m:@RequiresPermission
+- `android.view.inputmethod.InputMethodSession` (1): m:updateCursorAnchorInfo
+- `android.view.textclassifier.ConversationAction` (1): m:@FloatRange
+- `android.view.textclassifier.ConversationActions.Message` (1): m:getReferenceTime
+- `android.view.textclassifier.ConversationActions.Message.Builder` (1): m:setReferenceTime
+- `android.view.textclassifier.ConversationActions.Request` (1): m:@IntRange
+- `android.view.textclassifier.TextClassification.Request.Builder` (1): m:setReferenceTime
+- `android.view.textclassifier.TextLinks` (1): m:apply
+- `android.view.textclassifier.TextLinks.TextLink` (1): m:@FloatRange
+- `android.view.textclassifier.TextSelection.Request` (1): m:@IntRange
+- `android.webkit.WebSettings.LayoutAlgorithm` (1): f:TEXT_AUTOSIZING
+- `android.widget.AbsListView` (1): m:@android.view.ViewDebug.ExportedProperty
+- `android.widget.Adapter` (1): m:getAutofillOptions
+- `android.widget.BaseAdapter` (1): m:setAutofillOptions
+- `android.widget.FrameLayout.LayoutParams` (1): f:UNSPECIFIED_GRAVITY
+- `android.widget.MediaController.MediaPlayerControl` (1): m:getAudioSessionId
+- `android.widget.NumberPicker` (1): m:@FloatRange
+- `android.widget.ProgressBar` (1): m:@android.view.ViewDebug.ExportedProperty
+- `android.widget.RemoteViews` (1): f:EXTRA_SHARED_ELEMENT_BOUNDS
+- `android.widget.ToggleButton` (1): m:@FloatRange
+- `android.widget.ViewFlipper` (1): m:@IntRange
+- `java.awt.font.NumericShaper` (1): m:getRangeSet
+- `java.lang.Byte` (1): f:BYTES
+- `java.lang.Character` (1): f:BYTES
+- `java.lang.Double` (1): f:BYTES
+- `java.lang.Float` (1): f:BYTES
+- `java.lang.Integer` (1): f:BYTES
+- `java.lang.Long` (1): f:BYTES
+- `java.lang.Short` (1): f:BYTES
+- `java.lang.annotation.ElementType` (1): f:TYPE_PARAMETER
+- `java.net.URLClassLoader` (1): m:close
+- `java.nio.channels.DatagramChannel` (1): m:setOption
+- `java.nio.channels.FileChannel` (1): m:open
+- `java.nio.channels.ServerSocketChannel` (1): m:setOption
+- `java.nio.channels.SocketChannel` (1): m:setOption
+- `java.security.KeyStore.Entry` (1): m:getAttributes
+- `java.security.Principal` (1): m:implies
+- `java.security.cert.CertPathBuilder` (1): m:getRevocationChecker
+- `java.security.cert.CertPathBuilderSpi` (1): m:engineGetRevocationChecker
+- `java.security.cert.CertPathValidator` (1): m:getRevocationChecker
+- `java.security.cert.CertPathValidatorException` (1): m:getReason
+- `java.security.cert.CertPathValidatorSpi` (1): m:engineGetRevocationChecker
+- `java.util.Arrays` (1): m:parallelPrefix
+- `javax.sql.CommonDataSource` (1): m:getParentLogger

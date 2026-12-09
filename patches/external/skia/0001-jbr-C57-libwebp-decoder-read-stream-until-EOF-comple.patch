@@ -1,0 +1,99 @@
+From bcab4ccded1f5642d1816dba9aa38907a81fa0cd Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Sat, 5 Dec 2026 09:26:35 +0300
+Subject: [PATCH] jbr [C57]: libwebp decoder read stream until EOF/complete
+
+Change-Id: I5eb9e5b4f2a9524711e21014cebc58f8e766d36b
+---
+ src/images/SkImageDecoder_libwebp.cpp | 50 ++++++++++++---------------
+ 1 file changed, 22 insertions(+), 28 deletions(-)
+
+diff --git a/src/images/SkImageDecoder_libwebp.cpp b/src/images/SkImageDecoder_libwebp.cpp
+index 3ca1254..3182a71 100644
+--- a/src/images/SkImageDecoder_libwebp.cpp
++++ b/src/images/SkImageDecoder_libwebp.cpp
+@@ -62,13 +62,17 @@ static const size_t WEBP_IDECODE_BUFFER_SZ = (1 << 16);
+ static bool webp_parse_header(SkStream* stream, int* width, int* height,
+                               int* alpha) {
+     unsigned char buffer[WEBP_VP8_HEADER_SIZE];
+-    const uint32_t contentSize = stream->getLength();
+-    const size_t len = stream->read(buffer, WEBP_VP8_HEADER_SIZE);
+-    const uint32_t read_bytes = (contentSize < WEBP_VP8_HEADER_SIZE) ?
+-        contentSize : WEBP_VP8_HEADER_SIZE;
+-    if (len != read_bytes) {
+-        return false; // can't read enough
++    // jbr [C57]: getLength() is InputStream.available() for Java streams -- read up to the header size, short reads included
++    size_t len = 0;
++    while (len < WEBP_VP8_HEADER_SIZE) {
++        const size_t n = stream->read(buffer + len, WEBP_VP8_HEADER_SIZE - len);
++        if (n == 0) break;
++        len += n;
++    }
++    if (len == 0) {
++        return false;
+     }
++    const uint32_t read_bytes = len;
+ 
+     WebPBitstreamFeatures features;
+     VP8StatusCode status = WebPGetFeatures(buffer, read_bytes, &features);
+@@ -171,11 +175,9 @@ static bool webp_idecode(SkStream* stream, WebPDecoderConfig& config) {
+         return false;
+     }
+ 
++    // jbr [C57]: read until EOF / until libwebp reports the image complete (getLength() is only available() for Java streams)
+     stream->rewind();
+-    const uint32_t contentSize = stream->getLength();
+-    const uint32_t read_buffer_size = (contentSize < WEBP_IDECODE_BUFFER_SZ) ?
+-        contentSize : WEBP_IDECODE_BUFFER_SZ;
+-    SkAutoMalloc srcStorage(read_buffer_size);
++    SkAutoMalloc srcStorage(WEBP_IDECODE_BUFFER_SZ);
+     unsigned char* input = (uint8_t*)srcStorage.get();
+     if (input == NULL) {
+         WebPIDelete(idec);
+@@ -183,33 +185,25 @@ static bool webp_idecode(SkStream* stream, WebPDecoderConfig& config) {
+         return false;
+     }
+ 
+-    uint32_t bytes_remaining = contentSize;
+-    while (bytes_remaining > 0) {
+-        const uint32_t bytes_to_read =
+-            (bytes_remaining < WEBP_IDECODE_BUFFER_SZ) ?
+-                bytes_remaining : WEBP_IDECODE_BUFFER_SZ;
+-
+-        const size_t bytes_read = stream->read(input, bytes_to_read);
++    bool complete = false;
++    for (;;) {
++        const size_t bytes_read = stream->read(input, WEBP_IDECODE_BUFFER_SZ);
+         if (bytes_read == 0) {
+             break;
+         }
+-
+-        VP8StatusCode status = WebPIAppend(idec, input, bytes_read);
+-        if (status == VP8_STATUS_OK || status == VP8_STATUS_SUSPENDED) {
+-            bytes_remaining -= bytes_read;
+-        } else {
++        const VP8StatusCode status = WebPIAppend(idec, input, bytes_read);
++        if (status == VP8_STATUS_OK) {
++            complete = true;
++            break;
++        }
++        if (status != VP8_STATUS_SUSPENDED) {
+             break;
+         }
+     }
+     srcStorage.free();
+     WebPIDelete(idec);
+     WebPFreeDecBuffer(&config.output);
+-
+-    if (bytes_remaining > 0) {
+-        return false;
+-    } else {
+-        return true;
+-    }
++    return complete;
+ }
+ 
+ static bool webp_get_config_resize(WebPDecoderConfig& config,
+-- 
+2.56.1
+

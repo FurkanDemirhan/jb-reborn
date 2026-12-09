@@ -1,0 +1,711 @@
+#!/usr/bin/env python3
+"""subagent: run reviewer jobs on the user's large-context reasoning model (docs/subagents/README.md).
+
+  scripts/subagent run ROLE --task "text" [--files f ...] [--dir D [--ext .java,.cpp]] [--diff GITARGS|-] [--log FILE[:TAIL]]
+                       [--out FILE] [--md] [--chunk TOKENS] [--max-input-tokens N] [--max-output-tokens N] [--no-stream] [--allow-entropy] [--dry-run]
+  scripts/subagent device --goal "smoke test org.example.app" [--pkg P ...] [--apk corpus/apks/x.apk] [--steps 40] [--effort medium]   # role 09: the model drives the phone through scripts/phone_ops.py
+  scripts/subagent batch JOBS.json         # list of {"role","task","files","dir","ext","diff","log","out"}; jobs run one after another
+  scripts/subagent show REPORT.json        # readable markdown of a report (findings sorted by severity, unverified marked)
+  scripts/subagent fp "pattern: why wrong"   # remember a false positive (fed into every later prompt)
+  scripts/subagent usage                   # token/time totals from docs/subagents/reviews/usage.jsonl
+  scripts/subagent scrub < in > out        # redact identifiers/secrets from text (use on phone logcat)
+  scripts/subagent selftest                # offline tests incl. a mock API server (no key, no network)
+ROLE = 01..08 or name (diff-reviewer, crash-triager, stub-auditor, api-gap-planner, build-log-analyst, secrets-auditor, compat-researcher, doc-keeper)
+Config ~/.jbr-subagent.json (chmod 600, never in the repo, never printed; override path with $JBR_SUBAGENT_CONFIG):
+  {"style": "openai"|"anthropic", "base_url": "https://host/v1", "model": "...", "api_key": "...", "max_output_tokens": 64000,
+   "reasoning_effort": "max", "context_window": 4000000, "timeout": 1800, "stream": true}
+One job at a time: a lock file serialises concurrent invocations (the single API key is the only worker)."""
+import argparse, fcntl, glob, hashlib, json, math, os, re, subprocess, sys, time, urllib.error, urllib.request
+
+R = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+D = os.path.join(R, "docs/subagents")
+REV = os.path.join(D, "reviews")
+CFG = os.environ.get("JBR_SUBAGENT_CONFIG") or os.path.expanduser("~/.jbr-subagent.json")
+LOCK = os.environ.get("JBR_SUBAGENT_LOCK") or os.path.expanduser("~/.jbr-subagent.lock")
+ROLES = {"01": "diff-reviewer", "02": "crash-triager", "03": "stub-auditor", "04": "api-gap-planner", "05": "build-log-analyst",
+         "06": "secrets-auditor", "07": "compat-researcher", "08": "doc-keeper", "09": "device-operator", "10": "bug-hunter", "11": "code-drafter", "12": "test-writer", "13": "work-planner", "14": "java-coder", "15": "native-coder", "16": "build-fixer", "17": "backport-porter", "18": "test-triager", "19": "art-crash-analyst", "20": "fix-verifier"}
+SEV = {"blocker": 0, "important": 1, "minor": 2, "nit": 3}
+DENY = [r"(^|/)vendor/.*/proprietary(/|$)", r"(^|/)artifacts/device/", r"\.(img|bin|mbn|ko|jks|keystore|p12|pem|key|pfx|tar|tgz|zip|apk|oat|odex|so|dex|jar|png|jpg|gz|xz|7z)$",
+        r"(^|/)\.mcp\.json$", r"(^|/)\.git/", r"(^|/)nv_data", r"(^|/)(efs|modem)(/|$)", r"(^|/)\.jbr-", r"id_rsa", r"\.env$", r"(^|/)out/", r"(^|/)corpus/apks/"]
+SCRUB = [(re.compile(r"\b(ghp_|gho_|ghu_|ghs_|github_pat_)[A-Za-z0-9_]{20,}"), "<redacted:github-token>"),
+         (re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}"), "<redacted:google-key>"), (re.compile(r"\bya29\.[0-9A-Za-z_\-]{20,}"), "<redacted:google-token>"),
+         (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "<redacted:aws-key>"), (re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}"), "<redacted:api-key>"),
+         (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S), "<redacted:private-key>"),
+         (re.compile(r"(?i)\b(imei|meid|esn)\b[^0-9\n]{0,12}(\d{14,17})"), r"\1 <redacted:imei>"),
+         (re.compile(r"\b[0-9a-f]{2}(:[0-9a-f]{2}){5}\b", re.I), "<redacted:mac>"),
+         (re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b"), "<redacted:email>"),
+         (re.compile(r"(?i)\b(password|passwd|secret|token|authorization|bearer)\b(\s*[:=]\s*|\s+)([^\s\"']{6,})"), r"\1\2<redacted>"),
+         (re.compile(r"\b4790[0-9a-f]{12}\b"), "<redacted:serial>")]
+
+def scrub(text):
+    for rx, rep in SCRUB: text = rx.sub(rep, text)
+    return text
+
+def entropy(s):
+    c = {}
+    for ch in s: c[ch] = c.get(ch, 0) + 1
+    return -sum(v / len(s) * math.log2(v / len(s)) for v in c.values())
+
+def suspicious(text):
+    """high-entropy mixed letter+digit tokens that survived the scrubber (keys we do not know the format of)"""
+    out = []
+    for m in re.finditer(r"[A-Za-z0-9+/=_\-]{40,}", text):
+        t = m.group(0)
+        if re.fullmatch(r"[0-9a-f]+", t) or "/" in t and t.count("/") > 3 or t.count("_") > 4: continue
+        if re.fullmatch(r"[a-z0-9_]+", t) or re.fullmatch(r"[A-Z0-9_]+", t) or re.fullmatch(r"[A-Za-z_]+[A-Za-z0-9_]*", t) and "_" in t and t.count("_") >= 2: continue   # snake_case / CONSTANT identifiers
+        if re.search(r"[A-Za-z]", t) and re.search(r"[0-9]", t) and entropy(t) > 4.5: out.append((text.count("\n", 0, m.start()) + 1, len(t)))
+    return out
+
+def denied(path):
+    ap = os.path.abspath(path); rel = os.path.relpath(ap, R) if ap.startswith(R) else path
+    return any(re.search(p, rel) for p in DENY)
+
+def role_name(r):
+    r = ROLES.get(r, r)
+    if r not in ROLES.values(): sys.exit("unknown role: %s" % r)
+    return r
+
+def read(p): return open(p, encoding="utf-8", errors="replace").read()
+
+def role_file(name):
+    for k, v in ROLES.items():
+        if v == name: return os.path.join(D, "roles", "%s-%s.md" % (k, v))
+
+def system_prompt(role):
+    fp = os.path.join(REV, "false-positives.md")
+    fps = "\n\n# KNOWN FALSE POSITIVES (do not report these again)\n" + read(fp) if os.path.exists(fp) and read(fp).strip() else ""
+    return "\n\n".join([read(os.path.join(D, "RULES.md")), read(os.path.join(D, "PROJECT-BRIEF.md")), read(role_file(role)), read(os.path.join(D, "schemas.md"))]) + fps
+
+def numbered(text): return "\n".join("%5d| %s" % (i + 1, l) for i, l in enumerate(text.split("\n")))
+def est_tokens(*texts): return int(sum(len(t) for t in texts) / 3.5)
+
+def collect(files, dirs, exts):
+    """-> (units [(label, text)], paths, skipped)"""
+    paths, skipped = [], []
+    cand = list(files or [])
+    for d in dirs or []:
+        for root, _, fs in os.walk(d):
+            for f in sorted(fs):
+                if not exts or any(f.endswith(e) for e in exts): cand.append(os.path.join(root, f))
+    for f in cand:
+        for p in sorted(glob.glob(f)) or [f]:
+            if os.path.isdir(p) or not os.path.exists(p): continue
+            if denied(p): skipped.append(p); continue
+            if p not in paths: paths.append(p)
+    units = []
+    for p in paths:
+        rel = os.path.relpath(os.path.abspath(p), R)
+        units.append((rel, "=== FILE %s ===\n%s\n=== END FILE ===" % (rel, numbered(scrub(read(p))))))
+    return units, paths, skipped
+
+def diff_units(text):
+    parts = re.split(r"(?m)^(?=diff --git )", text)
+    return [("diff:" + (re.match(r"diff --git a/(\S+)", p).group(1) if p.startswith("diff --git") else "header"), p) for p in parts if p.strip()]
+
+def build_jobs(task, units, diff_text, log, cap, chunk):
+    """split the material into prompts that each fit `chunk` tokens (a role prompt is added by the caller); returns [(user_prompt, labels)]"""
+    mats = list(units) + (diff_units(scrub(diff_text)) if diff_text else [])
+    if log:
+        path, _, tail = log.partition(":"); text = read(path)
+        if tail: text = "\n".join(text.split("\n")[-int(tail):])
+        mats.append(("log:" + os.path.basename(path), "=== LOG %s ===\n%s\n=== END LOG ===" % (os.path.basename(path), scrub(text))))
+    head = "# TASK\n" + task
+    jobs, cur, curtok = [], [], est_tokens(head)
+    for label, text in mats:
+        t = est_tokens(text)
+        if cur and curtok + t > chunk: jobs.append(cur); cur, curtok = [], est_tokens(head)
+        cur.append((label, text)); curtok += t
+    if cur or not jobs: jobs.append(cur)
+    out = []
+    for i, c in enumerate(jobs):
+        h = head + ("\n\n(part %d of %d of the material: report only on what is in this part)" % (i + 1, len(jobs)) if len(jobs) > 1 else "")
+        out.append((h + "\n\n" + "\n\n".join(t for _, t in c), [l for l, _ in c]))
+    return out
+
+def load_cfg():
+    if not os.path.exists(CFG): sys.exit("no %s (see the usage text)" % CFG)
+    if os.stat(CFG).st_mode & 0o077: sys.exit("%s must be chmod 600" % CFG)
+    c = json.load(open(CFG))
+    for k in ("style", "base_url", "model", "api_key"):
+        if not c.get(k): sys.exit("config key missing: " + k)
+    return c
+
+def endpoint(cfg, anth):
+    b = cfg["base_url"].rstrip("/"); v1 = b.endswith("/v1")
+    return b + (("/messages" if v1 else "/v1/messages") if anth else ("/chat/completions" if v1 else "/v1/chat/completions"))
+
+def call(cfg, system, user, max_out, stream=True, effort=None):
+    """-> (text, usage, finish_reason, error)"""
+    anth = cfg["style"] == "anthropic"
+    if anth:
+        body = {"model": cfg["model"], "max_tokens": max_out, "system": system, "messages": user if isinstance(user, list) else [{"role": "user", "content": user}]}
+        hdr = {"x-api-key": cfg["api_key"], "anthropic-version": "2023-06-01", "content-type": "application/json"}
+    else:
+        body = {"model": cfg["model"], "max_tokens": max_out, "messages": [{"role": "system", "content": system}] + (user if isinstance(user, list) else [{"role": "user", "content": user}])}
+        if effort or cfg.get("reasoning_effort"): body["reasoning_effort"] = effort or cfg["reasoning_effort"]
+        hdr = {"authorization": "Bearer " + cfg["api_key"], "content-type": "application/json"}
+    use_stream = stream and cfg.get("stream", True)
+    err = None
+    for attempt in range(4):
+        b = dict(body)
+        if use_stream:
+            b["stream"] = True
+            if not anth: b["stream_options"] = {"include_usage": True}
+        try:
+            rq = urllib.request.Request(endpoint(cfg, anth), json.dumps(b).encode(), hdr)
+            resp = urllib.request.urlopen(rq, timeout=int(cfg.get("timeout", 1800)))
+            if not use_stream:
+                d = json.load(resp)
+                if anth: return "".join(x.get("text", "") for x in d.get("content", [])), d.get("usage", {}), d.get("stop_reason"), None
+                ch = d["choices"][0]; return ch["message"].get("content") or "", d.get("usage", {}), ch.get("finish_reason"), None
+            text, usage, fin, last = [], {}, None, time.time(); t_start = last
+            for raw in resp:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"): continue
+                payload = line[5:].strip()
+                if payload == "[DONE]": break
+                try: ev = json.loads(payload)
+                except Exception: continue
+                if anth:
+                    if ev.get("type") == "content_block_delta": text.append(ev.get("delta", {}).get("text", ""))
+                    elif ev.get("type") == "message_delta": usage.update(ev.get("usage", {})); fin = ev.get("delta", {}).get("stop_reason") or fin
+                    elif ev.get("type") == "message_start": usage.update(ev.get("message", {}).get("usage", {}))
+                else:
+                    if ev.get("usage"): usage = ev["usage"]
+                    for ch in ev.get("choices") or []:
+                        text.append((ch.get("delta") or {}).get("content") or ""); fin = ch.get("finish_reason") or fin
+                if not any(text) and time.time() - t_start > int(cfg.get("reasoning_watchdog", 1500)): raise TimeoutError("reasoning runaway: no answer text after %ds" % (time.time() - t_start))
+                if time.time() - last > 60: print("  ... receiving (%d chars)" % sum(map(len, text)), file=sys.stderr); last = time.time()
+            return "".join(text), usage, fin, None
+        except urllib.error.HTTPError as e:
+            body_txt = ""
+            try: body_txt = e.read().decode("utf-8", "replace")[:300]
+            except Exception: pass
+            err = "HTTP %d %s" % (e.code, re.sub(r"(sk-|key)[A-Za-z0-9_\-]{8,}", "<redacted>", body_txt))
+            if e.code == 400 and use_stream and "stream" in body_txt.lower(): use_stream = False; continue   # provider without streaming
+            if e.code in (400, 401, 403, 404): break
+            wait = int(e.headers.get("Retry-After", "0") or 0) if e.code == 429 else 0
+            time.sleep(max(wait, 10 * (attempt + 1)))
+        except Exception as e:
+            err = type(e).__name__ + ": " + str(e)[:120]
+            time.sleep(10 * (attempt + 1))
+    return None, {}, None, err
+
+def wrap_list(o, role):
+    return {"role": role, "status": "ok", "summary": "%d item(s)" % len(o), "triage": o} if isinstance(o, list) else o
+
+def extract_json(text):
+    t = re.sub(r"^```(?:json)?\s*|\s*```$", "", (text or "").strip())
+    try: return json.loads(t)
+    except Exception: pass
+    a, b = t.find("{"), t.rfind("}")
+    if a >= 0 and b > a:
+        try: return json.loads(t[a:b + 1])
+        except Exception: return None
+    return None
+
+def extract_blocks(text):
+    """role 12/14/15/17 may answer with source blocks instead of JSON strings (no escaping problems, truncation loses only the last file):
+       === FILE: rel/path.java ===\n<source>\n=== END FILE ===   ...   === META ===\n{json}"""
+    files = []
+    for m in re.finditer(r"=== FILE: (\S+) ===\n(.*?)\n=== END FILE ===", text or "", re.S):
+        files.append({"path": m.group(1), "content": m.group(2) + "\n", "why": ""})
+    if not files: return None
+    obj = {"role": "block-writer", "status": "ok", "new_files": files, "summary": "%d file(s)" % len(files)}
+    mm = re.search(r"=== META ===\s*(\{.*\})", text, re.S)
+    if mm:
+        try: obj.update({k: v for k, v in json.loads(mm.group(1)).items() if k != "new_files"})
+        except Exception: pass
+    return obj
+
+def verify_findings(obj, paths, diff_text):
+    """flag findings whose quoted snippet is not at file:line (hallucination guard); returns the count of unverified"""
+    texts = {os.path.relpath(os.path.abspath(p), R): read(p).split("\n") for p in paths if os.path.isfile(p)}
+    dtext = diff_text or ""
+    n = 0
+    for o in (obj if isinstance(obj, list) else [obj]):
+        for f in (o.get("findings") or []) if isinstance(o, dict) else []:
+            snip = (f.get("snippet") or "").strip().split("\n")[0].strip()[:60]
+            lines = texts.get(f.get("file", "")); ln = f.get("line") or 1
+            if lines is not None: ok = bool(snip and any(snip in l for l in lines[max(0, ln - 4):ln + 3]))
+            elif dtext: ok = bool(snip) and snip in dtext
+            else: ok = None
+            f["unverified"] = ok is False; n += ok is False
+    return n
+
+def merge(parts):
+    if len(parts) == 1: return parts[0]
+    base = dict(parts[0]); seen, fs = set(), []
+    for p in parts:
+        for f in p.get("findings") or []:
+            k = (f.get("file"), f.get("line"), (f.get("snippet") or "")[:40])
+            if k not in seen: seen.add(k); fs.append(f)
+    fs.sort(key=lambda f: SEV.get(f.get("severity"), 9))
+    base["findings"] = fs
+    for k in ("observations", "questions", "needs", "needs-user"):
+        base[k] = [x for p in parts for x in (p.get(k) or [])]
+    base["summary"] = " | ".join(p.get("summary", "") for p in parts)[:1500]
+    base["status"] = "needs-user" if any(p.get("status") == "needs-user" for p in parts) else base.get("status", "ok")
+    base["parts"] = len(parts)
+    return base
+
+def to_md(o):
+    L = ["# %s — %s" % (o.get("role", "report"), o.get("status", "?")), "", o.get("summary", ""), ""]
+    for n in o.get("needs-user") or []: L.append("**NEEDS USER:** %s at %s — %s" % (n.get("kind"), n.get("where"), n.get("why")))
+    for f in sorted(o.get("findings") or [], key=lambda f: SEV.get(f.get("severity"), 9)):
+        L += ["## %s [%s] %s:%s%s" % (f.get("severity", "?").upper(), f.get("id", ""), f.get("file"), f.get("line"), "  (UNVERIFIED)" if f.get("unverified") else ""),
+              "`%s`" % (f.get("snippet") or "").replace("`", "'")[:200], "- fact: %s" % f.get("fact", ""), "- why: %s" % f.get("why", ""),
+              "- impact: %s (confidence %s, trap %s)" % (f.get("impact", ""), f.get("confidence"), f.get("trap"))]
+        if f.get("fix_sketch"): L += ["```", f["fix_sketch"], "```"]
+        if f.get("verify"): L.append("- verify: " + f["verify"])
+        L.append("")
+    for t in o.get("triage") or []:
+        rc = t.get("root_cause") or {}; sf = t.get("suggested_fix") or {}
+        fx = sf.get("sketch") if isinstance(sf, dict) else sf
+        L += ["## %s -> %s" % (t.get("app"), t.get("classification")), "- cause: %s" % (rc.get("fact") if isinstance(rc, dict) else rc), "- missing_api: %s" % json.dumps(t.get("missing_api"))[:300], "- fix: %s" % (str(fx)[:500] if fx else "-"), ""]
+    for k in ("observations", "questions", "needs"):
+        if o.get(k): L += ["### " + k] + ["- %s" % x for x in o[k]] + [""]
+    return "\n".join(L)
+
+class Lock:
+    """one slot per concurrent request the API key allows (config "concurrency", default 1); a job waits for a free slot.
+    low=True (bulk test-writer jobs) never takes a slot while a normal-priority job is waiting (marker LOCK.hi.<pid>)."""
+    def __init__(self, low=False): self.low = low
+    def _hi_waiting(self):
+        import glob
+        for m in glob.glob(LOCK + ".hi.*"):
+            try: os.kill(int(m.rsplit(".", 1)[1]), 0); return True
+            except (OSError, ValueError):
+                try: os.unlink(m)
+                except OSError: pass
+        return False
+    def __enter__(self):
+        try: n = max(1, int(json.load(open(CFG)).get("concurrency", 1)))
+        except Exception: n = 1
+        t0 = time.time(); mark = LOCK + ".hi.%d" % os.getpid()
+        if not self.low: open(mark, "w").close()
+        gate = None
+        if self.low:   # only ONE low-priority waiter competes for a slot at a time (older normal-priority jobs have no marker)
+            gate = open(LOCK + ".gate", "w"); fcntl.flock(gate, fcntl.LOCK_EX)
+        try:
+            while True:
+                if not (self.low and self._hi_waiting()):
+                    for i in range(n):
+                        f = open(LOCK + (".%d" % i if i else ""), "w")
+                        try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB); self.f = f; return self
+                        except OSError: f.close()
+                if time.time() - t0 > 86400: sys.exit("no free subagent slot after 24 h")
+                time.sleep(5)
+        finally:
+            if gate: gate.close()
+            if not self.low:
+                try: os.unlink(mark)
+                except OSError: pass
+    def __exit__(self, *a): fcntl.flock(self.f, fcntl.LOCK_UN); self.f.close()
+
+def log_usage(rec):
+    os.makedirs(REV, exist_ok=True)
+    open(os.path.join(REV, "usage.jsonl"), "a").write(json.dumps(rec) + "\n")
+
+
+# ================= job registry, ledger, presets (shared by the CLI and scripts/subagent-mcp.py) =================
+JOBS = os.path.join(R, "artifacts/subagent/jobs")
+LEDGER = os.path.join(REV, "ledger.jsonl")
+
+def job_path(jid): return os.path.join(JOBS, jid + ".json")
+def job_new(meta):
+    os.makedirs(JOBS, exist_ok=True)
+    jid = time.strftime("%m%d-%H%M%S") + "-" + hashlib.sha1((str(time.time()) + json.dumps(meta, sort_keys=True, default=str)).encode()).hexdigest()[:5]
+    meta = dict(meta, id=jid, status="queued", created=time.strftime("%Y-%m-%dT%H:%M:%S"))
+    json.dump(meta, open(job_path(jid), "w"), indent=1); return jid
+def job_get(jid):
+    p = job_path(jid)
+    if not os.path.exists(p):
+        c = sorted(glob.glob(os.path.join(JOBS, "*" + jid + "*.json")))
+        if len(c) != 1: return None
+        p = c[0]
+    return json.load(open(p))
+def job_set(jid, **kw):
+    m = job_get(jid) or {"id": jid}; m.update(kw); json.dump(m, open(job_path(m["id"]), "w"), indent=1); return m
+def job_alive(m):
+    try: os.kill(int(m.get("pid") or 0), 0); return True
+    except Exception: return False
+def jobs_list(limit=30):
+    out = []
+    for p in sorted(glob.glob(os.path.join(JOBS, "*.json")))[-limit:]:
+        m = json.load(open(p))
+        if m.get("status") in ("queued", "running") and m.get("pid") and not job_alive(m): m["status"] = "failed"; m["error"] = m.get("error") or "process died"; job_set(m["id"], status="failed", error=m["error"])
+        out.append(m)
+    return out
+def job_wait(jid, timeout):
+    t0 = time.time()
+    while True:
+        m = job_get(jid)
+        if m is None: return None
+        if m.get("status") in ("queued", "running") and m.get("pid") and not job_alive(m): m = job_set(m["id"], status="failed", error="process died")
+        if m.get("status") not in ("queued", "running") or time.time() - t0 >= timeout: return m
+        time.sleep(2)
+
+def ledger_read():
+    return [json.loads(l) for l in open(LEDGER)] if os.path.exists(LEDGER) else []
+def ledger_write(rows):
+    os.makedirs(REV, exist_ok=True); open(LEDGER, "w").write("".join(json.dumps(r) + "\n" for r in rows))
+def ledger_add(obj, out):
+    rel = os.path.relpath(os.path.abspath(out), R); rows = ledger_read(); have = {(r["report"], r["id"]) for r in rows}; n = 0
+    for f in (obj.get("findings") or []):
+        if (rel, f.get("id")) in have: continue
+        rows.append({"report": rel, "id": f.get("id"), "severity": f.get("severity"), "file": f.get("file"), "line": f.get("line"), "unverified": bool(f.get("unverified")),
+                     "what": ((f.get("fact") or f.get("why") or "")[:200]), "snippet": (f.get("snippet") or "")[:100], "status": "open", "note": ""}); n += 1
+    ledger_write(rows); return n
+def ledger_mark(report, fid, status, note=""):
+    if status not in ("open", "fixed", "fp", "wontfix", "later"): raise SystemExit("status: open|fixed|fp|wontfix|later")
+    rows = ledger_read(); hit = 0
+    for r in rows:
+        if r["id"] == fid and (report in r["report"]): r["status"] = status; r["note"] = note; hit += 1
+        if hit and status == "fp" and r["id"] == fid and report in r["report"] and note:
+            open(os.path.join(REV, "false-positives.md"), "a").write("- %s (%s): %s\n" % (r.get("file", "?"), r.get("snippet", "")[:60], note))
+    ledger_write(rows); return hit
+def ledger_text(open_only=True):
+    rows = [r for r in ledger_read() if not open_only or r["status"] in ("open", "later")]
+    rows.sort(key=lambda r: (SEV.get(r.get("severity"), 9), r["report"]))
+    return "\n".join("%-9s %-6s %s#%s  %s:%s  %s%s" % (r.get("severity") or "?", r["status"], os.path.basename(r["report"]).replace(".json", ""), r["id"], os.path.basename(r.get("file") or "?"), r.get("line"), r["what"][:110], "  [UNVERIFIED]" if r.get("unverified") else "") for r in rows) or "(ledger empty)"
+
+def _marked(root, rx, minhits, skip=lambda p: False):
+    out = []
+    for dp, _, fs in os.walk(root):
+        if "/out/" in dp or "/tests" in dp: continue
+        for f in fs:
+            if not f.endswith(".java"): continue
+            p = os.path.join(dp, f)
+            try: t = read(p)
+            except Exception: continue
+            if skip(t) or len(re.findall(rx, t)) < minhits: continue
+            out.append(p)
+    return out
+
+def stub_digest(root, out):
+    """digest of the generated default-behaviour stubs (class header + state fields + stub signatures): ~90K tokens for all of frameworks/base"""
+    parts = []
+    for dp, _, fs in os.walk(root):
+        if "/out/" in dp or "/tests" in dp: continue
+        for f in fs:
+            if not f.endswith(".java"): continue
+            p = os.path.join(dp, f)
+            try: t = read(p)
+            except Exception: continue
+            if "jbr-stubgen begin" not in t: continue
+            blk = t.split("jbr-stubgen begin", 1)[1].split("jbr-stubgen end", 1)[0]
+            ms = [l.strip() for l in blk.split("\n") if l.strip().startswith(("public", "protected"))]
+            if not ms: continue
+            hdr = [l.strip() for l in t.split("\n") if re.match(r"^(public |abstract |final )*(class|interface|enum) ", l)][:1]
+            flds = [l.strip() for l in t.split("jbr-stubgen begin")[0].split("\n") if re.match(r"^\s+(private|protected|public)? ?(static )?(final )?[\w<>\[\], .?]+ m[A-Z]\w*( =.*)?;", l)][:10]
+            parts.append("=== %s\n%s\nfields: %s\nstubs:\n%s\n" % (os.path.relpath(p, root), hdr[0] if hdr else "?", "; ".join(flds)[:400], "\n".join(ms)))
+    os.makedirs(os.path.dirname(out), exist_ok=True); open(out, "w").write("\n".join(parts)); return out
+
+def preset(name):
+    """-> dict(files, dir, ext, chunk, hint) for a named context set"""
+    A = os.path.join(R, "aosp-art")
+    if name == "overlay-compat": return dict(dir=["overlay/jbr-compat-src"], ext=".java", chunk=700000)
+    if name == "framework-handwritten": return dict(files=[os.path.relpath(p, R) for p in _marked(A + "/frameworks/base", r"jbr \[(?:compat|C\d|A\d)", 8, lambda t: "Generated by scripts/api-stubgen" in t[:200])], chunk=900000)
+    if name == "framework-stub-digest": return dict(files=[os.path.relpath(stub_digest(A + "/frameworks/base", os.path.join(R, "artifacts/scratch/fw-stub-digest.txt")), R)])
+    if name == "libcore-stubs": return dict(files=[os.path.relpath(p, R) for p in _marked(A + "/libcore/luni/src/main/java", r"jbr-stubgen begin", 1)], chunk=900000)
+    if name == "native": return dict(dir=["scripts/art/libc-compat/src"], ext=".c,.h", files=["aosp-4.2.2/bionic/linker/linker.cpp", "aosp-4.2.2/bionic/linker/dlfcn.c", "aosp-4.2.2/bionic/linker/linker.h"], chunk=900000)
+    if name == "tooling": return dict(dir=["publish"], files=sorted(glob.glob(os.path.join(R, "scripts/*.py")) + glob.glob(os.path.join(R, "scripts/art/*.sh")) + glob.glob(os.path.join(R, "scripts/art/fw/*.py")) + [os.path.join(R, "scripts/subagent")]), chunk=900000)
+    if name == "docs": return dict(files=["CLAUDE.md"] + sorted(glob.glob(os.path.join(R, "docs/*.md"))), chunk=900000)
+    if name == "api-gap": return dict(files=["docs/API-GAP-FULL.md", "docs/STUB-AUDIT.md", "corpus/gap-built.md", "docs/HANDOFF.md", "docs/04-backport-and-app-compat.md"])
+    sys.exit("unknown preset %r; presets: overlay-compat framework-handwritten framework-stub-digest libcore-stubs native tooling docs api-gap" % name)
+PRESETS = "overlay-compat framework-handwritten framework-stub-digest libcore-stubs native tooling docs api-gap".split()
+
+def commit_context(spec):
+    """'REPO_DIR SHA' -> (diff text, [changed files that still exist, repo-relative to R])"""
+    repo, _, sha = spec.rpartition(" ")
+    repo = repo or "."
+    diff = subprocess.run(["git", "-C", os.path.join(R, repo), "show", sha], capture_output=True, text=True).stdout
+    names = subprocess.run(["git", "-C", os.path.join(R, repo), "show", "--name-only", "--pretty=format:", sha], capture_output=True, text=True).stdout.split()
+    return diff, [os.path.join(repo, n) for n in names if os.path.isfile(os.path.join(R, repo, n)) and not n.endswith((".patch", ".img"))]
+
+def run_job(a):
+    a = dict(a)
+    if a.get("preset"):
+        pr = preset(a["preset"])
+        for k in ("files", "dir", "ext", "chunk"):
+            if k in pr and not a.get(k): a[k] = pr[k]
+    commit_diff = None
+    if a.get("commit"):
+        commit_diff, cfiles = commit_context(a["commit"]); a["files"] = list(a.get("files") or []) + cfiles
+    role = role_name(a["role"]); system = system_prompt(role)
+    if a.get("facts"): a["task"] += "\n\nFACTS (verified by the rom-agent, treat as true): " + a["facts"]
+    units, paths, skipped = collect(a.get("files"), a.get("dir"), (a.get("ext") or "").split(",") if a.get("ext") else None)
+    diff = a.get("diff"); diff_text = commit_diff
+    if diff: diff_text = sys.stdin.read() if diff == "-" else subprocess.run(["git"] + diff.split(), cwd=R, capture_output=True, text=True).stdout
+    cap = int(a.get("max_input_tokens") or 3500000); chunk = int(a.get("chunk") or cap)
+    jobs = build_jobs(a["task"], units, diff_text, a.get("log"), cap, min(chunk, cap) - est_tokens(system))
+    if skipped: jobs = [(u + "\n\n(files withheld by the deny-list: %s)" % ", ".join(skipped), l) for u, l in jobs]
+    tot = sum(est_tokens(system, u) for u, _ in jobs)
+    print("role %s: %d prompt(s), ~%d input tokens in total (cap %d per prompt)%s" % (role, len(jobs), tot, cap, "; withheld: %d" % len(skipped) if skipped else ""), file=sys.stderr)
+    for u, _ in jobs:
+        if est_tokens(system, u) > cap: sys.exit("a single file/diff part exceeds the cap: shrink the context")
+        sus = suspicious(u)
+        if sus and not a.get("allow_entropy"): sys.exit("possible secret-like tokens left after scrubbing (line, length): %s — inspect, or --allow-entropy" % sus[:5])
+    if a.get("dry_run"):
+        for i, (u, labels) in enumerate(jobs):
+            print("--- prompt %d: ~%d tokens, %d item(s): %s" % (i + 1, est_tokens(system, u), len(labels), ", ".join(labels[:8]) + (" ..." if len(labels) > 8 else "")), file=sys.stderr)
+        return None
+    cfg = load_cfg(); max_out = int(a.get("max_output_tokens") or cfg.get("max_output_tokens", 8000))
+    out = a.get("out") or os.path.join(REV, time.strftime("%Y%m%d-%H%M%S") + "-" + role + ".json")
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    parts, t0 = [], time.time()
+    with Lock(low=(role == "test-writer")):
+        for i, (u, labels) in enumerate(jobs):
+            t1 = time.time()
+            ladder = ["max", "high", "medium", "low"]
+            eff = a.get("effort") or (cfg.get("effort_by_role") or {}).get(role) or cfg.get("reasoning_effort") or "high"
+            while True:
+                text, usage, fin, err = call(cfg, system, u, max_out, stream=not a.get("no_stream"), effort=eff)
+                log_usage({"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "role": role, "part": i + 1, "of": len(jobs), "est_in": est_tokens(system, u), "usage": usage, "effort": eff,
+                           "finish": fin, "seconds": int(time.time() - t1), "error": err, "model": cfg["model"]})
+                empty = text is not None and not text.strip()
+                if empty and fin in ("length", "max_tokens") and eff in ladder[:-1]:   # the whole output budget went into reasoning: think less, answer
+                    nxt = ladder[ladder.index(eff) + 1]; print("  empty answer (reasoning used the whole %d-token limit at effort=%s): retrying with effort=%s" % (max_out, eff, nxt), file=sys.stderr)
+                    eff = nxt; t1 = time.time(); continue
+                if empty and fin in ("length", "max_tokens") and not a.get("_nudged"):   # lowest effort and still all reasoning: nudge the model to write
+                    a["_nudged"] = True; print("  still empty at the lowest effort: retrying once with a 'stop deliberating' note", file=sys.stderr)
+                    u = u + "\n\n(NOTE: the previous attempt spent its whole output budget thinking and produced nothing. Think for at most five short sentences, then write the answer immediately in the required format.)"
+                    t1 = time.time(); continue
+                break
+            if text is None: json.dump({"role": role, "status": "failed", "error": err}, open(out, "w"), indent=1); sys.exit("job failed: %s" % err)
+            obj = wrap_list(extract_json(text), role) or extract_blocks(text)
+            for retry in range(2):                                   # a dropped stream (no finish reason) or an unparsable answer is retried
+                if isinstance(obj, dict) or fin in ("length", "max_tokens"): break
+                print("  unusable answer (finish=%s, %d chars): retry %d" % (fin, len(text or ""), retry + 1), file=sys.stderr)
+                text, usage, fin, err = call(cfg, system, u, max_out, stream=not a.get("no_stream"), effort=eff)
+                log_usage({"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "role": role, "part": i + 1, "of": len(jobs), "usage": usage, "effort": eff, "finish": fin, "seconds": int(time.time() - t1), "error": err, "model": cfg["model"], "retry": retry + 1})
+                if text is None: break
+                obj = wrap_list(extract_json(text), role) or extract_blocks(text)
+            if text is None: json.dump({"role": role, "status": "failed", "error": err}, open(out, "w"), indent=1); sys.exit("job failed: %s" % err)
+            if obj is None or not isinstance(obj, dict):
+                open(out + ".raw.txt", "w").write(text); json.dump({"role": role, "status": "needs-manual-read", "finish": fin}, open(out, "w"), indent=1)
+                sys.exit("malformed/empty JSON (finish=%s); raw text in %s.raw.txt" % (fin, out))
+            if fin in ("length", "max_tokens"): obj.setdefault("observations", []).append("answer was truncated by the output limit")
+            parts.append(obj)
+    obj = merge(parts); unv = verify_findings(obj, paths, diff_text)
+    obj["_meta"] = {"parts": len(parts), "seconds": int(time.time() - t0), "unverified": unv}
+    json.dump(obj, open(out, "w"), indent=1)
+    obj["_meta"]["ledger_new"] = ledger_add(obj, out)
+    if a.get("md") or a.get("job"): open(out[:-5] + ".md" if out.endswith(".json") else out + ".md", "w").write(to_md(obj))
+    print("ok -> %s (%d finding(s), %d unverified, %ds)" % (out, len(obj.get("findings") or []), unv, obj["_meta"]["seconds"]), file=sys.stderr)
+    return obj
+
+RUN_KEYS = ("role", "task", "files", "dir", "ext", "diff", "log", "out", "md", "chunk", "max_input_tokens", "max_output_tokens", "no_stream", "allow_entropy", "dry_run", "effort", "facts", "preset", "commit")
+def cmd_run(a):
+    args = {k: getattr(a, k, None) for k in RUN_KEYS}
+    if a.bg:                                                   # detached job: print the id, work in a child process
+        args["out"] = args["out"] or os.path.join(REV, time.strftime("%Y%m%d-%H%M%S") + "-" + role_name(a.role) + ".json"); args["md"] = True
+        jid = job_new({"role": role_name(a.role), "task": a.task[:300], "out": args["out"], "preset": a.preset})
+        os.makedirs(JOBS, exist_ok=True); lf = open(os.path.join(JOBS, jid + ".log"), "w")
+        argv = [sys.executable, os.path.abspath(__file__), "run", a.role, "--task", a.task, "--out", args["out"], "--md", "--job", jid]
+        for k, flag in (("files", "--files"), ("dir", "--dir")):
+            if args[k]: argv += [flag] + list(args[k])
+        for k in ("ext", "diff", "log", "chunk", "max_input_tokens", "max_output_tokens", "effort", "facts", "preset", "commit"):
+            if args[k] is not None: argv += ["--" + k.replace("_", "-"), str(args[k])]
+        for k, flag in (("no_stream", "--no-stream"), ("allow_entropy", "--allow-entropy")):
+            if args[k]: argv.append(flag)
+        pr = subprocess.Popen(argv, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True, cwd=R)
+        job_set(jid, pid=pr.pid, status="running", started=time.strftime("%Y-%m-%dT%H:%M:%S"))
+        print(json.dumps({"job_id": jid, "out": args["out"]})); return
+    jid = getattr(a, "job", None)
+    if jid: job_set(jid, pid=os.getpid(), status="running")
+    try:
+        obj = run_job(args)
+    except SystemExit as e:
+        if jid: job_set(jid, status="failed", error=str(e)[:500], finished=time.strftime("%Y-%m-%dT%H:%M:%S"))
+        raise
+    if jid and obj is not None:
+        job_set(jid, status="done", finished=time.strftime("%Y-%m-%dT%H:%M:%S"), findings=len(obj.get("findings") or []), unverified=(obj.get("_meta") or {}).get("unverified"), summary=(obj.get("summary") or "")[:300])
+def cmd_jobs(a):
+    for m in jobs_list(a.n): print("%-16s %-8s %-18s %s%s" % (m["id"], m["status"], m.get("role", "?"), (m.get("task") or "")[:60].replace("\n", " "), "  -> %s findings" % m["findings"] if m.get("findings") is not None else ""))
+def cmd_wait(a):
+    m = job_wait(a.job, a.timeout)
+    if m is None: sys.exit("no such job")
+    print(json.dumps({k: m.get(k) for k in ("id", "status", "findings", "unverified", "summary", "error", "out")}, indent=1))
+def cmd_result(a):
+    m = job_get(a.job)
+    if m is None: sys.exit("no such job")
+    if m.get("status") != "done": print("job %s is %s%s" % (m["id"], m["status"], (": " + m["error"]) if m.get("error") else "")); return
+    print(to_md(json.load(open(m["out"]))))
+def cmd_ledger(a): print(ledger_text(not a.all))
+def cmd_mark(a):
+    rep, _, fid = a.ref.partition("#")
+    n = ledger_mark(rep, fid, a.status, a.note or ""); print("marked %d" % n if n else "no such finding (use REPORTNAME#ID, see `ledger`)")
+def cmd_presets(_): print("\n".join("%-22s %s" % (n, {k: (len(v) if isinstance(v, list) else v) for k, v in preset(n).items()}) for n in PRESETS))
+
+def cmd_device(a, phone=None):
+    """role 09: the model proposes one action per turn; phone_ops executes it if allowed; the transcript is stored (scrubbed)."""
+    sys.path.insert(0, os.path.join(R, "scripts")); import phone_ops
+    role = "device-operator"; system = system_prompt(role); cfg = load_cfg()
+    ph = phone or phone_ops.Phone(allow_pkgs=a.pkg or [])
+    if a.apk:
+        for apk in a.apk: print("pre-install: " + ph.run("install", {"apk": apk}), file=sys.stderr)
+    eff = a.effort or (cfg.get("effort_by_role") or {}).get(role) or "medium"
+    tdir = os.path.join(R, "artifacts/logs", "phone-session-" + time.strftime("%Y%m%d-%H%M%S")); os.makedirs(tdir, exist_ok=True)
+    tlog = open(os.path.join(tdir, "transcript.jsonl"), "w")
+    msgs = [{"role": "user", "content": "GOAL: %s\nAllowed packages: %s\nAction budget: %d. Reply with ONE JSON action now." % (a.goal, ", ".join(sorted(ph.allow | ph.installed)) or "(any third-party package)", a.steps)}]
+    report, strikes = None, 0
+    with Lock():
+        for step in range(1, a.steps + 1):
+            text, usage, fin, err = call(cfg, system, msgs, int(cfg.get("max_output_tokens", 8000)), stream=False, effort=eff)
+            log_usage({"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "role": role, "part": step, "of": a.steps, "usage": usage, "effort": eff, "finish": fin, "error": err, "model": cfg["model"]})
+            if text is None: print("model call failed: %s" % err, file=sys.stderr); break
+            obj = extract_json(text)
+            if not isinstance(obj, dict) or "action" not in obj:
+                strikes += 1
+                if strikes >= 3: print("model keeps answering without a JSON action: stopping", file=sys.stderr); break
+                msgs += [{"role": "assistant", "content": text or "(empty)"}, {"role": "user", "content": "Invalid reply. Answer with exactly ONE JSON object {\"action\":..., \"args\":{...}, \"why\":...}."}]
+                continue
+            act = obj["action"]
+            if act == "done": report = obj.get("report") or {}; tlog.write(json.dumps({"step": step, "done": report}) + "\n"); break
+            res = scrub(str(ph.run(act, obj.get("args") or {})))[:7000]
+            print("[%d/%d] %s %s -> %s" % (step, a.steps, act, json.dumps(obj.get("args") or {})[:80], res.replace("\n", " | ")[:100]), file=sys.stderr)
+            tlog.write(json.dumps({"step": step, "action": act, "args": obj.get("args"), "why": obj.get("why"), "result": res}) + "\n"); tlog.flush()
+            msgs += [{"role": "assistant", "content": json.dumps({"action": act, "args": obj.get("args") or {}, "why": obj.get("why", "")})},
+                     {"role": "user", "content": "RESULT of %s (step %d of %d):\n%s" % (act, step, a.steps, res)}]
+        else:
+            report = {"status": "error", "steps": ["action budget exhausted without a final report"]}
+    if report is None: report = {"status": "error", "steps": ["session ended without a final report"]}
+    out = a.out or os.path.join(REV, time.strftime("%Y%m%d-%H%M%S") + "-device.json")
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    json.dump({"role": role, "goal": a.goal, "report": report, "transcript": os.path.relpath(tdir, R)}, open(out, "w"), indent=1)
+    print("session report -> %s (status %s); transcript %s" % (out, report.get("status"), tdir), file=sys.stderr)
+    return report
+
+def cmd_apply_drafts(a):
+    """apply the edits of a code-drafter report: exact match, exactly once; never touches a file when an edit is ambiguous"""
+    o = json.load(open(a.report)); root = os.path.join(R, a.root); done = skipped = 0; log = []
+    byfile = {}
+    for e in o.get("edits") or []: byfile.setdefault(e["file"], []).append(e)
+    for rel, edits in byfile.items():
+        p = os.path.join(root, rel)
+        if not os.path.isfile(p): log.append("SKIP %s: no such file" % rel); skipped += len(edits); continue
+        t = read(p); changed = False
+        for e in edits:
+            f, r = e.get("find") or "", e.get("replace")
+            c = t.count(f) if f else 0
+            if c != 1 or r is None: log.append("SKIP %s %s: find matches %d times" % (rel, e.get("id"), c)); skipped += 1; continue
+            if f == r: continue
+            t = t.replace(f, r, 1); changed = True; done += 1
+        if changed and not a.dry_run: open(p, "w").write(t)
+    for nf in o.get("new_files") or []:
+        p = os.path.join(root, nf["path"])
+        if os.path.exists(p): log.append("SKIP new file %s: exists" % nf["path"]); skipped += 1; continue
+        if not a.dry_run: os.makedirs(os.path.dirname(p), exist_ok=True); open(p, "w").write(nf["content"])
+        done += 1
+    print("%s: %d applied, %d skipped (root %s)%s" % (os.path.basename(a.report), done, skipped, a.root, " [dry run]" if a.dry_run else ""))
+    for l in log[:40]: print("  " + l)
+
+def cmd_batch(a):
+    for j in json.load(open(a.jobs)):
+        print("== job %s: %s" % (j.get("role"), (j.get("task") or "")[:70]), file=sys.stderr)
+        try: run_job(j)
+        except SystemExit as e: print("job failed: %s" % e, file=sys.stderr)
+def cmd_show(a): print(to_md(json.load(open(a.report))))
+def cmd_fp(a):
+    os.makedirs(REV, exist_ok=True); open(os.path.join(REV, "false-positives.md"), "a").write("- %s\n" % a.text); print("recorded")
+def cmd_usage(_):
+    p = os.path.join(REV, "usage.jsonl")
+    if not os.path.exists(p): print("no jobs yet"); return
+    tin = tout = sec = n = 0
+    for l in open(p):
+        r = json.loads(l); u = r.get("usage") or {}; n += 1; sec += r.get("seconds", 0)
+        tin += u.get("prompt_tokens", u.get("input_tokens", r.get("est_in", 0))); tout += u.get("completion_tokens", u.get("output_tokens", 0))
+    print("%d prompt(s), %d input tokens, %d output tokens (incl. reasoning), %d s" % (n, tin, tout, sec))
+
+def cmd_selftest(_):
+    import http.server, tempfile, threading
+    s = scrub("imei: 123456789012345 mac aa:bb:cc:dd:ee:ff mail me@example.com token=abcdef123456 ghp_" + "A" * 30 + " serial <device-serial>")
+    for bad in ("123456789012345", "aa:bb:cc", "me@example", "abcdef123456", "ghp_AAAA", "4790242a"): assert bad not in s, (bad, s)
+    for p in ("vendor/samsung/goldenve3g/proprietary/lib/x.so", "artifacts/device/a.img", ".mcp.json", "foo/keys/id_rsa", "x.keystore", "corpus/apks/a.apk"): assert denied(os.path.join(R, p)), p
+    assert not denied(os.path.join(R, "scripts/subagent"))
+    assert suspicious("key = Zk9vQ3pLm2Xv8RtYh4WnB7sDf1GaJc5Ue0Pq3Ix6Lo9") and not suspicious("commit 8421de65036bd435a7286ac3a072686c20234ec4")
+    for r in ROLES.values(): sp = system_prompt(r); assert "RULES" in sp and "KNOWN TRAPS" in sp and len(sp) > 8000, r
+    # chunking: 3 files of ~100k chars each, chunk of 60k tokens -> 3 prompts
+    tmp = tempfile.mkdtemp(); fs = []
+    for i in range(3):
+        p = os.path.join(tmp, "f%d.txt" % i); open(p, "w").write(("line of text %d\n" % i) * 6000); fs.append(p)
+    units, paths, _ = collect(fs, None, None); jobs = build_jobs("t", units, None, None, 10 ** 6, 30000); assert len(jobs) == 3, len(jobs)
+    # JSON extraction, verification, merge, markdown
+    o = extract_json('```json\n{"findings":[{"file":"scripts/subagent","line":1,"snippet":"#!/usr/bin/env python3","severity":"minor"}]}\n```'); assert o
+    assert verify_findings(o, ["scripts/subagent"], None) == 0
+    o["findings"][0]["snippet"] = "this text is not in the file"; assert verify_findings(o, ["scripts/subagent"], None) == 1
+    m = merge([{"findings": [{"file": "a", "line": 1, "snippet": "x", "severity": "minor"}], "summary": "p1"}, {"findings": [{"file": "a", "line": 1, "snippet": "x", "severity": "minor"}, {"file": "b", "line": 2, "snippet": "y", "severity": "blocker"}], "summary": "p2"}])
+    assert len(m["findings"]) == 2 and m["findings"][0]["severity"] == "blocker" and "BLOCKER" in to_md(m)
+    # mock API server: streaming + non-streaming + truncation behaviour
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+            ans = json.dumps({"role": "diff-reviewer", "status": "ok", "summary": "mock", "findings": []})
+            assert self.headers["authorization"] == "Bearer testkey" and body["reasoning_effort"] == "max" and body["max_tokens"] == 64000
+            if body.get("stream"):
+                self.send_response(200); self.send_header("content-type", "text/event-stream"); self.end_headers()
+                for i in range(0, len(ans), 20): self.wfile.write(("data: " + json.dumps({"choices": [{"delta": {"content": ans[i:i + 20]}}]}) + "\n\n").encode())
+                self.wfile.write(("data: " + json.dumps({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 5, "completion_tokens": 7}}) + "\n\ndata: [DONE]\n\n").encode())
+            else:
+                self.send_response(200); self.send_header("content-type", "application/json"); self.end_headers()
+                self.wfile.write(json.dumps({"choices": [{"message": {"content": ans}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 5, "completion_tokens": 7}}).encode())
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
+    cfg = {"style": "openai", "base_url": "http://127.0.0.1:%d/v1" % srv.server_port, "model": "m", "api_key": "testkey", "max_output_tokens": 64000, "reasoning_effort": "max"}
+    for stream in (True, False):
+        t, u, fin, err = call(cfg, "sys", "user", 64000, stream=stream); assert err is None and fin == "stop" and u["completion_tokens"] == 7 and extract_json(t)["summary"] == "mock", (stream, t, err)
+    srv.shutdown()
+    # device loop with a scripted model and a fake phone
+    script = [{"action": "info", "args": {}, "why": "x"}, {"action": "launch", "args": {"pkg": "org.example.app"}}, {"action": "done", "report": {"status": "ok", "app": "org.example.app"}}]
+    class H2(http.server.BaseHTTPRequestHandler):
+        n = [0]
+        def log_message(self, *a): pass
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["content-length"]))); H2.n[0] += 1
+            assert body["messages"][0]["role"] == "system" and body["messages"][1]["role"] == "user" and len(body["messages"]) == 2 * H2.n[0]
+            self.send_response(200); self.send_header("content-type", "application/json"); self.end_headers()
+            self.wfile.write(json.dumps({"choices": [{"message": {"content": json.dumps(script[H2.n[0] - 1])}, "finish_reason": "stop"}], "usage": {}}).encode())
+    srv2 = http.server.HTTPServer(("127.0.0.1", 0), H2); threading.Thread(target=srv2.serve_forever, daemon=True).start()
+    cp = os.path.join(tmp, "cfg.json"); json.dump({"style": "openai", "base_url": "http://127.0.0.1:%d/v1" % srv2.server_port, "model": "m", "api_key": "k"}, open(cp, "w")); os.chmod(cp, 0o600)
+    global CFG, LOCK, REV; old = CFG; CFG = cp; oldlock = LOCK; LOCK = os.path.join(tmp, "lock"); oldrev = REV; REV = os.path.join(tmp, "rev0")
+    class FakePhone:
+        allow, installed = set(), set()
+        def run(self, act, args): return "fake %s %s" % (act, args)
+    ns = argparse.Namespace(goal="g", pkg=None, apk=None, steps=5, effort=None, out=os.path.join(tmp, "rep.json"))
+    rep = cmd_device(ns, phone=FakePhone()); CFG = old; LOCK = oldlock; REV = oldrev; srv2.shutdown()
+    assert rep["status"] == "ok" and H2.n[0] == 3, (rep, H2.n)
+    # job registry + ledger (isolated dirs)
+    global JOBS, LEDGER
+    oj, ol, orv = JOBS, LEDGER, REV; JOBS = os.path.join(tmp, "jobs"); REV = os.path.join(tmp, "rev"); LEDGER = os.path.join(REV, "ledger.jsonl")
+    jid = job_new({"role": "diff-reviewer", "task": "t"}); job_set(jid, status="done", out="x"); assert job_get(jid[-5:])["status"] == "done" and job_wait(jid, 1)["status"] == "done"
+    rep = os.path.join(tmp, "r1.json"); assert ledger_add({"findings": [{"id": "F1", "severity": "important", "file": "a", "line": 1, "fact": "x"}, {"id": "F2", "severity": "minor", "file": "b", "line": 2, "why": "y"}]}, rep) == 2
+    assert ledger_add({"findings": [{"id": "F1"}]}, rep) == 0 and "F1" in ledger_text(True) and ledger_mark("r1", "F1", "fp", "why") == 1 and "F1" not in ledger_text(True) and "F1" in ledger_text(False) and "why" in read(os.path.join(REV, "false-positives.md"))
+    JOBS, LEDGER, REV = oj, ol, orv
+    print("selftest ok; system prompts: " + ", ".join("%s=%dk chars" % (r, len(system_prompt(r)) // 1000) for r in ROLES.values()))
+
+def main():
+    ap = argparse.ArgumentParser(); sp = ap.add_subparsers(dest="cmd", required=True)
+    r = sp.add_parser("run"); r.add_argument("role"); r.add_argument("--task", required=True); r.add_argument("--files", nargs="*"); r.add_argument("--dir", nargs="*"); r.add_argument("--ext")
+    r.add_argument("--facts", help="facts the rom-agent verified (e.g. precheck passed): appended to the task"); r.add_argument("--diff"); r.add_argument("--log"); r.add_argument("--out"); r.add_argument("--md", action="store_true"); r.add_argument("--chunk", type=int)
+    r.add_argument("--max-input-tokens", type=int); r.add_argument("--max-output-tokens", type=int); r.add_argument("--no-stream", action="store_true")
+    r.add_argument("--allow-entropy", action="store_true"); r.add_argument("--preset", help="named context set: " + " ".join(PRESETS)); r.add_argument("--commit", help="'REPO_DIR SHA': that commit's diff + the full text of the files it changed"); r.add_argument("--bg", action="store_true", help="run detached, print the job id"); r.add_argument("--job", help=argparse.SUPPRESS); r.add_argument("--effort", choices=["max", "high", "medium", "low"]); r.add_argument("--dry-run", action="store_true"); r.set_defaults(f=cmd_run)
+    j = sp.add_parser("jobs"); j.add_argument("-n", type=int, default=30); j.set_defaults(f=cmd_jobs)
+    w = sp.add_parser("wait"); w.add_argument("job"); w.add_argument("--timeout", type=int, default=600); w.set_defaults(f=cmd_wait)
+    rs = sp.add_parser("result"); rs.add_argument("job"); rs.set_defaults(f=cmd_result)
+    lg = sp.add_parser("ledger"); lg.add_argument("--all", action="store_true"); lg.set_defaults(f=cmd_ledger)
+    mk = sp.add_parser("mark"); mk.add_argument("ref", help="REPORTNAME#FINDINGID (e.g. 20261208-stub-audit-libcore#F4)"); mk.add_argument("status", choices=["open", "fixed", "fp", "wontfix", "later"]); mk.add_argument("note", nargs="?"); mk.set_defaults(f=cmd_mark)
+    sp.add_parser("presets").set_defaults(f=cmd_presets)
+    ad = sp.add_parser("apply-drafts"); ad.add_argument("report"); ad.add_argument("--root", default="aosp-4.2.2/frameworks/base"); ad.add_argument("--dry-run", action="store_true"); ad.set_defaults(f=cmd_apply_drafts)
+    d = sp.add_parser("device"); d.add_argument("--goal", required=True); d.add_argument("--pkg", nargs="*"); d.add_argument("--apk", nargs="*"); d.add_argument("--steps", type=int, default=40)
+    d.add_argument("--effort", choices=["max", "high", "medium", "low"]); d.add_argument("--out"); d.set_defaults(f=cmd_device)
+    b = sp.add_parser("batch"); b.add_argument("jobs"); b.set_defaults(f=cmd_batch)
+    s = sp.add_parser("show"); s.add_argument("report"); s.set_defaults(f=cmd_show)
+    f = sp.add_parser("fp"); f.add_argument("text"); f.set_defaults(f=cmd_fp)
+    sp.add_parser("usage").set_defaults(f=cmd_usage)
+    sp.add_parser("scrub").set_defaults(f=lambda a: sys.stdout.write(scrub(sys.stdin.read())))
+    sp.add_parser("selftest").set_defaults(f=cmd_selftest)
+    a = ap.parse_args(); a.f(a)
+
+if __name__ == "__main__": main()

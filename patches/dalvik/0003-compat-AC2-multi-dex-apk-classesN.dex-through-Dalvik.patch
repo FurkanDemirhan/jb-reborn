@@ -1,0 +1,151 @@
+From aa2b3996b959150bf529ff3c4622655799fe7b27 Mon Sep 17 00:00:00 2001
+From: jbr <jbr@localhost>
+Date: Wed, 2 Dec 2026 23:09:43 +0300
+Subject: [PATCH] [compat AC2] multi-dex: <apk>!classesN.dex through Dalvik
+ JarFile/DexFile, dexopt, installd, PackageManagerService and DexPathList
+
+Change-Id: Ie5ec34eeda2753157ea92088da030d8a9313dd69
+---
+ dexopt/OptMain.cpp                  | 12 +++++++++---
+ vm/JarFile.cpp                      | 22 ++++++++++++++++------
+ vm/native/dalvik_system_DexFile.cpp |  3 ++-
+ 3 files changed, 27 insertions(+), 10 deletions(-)
+
+diff --git a/dexopt/OptMain.cpp b/dexopt/OptMain.cpp
+index 3cdf5be..82efad2 100644
+--- a/dexopt/OptMain.cpp
++++ b/dexopt/OptMain.cpp
+@@ -69,6 +69,12 @@ static int extractAndProcessZip(int zipFd, int cacheFd,
+     DexClassVerifyMode verifyMode = VERIFY_MODE_ALL;
+     DexOptimizerMode dexOptMode = OPTIMIZE_MODE_VERIFIED;
+ 
++    /* jbr [compat multi-dex]: debugFileName may carry the entry to optimise: "<zip>!classesN.dex" */
++    const char* entryName = kClassesDex;
++    if (strchr(debugFileName, '!') != NULL) {
++        entryName = strchr(debugFileName, '!') + 1;
++    }
++
+     memset(&zippy, 0, sizeof(zippy));
+ 
+     /* make sure we're still at the start of an empty file */
+@@ -98,10 +104,10 @@ static int extractAndProcessZip(int zipFd, int cacheFd,
+         goto bail;
+     }
+ 
+-    zipEntry = dexZipFindEntry(&zippy, kClassesDex);
++    zipEntry = dexZipFindEntry(&zippy, entryName);
+     if (zipEntry == NULL) {
+         ALOGW("DexOptZ: zip archive '%s' does not include %s",
+-            debugFileName, kClassesDex);
++            debugFileName, entryName);
+         goto bail;
+     }
+ 
+@@ -124,7 +130,7 @@ static int extractAndProcessZip(int zipFd, int cacheFd,
+      */
+     if (dexZipExtractEntryToFile(&zippy, zipEntry, cacheFd) != 0) {
+         ALOGW("DexOptZ: extraction of %s from %s failed",
+-            kClassesDex, debugFileName);
++            entryName, debugFileName);
+         goto bail;
+     }
+ 
+diff --git a/vm/JarFile.cpp b/vm/JarFile.cpp
+index 3a037a0..1c652a2 100644
+--- a/vm/JarFile.cpp
++++ b/vm/JarFile.cpp
+@@ -200,6 +200,15 @@ int dvmJarFileOpen(const char* fileName, const char* odexOutputName,
+     bool locked = false;
+     int fd = -1;
+     int result = -1;
++    /* jbr [compat multi-dex]: "<zip>!classesN.dex" opens that entry of the zip instead of classes.dex */
++    const char* entryName = kDexInJarName;
++    char* zipPathCopy = NULL;
++    const char* bang = strchr(fileName, '!');
++    if (bang != NULL) {
++        zipPathCopy = strndup(fileName, bang - fileName);
++        entryName = bang + 1;
++        fileName = zipPathCopy;
++    }
+ 
+     /* Even if we're not going to look at the archive, we need to
+      * open it so we can stuff it into ppJarFile.
+@@ -215,7 +224,7 @@ int dvmJarFileOpen(const char* fileName, const char* odexOutputName,
+     /* First, look for a ".odex" alongside the jar file.  It will
+      * have the same name/path except for the extension.
+      */
+-    fd = openAlternateSuffix(fileName, "odex", O_RDONLY, &cachedName);
++    fd = (bang != NULL) ? -1 : openAlternateSuffix(fileName, "odex", O_RDONLY, &cachedName);
+     if (fd >= 0) {
+         ALOGV("Using alternate file (odex) for %s ...", fileName);
+         if (!dvmCheckOptHeaderAndDependencies(fd, false, 0, 0, true, true)) {
+@@ -239,7 +248,7 @@ tryArchive:
+          * Pre-created .odex absent or stale.  Look inside the jar for a
+          * "classes.dex".
+          */
+-        entry = dexZipFindEntry(&archive, kDexInJarName);
++        entry = dexZipFindEntry(&archive, entryName);
+         if (entry != NULL) {
+             bool newFile = false;
+ 
+@@ -256,7 +265,7 @@ tryArchive:
+              */
+             if (odexOutputName == NULL) {
+                 cachedName = dexOptGenerateCacheFileName(fileName,
+-                                kDexInJarName);
++                                entryName);
+                 if (cachedName == NULL)
+                     goto bail;
+             } else {
+@@ -317,7 +326,7 @@ tryArchive:
+             }
+         } else {
+             ALOGI("Zip is good, but no %s inside, and no valid .odex "
+-                    "file in the same directory", kDexInJarName);
++                    "file in the same directory", entryName);
+             goto bail;
+         }
+     }
+@@ -327,7 +336,7 @@ tryArchive:
+      * doesn't have to be seeked anywhere in particular.
+      */
+     if (dvmDexFileOpenFromFd(fd, &pDvmDex) != 0) {
+-        ALOGI("Unable to map %s in %s", kDexInJarName, fileName);
++        ALOGI("Unable to map %s in %s", entryName, fileName);
+         goto bail;
+     }
+ 
+@@ -341,7 +350,7 @@ tryArchive:
+         locked = false;
+     }
+ 
+-    ALOGV("Successfully opened '%s' in '%s'", kDexInJarName, fileName);
++    ALOGV("Successfully opened '%s' in '%s'", entryName, fileName);
+ 
+     *ppJarFile = (JarFile*) calloc(1, sizeof(JarFile));
+     (*ppJarFile)->archive = archive;
+@@ -355,6 +364,7 @@ bail:
+     if (archiveOpen && result != 0)
+         dexZipCloseArchive(&archive);
+     free(cachedName);
++    free(zipPathCopy);
+     if (fd >= 0) {
+         if (locked)
+             (void) dvmUnlockCachedDexFile(fd);
+diff --git a/vm/native/dalvik_system_DexFile.cpp b/vm/native/dalvik_system_DexFile.cpp
+index f328a19..658b8a0 100644
+--- a/vm/native/dalvik_system_DexFile.cpp
++++ b/vm/native/dalvik_system_DexFile.cpp
+@@ -205,7 +205,8 @@ static void Dalvik_dalvik_system_DexFile_openDexFile(const u4* args,
+      * If that fails (or isn't tried in the first place), try it as a
+      * Zip with a "classes.dex" inside.
+      */
+-    if (hasDexExtension(sourceName)
++    /* jbr [compat multi-dex]: "<zip>!classesN.dex" names an entry of a zip, never a raw dex file */
++    if (hasDexExtension(sourceName) && strchr(sourceName, '!') == NULL
+             && dvmRawDexFileOpen(sourceName, outputName, &pRawDexFile, false) == 0) {
+         ALOGV("Opening DEX file '%s' (DEX)", sourceName);
+ 
+-- 
+2.56.1
+

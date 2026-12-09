@@ -1,0 +1,79 @@
+    // ---- jbr [A48] Android 10 sun.misc.Unsafe members: raw-address access, off-heap memory, sub-word field access.
+    // Built on libcore.io.Memory (peek/poke) and non-movable arrays: no native code in libart needed.
+    private static final java.util.HashMap<Long, byte[]> sJbrBlocks = new java.util.HashMap<Long, byte[]>();
+
+    public long allocateMemory(long bytes) {
+        if (bytes < 0 || bytes > Integer.MAX_VALUE - 8) throw new IllegalArgumentException("bad size " + bytes);
+        byte[] b = (byte[]) dalvik.system.VMRuntime.getRuntime().newNonMovableArray(byte.class, (int) Math.max(bytes, 1));
+        long addr = dalvik.system.VMRuntime.getRuntime().addressOf(b);
+        synchronized (sJbrBlocks) { sJbrBlocks.put(addr, b); }
+        return addr;
+    }
+    public void freeMemory(long address) { synchronized (sJbrBlocks) { sJbrBlocks.remove(address); } }
+    public long reallocateMemory(long address, long bytes) {
+        long n = allocateMemory(bytes); byte[] old; synchronized (sJbrBlocks) { old = sJbrBlocks.get(address); }
+        if (old != null) copyMemory(address, n, Math.min(old.length, bytes)); freeMemory(address); return n;
+    }
+    public void setMemory(long address, long bytes, byte value) { for (long i = 0; i < bytes; i++) libcore.io.Memory.pokeByte(address + i, value); }
+    public void copyMemory(long src, long dst, long bytes) {
+        byte[] tmp = new byte[(int) Math.min(bytes, 8192)];
+        if (dst > src && dst < src + bytes) {   // overlapping, copy backwards
+            long done = bytes;
+            while (done > 0) { int n = (int) Math.min(done, tmp.length); libcore.io.Memory.peekByteArray(src + done - n, tmp, 0, n); libcore.io.Memory.pokeByteArray(dst + done - n, tmp, 0, n); done -= n; }
+            return;
+        }
+        long done = 0;
+        while (done < bytes) { int n = (int) Math.min(bytes - done, tmp.length); libcore.io.Memory.peekByteArray(src + done, tmp, 0, n); libcore.io.Memory.pokeByteArray(dst + done, tmp, 0, n); done += n; }
+    }
+    public int addressSize() { return 4; }
+    public int pageSize() { return 4096; }
+    public byte getByte(long a) { return libcore.io.Memory.peekByte(a); }
+    public void putByte(long a, byte v) { libcore.io.Memory.pokeByte(a, v); }
+    public short getShort(long a) { return libcore.io.Memory.peekShort(a, false); }
+    public void putShort(long a, short v) { libcore.io.Memory.pokeShort(a, v, false); }
+    public char getChar(long a) { return (char) libcore.io.Memory.peekShort(a, false); }
+    public void putChar(long a, char v) { libcore.io.Memory.pokeShort(a, (short) v, false); }
+    public int getInt(long a) { return libcore.io.Memory.peekInt(a, false); }
+    public void putInt(long a, int v) { libcore.io.Memory.pokeInt(a, v, false); }
+    public long getLong(long a) { return libcore.io.Memory.peekLong(a, false); }
+    public void putLong(long a, long v) { libcore.io.Memory.pokeLong(a, v, false); }
+    public float getFloat(long a) { return Float.intBitsToFloat(getInt(a)); }
+    public void putFloat(long a, float v) { putInt(a, Float.floatToRawIntBits(v)); }
+    public double getDouble(long a) { return Double.longBitsToDouble(getLong(a)); }
+    public void putDouble(long a, double v) { putLong(a, Double.doubleToRawLongBits(v)); }
+    public long getAddress(long a) { return getInt(a) & 0xffffffffL; }
+    public void putAddress(long a, long v) { putInt(a, (int) v); }
+
+    // sub-word and floating point fields / array elements of objects (little endian ARM; read-modify-write through the aligned word with CAS)
+    public byte getByte(Object o, long off) { return (byte) (getInt(o, off & ~3L) >> (int) ((off & 3) * 8)); }
+    public boolean getBoolean(Object o, long off) { return getByte(o, off) != 0; }
+    public short getShort(Object o, long off) { return (short) (getInt(o, off & ~3L) >> (int) ((off & 3) * 8)); }
+    public char getChar(Object o, long off) { return (char) getShort(o, off); }
+    public float getFloat(Object o, long off) { return Float.intBitsToFloat(getInt(o, off)); }
+    public double getDouble(Object o, long off) { return Double.longBitsToDouble(getLong(o, off)); }
+    private void jbrPutSub(Object o, long off, int bits, int value) {
+        long w = off & ~3L; int shift = (int) ((off & 3) * 8); int mask = (bits == 8 ? 0xff : 0xffff) << shift; int v;
+        do { v = getIntVolatile(o, w); } while (!compareAndSwapInt(o, w, v, (v & ~mask) | ((value << shift) & mask)));
+    }
+    public void putByte(Object o, long off, byte v) { jbrPutSub(o, off, 8, v); }
+    public void putBoolean(Object o, long off, boolean v) { jbrPutSub(o, off, 8, v ? 1 : 0); }
+    public void putShort(Object o, long off, short v) { jbrPutSub(o, off, 16, v); }
+    public void putChar(Object o, long off, char v) { jbrPutSub(o, off, 16, v); }
+    public void putFloat(Object o, long off, float v) { putInt(o, off, Float.floatToRawIntBits(v)); }
+    public void putDouble(Object o, long off, double v) { putLong(o, off, Double.doubleToRawLongBits(v)); }
+    public byte getByteVolatile(Object o, long off) { return getByte(o, off); }
+    public void putByteVolatile(Object o, long off, byte v) { putByte(o, off, v); }
+    public boolean getBooleanVolatile(Object o, long off) { return getBoolean(o, off); }
+    public void putBooleanVolatile(Object o, long off, boolean v) { putBoolean(o, off, v); }
+    public short getShortVolatile(Object o, long off) { return getShort(o, off); }
+    public void putShortVolatile(Object o, long off, short v) { putShort(o, off, v); }
+    public char getCharVolatile(Object o, long off) { return getChar(o, off); }
+    public void putCharVolatile(Object o, long off, char v) { putChar(o, off, v); }
+    public float getFloatVolatile(Object o, long off) { return getFloat(o, off); }
+    public void putFloatVolatile(Object o, long off, float v) { putFloat(o, off, v); }
+    public double getDoubleVolatile(Object o, long off) { return getDouble(o, off); }
+    public void putDoubleVolatile(Object o, long off, double v) { putDouble(o, off, v); }
+    public long staticFieldOffset(Field f) { return objectFieldOffset(f); }
+    public void throwException(Throwable t) { Unsafe.<RuntimeException>jbrThrow(t); }
+    @SuppressWarnings("unchecked") private static <T extends Throwable> void jbrThrow(Throwable t) throws T { throw (T) t; }
+

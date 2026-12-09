@@ -1,0 +1,80 @@
+From bcd1996e60a0504dd058be46b81c5d0b7700c4c0 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Tue, 8 Dec 2026 02:37:27 +0300
+Subject: [PATCH] linker: DT_GNU_HASH symbol lookup (libs built with
+ --hash-style=gnu only crashed the 4.2.2 linker: nbucket == 0)
+
+Change-Id: I053eafc76dec6c45be2793cc9fe191229f4f6cbf
+---
+ linker/linker.cpp | 33 +++++++++++++++++++++++++++++++++
+ linker/linker.h   |  3 +++
+ 2 files changed, 36 insertions(+)
+
+diff --git a/linker/linker.cpp b/linker/linker.cpp
+index 6c1497b..0f83007 100644
+--- a/linker/linker.cpp
++++ b/linker/linker.cpp
+@@ -396,6 +396,31 @@ static Elf32_Sym *soinfo_elf_lookup(soinfo *si, unsigned hash, const char *name)
+     const char *strtab = si->strtab;
+     unsigned n;
+ 
++    if (si->bucket == NULL || si->nbucket == 0) {   /* jbr [compat]: DT_GNU_HASH only */
++        if (si->gnu_bucket == NULL || si->gnu_nbucket == 0) return NULL;
++        unsigned h = 5381;
++        for (const unsigned char *c = (const unsigned char *) name; *c; c++) h = h * 33 + *c;
++        unsigned word = si->gnu_bloom[(h / 32) % si->gnu_maskwords];
++        unsigned mask = (1u << (h % 32)) | (1u << ((h >> si->gnu_shift2) % 32));
++        if ((word & mask) != mask) return NULL;
++        n = si->gnu_bucket[h % si->gnu_nbucket];
++        if (n < si->gnu_symndx) return NULL;
++        for (;; n++) {
++            unsigned ch = si->gnu_chain[n];
++            s = symtab + n;
++            if (((ch ^ h) >> 1) == 0 && strcmp(strtab + s->st_name, name) == 0) {
++                switch (ELF32_ST_BIND(s->st_info)) {
++                case STB_GLOBAL:
++                case STB_WEAK:
++                    if (s->st_shndx == SHN_UNDEF) break;
++                    return s;
++                }
++            }
++            if (ch & 1) break;
++        }
++        return NULL;
++    }
++
+     TRACE_TYPE(LOOKUP, "%5d SEARCH %s in %s@0x%08x %08x %d\n", pid,
+                name, si->name, si->base, hash, hash % si->nbucket);
+     n = hash % si->nbucket;
+@@ -1478,6 +1503,14 @@ static int soinfo_link_image(soinfo *si)
+             si->bucket = (unsigned *) (base + *d + 8);
+             si->chain = (unsigned *) (base + *d + 8 + si->nbucket * 4);
+             break;
++        case 0x6ffffef5: {   /* DT_GNU_HASH, jbr [compat] */
++            unsigned *gh = (unsigned *) (base + *d);
++            si->gnu_nbucket = gh[0]; si->gnu_symndx = gh[1]; si->gnu_maskwords = gh[2]; si->gnu_shift2 = gh[3];
++            si->gnu_bloom = gh + 4;
++            si->gnu_bucket = si->gnu_bloom + si->gnu_maskwords;
++            si->gnu_chain = si->gnu_bucket + si->gnu_nbucket - si->gnu_symndx;
++            break;
++        }
+         case DT_STRTAB:
+             si->strtab = (const char *) (base + *d);
+             break;
+diff --git a/linker/linker.h b/linker/linker.h
+index 8ed433c..083b17e 100644
+--- a/linker/linker.h
++++ b/linker/linker.h
+@@ -124,6 +124,9 @@ struct soinfo
+     unsigned nchain;
+     unsigned *bucket;
+     unsigned *chain;
++    /* jbr [compat]: DT_GNU_HASH (modern NDK libs ship only this table; the 4.2.2 linker crashed on nbucket == 0) */
++    unsigned gnu_nbucket, gnu_symndx, gnu_maskwords, gnu_shift2;
++    unsigned *gnu_bloom, *gnu_bucket, *gnu_chain;
+ 
+     unsigned *plt_got;
+ 
+-- 
+2.56.1
+

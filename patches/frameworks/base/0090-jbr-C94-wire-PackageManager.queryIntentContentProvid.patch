@@ -1,0 +1,129 @@
+From e2e16898263258eed74cc78b0ba4c932cb0bb275 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Sun, 6 Dec 2026 13:15:16 +0300
+Subject: [PATCH] jbr [C94]: wire PackageManager.queryIntentContentProviders,
+ MatrixCursor.add, and ParcelFileDescriptor.parseMode for SAF
+
+Change-Id: Ibf3b9305c358861ba83d42dc8154052684402649
+---
+ .../app/ApplicationPackageManager.java        | 31 +++++++++++++++++++
+ .../android/content/pm/PackageManager.java    |  2 +-
+ core/java/android/database/MatrixCursor.java  | 14 +++++++--
+ .../java/android/os/ParcelFileDescriptor.java | 18 +++++++++--
+ 4 files changed, 60 insertions(+), 5 deletions(-)
+
+diff --git a/core/java/android/app/ApplicationPackageManager.java b/core/java/android/app/ApplicationPackageManager.java
+index 8e4272eb..9f47d3d3 100644
+--- a/core/java/android/app/ApplicationPackageManager.java
++++ b/core/java/android/app/ApplicationPackageManager.java
+@@ -591,6 +591,37 @@ final class ApplicationPackageManager extends PackageManager {
+         }
+     }
+ 
++    /** jbr [C94]: discover exported MANAGE_DOCUMENTS providers for SAF intents. */
++    @Override
++    public List<ResolveInfo> queryIntentContentProviders(Intent intent, int flags) {
++        final List<ResolveInfo> out = new ArrayList<ResolveInfo>();
++        if (intent == null
++                || !android.provider.DocumentsContract.PROVIDER_INTERFACE.equals(
++                        intent.getAction())) {
++            return out;
++        }
++        final String targetPkg = intent.getPackage();
++        final List<ProviderInfo> providers = queryContentProviders(null, 0, flags);
++        if (providers == null) {
++            return out;
++        }
++        for (int i = 0, n = providers.size(); i < n; i++) {
++            final ProviderInfo pi = providers.get(i);
++            if (pi == null || !pi.enabled || !pi.exported) {
++                continue;
++            }
++            if (targetPkg != null && !targetPkg.equals(pi.packageName)) {
++                continue;
++            }
++            if (android.Manifest.permission.MANAGE_DOCUMENTS.equals(pi.readPermission)) {
++                final ResolveInfo ri = new ResolveInfo();
++                ri.providerInfo = pi;
++                out.add(ri);
++            }
++        }
++        return out;
++    }
++
+     @Override
+     public InstrumentationInfo getInstrumentationInfo(
+         ComponentName className, int flags)
+diff --git a/core/java/android/content/pm/PackageManager.java b/core/java/android/content/pm/PackageManager.java
+index 4eaf94d4..11811f3a 100644
+--- a/core/java/android/content/pm/PackageManager.java
++++ b/core/java/android/content/pm/PackageManager.java
+@@ -2958,7 +2958,7 @@ public abstract class PackageManager {
+                 + "/" + packageName;
+     }
+ 
+-    /** jbr [compat API 19]: providers are not discoverable by intent on this platform; empty result. */
++    /** jbr [compat API 19]: overridden by ApplicationPackageManager for DOCUMENTS_PROVIDER; empty fallback otherwise. */
+     public java.util.List<ResolveInfo> queryIntentContentProviders(android.content.Intent intent, int flags) {
+         return new java.util.ArrayList<ResolveInfo>();
+     }
+diff --git a/core/java/android/database/MatrixCursor.java b/core/java/android/database/MatrixCursor.java
+index 101301d6..f92e229b 100644
+--- a/core/java/android/database/MatrixCursor.java
++++ b/core/java/android/database/MatrixCursor.java
+@@ -261,10 +261,20 @@ public class MatrixCursor extends AbstractCursor {
+ 
+     // jbr-stubgen begin
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * Sets the value for the given column name in this row (API 19 SAF / DocumentsProvider).
+      * @hide
+      */
+-    public android.database.MatrixCursor.RowBuilder add(String p0, Object p1) { return this; }
++    public android.database.MatrixCursor.RowBuilder add(String columnName, Object value) {
++        if (columnName != null) {
++            final int rowStart = endIndex - columnCount;
++            for (int i = 0; i < columnNames.length; i++) {
++                if (columnName.equals(columnNames[i])) {
++                    data[rowStart + i] = value;
++                }
++            }
++        }
++        return this;
++    }
+     // jbr-stubgen end
+ }
+ 
+diff --git a/core/java/android/os/ParcelFileDescriptor.java b/core/java/android/os/ParcelFileDescriptor.java
+index 27e07304..1893b3ad 100644
+--- a/core/java/android/os/ParcelFileDescriptor.java
++++ b/core/java/android/os/ParcelFileDescriptor.java
+@@ -574,9 +574,23 @@ public class ParcelFileDescriptor implements Parcelable, Closeable {
+      */
+     public static android.os.ParcelFileDescriptor open(java.io.File p0, int p1, android.os.Handler p2, android.os.ParcelFileDescriptor.OnCloseListener p3) throws java.io.IOException { return open(p0, p1);   /* close listener not supported */ }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * Converts a string file open mode ("r", "w", "wt", "wa", "rw", "rwt") into
++     * ParcelFileDescriptor MODE_* flags (API 19 SAF / DocumentsProvider).
+      * @hide
+      */
+-    public static int parseMode(String p0) { return 0; }
++    public static int parseMode(String mode) {
++        if ("r".equals(mode)) {
++            return MODE_READ_ONLY;
++        } else if ("w".equals(mode) || "wt".equals(mode)) {
++            return MODE_WRITE_ONLY | MODE_CREATE | MODE_TRUNCATE;
++        } else if ("wa".equals(mode)) {
++            return MODE_WRITE_ONLY | MODE_CREATE | MODE_APPEND;
++        } else if ("rw".equals(mode)) {
++            return MODE_READ_WRITE | MODE_CREATE;
++        } else if ("rwt".equals(mode)) {
++            return MODE_READ_WRITE | MODE_CREATE | MODE_TRUNCATE;
++        }
++        throw new IllegalArgumentException("Bad mode '" + mode + "'");
++    }
+     // jbr-stubgen end
+ }
+-- 
+2.56.1
+

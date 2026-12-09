@@ -1,0 +1,91 @@
+{
+ "role": "diff-reviewer",
+ "status": "ok",
+ "summary": "OK to build: I found no provable compile error in C64 (javac 7 / -source 1.5). F1 is a real behaviour regression in the TextView constructor (setAllCaps(false) discards the single-line transformation and re-enters setText during construction); F2/F3 are minor semantic mismatches. Two symbols (AbstractCursor#getNotificationUri, Os#socketpair) could not be verified from the supplied text.",
+ "coverage": {
+  "files_read": 12,
+  "lines_read": 17500,
+  "not_covered": [
+   "aosp-art mirrors of the changed framework files (T5)",
+   "docs/04 row for C64",
+   "ref/android-10 sources (used from memory, not supplied)",
+   "AbstractCursor.java, libcore/io/Os.java, OsConstants.java"
+  ]
+ },
+ "needs-user": [],
+ "findings": [
+  {
+   "id": "F1",
+   "severity": "important",
+   "category": "runtime",
+   "trap": "T11",
+   "file": "core/java/android/widget/TextView.java",
+   "line": 1198,
+   "snippet": "        setAllCaps(allCaps);",
+   "fact": "The constructor now calls setAllCaps(allCaps) at line 1198, after applySingleLine(singleLine, singleLine, singleLine) at line 1162. setAllCaps(false) (line 6903-6910) calls setTransformationMethod(null), which for mTransformation != null removes it and then calls setText(mText) (line 1627).",
+   "inference": "When singleLine is true (XML singleLine or any non-multiline inputType, line 1068) and allCaps is false, the SingleLineTransformationMethod installed by applySingleLine (line 6952) is discarded and setText() is re-entered during construction.",
+   "guess": "Visible effect: a single-line EditText showing text with '\\n' shows only the first line instead of the newline replaced by a space.",
+   "why": "Android 10 only replaces the transformation when allCaps is true; clearing it here changes single-line EditText behaviour and runs setText() from inside the constructor.",
+   "impact": "Every single-line TextView/EditText (a very common widget) loses its newline-to-space transformation until an app calls setSingleLine() or setTransformationMethod() again; no crash observed from the setText() re-entry (mListeners null, mLayout null at that point).",
+   "confidence": 0.7,
+   "fix_sketch": "// sketch: only replace the transformation when allCaps is true (or move the call above applySingleLine)\nif (allCaps) {\n    setAllCaps(true);\n} else {\n    mAllCaps = false;\n}",
+   "verify": "grep -n 'setAllCaps(allCaps)\\|applySingleLine(singleLine' core/java/android/widget/TextView.java; then a TextView with android:singleLine=\"true\" printing getTransformationMethod() before/after.",
+   "unverified": false
+  },
+  {
+   "id": "F2",
+   "severity": "minor",
+   "category": "stub",
+   "trap": "T8",
+   "file": "graphics/java/android/graphics/Paint.java",
+   "line": 52,
+   "snippet": "    private float mLetterSpacing = 0f;\n    private float mWordSpacing = 0f;\n    private String mFontFeatureSettings;",
+   "fact": "The new state lives only in Java fields; setClassVariablesFrom(Paint) (lines 427-448) and reset() (line 379) were not extended to copy or reset them.",
+   "inference": "new Paint(old) and Paint.set(old) silently lose letterSpacing/wordSpacing/fontFeatureSettings/elegantTextHeight/hyphen edits, and reset() keeps stale values.",
+   "why": "Android 10 keeps these values in the native paint, so copying and resetting a Paint preserves/clears them correctly; here a copied Paint answers different values than the source.",
+   "impact": "Apps that clone a TextPaint (very common in custom views) lose letter spacing and font feature settings after the copy.",
+   "confidence": 0.8,
+   "fix_sketch": "// sketch\nprivate void setClassVariablesFrom(Paint paint) {\n    ...\n    mLetterSpacing = paint.mLetterSpacing;\n    mWordSpacing = paint.mWordSpacing;\n    mFontFeatureSettings = paint.mFontFeatureSettings;\n    mElegantTextHeight = paint.mElegantTextHeight;\n    mStartHyphenEdit = paint.mStartHyphenEdit;\n    mEndHyphenEdit = paint.mEndHyphenEdit;\n}\n// and in reset(): mLetterSpacing = 0f; mWordSpacing = 0f; mFontFeatureSettings = null;\n// mElegantTextHeight = false; mStartHyphenEdit = 0; mEndHyphenEdit = 0;",
+   "verify": "grep -n 'mLetterSpacing' graphics/java/android/graphics/Paint.java (only declaration, getter, setter - nothing in setClassVariablesFrom or reset).",
+   "unverified": false
+  },
+  {
+   "id": "F3",
+   "severity": "minor",
+   "category": "stub",
+   "trap": "T8",
+   "file": "core/java/android/webkit/WebResourceResponse.java",
+   "line": 198,
+   "snippet": "        for (int i = 0; i < p1.length(); i++) {\n            char c = p1.charAt(i);\n            if (c <= 0x1f || c == 0x7f) {",
+   "fact": "reasonPhrase is rejected for control characters (c <= 0x1f || c == 0x7f) and for an exactly empty string (line 195).",
+   "inference": "Android 10 validates reasonPhrase.trim().isEmpty() and rejects any character > 0x7f (non-ASCII) instead.",
+   "guess": "So \"OK\\t\" throws here but is accepted on Android 10, and \"caf\\u00e9\" is accepted here but throws there - an app's error path differs by platform.",
+   "why": "The validation rule does not match the Android 10 contract this project targets; the mismatch is in what is accepted, not in the throw itself.",
+   "impact": "Wrong exception decisions for non-ASCII or whitespace/control reason phrases; low blast radius (WebView resource interception).",
+   "confidence": 0.6,
+   "fix_sketch": "// sketch\nif (p1 == null || p1.trim().length() == 0) {\n    throw new IllegalArgumentException(\"reasonPhrase can't be empty\");\n}\nfor (int i = 0; i < p1.length(); i++) {\n    if (p1.charAt(i) > 0x7f) {\n        throw new IllegalArgumentException(\"reasonPhrase can't contain non-ASCII characters\");\n    }\n}",
+   "verify": "diff the body against ref/android-10/frameworks/base/core/java/android/webkit/WebResourceResponse.java#setStatusCodeAndReasonPhrase.",
+   "unverified": false
+  }
+ ],
+ "observations": [
+  "CursorWrapper.getNotificationUri only delegates when mCursor is an AbstractCursor; a nested CursorWrapper or other Cursor impl still returns null (Android 10 delegates to mCursor).",
+  "WebResourceResponse.setResponseHeaders(null) normalises to an empty map; Android 10 stores null as given.",
+  "AudioTrack/AudioRecord 4-arg read/write ignore readMode/writeMode, so a READ_NON_BLOCKING/WRITE_NON_BLOCKING request blocks.",
+  "The new TextView/Paint fields are not persisted in onSaveInstanceState, which matches Android 10 (it saves only selection, text, error)."
+ ],
+ "questions": [
+  "Has the precheck run on this exact commit? I found no provable compile error, but AbstractCursor#getNotificationUri and Os#socketpair are the two symbols I could not verify.",
+  "Is there a docs/04 row with cost for C64 (T16)?"
+ ],
+ "needs": [
+  "aosp-art mirror of the 12 changed framework files (T5) - not supplied",
+  "core/java/android/database/AbstractCursor.java: does it declare getNotificationUri()? (CursorWrapper.java:260-261)",
+  "libcore/io/Os.java + OsConstants.java in this tree: is socketpair(int, int, int, FileDescriptor, FileDescriptor) present and declared throws ErrnoException? (ParcelFileDescriptor.java:577-586)"
+ ],
+ "_meta": {
+  "parts": 1,
+  "seconds": 7174,
+  "unverified": 0
+ }
+}

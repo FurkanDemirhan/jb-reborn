@@ -1,0 +1,522 @@
+From 0fa3f8aa07164d16ec75d4adde986460a2d4a68a Mon Sep 17 00:00:00 2001
+From: jbr <jbr@localhost>
+Date: Thu, 3 Dec 2026 01:46:30 +0300
+Subject: [PATCH] [compat AC3 backports] WindowInsets+insets listener,
+ ViewOverlay, Window bar colours, ImageView tint, LocaleList,
+ Configuration.getLocales, AppOpsManager, DIRECTORY_DOCUMENTS
+
+Change-Id: I1f30dc6320687b3b214f7cf2af598b0641eeea94
+---
+ core/java/android/app/AppOpsManager.java      |  27 +++++
+ core/java/android/content/Context.java        |   3 +
+ .../android/content/res/Configuration.java    |  14 +++
+ core/java/android/os/Environment.java         |   3 +
+ core/java/android/os/LocaleList.java          |  89 +++++++++++++++
+ core/java/android/view/View.java              |  39 +++++++
+ core/java/android/view/ViewGroup.java         |  11 ++
+ core/java/android/view/ViewGroupOverlay.java  |  24 ++++
+ core/java/android/view/ViewOverlay.java       |  29 +++++
+ core/java/android/view/Window.java            |   9 ++
+ core/java/android/view/WindowInsets.java      | 105 ++++++++++++++++++
+ core/java/android/widget/ImageView.java       |  31 ++++++
+ 12 files changed, 384 insertions(+)
+ create mode 100644 core/java/android/app/AppOpsManager.java
+ create mode 100644 core/java/android/os/LocaleList.java
+ create mode 100644 core/java/android/view/ViewGroupOverlay.java
+ create mode 100644 core/java/android/view/ViewOverlay.java
+ create mode 100644 core/java/android/view/WindowInsets.java
+
+diff --git a/core/java/android/app/AppOpsManager.java b/core/java/android/app/AppOpsManager.java
+new file mode 100644
+index 00000000..d5b62da4
+--- /dev/null
++++ b/core/java/android/app/AppOpsManager.java
+@@ -0,0 +1,27 @@
++/*
++ * jbr [compat]: backport of an API missing in Android 4.2; own implementation of the public API surface (Apache-2.0).
++ */
++package android.app;
++
++/** App-ops manager (API 19), reduced: this platform has no per-app operation control, so everything is allowed. */
++public class AppOpsManager {
++    public static final int MODE_ALLOWED = 0;
++    public static final int MODE_IGNORED = 1;
++    public static final int MODE_ERRORED = 2;
++    public static final int MODE_DEFAULT = 3;
++
++    AppOpsManager() {
++    }
++
++    public int checkOp(String op, int uid, String packageName) { return MODE_ALLOWED; }
++    public int checkOpNoThrow(String op, int uid, String packageName) { return MODE_ALLOWED; }
++    public int noteOp(String op, int uid, String packageName) { return MODE_ALLOWED; }
++    public int noteOpNoThrow(String op, int uid, String packageName) { return MODE_ALLOWED; }
++    public int startOp(String op, int uid, String packageName) { return MODE_ALLOWED; }
++    public int startOpNoThrow(String op, int uid, String packageName) { return MODE_ALLOWED; }
++    public void finishOp(String op, int uid, String packageName) { }
++    public void checkPackage(int uid, String packageName) { }
++
++    /** @return the app-op string for a permission, or null when there is none (always, here). */
++    public static String permissionToOp(String permission) { return null; }
++}
+diff --git a/core/java/android/content/Context.java b/core/java/android/content/Context.java
+index 7c588835..aef35756 100644
+--- a/core/java/android/content/Context.java
++++ b/core/java/android/content/Context.java
+@@ -2251,6 +2251,9 @@ public abstract class Context {
+      */
+     public static final String DOWNLOAD_SERVICE = "download";
+ 
++    /** jbr [compat API 19]: no app-ops service is registered on this platform (getSystemService returns null). */
++    public static final String APP_OPS_SERVICE = "appops";
++
+     /**
+      * Use with {@link #getSystemService} to retrieve a
+      * {@link android.nfc.NfcManager} for using NFC.
+diff --git a/core/java/android/content/res/Configuration.java b/core/java/android/content/res/Configuration.java
+index 86d6ee77..62e35fa3 100644
+--- a/core/java/android/content/res/Configuration.java
++++ b/core/java/android/content/res/Configuration.java
+@@ -1209,6 +1209,20 @@ public final class Configuration implements Parcelable, Comparable<Configuration
+      *
+      * @param loc The locale. Can be null.
+      */
++    /** jbr [compat API 24]: the 4.2 configuration carries a single locale. */
++    public android.os.LocaleList getLocales() {
++        return new android.os.LocaleList(locale != null ? locale : Locale.getDefault());
++    }
++
++    /** jbr [compat API 24] */
++    public void setLocales(android.os.LocaleList locales) {
++        if (locales == null || locales.isEmpty()) {
++            setLocale(null);
++        } else {
++            setLocale(locales.get(0));
++        }
++    }
++
+     public void setLocale(Locale loc) {
+         locale = loc;
+         userSetLocale = true;
+diff --git a/core/java/android/os/Environment.java b/core/java/android/os/Environment.java
+index 1bada67c..1d304721 100644
+--- a/core/java/android/os/Environment.java
++++ b/core/java/android/os/Environment.java
+@@ -423,6 +423,9 @@ public class Environment {
+      * backwards compatibility reasons.
+      */
+     public static String DIRECTORY_DOWNLOADS = "Download";
++
++    /** jbr [compat API 19] */
++    public static String DIRECTORY_DOCUMENTS = "Documents";
+     
+     /**
+      * The traditional location for pictures and videos when mounting the
+diff --git a/core/java/android/os/LocaleList.java b/core/java/android/os/LocaleList.java
+new file mode 100644
+index 00000000..88a621ac
+--- /dev/null
++++ b/core/java/android/os/LocaleList.java
+@@ -0,0 +1,89 @@
++/*
++ * jbr [compat]: backport of an API missing in Android 4.2; own implementation of the public API surface (Apache-2.0).
++ */
++package android.os;
++
++import java.util.Locale;
++
++/** Ordered list of locales (API 24), backed by java.util.Locale. */
++public final class LocaleList implements Parcelable {
++    private static final Locale[] NONE = new Locale[0];
++    private static final LocaleList EMPTY = new LocaleList();
++    private static LocaleList sDefault;
++    private final Locale[] mList;
++
++    public LocaleList(Locale... list) {
++        mList = (list == null || list.length == 0) ? NONE : list.clone();
++    }
++
++    public Locale get(int index) {
++        return (0 <= index && index < mList.length) ? mList[index] : null;
++    }
++
++    public boolean isEmpty() { return mList.length == 0; }
++    public int size() { return mList.length; }
++
++    public int indexOf(Locale locale) {
++        for (int i = 0; i < mList.length; i++) {
++            if (mList[i].equals(locale)) return i;
++        }
++        return -1;
++    }
++
++    public Locale getFirstMatch(String[] supportedLocales) {
++        for (Locale l : mList) {
++            for (String s : supportedLocales) {
++                if (s.equals(l.toString()) || s.equals(l.getLanguage())) return l;
++            }
++        }
++        return mList.length > 0 ? mList[0] : null;
++    }
++
++    public String toLanguageTags() {
++        StringBuilder sb = new StringBuilder();
++        for (int i = 0; i < mList.length; i++) {
++            if (i > 0) sb.append(',');
++            sb.append(mList[i].toLanguageTag());
++        }
++        return sb.toString();
++    }
++
++    public static LocaleList forLanguageTags(String list) {
++        if (list == null || list.length() == 0) return EMPTY;
++        String[] tags = list.split(",");
++        Locale[] r = new Locale[tags.length];
++        for (int i = 0; i < tags.length; i++) r[i] = Locale.forLanguageTag(tags[i]);
++        return new LocaleList(r);
++    }
++
++    public static LocaleList getEmptyLocaleList() { return EMPTY; }
++
++    public static synchronized LocaleList getDefault() {
++        Locale l = Locale.getDefault();
++        if (sDefault == null || sDefault.isEmpty() || !sDefault.get(0).equals(l)) {
++            sDefault = new LocaleList(l);
++        }
++        return sDefault;
++    }
++
++    public static LocaleList getAdjustedDefault() { return getDefault(); }
++
++    public static synchronized void setDefault(LocaleList locales) {
++        if (locales == null || locales.isEmpty()) throw new IllegalArgumentException("locales is null or empty");
++        sDefault = locales;
++        Locale.setDefault(locales.get(0));
++    }
++
++    @Override public boolean equals(Object o) {
++        return o instanceof LocaleList && java.util.Arrays.equals(mList, ((LocaleList) o).mList);
++    }
++    @Override public int hashCode() { return java.util.Arrays.hashCode(mList); }
++    @Override public String toString() { return "[" + toLanguageTags() + "]"; }
++    public int describeContents() { return 0; }
++    public void writeToParcel(Parcel dest, int flags) { dest.writeString(toLanguageTags()); }
++
++    public static final Parcelable.Creator<LocaleList> CREATOR = new Parcelable.Creator<LocaleList>() {
++        public LocaleList createFromParcel(Parcel source) { return forLanguageTags(source.readString()); }
++        public LocaleList[] newArray(int size) { return new LocaleList[size]; }
++    };
++}
+diff --git a/core/java/android/view/View.java b/core/java/android/view/View.java
+index b60fffb8..9efa3a5e 100644
+--- a/core/java/android/view/View.java
++++ b/core/java/android/view/View.java
+@@ -14002,6 +14002,45 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+     /** jbr [compat API 19]: set once a layout pass completed, cleared when detached. */
+     private boolean mJbrLaidOut;
+ 
++    /** jbr [compat API 20]: window-insets callback. */
++    public interface OnApplyWindowInsetsListener {
++        WindowInsets onApplyWindowInsets(View v, WindowInsets insets);
++    }
++
++    private OnApplyWindowInsetsListener mJbrInsetsListener;
++
++    public void setOnApplyWindowInsetsListener(OnApplyWindowInsetsListener listener) {
++        mJbrInsetsListener = listener;
++    }
++
++    public WindowInsets onApplyWindowInsets(WindowInsets insets) {
++        if (fitSystemWindows(insets.getSystemWindowInsets())) {
++            return insets.consumeSystemWindowInsets();
++        }
++        return insets;
++    }
++
++    public WindowInsets dispatchApplyWindowInsets(WindowInsets insets) {
++        if (mJbrInsetsListener != null) {
++            return mJbrInsetsListener.onApplyWindowInsets(this, insets);
++        }
++        return onApplyWindowInsets(insets);
++    }
++
++    public void requestApplyInsets() {
++        requestFitSystemWindows();
++    }
++
++    private ViewOverlay mJbrOverlay;
++
++    /** jbr [compat API 18]: the overlay stores what is added but does not draw it yet. */
++    public ViewOverlay getOverlay() {
++        if (mJbrOverlay == null) {
++            mJbrOverlay = new ViewOverlay();
++        }
++        return mJbrOverlay;
++    }
++
+     private float mJbrElevation;
+     private float mJbrTranslationZ;
+ 
+diff --git a/core/java/android/view/ViewGroup.java b/core/java/android/view/ViewGroup.java
+index dbbcde6d..4f61fce1 100644
+--- a/core/java/android/view/ViewGroup.java
++++ b/core/java/android/view/ViewGroup.java
+@@ -80,6 +80,17 @@ import java.util.HashSet;
+  * @attr ref android.R.styleable#ViewGroup_animateLayoutChanges
+  */
+ public abstract class ViewGroup extends View implements ViewParent, ViewManager {
++    private ViewGroupOverlay mJbrGroupOverlay;
++
++    /** jbr [compat API 18] */
++    @Override
++    public ViewGroupOverlay getOverlay() {
++        if (mJbrGroupOverlay == null) {
++            mJbrGroupOverlay = new ViewGroupOverlay();
++        }
++        return mJbrGroupOverlay;
++    }
++
+     private static final String TAG = "ViewGroup";
+ 
+     private static final boolean DBG = false;
+diff --git a/core/java/android/view/ViewGroupOverlay.java b/core/java/android/view/ViewGroupOverlay.java
+new file mode 100644
+index 00000000..8f0d8864
+--- /dev/null
++++ b/core/java/android/view/ViewGroupOverlay.java
+@@ -0,0 +1,24 @@
++/*
++ * jbr [compat]: backport of an API missing in Android 4.2; own implementation of the public API surface (Apache-2.0).
++ */
++package android.view;
++
++import java.util.ArrayList;
++
++/** ViewGroup overlay (API 18). Views are retained but not attached/rendered by this implementation. */
++public class ViewGroupOverlay extends ViewOverlay {
++    private final ArrayList<View> mViews = new ArrayList<View>();
++
++    ViewGroupOverlay() {
++    }
++
++    public void add(View view) {
++        if (view != null && !mViews.contains(view)) {
++            mViews.add(view);
++        }
++    }
++
++    public void remove(View view) {
++        mViews.remove(view);
++    }
++}
+diff --git a/core/java/android/view/ViewOverlay.java b/core/java/android/view/ViewOverlay.java
+new file mode 100644
+index 00000000..bb9b031c
+--- /dev/null
++++ b/core/java/android/view/ViewOverlay.java
+@@ -0,0 +1,29 @@
++/*
++ * jbr [compat]: backport of an API missing in Android 4.2; own implementation of the public API surface (Apache-2.0).
++ */
++package android.view;
++
++import android.graphics.drawable.Drawable;
++import java.util.ArrayList;
++
++/** View overlay (API 18). Drawables are retained but not rendered by this implementation. */
++public class ViewOverlay {
++    final ArrayList<Drawable> mDrawables = new ArrayList<Drawable>();
++
++    ViewOverlay() {
++    }
++
++    public void add(Drawable drawable) {
++        if (drawable != null && !mDrawables.contains(drawable)) {
++            mDrawables.add(drawable);
++        }
++    }
++
++    public void remove(Drawable drawable) {
++        mDrawables.remove(drawable);
++    }
++
++    public void clear() {
++        mDrawables.clear();
++    }
++}
+diff --git a/core/java/android/view/Window.java b/core/java/android/view/Window.java
+index 06974d31..c54d3860 100644
+--- a/core/java/android/view/Window.java
++++ b/core/java/android/view/Window.java
+@@ -968,6 +968,15 @@ public abstract class Window {
+ 
+     public abstract void setTitle(CharSequence title);
+ 
++    private int mJbrStatusBarColor;
++    private int mJbrNavigationBarColor;
++
++    /** jbr [compat API 21]: stored, not rendered (the system bars are not colourable on this platform). */
++    public void setStatusBarColor(int color) { mJbrStatusBarColor = color; }
++    public int getStatusBarColor() { return mJbrStatusBarColor; }
++    public void setNavigationBarColor(int color) { mJbrNavigationBarColor = color; }
++    public int getNavigationBarColor() { return mJbrNavigationBarColor; }
++
+     public abstract void setTitleColor(int textColor);
+ 
+     public abstract void openPanel(int featureId, KeyEvent event);
+diff --git a/core/java/android/view/WindowInsets.java b/core/java/android/view/WindowInsets.java
+new file mode 100644
+index 00000000..80093edc
+--- /dev/null
++++ b/core/java/android/view/WindowInsets.java
+@@ -0,0 +1,105 @@
++/*
++ * jbr [compat]: backport of an API missing in Android 4.2; own implementation of the public API surface (Apache-2.0).
++ */
++package android.view;
++
++import android.graphics.Rect;
++
++/** Window insets (API 20). Values are stored; the system does not dispatch them to views on this platform yet. */
++public final class WindowInsets {
++    private Rect mSystemWindowInsets;
++    private Rect mStableInsets;
++    private boolean mIsRound;
++    private boolean mSystemWindowInsetsConsumed;
++    private boolean mStableInsetsConsumed;
++
++    public static final WindowInsets CONSUMED = new WindowInsets(new Rect(), new Rect(), false, true, true);
++
++    private WindowInsets(Rect system, Rect stable, boolean round, boolean systemConsumed, boolean stableConsumed) {
++        mSystemWindowInsets = system != null ? new Rect(system) : new Rect();
++        mStableInsets = stable != null ? new Rect(stable) : new Rect();
++        mIsRound = round;
++        mSystemWindowInsetsConsumed = systemConsumed;
++        mStableInsetsConsumed = stableConsumed;
++    }
++
++    /** @hide */
++    public WindowInsets(Rect systemWindowInsets) {
++        this(systemWindowInsets, null, false, false, true);
++    }
++
++    public WindowInsets(WindowInsets src) {
++        this(src.mSystemWindowInsets, src.mStableInsets, src.mIsRound, src.mSystemWindowInsetsConsumed,
++                src.mStableInsetsConsumed);
++    }
++
++    /** @hide */
++    public Rect getSystemWindowInsets() {
++        return new Rect(mSystemWindowInsets);
++    }
++
++    public int getSystemWindowInsetLeft() { return mSystemWindowInsets.left; }
++    public int getSystemWindowInsetTop() { return mSystemWindowInsets.top; }
++    public int getSystemWindowInsetRight() { return mSystemWindowInsets.right; }
++    public int getSystemWindowInsetBottom() { return mSystemWindowInsets.bottom; }
++
++    public boolean hasSystemWindowInsets() {
++        return mSystemWindowInsets.left != 0 || mSystemWindowInsets.top != 0 || mSystemWindowInsets.right != 0
++                || mSystemWindowInsets.bottom != 0;
++    }
++
++    public boolean hasInsets() {
++        return hasSystemWindowInsets() || hasStableInsets();
++    }
++
++    public boolean isRound() { return mIsRound; }
++
++    public WindowInsets consumeSystemWindowInsets() {
++        return new WindowInsets(new Rect(), mStableInsets, mIsRound, true, mStableInsetsConsumed);
++    }
++
++    public WindowInsets replaceSystemWindowInsets(int left, int top, int right, int bottom) {
++        return new WindowInsets(new Rect(left, top, right, bottom), mStableInsets, mIsRound, false, mStableInsetsConsumed);
++    }
++
++    public WindowInsets replaceSystemWindowInsets(Rect systemWindowInsets) {
++        return new WindowInsets(systemWindowInsets, mStableInsets, mIsRound, false, mStableInsetsConsumed);
++    }
++
++    public int getStableInsetLeft() { return mStableInsets.left; }
++    public int getStableInsetTop() { return mStableInsets.top; }
++    public int getStableInsetRight() { return mStableInsets.right; }
++    public int getStableInsetBottom() { return mStableInsets.bottom; }
++
++    public boolean hasStableInsets() {
++        return mStableInsets.left != 0 || mStableInsets.top != 0 || mStableInsets.right != 0 || mStableInsets.bottom != 0;
++    }
++
++    public WindowInsets consumeStableInsets() {
++        return new WindowInsets(mSystemWindowInsets, new Rect(), mIsRound, mSystemWindowInsetsConsumed, true);
++    }
++
++    public boolean isConsumed() {
++        return mSystemWindowInsetsConsumed && mStableInsetsConsumed;
++    }
++
++    @Override
++    public boolean equals(Object o) {
++        if (this == o) return true;
++        if (!(o instanceof WindowInsets)) return false;
++        WindowInsets other = (WindowInsets) o;
++        return mIsRound == other.mIsRound && mSystemWindowInsets.equals(other.mSystemWindowInsets)
++                && mStableInsets.equals(other.mStableInsets);
++    }
++
++    @Override
++    public int hashCode() {
++        return mSystemWindowInsets.hashCode() * 31 + mStableInsets.hashCode() + (mIsRound ? 1 : 0);
++    }
++
++    @Override
++    public String toString() {
++        return "WindowInsets{systemWindowInsets=" + mSystemWindowInsets + " stableInsets=" + mStableInsets
++                + (mIsRound ? " round}" : "}");
++    }
++}
+diff --git a/core/java/android/widget/ImageView.java b/core/java/android/widget/ImageView.java
+index 87396fbc..08f4c945 100644
+--- a/core/java/android/widget/ImageView.java
++++ b/core/java/android/widget/ImageView.java
+@@ -1055,6 +1055,37 @@ public class ImageView extends View {
+      * 
+      * @attr ref android.R.styleable#ImageView_tint
+      */
++    private android.content.res.ColorStateList mJbrTintList;
++    private PorterDuff.Mode mJbrTintMode = PorterDuff.Mode.SRC_ATOP;
++
++    /** jbr [compat API 21]: approximated with a colour filter in the current drawable state. */
++    public void setImageTintList(android.content.res.ColorStateList tint) {
++        mJbrTintList = tint;
++        applyJbrTint();
++    }
++
++    public android.content.res.ColorStateList getImageTintList() {
++        return mJbrTintList;
++    }
++
++    public void setImageTintMode(PorterDuff.Mode tintMode) {
++        mJbrTintMode = tintMode;
++        applyJbrTint();
++    }
++
++    public PorterDuff.Mode getImageTintMode() {
++        return mJbrTintMode;
++    }
++
++    private void applyJbrTint() {
++        if (mJbrTintList == null) {
++            clearColorFilter();
++        } else {
++            setColorFilter(mJbrTintList.getColorForState(getDrawableState(), mJbrTintList.getDefaultColor()),
++                    mJbrTintMode != null ? mJbrTintMode : PorterDuff.Mode.SRC_ATOP);
++        }
++    }
++
+     public final void setColorFilter(int color, PorterDuff.Mode mode) {
+         setColorFilter(new PorterDuffColorFilter(color, mode));
+     }
+-- 
+2.56.1
+

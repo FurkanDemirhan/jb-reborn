@@ -1,0 +1,135 @@
+From 8ea8858c26d8d567128e37ed1f14961ee9801504 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Tue, 8 Dec 2026 19:23:18 +0300
+Subject: [PATCH] jbr [C60]: HarmonyJSSE PKIX aliases, OpenSSL RSA-SHA*
+ signature aliases, dalvik DelegateLastClassLoader/InMemoryDexClassLoader
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Change-Id: Ib6c01153c8fcdb90764b0ce7260eb1d82e3b8718
+---
+ .../system/DelegateLastClassLoader.java       | 32 +++++++++++++++
+ .../dalvik/system/InMemoryDexClassLoader.java | 40 +++++++++++++++++++
+ .../xnet/provider/jsse/JSSEProvider.java      |  3 ++
+ .../xnet/provider/jsse/OpenSSLProvider.java   |  6 +++
+ 4 files changed, 81 insertions(+)
+ create mode 100644 dalvik/src/main/java/dalvik/system/DelegateLastClassLoader.java
+ create mode 100644 dalvik/src/main/java/dalvik/system/InMemoryDexClassLoader.java
+
+diff --git a/dalvik/src/main/java/dalvik/system/DelegateLastClassLoader.java b/dalvik/src/main/java/dalvik/system/DelegateLastClassLoader.java
+new file mode 100644
+index 0000000..8cc4683
+--- /dev/null
++++ b/dalvik/src/main/java/dalvik/system/DelegateLastClassLoader.java
+@@ -0,0 +1,32 @@
++/*
++ * jbr [compat API 27], hand-written (Apache-2.0): a PathClassLoader that looks in its own dex files BEFORE its parent
++ * (boot classes first, as upstream).
++ */
++package dalvik.system;
++
++public final class DelegateLastClassLoader extends PathClassLoader {
++    public DelegateLastClassLoader(String dexPath, ClassLoader parent) {
++        super(dexPath, parent);
++    }
++
++    public DelegateLastClassLoader(String dexPath, String librarySearchPath, ClassLoader parent) {
++        super(dexPath, librarySearchPath, parent);
++    }
++
++    @Override
++    protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
++        Class<?> c = findLoadedClass(name);
++        if (c != null) return c;
++        try {
++            return Class.forName(name, false, null);                 // boot class path first
++        } catch (ClassNotFoundException ignored) {
++        }
++        try {
++            return findClass(name);                                  // then our own dex files
++        } catch (ClassNotFoundException ignored) {
++        }
++        ClassLoader p = getParent();
++        if (p == null) throw new ClassNotFoundException(name);
++        return p.loadClass(name);                                    // finally the parent
++    }
++}
+diff --git a/dalvik/src/main/java/dalvik/system/InMemoryDexClassLoader.java b/dalvik/src/main/java/dalvik/system/InMemoryDexClassLoader.java
+new file mode 100644
+index 0000000..c25df67
+--- /dev/null
++++ b/dalvik/src/main/java/dalvik/system/InMemoryDexClassLoader.java
+@@ -0,0 +1,40 @@
++/*
++ * jbr [compat API 26], hand-written (Apache-2.0): dex bytes from memory. This runtime has no in-memory dex loading, so the buffers
++ * are written to private temp files first (java.io.tmpdir = the app cache dir) and loaded as ordinary dex files.
++ */
++package dalvik.system;
++
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.nio.ByteBuffer;
++
++public final class InMemoryDexClassLoader extends BaseDexClassLoader {
++    public InMemoryDexClassLoader(ByteBuffer[] dexBuffers, ClassLoader parent) {
++        super(write(dexBuffers), null, null, parent);
++    }
++
++    public InMemoryDexClassLoader(ByteBuffer dexBuffer, ClassLoader parent) {
++        this(new ByteBuffer[] { dexBuffer }, parent);
++    }
++
++    private static String write(ByteBuffer[] buffers) {
++        StringBuilder path = new StringBuilder();
++        try {
++            for (int i = 0; i < buffers.length; i++) {
++                ByteBuffer b = buffers[i].duplicate();
++                byte[] bytes = new byte[b.remaining()];
++                b.get(bytes);
++                File f = File.createTempFile("jbr-inmem-", ".dex");
++                FileOutputStream out = new FileOutputStream(f);
++                try { out.write(bytes); } finally { out.close(); }
++                f.setReadOnly();                                        // ART refuses writable dex files
++                if (path.length() > 0) path.append(File.pathSeparatorChar);
++                path.append(f.getAbsolutePath());
++            }
++        } catch (IOException e) {
++            throw new RuntimeException("cannot stage in-memory dex: " + e, e);
++        }
++        return path.toString();
++    }
++}
+diff --git a/luni/src/main/java/org/apache/harmony/xnet/provider/jsse/JSSEProvider.java b/luni/src/main/java/org/apache/harmony/xnet/provider/jsse/JSSEProvider.java
+index d9b7659..b3a830c 100644
+--- a/luni/src/main/java/org/apache/harmony/xnet/provider/jsse/JSSEProvider.java
++++ b/luni/src/main/java/org/apache/harmony/xnet/provider/jsse/JSSEProvider.java
+@@ -114,6 +114,9 @@ public final class JSSEProvider extends Provider {
+ 
+         put("KeyManagerFactory.X509", KeyManagerFactoryImpl.class.getName());
+         put("TrustManagerFactory.X509", TrustManagerFactoryImpl.class.getName());
++        // jbr [compat API 21]: Android 5+ names the default algorithm PKIX (apps ask for KeyManagerFactory.getInstance("PKIX"))
++        put("Alg.Alias.KeyManagerFactory.PKIX", "X509");
++        put("Alg.Alias.TrustManagerFactory.PKIX", "X509");
+         put("KeyStore.AndroidCAStore", TrustedCertificateKeyStoreSpi.class.getName());
+     }
+ }
+diff --git a/luni/src/main/java/org/apache/harmony/xnet/provider/jsse/OpenSSLProvider.java b/luni/src/main/java/org/apache/harmony/xnet/provider/jsse/OpenSSLProvider.java
+index 6cb5454..979a1e7 100644
+--- a/luni/src/main/java/org/apache/harmony/xnet/provider/jsse/OpenSSLProvider.java
++++ b/luni/src/main/java/org/apache/harmony/xnet/provider/jsse/OpenSSLProvider.java
+@@ -106,6 +106,12 @@ public final class OpenSSLProvider extends Provider {
+             put("Alg.Alias.Signature." + a[0] + "with" + a[2], a[1]);
+         }
+ 
++        // jbr [compat]: OpenSSL-style names used by some SSH/crypto libraries
++        put("Alg.Alias.Signature.RSA-SHA1", "SHA1WithRSA");
++        put("Alg.Alias.Signature.RSA-SHA256", "SHA256WithRSA");
++        put("Alg.Alias.Signature.RSA-SHA384", "SHA384WithRSA");
++        put("Alg.Alias.Signature.RSA-SHA512", "SHA512WithRSA");
++
+         put("Signature.SHA1withDSA", OpenSSLSignature.SHA1DSA.class.getName());
+         put("Alg.Alias.Signature.SHA/DSA", "SHA1withDSA");
+         put("Alg.Alias.Signature.DSA", "SHA1withDSA");
+-- 
+2.56.1
+

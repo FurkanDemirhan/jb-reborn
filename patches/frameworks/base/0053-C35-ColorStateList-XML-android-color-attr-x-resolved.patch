@@ -1,0 +1,132 @@
+From 18663e50dfa59edead6d73e3385936d0ca09ff0f Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Fri, 4 Dec 2026 06:30:25 +0300
+Subject: [PATCH] C35: ColorStateList XML: android:color="?attr/x" resolved
+ through the inflating theme (was default red), item android:alpha (API 23);
+ TypedArray.getColorStateList/getColor apply their theme
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Change-Id: I1664c0ab2e593e820c11ab81d1a212e7d16d493d
+---
+ .../android/content/res/ColorStateList.java   | 34 ++++++++++++++++++-
+ core/java/android/content/res/TypedArray.java | 21 +++++++++---
+ 2 files changed, 50 insertions(+), 5 deletions(-)
+
+diff --git a/core/java/android/content/res/ColorStateList.java b/core/java/android/content/res/ColorStateList.java
+index bf87ab4c..d5de781e 100644
+--- a/core/java/android/content/res/ColorStateList.java
++++ b/core/java/android/content/res/ColorStateList.java
+@@ -21,7 +21,9 @@ import com.android.internal.util.ArrayUtils;
+ import org.xmlpull.v1.XmlPullParser;
+ import org.xmlpull.v1.XmlPullParserException;
+ 
++import android.graphics.Color;
+ import android.util.AttributeSet;
++import android.util.TypedValue;
+ import android.util.SparseArray;
+ import android.util.StateSet;
+ import android.util.Xml;
+@@ -197,6 +199,7 @@ public class ColorStateList implements Parcelable {
+             int colorRes = 0;
+             int color = 0xffff0000;
+             boolean haveColor = false;
++            float alphaMod = 1.0f;   // jbr [compat API 23]: android:alpha on <item>
+ 
+             int i;
+             int j = 0;
+@@ -209,9 +212,18 @@ public class ColorStateList implements Parcelable {
+                     colorRes = attrs.getAttributeResourceValue(i, 0);
+ 
+                     if (colorRes == 0) {
+-                        color = attrs.getAttributeIntValue(i, color);
++                        final String sv = attrs.getAttributeValue(i);
++                        if (sv != null && sv.startsWith("?")) {
++                            // jbr [compat API 23]: android:color="?attr/x" resolved through the inflating theme
++                            // (Resources.sJbrTheme); 4.2 read the attribute id as "no color" -> default red
++                            color = jbrThemeColor(r, sv, color);
++                        } else {
++                            color = attrs.getAttributeIntValue(i, color);
++                        }
+                         haveColor = true;
+                     }
++                } else if (stateResId == com.android.internal.R.attr.alpha) {
++                    alphaMod = attrs.getAttributeFloatValue(i, 1.0f);   // jbr [compat API 23]
+                 } else {
+                     stateSpec[j++] = attrs.getAttributeBooleanValue(i, false)
+                                   ? stateResId
+@@ -228,6 +240,11 @@ public class ColorStateList implements Parcelable {
+                         + ": <item> tag requires a 'android:color' attribute.");
+             }
+ 
++            if (alphaMod != 1.0f) {   // jbr [compat API 23]: item alpha multiplies the color's alpha
++                final int a = Math.max(0, Math.min(255, Math.round(Color.alpha(color) * alphaMod)));
++                color = (color & 0x00ffffff) | (a << 24);
++            }
++
+             if (listSize == 0 || stateSpec.length == 0) {
+                 mDefaultColor = color;
+             }
+@@ -374,6 +391,21 @@ public class ColorStateList implements Parcelable {
+ 
+ 
+ 
++
++    /** jbr [compat API 23]: "?<attr id>" -> color from the theme the XML is inflated for (Resources.sJbrTheme), else {@code def}. */
++    private static int jbrThemeColor(Resources r, String ref, int def) {
++        final Resources.Theme theme = Resources.sJbrTheme.get();
++        if (theme == null) return def;
++        try {
++            final TypedValue tv = new TypedValue();
++            if (!theme.resolveAttribute(Integer.parseInt(ref.substring(1)), tv, true)) return def;
++            if (tv.type >= TypedValue.TYPE_FIRST_COLOR_INT && tv.type <= TypedValue.TYPE_LAST_COLOR_INT) return tv.data;
++            if (tv.resourceId != 0) return r.getColorStateList(tv.resourceId).getDefaultColor();   // a nested color state list
++        } catch (RuntimeException e) {
++            // unresolvable: keep the default like the platform's "no color" case
++        }
++        return def;
++    }
+ 
+     // jbr-stubgen begin
+     /**
+diff --git a/core/java/android/content/res/TypedArray.java b/core/java/android/content/res/TypedArray.java
+index ba097df5..c044d793 100644
+--- a/core/java/android/content/res/TypedArray.java
++++ b/core/java/android/content/res/TypedArray.java
+@@ -316,9 +316,15 @@ public class TypedArray {
+         } else if (type == TypedValue.TYPE_STRING) {
+             final TypedValue value = mValue;
+             if (getValueAt(index, value)) {
+-                ColorStateList csl = mResources.loadColorStateList(
+-                        value, value.resourceId);
+-                return csl.getDefaultColor();
++                final Resources.Theme prev = Resources.sJbrTheme.get();   // jbr [compat API 23]: ?attr colors in the XML
++                if (mJbrTheme != null) Resources.sJbrTheme.set(mJbrTheme);
++                try {
++                    ColorStateList csl = mResources.loadColorStateList(
++                            value, value.resourceId);
++                    return csl.getDefaultColor();
++                } finally {
++                    Resources.sJbrTheme.set(prev);
++                }
+             }
+             return defValue;
+         }
+@@ -349,7 +355,14 @@ public class TypedArray {
+                 // jbr [compat]: unresolved theme attribute (API 21+ attr missing from this theme) = not set
+                 return null;
+             }
+-            return mResources.loadColorStateList(value, value.resourceId);
++            if (mJbrTheme == null) return mResources.loadColorStateList(value, value.resourceId);
++            final Resources.Theme prev = Resources.sJbrTheme.get();   // jbr [compat API 23]: ?attr colors in the XML
++            Resources.sJbrTheme.set(mJbrTheme);
++            try {
++                return mResources.loadColorStateList(value, value.resourceId);
++            } finally {
++                Resources.sJbrTheme.set(prev);
++            }
+         }
+         return null;
+     }
+-- 
+2.56.1
+

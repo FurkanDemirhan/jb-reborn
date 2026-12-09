@@ -1,0 +1,68 @@
+From 36199df8293d15726c7b96da0e3f58f538a0c3cf Mon Sep 17 00:00:00 2001
+From: jbr <jbr@localhost>
+Date: Wed, 2 Dec 2026 23:09:43 +0300
+Subject: [PATCH] [compat AC2] multi-dex: <apk>!classesN.dex through Dalvik
+ JarFile/DexFile, dexopt, installd, PackageManagerService and DexPathList
+
+Change-Id: I6c2e3e4c2b221b9cdcac892a6e7fcd100873f7bc
+---
+ .../main/java/dalvik/system/DexPathList.java  | 29 +++++++++++++++++++
+ 1 file changed, 29 insertions(+)
+
+diff --git a/dalvik/src/main/java/dalvik/system/DexPathList.java b/dalvik/src/main/java/dalvik/system/DexPathList.java
+index ba4bb15..6f4ba14 100644
+--- a/dalvik/src/main/java/dalvik/system/DexPathList.java
++++ b/dalvik/src/main/java/dalvik/system/DexPathList.java
+@@ -203,6 +203,7 @@ import java.util.zip.ZipFile;
+             File zip = null;
+             DexFile dex = null;
+             String name = file.getName();
++            ArrayList<DexFile> extraDex = new ArrayList<DexFile>();  // jbr [compat multi-dex]
+ 
+             if (name.endsWith(DEX_SUFFIX)) {
+                 // Raw dex file (not inside a zip/jar).
+@@ -226,6 +227,31 @@ import java.util.zip.ZipFile;
+                      * the exception here, and let dex == null.
+                      */
+                 }
++
++                /*
++                 * jbr [compat multi-dex]: Android 5.0+ loads every classesN.dex of an apk natively; apps built for it
++                 * (minSdk >= 21) ship no MultiDex support library. Open classes2.dex, classes3.dex, ... as extra
++                 * DexFiles ("<zip>!classesN.dex"), optimised at install time by PackageManagerService/installd.
++                 */
++                try {
++                    java.util.zip.ZipFile zf = new java.util.zip.ZipFile(file);
++                    try {
++                        for (int i = 2; zf.getEntry("classes" + i + ".dex") != null; i++) {
++                            String entry = file.getPath() + "!classes" + i + ".dex";
++                            try {
++                                extraDex.add(optimizedDirectory == null
++                                        ? new DexFile(entry)
++                                        : DexFile.loadDex(entry,
++                                                optimizedPathFor(new File(entry), optimizedDirectory), 0));
++                            } catch (IOException ex) {
++                                System.logE("Unable to load extra dex: " + entry, ex);
++                            }
++                        }
++                    } finally {
++                        zf.close();
++                    }
++                } catch (IOException ignored) {
++                }
+             } else {
+                 System.logW("Unknown file type for: " + file);
+             }
+@@ -233,6 +259,9 @@ import java.util.zip.ZipFile;
+             if ((zip != null) || (dex != null)) {
+                 elements.add(new Element(file, zip, dex));
+             }
++            for (DexFile extra : extraDex) {
++                elements.add(new Element(file, null, extra));
++            }
+         }
+ 
+         return elements.toArray(new Element[elements.size()]);
+-- 
+2.56.1
+

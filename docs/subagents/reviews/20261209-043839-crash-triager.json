@@ -1,0 +1,82 @@
+{
+ "role": "crash-triager",
+ "status": "ok",
+ "summary": "The likely fault is not in the quick compiler's NextSuperCallInsnSP path: it is the runtime fast path FindMethodFast<kSuper> in entrypoint_utils-inl.h, which treats an interface default method's interface-local method index as a superclass vtable slot. A35 fixed only FindMethodFromCode<kSuper>, so the bad fast-path result is used and dereferenced in artInvokeCommon, matching a small garbage fault address.",
+ "app": "java.time.LocalDateTime.of(2012,12,3,10,15,30).query(TemporalQueries.localTime())",
+ "version": "ART 5.1 + patch-art A23..A56 (dex 037, host quick compiler, boot.oat)",
+ "classification": "rom-bug",
+ "root_cause": {
+  "fact": "entrypoint_utils-inl.h:566-568: `} else if (type == kSuper) { return referrer->GetDeclaringClass()->GetSuperClass()->GetVTableEntry(resolved_method->GetMethodIndex());`",
+  "inference": "For ChronoLocalDateTime.query, resolved_method is a non-abstract interface default method. ClassLinker::LinkMethods sets an interface method's method index to its position inside that interface (class_linker.cc:4792-4794), not to a slot in Object's vtable. FindMethodFast therefore returns Object's vtable entry at that interface-local index, or an out-of-bounds Class field if the index exceeds Object's vtable. artInvokeCommon then reads an entrypoint from that bogus ArtMethod and branches; a small garbage ArtMethod/field value such as 0xa14f8 gives exactly this kind of SIGSEGV. A35's early return in FindMethodFromCode is never reached because FindMethodFast returned a non-null method.",
+  "confidence": 0.72
+ },
+ "evidence": [
+  {
+   "source": "patch-art.sh",
+   "location": "scripts/art/patch-art.sh:72-73",
+   "snippet": "sub(\"entrypoints/entrypoint_utils-inl.h\", \"    case kSuper: {\\n      mirror::Class* super_class = (*referrer)->GetDeclaringClass()->GetSuperClass();\",\n    \"    case kSuper: {\\n      if (resolved_method->GetDeclaringClass()->IsInterface() && !resolved_method->IsAbstract()) {   // jbr [A35]\\n        return resolved_method;\\n      }\\n      mirror::Class* super_class = (*referrer)->GetDeclaringClass()->GetSuperClass();\")"
+  },
+  {
+   "source": "entrypoint_utils-inl.h",
+   "location": "ref/android-5.1/art/runtime/entrypoints/entrypoint_utils-inl.h:566-568",
+   "snippet": "} else if (type == kSuper) {\n    return referrer->GetDeclaringClass()->GetSuperClass()\n                   ->GetVTableEntry(resolved_method->GetMethodIndex());"
+  },
+  {
+   "source": "entrypoint_utils-inl.h",
+   "location": "ref/android-5.1/art/runtime/entrypoints/entrypoint_utils-inl.h:410-427",
+   "snippet": "case kSuper: {\n      mirror::Class* super_class = (*referrer)->GetDeclaringClass()->GetSuperClass();\n      uint16_t vtable_index = resolved_method->GetMethodIndex();\n      ...\n      return super_class->GetVTableEntry(vtable_index);\n    }"
+  },
+  {
+   "source": "class_linker.cc",
+   "location": "ref/android-5.1/art/runtime/class_linker.cc:4792-4794",
+   "snippet": "for (size_t i = 0; i < count; ++i) {\n      klass->GetVirtualMethodDuringLinking(i)->SetMethodIndex(i);\n    }"
+  },
+  {
+   "source": "compiler_driver-inl.h",
+   "location": "ref/android-5.1/art/compiler/driver/compiler_driver-inl.h:232-236",
+   "snippet": "bool can_sharpen_super_based_on_type = (*invoke_type == kSuper) &&\n      (referrer_class != methods_class) && referrer_class->IsSubClass(methods_class) &&\n      resolved_method->GetMethodIndex() < methods_class->GetVTableLength() &&\n      (methods_class->GetVTableEntry(resolved_method->GetMethodIndex()) == resolved_method) &&\n      !resolved_method->IsAbstract();"
+  },
+  {
+   "source": "class-inl.h",
+   "location": "ref/android-5.1/art/runtime/mirror/class-inl.h:333-344",
+   "snippet": "inline bool Class::IsSubClass(Class* klass) {\n  DCHECK(!IsInterface()) << PrettyClass(this);\n  ...\n  Class* current = this;\n  do {\n    if (current == klass) return true;\n    current = current->GetSuperClass();\n  } while (current != NULL);\n  return false;\n}"
+  },
+  {
+   "source": "gen_invoke.cc",
+   "location": "ref/android-5.1/art/compiler/dex/quick/gen_invoke.cc:652-679",
+   "snippet": "static int NextInvokeInsnSP(...) {\n  if (state == 0) {\n    ...\n    cg->LoadConstant(cg->TargetReg(kArg0, kNotWide), target_method.dex_method_index);\n    return 1;\n  }\n  return -1;\n}"
+  }
+ ],
+ "missing_api": [],
+ "suggested_fix": {
+  "where": "ref/android-5.1/art/runtime/entrypoints/entrypoint_utils-inl.h, FindMethodFast kSuper branch; add to the A35 block in scripts/art/patch-art.sh",
+  "sketch": "--- a/runtime/entrypoints/entrypoint_utils-inl.h\n+++ b/runtime/entrypoints/entrypoint_utils-inl.h\n@@ -563,6 +563,10 @@\n   if (type == kInterface) {  // Most common form of slow path dispatch.\n     return this_object->GetClass()->FindVirtualMethodForInterface(resolved_method);\n   } else if (type == kStatic || type == kDirect) {\n     return resolved_method;\n   } else if (type == kSuper) {\n+    // jbr [A35]: X.super.m() on a default interface method has no vtable slot.\n+    if (resolved_method->GetDeclaringClass()->IsInterface() && !resolved_method->IsAbstract()) {\n+      return resolved_method;\n+    }\n     return referrer->GetDeclaringClass()->GetSuperClass()\n                    ->GetVTableEntry(resolved_method->GetMethodIndex());\n   } else {\n\n# in the A35 python block:\nsub(\"entrypoints/entrypoint_utils-inl.h\",\n    \"  } else if (type == kSuper) {\\n    return referrer->GetDeclaringClass()->GetSuperClass()\\n                   ->GetVTableEntry(resolved_method->GetMethodIndex());\",\n    \"  } else if (type == kSuper) {\\n    if (resolved_method->GetDeclaringClass()->IsInterface() && !resolved_method->IsAbstract()) {   // jbr [A35]\\n      return resolved_method;\\n    }\\n    return referrer->GetDeclaringClass()->GetSuperClass()\\n                   ->GetVTableEntry(resolved_method->GetMethodIndex());\")",
+  "risk": "Low for class invoke-super (unchanged); fixes only non-abstract interface default methods. Abstract interface methods keep the old error path. Rebuild libart and regenerate boot.oat, then test both -Xint and AOT with localTime() and localDate()."
+ },
+ "alternatives": [
+  "IMT slot for ChronoLocalDateTime.query or for this.toLocalTime() is wrong (A32/A46/A56 interaction), so a compiled invoke-interface returns the wrong ArtMethod. Less likely because the crash follows the invoke-super and localDate() returns before that call.",
+  "The default method's quick entrypoint is a resolution or interpreter stub, so the trampoline returns a non-code pointer. That would normally fault at a code address, not a small 0xa14f8.",
+  "Another unpatched interface-super assumption, e.g. Class::FindVirtualMethodForSuper at class-inl.h:368-371, is used by a different entrypoint than the one in this repro."
+ ],
+ "needs": [
+  "tombstone/registers (pc, lr, sp) and the faulting instruction for the SIGSEGV",
+  "disassembly of boot.oat around pc, plus the ArtMethod* values passed to the trampoline",
+  "Object vtable length and the actual GetMethodIndex() of ChronoLocalDateTime.query",
+  "confirmation that the crash is in artInvokeCommon/FindMethodFast rather than in the called method"
+ ],
+ "coverage": {
+  "files_read": 9,
+  "lines_read": 12425,
+  "not_covered": [
+   "tombstone/registers",
+   "boot.oat disassembly",
+   "runtime LocalDateTime vtable/IMT state",
+   "mirror::Class layout constants"
+  ]
+ },
+ "_meta": {
+  "parts": 1,
+  "seconds": 730,
+  "unverified": 0
+ }
+}

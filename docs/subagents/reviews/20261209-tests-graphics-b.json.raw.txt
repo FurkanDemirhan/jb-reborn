@@ -1,0 +1,1469 @@
+=== FILE: com/jbr/selftest/tests/GraphicsEdgeTests.java ===
+package com.jbr.selftest.tests;
+
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Insets;
+import android.graphics.Matrix;
+import android.graphics.Outline;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.Rect;
+import android.graphics.RectF;
+import android.graphics.Region;
+import android.os.Parcel;
+
+import java.io.ByteArrayOutputStream;
+import java.util.Locale;
+
+import static com.jbr.selftest.JbrCheck.*;
+
+/**
+ * Edge cases for android.graphics value types and state holders that work without a
+ * display: Color, Paint, Path, Matrix, Rect/RectF/Region, Bitmap/Canvas, Insets, Outline.
+ */
+public class GraphicsEdgeTests {
+
+    // ---------------------------------------------------------------- helpers
+
+    private static void assertIntEq(String msg, int expected, int actual) {
+        assertTrue(msg + ": expected " + expected + " but was " + actual, expected == actual);
+    }
+
+    private static void assertNear(String msg, float expected, float actual, float eps) {
+        assertTrue(msg + ": expected " + expected + " but was " + actual,
+                Math.abs(expected - actual) <= eps);
+    }
+
+    private static void assertStrEq(String msg, String expected, String actual) {
+        assertTrue(msg + ": expected " + expected + " but was " + actual,
+                expected == null ? actual == null : expected.equals(actual));
+    }
+
+    private static void assertRectEq(String msg, int left, int top, int right, int bottom,
+            Rect rect) {
+        assertIntEq(msg + " left", left, rect.left);
+        assertIntEq(msg + " top", top, rect.top);
+        assertIntEq(msg + " right", right, rect.right);
+        assertIntEq(msg + " bottom", bottom, rect.bottom);
+    }
+
+    private static void assertRectNear(String msg, float left, float top, float right,
+            float bottom, RectF rect) {
+        assertNear(msg + " left", left, rect.left, 0.01f);
+        assertNear(msg + " top", top, rect.top, 0.01f);
+        assertNear(msg + " right", right, rect.right, 0.01f);
+        assertNear(msg + " bottom", bottom, rect.bottom, 0.01f);
+    }
+
+    // ---------------------------------------------------------------- Color
+
+    public void testColorValueOfIntRoundTrip() {
+        int[] colors = { 0xFFFF0000, 0xFF00FF00, 0xFF0000FF, 0x00000000,
+                0xFFFFFFFF, 0x80112233, 0xFF123456, 0x7FABCDEF };
+        for (int c : colors) {
+            assertIntEq("Color.valueOf(" + Integer.toHexString(c) + ").toArgb()",
+                    c, Color.valueOf(c).toArgb());
+        }
+    }
+
+    public void testColorValueOfIntComponents() {
+        Color color = Color.valueOf(0xFF804020);
+        assertNear("red()", 0x80 / 255f, color.red(), 1e-6f);
+        assertNear("green()", 0x40 / 255f, color.green(), 1e-6f);
+        assertNear("blue()", 0x20 / 255f, color.blue(), 1e-6f);
+        assertNear("alpha()", 1f, color.alpha(), 1e-6f);
+    }
+
+    public void testColorValueOfIntAlphaZero() {
+        Color color = Color.valueOf(0);
+        assertNear("alpha of transparent", 0f, color.alpha(), 1e-6f);
+        assertIntEq("toArgb of transparent", 0, color.toArgb());
+    }
+
+    public void testColorValueOfFloatComponents() {
+        Color color = Color.valueOf(1f, 0.5f, 0.25f, 0.75f);
+        assertNear("red", 1f, color.red(), 1e-6f);
+        assertNear("green", 0.5f, color.green(), 1e-6f);
+        assertNear("blue", 0.25f, color.blue(), 1e-6f);
+        assertNear("alpha", 0.75f, color.alpha(), 1e-6f);
+    }
+
+    public void testColorValueOfFloatBoundaries() {
+        assertIntEq("valueOf(0,0,0,1).toArgb()", 0xFF000000,
+                Color.valueOf(0f, 0f, 0f, 1f).toArgb());
+        assertIntEq("valueOf(0,0,0,0).toArgb()", 0,
+                Color.valueOf(0f, 0f, 0f, 0f).toArgb());
+        assertIntEq("valueOf(1,1,1,1).toArgb()", 0xFFFFFFFF,
+                Color.valueOf(1f, 1f, 1f, 1f).toArgb());
+    }
+
+    public void testColorValueOfFloatRejectsOutOfRange() {
+        assertThrows("valueOf(-0.1f, 0, 0, 1) throws", IllegalArgumentException.class,
+                new Block() {
+                    public void run() throws Throwable {
+                        Color.valueOf(-0.1f, 0f, 0f, 1f);
+                    }
+                });
+        assertThrows("valueOf(0, 0, 0, 1.1f) throws", IllegalArgumentException.class,
+                new Block() {
+                    public void run() throws Throwable {
+                        Color.valueOf(0f, 0f, 0f, 1.1f);
+                    }
+                });
+    }
+
+    public void testColorValueOfRgbIsOpaque() {
+        Color color = Color.valueOf(1f, 0f, 0f);
+        assertNotNull("valueOf(r, g, b) must not be null", color);
+        assertNear("valueOf(r, g, b) alpha", 1f, color.alpha(), 1e-6f);
+        assertIntEq("valueOf(1, 0, 0).toArgb()", 0xFFFF0000, color.toArgb());
+    }
+
+    public void testColorComponentByIndex() {
+        Color color = Color.valueOf(0xFF336699);
+        assertNear("getComponent(0) is red", color.red(), color.getComponent(0), 1e-6f);
+        assertNear("getComponent(1) is green", color.green(), color.getComponent(1), 1e-6f);
+        assertNear("getComponent(2) is blue", color.blue(), color.getComponent(2), 1e-6f);
+    }
+
+    public void testColorGetComponentsRoundTrip() {
+        Color color = Color.valueOf(0xCC102030);
+        float[] components = color.getComponents();
+        assertNotNull("getComponents() not null", components);
+        assertTrue("at least 3 components", components.length >= 3);
+        assertNear("components[0] is red", color.red(), components[0], 1e-6f);
+        assertNear("components[1] is green", color.green(), components[1], 1e-6f);
+        assertNear("components[2] is blue", color.blue(), components[2], 1e-6f);
+    }
+
+    public void testColorGetComponentsIntoArray() {
+        Color color = Color.valueOf(0xFF010203);
+        float[] target = new float[4];
+        float[] result = color.getComponents(target);
+        assertSame("getComponents(array) returns the same array", target, result);
+        assertNear("target[0] is red", color.red(), target[0], 1e-6f);
+        assertNear("target[2] is blue", color.blue(), target[2], 1e-6f);
+    }
+
+    public void testColorGetComponentsShortArrayThrows() {
+        final Color color = Color.valueOf(0xFFFFFFFF);
+        assertThrows("getComponents(new float[2]) throws", IllegalArgumentException.class,
+                new Block() {
+                    public void run() throws Throwable {
+                        color.getComponents(new float[2]);
+                    }
+                });
+    }
+
+    public void testColorLongAccessors() {
+        long packed = Color.pack(0xFF804020);
+        assertNear("alpha(long)", 1f, Color.alpha(packed), 1e-6f);
+        assertNear("red(long)", 0x80 / 255f, Color.red(packed), 1e-6f);
+        assertNear("green(long)", 0x40 / 255f, Color.green(packed), 1e-6f);
+        assertNear("blue(long)", 0x20 / 255f, Color.blue(packed), 1e-6f);
+    }
+
+    public void testColorPackToArgbRoundTrip() {
+        int[] colors = { 0x00000000, 0xFFFFFFFF, 0x7F334455, 0xFF00FF00 };
+        for (int c : colors) {
+            assertIntEq("toArgb(pack(" + Integer.toHexString(c) + "))", c,
+                    Color.toArgb(Color.pack(c)));
+        }
+    }
+
+    public void testColorIsSrgbOfPackedSrgb() {
+        long packed = Color.pack(0xFF0000FF);
+        assertTrue("isSrgb(pack(blue))", Color.isSrgb(packed));
+        assertFalse("isWideGamut(pack(blue))", Color.isWideGamut(packed));
+    }
+
+    public void testColorValueOfLongKeepsArgb() {
+        int argb = 0xCC112233;
+        Color color = Color.valueOf(Color.pack(argb));
+        assertIntEq("valueOf(long).toArgb()", argb, color.toArgb());
+        assertTrue("valueOf(long) is sRGB", color.isSrgb());
+    }
+
+    public void testColorPackFloatPrimaries() {
+        assertIntEq("toArgb(pack(1, 0, 0))", 0xFFFF0000, Color.toArgb(Color.pack(1f, 0f, 0f)));
+        assertIntEq("toArgb(pack(0, 1, 0))", 0xFF00FF00, Color.toArgb(Color.pack(0f, 1f, 0f)));
+        assertIntEq("toArgb(pack(0, 0, 1))", 0xFF0000FF, Color.toArgb(Color.pack(0f, 0f, 1f)));
+        assertIntEq("toArgb(pack(0, 0, 0, 0))", 0, Color.toArgb(Color.pack(0f, 0f, 0f, 0f)));
+        assertIntEq("toArgb(pack(1, 1, 1, 1))", 0xFFFFFFFF,
+                Color.toArgb(Color.pack(1f, 1f, 1f, 1f)));
+    }
+
+    public void testColorLuminanceEndpoints() {
+        assertNear("luminance(black)", 0f, Color.valueOf(0xFF000000).luminance(), 1e-4f);
+        assertNear("luminance(white)", 1f, Color.valueOf(0xFFFFFFFF).luminance(), 1e-4f);
+    }
+
+    public void testColorLuminancePrimaries() {
+        assertNear("luminance(red)", 0.2126f, Color.valueOf(0xFFFF0000).luminance(), 1e-3f);
+        assertNear("luminance(green)", 0.7152f, Color.valueOf(0xFF00FF00).luminance(), 1e-3f);
+        assertNear("luminance(blue)", 0.0722f, Color.valueOf(0xFF0000FF).luminance(), 1e-3f);
+    }
+
+    public void testColorLuminanceOrdering() {
+        float black = Color.valueOf(0xFF000000).luminance();
+        float red = Color.valueOf(0xFFFF0000).luminance();
+        float green = Color.valueOf(0xFF00FF00).luminance();
+        float blue = Color.valueOf(0xFF0000FF).luminance();
+        float white = Color.valueOf(0xFFFFFFFF).luminance();
+        assertTrue("green > red", green > red);
+        assertTrue("red > blue", red > blue);
+        assertTrue("white > green", white > green);
+        assertTrue("blue > black", blue > black);
+    }
+
+    public void testParseColorHex() {
+        assertIntEq("parseColor(#FF0000)", 0xFFFF0000, Color.parseColor("#FF0000"));
+        assertIntEq("parseColor(#00000000)", 0, Color.parseColor("#00000000"));
+        assertIntEq("parseColor(#80FF0000)", 0x80FF0000, Color.parseColor("#80FF0000"));
+        assertIntEq("parseColor(#ff0000) lowercase", 0xFFFF0000, Color.parseColor("#ff0000"));
+    }
+
+    public void testParseColorNames() {
+        assertIntEq("parseColor(red)", Color.RED, Color.parseColor("red"));
+        assertIntEq("parseColor(Red) case-insensitive", Color.RED, Color.parseColor("Red"));
+        assertIntEq("parseColor(black)", Color.BLACK, Color.parseColor("black"));
+        assertIntEq("parseColor(lightgray)", Color.LTGRAY, Color.parseColor("lightgray"));
+    }
+
+    public void testParseColorRejectsInvalid() {
+        assertThrows("#FFF is not a valid color", IllegalArgumentException.class,
+                new Block() {
+                    public void run() throws Throwable {
+                        Color.parseColor("#FFF");
+                    }
+                });
+        assertThrows("#GG0000 is not hex", IllegalArgumentException.class,
+                new Block() {
+                    public void run() throws Throwable {
+                        Color.parseColor("#GG0000");
+                    }
+                });
+        assertThrows("unknown color name", IllegalArgumentException.class,
+                new Block() {
+                    public void run() throws Throwable {
+                        Color.parseColor("nosuchcolor");
+                    }
+                });
+    }
+
+    public void testColorToHsvRed() {
+        float[] hsv = new float[3];
+        Color.colorToHSV(Color.RED, hsv);
+        assertNear("hue of red", 0f, hsv[0], 1e-3f);
+        assertNear("saturation of red", 1f, hsv[1], 1e-3f);
+        assertNear("value of red", 1f, hsv[2], 1e-3f);
+    }
+
+    public void testRgbToHsvGrey() {
+        float[] hsv = new float[3];
+        Color.RGBToHSV(128, 128, 128, hsv);
+        assertNear("grey saturation", 0f, hsv[1], 1e-4f);
+        assertNear("grey value", 128 / 255f, hsv[2], 1e-4f);
+    }
+
+    public void testHsvToColorPrimaries() {
+        assertIntEq("HSVToColor(h=0)", 0xFFFF0000, Color.HSVToColor(new float[] { 0, 1, 1 }));
+        assertIntEq("HSVToColor(h=120)", 0xFF00FF00, Color.HSVToColor(new float[] { 120, 1, 1 }));
+        assertIntEq("HSVToColor(h=240)", 0xFF0000FF, Color.HSVToColor(new float[] { 240, 1, 1 }));
+    }
+
+    public void testHsvToColorAlpha() {
+        int color = Color.HSVToColor(0x80, new float[] { 0, 1, 1 });
+        assertIntEq("alpha passed through", 0x80, Color.alpha(color));
+        assertIntEq("rgb preserved", 0xFFFF0000, color | 0xFF000000);
+    }
+
+    public void testHsvRoundTrip() {
+        int[] colors = { 0xFFFF0000, 0xFF00FF00, 0xFF0000FF, 0xFF123456, 0xFF808080 };
+        float[] hsv = new float[3];
+        for (int c : colors) {
+            Color.colorToHSV(c, hsv);
+            int back = Color.HSVToColor(hsv);
+            assertNear("round trip red " + Integer.toHexString(c),
+                    Color.red(c), Color.red(back), 1f);
+            assertNear("round trip green " + Integer.toHexString(c),
+                    Color.green(c), Color.green(back), 1f);
+            assertNear("round trip blue " + Integer.toHexString(c),
+                    Color.blue(c), Color.blue(back), 1f);
+        }
+    }
+
+    // ---------------------------------------------------------------- Paint
+
+    public void testPaintResetMatchesFreshPaint() {
+        Paint paint = new Paint();
+        paint.setAntiAlias(true);
+        paint.setDither(true);
+        paint.setFilterBitmap(true);
+        paint.setUnderlineText(true);
+        paint.setStrikeThruText(true);
+        paint.setFakeBoldText(true);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(5f);
+        paint.setColor(0xFF123456);
+        paint.setTextSize(20f);
+        paint.reset();
+        Paint fresh = new Paint();
+        assertFalse("antiAlias cleared by reset", paint.isAntiAlias());
+        assertTrue("style back to FILL", paint.getStyle() == Paint.Style.FILL);
+        assertNear("stroke width cleared", fresh.getStrokeWidth(), paint.getStrokeWidth(), 0f);
+        assertIntEq("color back to default", fresh.getColor(), paint.getColor());
+        assertNear("text size back to default", fresh.getTextSize(), paint.getTextSize(), 0f);
+    }
+
+    public void testPaintCopyConstructor() {
+        Paint paint = new Paint();
+        paint.setTextSize(13f);
+        paint.setColor(0xFF00FF00);
+        paint.setStyle(Paint.Style.STROKE);
+        Paint copy = new Paint(paint);
+        assertNear("copy text size", 13f, copy.getTextSize(), 0f);
+        assertIntEq("copy color", 0xFF00FF00, copy.getColor());
+        assertTrue("copy style", copy.getStyle() == Paint.Style.STROKE);
+        copy.setTextSize(40f);
+        assertNear("original unaffected by copy change", 13f, paint.getTextSize(), 0f);
+    }
+
+    public void testPaintSetCopiesState() {
+        Paint src = new Paint();
+        src.setTextSize(17f);
+        src.setColor(Color.BLUE);
+        Paint dst = new Paint();
+        dst.set(src);
+        assertNear("set copies text size", 17f, dst.getTextSize(), 0f);
+        assertIntEq("set copies color", Color.BLUE, dst.getColor());
+    }
+
+    public void testPaintFlags() {
+        Paint paint = new Paint();
+        assertFalse("antiAlias default false", paint.isAntiAlias());
+        paint.setAntiAlias(true);
+        assertTrue("antiAlias set", paint.isAntiAlias());
+        paint.setDither(true);
+        assertTrue("dither set", paint.isDither());
+        paint.setFilterBitmap(true);
+        assertTrue("filterBitmap set", paint.isFilterBitmap());
+        paint.setUnderlineText(true);
+        assertTrue("underline set", paint.isUnderlineText());
+        paint.setStrikeThruText(true);
+        assertTrue("strikeThru set", paint.isStrikeThruText());
+        paint.setFakeBoldText(true);
+        assertTrue("fakeBold set", paint.isFakeBoldText());
+        paint.setSubpixelText(true);
+        assertTrue("subpixel set", paint.isSubpixelText());
+    }
+
+    public void testPaintColorAndAlpha() {
+        Paint paint = new Paint();
+        paint.setColor(Color.RED);
+        assertIntEq("getColor", Color.RED, paint.getColor());
+        assertIntEq("getAlpha", 255, paint.getAlpha());
+        paint.setAlpha(0x80);
+        assertIntEq("getAlpha after setAlpha", 0x80, paint.getAlpha());
+        assertIntEq("rgb preserved by setAlpha", Color.RED & 0x00FFFFFF,
+                paint.getColor() & 0x00FFFFFF);
+        paint.setARGB(1, 2, 3, 4);
+        assertIntEq("setARGB", 0x01020304, paint.getColor());
+    }
+
+    public void testPaintSetColorLong() {
+        Paint paint = new Paint();
+        paint.setColor(Color.pack(Color.BLUE));
+        assertIntEq("setColor(long)", Color.BLUE, paint.getColor());
+    }
+
+    public void testPaintStyleRoundTrip() {
+        Paint paint = new Paint();
+        Paint.Style[] styles = Paint.Style.values();
+        for (Paint.Style style : styles) {
+            paint.setStyle(style);
+            assertTrue("style " + style, paint.getStyle() == style);
+        }
+    }
+
+    public void testPaintStrokeSettings() {
+        Paint paint = new Paint();
+        paint.setStrokeWidth(3.5f);
+        assertNear("stroke width", 3.5f, paint.getStrokeWidth(), 0f);
+        paint.setStrokeMiter(2f);
+        assertNear("stroke miter", 2f, paint.getStrokeMiter(), 0f);
+        paint.setStrokeCap(Paint.Cap.ROUND);
+        assertTrue("stroke cap ROUND", paint.getStrokeCap() == Paint.Cap.ROUND);
+        paint.setStrokeJoin(Paint.Join.BEVEL);
+        assertTrue("stroke join BEVEL", paint.getStrokeJoin() == Paint.Join.BEVEL);
+    }
+
+    public void testPaintTextSettings() {
+        Paint paint = new Paint();
+        paint.setTextSize(18f);
+        assertNear("text size", 18f, paint.getTextSize(), 0f);
+        paint.setTextScaleX(1.5f);
+        assertNear("text scale x", 1.5f, paint.getTextScaleX(), 0f);
+        paint.setTextSkewX(-0.25f);
+        assertNear("text skew x", -0.25f, paint.getTextSkewX(), 0f);
+        paint.setTextAlign(Paint.Align.RIGHT);
+        assertTrue("text align RIGHT", paint.getTextAlign() == Paint.Align.RIGHT);
+    }
+
+    public void testPaintTextLocale() {
+        Paint paint = new Paint();
+        paint.setTextLocale(Locale.US);
+        assertTrue("text locale US", Locale.US.equals(paint.getTextLocale()));
+        assertThrows("null locale throws", IllegalArgumentException.class, new Block() {
+            public void run() throws Throwable {
+                new Paint().setTextLocale(null);
+            }
+        });
+    }
+
+    public void testPaintMeasureTextEmpty() {
+        Paint paint = new Paint();
+        paint.setTextSize(12f);
+        assertNear("empty string width", 0f, paint.measureText(""), 0f);
+        assertNear("empty char array width", 0f, paint.measureText(new char[0], 0, 0), 0f);
+    }
+
+    public void testPaintMeasureTextNullThrows() {
+        assertThrows("measureText(null) throws", IllegalArgumentException.class, new Block() {
+            public void run() throws Throwable {
+                new Paint().measureText((String) null);
+            }
+        });
+    }
+
+    public void testPaintMeasureTextPositive() {
+        Paint paint = new Paint();
+        paint.setTextSize(20f);
+        assertTrue("width of Hello is positive", paint.measureText("Hello") > 0f);
+    }
+
+    public void testPaintMeasureTextPrefix() {
+        Paint paint = new Paint();
+        paint.setTextSize(20f);
+        float full = paint.measureText("Hello");
+        float prefix = paint.measureText("Hello", 0, 3);
+        assertTrue("3 char prefix narrower than 5 chars", prefix < full);
+    }
+
+    public void testPaintGetTextWidths() {
+        Paint paint = new Paint();
+        paint.setTextSize(20f);
+        float[] widths = new float[5];
+        int count = paint.getTextWidths("Hello", widths);
+        assertIntEq("5 widths returned", 5, count);
+        float sum = 0f;
+        for (float w : widths) {
+            sum += w;
+        }
+        assertNear("sum of widths equals measureText", paint.measureText("Hello"), sum, 1f);
+    }
+
+    public void testPaintBreakText() {
+        Paint paint = new Paint();
+        paint.setTextSize(20f);
+        float[] measured = new float[1];
+        int count = paint.breakText("Hello", true, 10000f, measured);
+        assertIntEq("breakText fits all", 5, count);
+        assertNear("measured width equals measureText", paint.measureText("Hello"),
+                measured[0], 1f);
+    }
+
+    public void testPaintFontMetrics() {
+        Paint paint = new Paint();
+        paint.setTextSize(20f);
+        Paint.FontMetrics metrics = paint.getFontMetrics();
+        assertNotNull("font metrics", metrics);
+        assertTrue("ascent negative", metrics.ascent < 0f);
+        assertTrue("descent positive", metrics.descent > 0f);
+        assertTrue("top <= ascent", metrics.top <= metrics.ascent);
+        assertTrue("bottom >= descent", metrics.bottom >= metrics.descent);
+        assertNotNull("font metrics int", paint.getFontMetricsInt());
+        assertTrue("font spacing positive", paint.getFontSpacing() > 0f);
+    }
+
+    public void testPaintLetterSpacingState() {
+        Paint paint = new Paint();
+        assertNear("letter spacing default", 0f, paint.getLetterSpacing(), 0f);
+        paint.setLetterSpacing(0.25f);
+        assertNear("letter spacing set", 0.25f, paint.getLetterSpacing(), 0f);
+    }
+
+    public void testPaintWordSpacingState() {
+        Paint paint = new Paint();
+        assertNear("word spacing default", 0f, paint.getWordSpacing(), 0f);
+        paint.setWordSpacing(3f);
+        assertNear("word spacing set", 3f, paint.getWordSpacing(), 0f);
+    }
+
+    public void testPaintFontFeatureSettingsState() {
+        Paint paint = new Paint();
+        assertNull("font feature settings default", paint.getFontFeatureSettings());
+        paint.setFontFeatureSettings("'smcp'");
+        assertStrEq("font feature settings round trip", "'smcp'",
+                paint.getFontFeatureSettings());
+    }
+
+    public void testPaintElegantTextHeightState() {
+        Paint paint = new Paint();
+        assertFalse("elegant text height default", paint.isElegantTextHeight());
+        paint.setElegantTextHeight(true);
+        assertTrue("elegant text height set", paint.isElegantTextHeight());
+    }
+
+    public void testPaintHyphenEditState() {
+        Paint paint = new Paint();
+        assertIntEq("start hyphen default", 0, paint.getStartHyphenEdit());
+        assertIntEq("end hyphen default", 0, paint.getEndHyphenEdit());
+        paint.setStartHyphenEdit(5);
+        paint.setEndHyphenEdit(7);
+        assertIntEq("start hyphen set", 5, paint.getStartHyphenEdit());
+        assertIntEq("end hyphen set", 7, paint.getEndHyphenEdit());
+    }
+
+    public void testPaintShadowLayerLongMatchesInt() {
+        Bitmap withInt = Bitmap.createBitmap(60, 30, Bitmap.Config.ARGB_8888);
+        Bitmap withLong = Bitmap.createBitmap(60, 30, Bitmap.Config.ARGB_8888);
+        Paint intPaint = new Paint();
+        intPaint.setTextSize(20f);
+        intPaint.setColor(Color.BLACK);
+        intPaint.setShadowLayer(2f, 1f, 1f, Color.RED);
+        Paint longPaint = new Paint();
+        longPaint.setTextSize(20f);
+        longPaint.setColor(Color.BLACK);
+        longPaint.setShadowLayer(2f, 1f, 1f, Color.pack(Color.RED));
+        new Canvas(withInt).drawText("A", 10, 20, intPaint);
+        new Canvas(withLong).drawText("A", 10, 20, longPaint);
+        assertTrue("shadow layer long overload equals int overload",
+                withInt.sameAs(withLong));
+    }
+
+    public void testPaintClearShadowLayerChangesDrawing() {
+        Paint paint = new Paint();
+        paint.setTextSize(20f);
+        paint.setColor(Color.BLACK);
+        paint.setShadowLayer(2f, 2f, 2f, Color.RED);
+        Bitmap withShadow = Bitmap.createBitmap(40, 30, Bitmap.Config.ARGB_8888);
+        new Canvas(withShadow).drawText("A", 5, 20, paint);
+        paint.clearShadowLayer();
+        Bitmap withoutShadow = Bitmap.createBitmap(40, 30, Bitmap.Config.ARGB_8888);
+        new Canvas(withoutShadow).drawText("A", 5, 20, paint);
+        assertFalse("clearShadowLayer changes the drawing",
+                withShadow.sameAs(withoutShadow));
+    }
+
+    public void testPaintGetTextBounds() {
+        Paint paint = new Paint();
+        paint.setTextSize(20f);
+        Rect bounds = new Rect();
+        paint.getTextBounds("A", 0, 1, bounds);
+        assertFalse("text bounds not empty", bounds.isEmpty());
+        assertTrue("text bounds right positive", bounds.right > 0);
+    }
+
+    public void testPaintGetTextPath() {
+        Paint paint = new Paint();
+        paint.setTextSize(20f);
+        Path path = new Path();
+        paint.getTextPath("A", 0, 1, 0, 0, path);
+        assertFalse("text path not empty", path.isEmpty());
+    }
+
+    // ---------------------------------------------------------------- Path
+
+    public void testPathEmpty() {
+        Path path = new Path();
+        assertTrue("new Path is empty", path.isEmpty());
+        assertTrue("default fill type is WINDING",
+                path.getFillType() == Path.FillType.WINDING);
+    }
+
+    public void testPathEmptyComputeBounds() {
+        Path path = new Path();
+        RectF bounds = new RectF(1, 2, 3, 4);
+        path.computeBounds(bounds, true);
+        assertNear("empty bounds left", 0f, bounds.left, 0f);
+        assertNear("empty bounds top", 0f, bounds.top, 0f);
+        assertNear("empty bounds right", 0f, bounds.right, 0f);
+        assertNear("empty bounds bottom", 0f, bounds.bottom, 0f);
+    }
+
+    public void testPathLineNotEmpty() {
+        Path path = new Path();
+        path.moveTo(1, 2);
+        path.lineTo(5, 7);
+        assertFalse("path with a line is not empty", path.isEmpty());
+    }
+
+    public void testPathResetAndRewind() {
+        Path path = new Path();
+        path.addRect(0, 0, 10, 10, Path.Direction.CW);
+        assertFalse("path with rect is not empty", path.isEmpty());
+        path.reset();
+        assertTrue("reset empties the path", path.isEmpty());
+        path.addRect(0, 0, 10, 10, Path.Direction.CW);
+        path.rewind();
+        assertTrue("rewind empties the path", path.isEmpty());
+    }
+
+    public void testPathFillTypeAndInverse() {
+        Path path = new Path();
+        path.setFillType(Path.FillType.EVEN_ODD);
+        assertTrue("fill type EVEN_ODD", path.getFillType() == Path.FillType.EVEN_ODD);
+        assertFalse("EVEN_ODD is not inverse", path.isInverseFillType());
+        path.toggleInverseFillType();
+        assertTrue("toggled to inverse", path.isInverseFillType());
+        assertTrue("inverse of EVEN_ODD",
+                path.getFillType() == Path.FillType.INVERSE_EVEN_ODD);
+        path.toggleInverseFillType();
+        assertFalse("toggled back", path.isInverseFillType());
+    }
+
+    public void testPathIsRect() {
+        Path path = new Path();
+        path.addRect(new RectF(1, 2, 11, 22), Path.Direction.CW);
+        RectF out = new RectF();
+        assertTrue("rect path isRect", path.isRect(out));
+        assertRectNear("isRect output", 1, 2, 11, 22, out);
+    }
+
+    public void testPathIsRectFalseForOval() {
+        Path path = new Path();
+        path.addOval(new RectF(0, 0, 10, 10), Path.Direction.CW);
+        assertFalse("oval is not a rect", path.isRect(new RectF()));
+    }
+
+    public void testPathAddRectBounds() {
+        Path path = new Path();
+        path.addRect(2, 3, 8, 9, Path.Direction.CCW);
+        RectF bounds = new RectF();
+        path.computeBounds(bounds, true);
+        assertRectNear("addRect bounds", 2, 3, 8, 9, bounds);
+    }
+
+    public void testPathAddOvalBounds() {
+        Path path = new Path();
+        path.addOval(new RectF(0, 0, 10, 20), Path.Direction.CW);
+        RectF bounds = new RectF();
+        path.computeBounds(bounds, true);
+        assertRectNear("addOval bounds", 0, 0, 10, 20, bounds);
+    }
+
+    public void testPathCopyConstructorIsIndependent() {
+        Path src = new Path();
+        src.addRect(1, 2, 3, 4, Path.Direction.CW);
+        Path copy = new Path(src);
+        RectF bounds = new RectF();
+        copy.computeBounds(bounds, true);
+        assertRectNear("copy bounds", 1, 2, 3, 4, bounds);
+        copy.reset();
+        src.computeBounds(bounds, true);
+        assertRectNear("source unchanged after copy reset", 1, 2, 3, 4, bounds);
+    }
+
+    public void testPathSetCopies() {
+        Path src = new Path();
+        src.addCircle(5, 5, 4, Path.Direction.CW);
+        Path dst = new Path();
+        dst.set(src);
+        RectF srcBounds = new RectF();
+        RectF dstBounds = new RectF();
+        src.computeBounds(srcBounds, true);
+        dst.computeBounds(dstBounds, true);
+        assertRectNear("set copies bounds", srcBounds.left, srcBounds.top,
+                srcBounds.right, srcBounds.bottom, dstBounds);
+    }
+
+    public void testPathAddArcSixFloatsMatchesRectF() {
+        Path floats = new Path();
+        floats.addArc(0, 0, 10, 10, 30, 120);
+        Path rectF = new Path();
+        rectF.addArc(new RectF(0, 0, 10, 10), 30, 120);
+        RectF b1 = new RectF();
+        RectF b2 = new RectF();
+        floats.computeBounds(b1, true);
+        rectF.computeBounds(b2, true);
+        assertRectNear("addArc(6 floats) matches addArc(RectF)",
+                b2.left, b2.top, b2.right, b2.bottom, b1);
+    }
+
+    public void testPathArcToSevenFloatsMatchesRectF() {
+        Path floats = new Path();
+        floats.moveTo(20, 20);
+        floats.arcTo(0, 0, 10, 10, 0, 90, true);
+        Path rectF = new Path();
+        rectF.moveTo(20, 20);
+        rectF.arcTo(new RectF(0, 0, 10, 10), 0, 90, true);
+        RectF b1 = new RectF();
+        RectF b2 = new RectF();
+        floats.computeBounds(b1, true);
+        rectF.computeBounds(b2, true);
+        assertRectNear("arcTo(7 floats) matches arcTo(RectF)",
+                b2.left, b2.top, b2.right, b2.bottom, b1);
+    }
+
+    public void testPathAddOvalSixFloatsMatchesRectF() {
+        Path floats = new Path();
+        floats.addOval(1, 2, 11, 22, Path.Direction.CW);
+        Path rectF = new Path();
+        rectF.addOval(new RectF(1, 2, 11, 22), Path.Direction.CW);
+        RectF b1 = new RectF();
+        RectF b2 = new RectF();
+        floats.computeBounds(b1, true);
+        rectF.computeBounds(b2, true);
+        assertRectNear("addOval(5 floats) matches addOval(RectF)",
+                b2.left, b2.top, b2.right, b2.bottom, b1);
+    }
+
+    public void testPathAddRoundRectSixFloatsMatchesRectF() {
+        Path floats = new Path();
+        floats.addRoundRect(0, 0, 10, 10, 2, 3, Path.Direction.CW);
+        Path rectF = new Path();
+        rectF.addRoundRect(new RectF(0, 0, 10, 10), 2, 3, Path.Direction.CW);
+        RectF b1 = new RectF();
+        RectF b2 = new RectF();
+        floats.computeBounds(b1, true);
+        rectF.computeBounds(b2, true);
+        assertRectNear("addRoundRect(7 floats) matches addRoundRect(RectF)",
+                b2.left, b2.top, b2.right, b2.bottom, b1);
+    }
+
+    public void testPathAddRoundRectRadiiTooShort() {
+        assertThrows("addRoundRect with 4 radii throws", RuntimeException.class,
+                new Block() {
+                    public void run() throws Throwable {
+                        new Path().addRoundRect(new RectF(0, 0, 10, 10),
+                                new float[] { 1, 1, 1, 1 }, Path.Direction.CW);
+                    }
+                });
+    }
+
+    public void testPathAddRectNullThrows() {
+        assertThrows("addRect(null) throws", NullPointerException.class, new Block() {
+            public void run() throws Throwable {
+                new Path().addRect((RectF) null, Path.Direction.CW);
+            }
+        });
+    }
+
+    public void testPathTransformInPlace() {
+        Path path = new Path();
+        path.addRect(0, 0, 10, 10, Path.Direction.CW);
+        Matrix matrix = new Matrix();
+        matrix.setTranslate(5, 5);
+        path.transform(matrix);
+        RectF bounds = new RectF();
+        path.computeBounds(bounds, true);
+        assertRectNear("transform in place", 5, 5, 15, 15, bounds);
+    }
+
+    public void testPathTransformIntoDst() {
+        Path src = new Path();
+        src.addRect(0, 0, 10, 10, Path.Direction.CW);
+        Path dst = new Path();
+        Matrix matrix = new Matrix();
+        matrix.setScale(2, 2);
+        src.transform(matrix, dst);
+        RectF bounds = new RectF();
+        dst.computeBounds(bounds, true);
+        assertRectNear("dst scaled", 0, 0, 20, 20, bounds);
+        src.computeBounds(bounds, true);
+        assertRectNear("src unchanged", 0, 0, 10, 10, bounds);
+    }
+
+    public void testPathOffsetInPlace() {
+        Path path = new Path();
+        path.addRect(0, 0, 10, 10, Path.Direction.CW);
+        path.offset(3, 4);
+        RectF bounds = new RectF();
+        path.computeBounds(bounds, true);
+        assertRectNear("offset", 3, 4, 13, 14, bounds);
+    }
+
+    public void testPathOffsetIntoDst() {
+        Path src = new Path();
+        src.addRect(0, 0, 10, 10, Path.Direction.CW);
+        Path dst = new Path();
+        src.offset(3, 4, dst);
+        RectF bounds = new RectF();
+        dst.computeBounds(bounds, true);
+        assertRectNear("dst offset", 3, 4, 13, 14, bounds);
+        src.computeBounds(bounds, true);
+        assertRectNear("src not offset", 0, 0, 10, 10, bounds);
+    }
+
+    public void testPathAddPathOffset() {
+        Path path = new Path();
+        path.addRect(0, 0, 10, 10, Path.Direction.CW);
+        Path other = new Path();
+        other.addRect(0, 0, 5, 5, Path.Direction.CW);
+        path.addPath(other, 100, 100);
+        RectF bounds = new RectF();
+        path.computeBounds(bounds, true);
+        assertRectNear("addPath extends bounds", 0, 0, 105, 105, bounds);
+    }
+
+    public void testPathOpUnionBounds() {
+        Path a = new Path();
+        a.addRect(0, 0, 10, 10, Path.Direction.CW);
+        Path b = new Path();
+        b.addRect(5, 5, 15, 15, Path.Direction.CW);
+        assertTrue("op UNION returns true", a.op(b, Path.Op.UNION));
+        RectF bounds = new RectF();
+        a.computeBounds(bounds, true);
+        assertNear("union left", 0f, bounds.left, 0.5f);
+        assertNear("union top", 0f, bounds.top, 0.5f);
+        assertNear("union right", 15f, bounds.right, 0.5f);
+        assertNear("union bottom", 15f, bounds.bottom, 0.5f);
+    }
+
+    public void testPathOpIntersectBounds() {
+        Path a = new Path();
+        a.addRect(0, 0, 10, 10, Path.Direction.CW);
+        Path b = new Path();
+        b.addRect(5, 5, 15, 15, Path.Direction.CW);
+        assertTrue("op INTERSECT returns true", a.op(b, Path.Op.INTERSECT));
+        RectF bounds = new RectF();
+        a.computeBounds(bounds, true);
+        assertNear("intersect left", 5f, bounds.left, 0.5f);
+        assertNear("intersect top", 5f, bounds.top, 0.5f);
+        assertNear("intersect right", 10f, bounds.right, 0.5f);
+        assertNear("intersect bottom", 10f, bounds.bottom, 0.5f);
+    }
+
+    public void testPathOpIntersectDisjointIsEmpty() {
+        Path a = new Path();
+        a.addRect(0, 0, 10, 10, Path.Direction.CW);
+        Path b = new Path();
+        b.addRect(20, 20, 30, 30, Path.Direction.CW);
+        a.op(b, Path.Op.INTERSECT);
+        assertTrue("disjoint intersect is empty", a.isEmpty());
+    }
+
+    public void testPathOpDifferenceBounds() {
+        Path a = new Path();
+        a.addRect(0, 0, 10, 10, Path.Direction.CW);
+        Path b = new Path();
+        b.addRect(5, 5, 15, 15, Path.Direction.CW);
+        a.op(b, Path.Op.DIFFERENCE);
+        RectF bounds = new RectF();
+        a.computeBounds(bounds, true);
+        assertNear("difference left", 0f, bounds.left, 0.5f);
+        assertNear("difference right", 10f, bounds.right, 0.5f);
+    }
+
+    public void testPathOpNullReturnsFalse() {
+        Path a = new Path();
+        a.addRect(0, 0, 10, 10, Path.Direction.CW);
+        assertFalse("op with null path returns false", a.op(null, Path.Op.UNION));
+    }
+
+    // ---------------------------------------------------------------- Matrix
+
+    public void testMatrixIdentity() {
+        Matrix matrix = new Matrix();
+        assertTrue("new Matrix is identity", matrix.isIdentity());
+        float[] point = { 1, 2 };
+        matrix.mapPoints(point);
+        assertNear("identity maps x", 1f, point[0], 0f);
+        assertNear("identity maps y", 2f, point[1], 0f);
+    }
+
+    public void testMatrixSetTranslate() {
+        Matrix matrix = new Matrix();
+        matrix.setTranslate(10, 20);
+        float[] point = { 1, 2 };
+        matrix.mapPoints(point);
+        assertNear("translated x", 11f, point[0], 0f);
+        assertNear("translated y", 22f, point[1], 0f);
+    }
+
+    public void testMatrixSetScale() {
+        Matrix matrix = new Matrix();
+        matrix.setScale(2, 3);
+        float[] point = { 1, 1 };
+        matrix.mapPoints(point);
+        assertNear("scaled x", 2f, point[0], 0f);
+        assertNear("scaled y", 3f, point[1], 0f);
+    }
+
+    public void testMatrixSetRotate90() {
+        Matrix matrix = new Matrix();
+        matrix.setRotate(90);
+        float[] point = { 1, 0 };
+        matrix.mapPoints(point);
+        assertNear("rotated x", 0f, point[0], 1e-5f);
+        assertNear("rotated y", 1f, point[1], 1e-5f);
+    }
+
+    public void testMatrixInvert() {
+        Matrix matrix = new Matrix();
+        matrix.setTranslate(5, 7);
+        Matrix inverse = new Matrix();
+        assertTrue("invert returns true", matrix.invert(inverse));
+        float[] point = { 10, 10 };
+        inverse.mapPoints(point);
+        assertNear("inverse x", 5f, point[0], 1e-5f);
+        assertNear("inverse y", 3f, point[1], 1e-5f);
+    }
+
+    public void testMatrixInvertSingular() {
+        Matrix matrix = new Matrix();
+        matrix.setScale(0, 0);
+        assertFalse("singular matrix cannot be inverted", matrix.invert(new Matrix()));
+    }
+
+    public void testMatrixMapRectTranslate() {
+        Matrix matrix = new Matrix();
+        matrix.setTranslate(10, 20);
+        RectF rect = new RectF(0, 0, 10, 10);
+        matrix.mapRect(rect);
+        assertRectNear("mapRect translate", 10, 20, 20, 30, rect);
+    }
+
+    public void testMatrixMapRectScale() {
+        Matrix matrix = new Matrix();
+        matrix.setScale(2, 2);
+        RectF rect = new RectF(1, 1, 3, 3);
+        matrix.mapRect(rect);
+        assertRectNear("mapRect scale", 2, 2, 6, 6, rect);
+    }
+
+    public void testMatrixSetRectToRectFill() {
+        Matrix matrix = new Matrix();
+        RectF src = new RectF(0, 0, 10, 10);
+        RectF dst = new RectF(0, 0, 20, 40);
+        assertTrue("setRectToRect returns true",
+                matrix.setRectToRect(src, dst, Matrix.ScaleToFit.FILL));
+        float[] point = { 5, 5 };
+        matrix.mapPoints(point);
+        assertNear("fill x", 10f, point[0], 1e-5f);
+        assertNear("fill y", 20f, point[1], 1e-5f);
+    }
+
+    public void testMatrixSetRectToRectCenter() {
+        Matrix matrix = new Matrix();
+        RectF src = new RectF(0, 0, 10, 10);
+        RectF dst = new RectF(0, 0, 20, 10);
+        matrix.setRectToRect(src, dst, Matrix.ScaleToFit.CENTER);
+        float[] origin = { 0, 0 };
+        matrix.mapPoints(origin);
+        assertNear("center x offset", 5f, origin[0], 1e-5f);
+        assertNear("center y offset", 0f, origin[1], 1e-5f);
+    }
+
+    public void testMatrixPostScaleAfterTranslate() {
+        Matrix matrix = new Matrix();
+        matrix.setTranslate(5, 5);
+        matrix.postScale(2, 2);
+        float[] point = { 1, 1 };
+        matrix.mapPoints(point);
+        assertNear("postScale applied after translate x", 12f, point[0], 1e-5f);
+        assertNear("postScale applied after translate y", 12f, point[1], 1e-5f);
+    }
+
+    public void testMatrixPreTranslateBeforeScale() {
+        Matrix matrix = new Matrix();
+        matrix.setScale(2, 2);
+        matrix.preTranslate(1, 1);
+        float[] point = { 1, 1 };
+        matrix.mapPoints(point);
+        assertNear("preTranslate applied before scale x", 4f, point[0], 1e-5f);
+        assertNear("preTranslate applied before scale y", 4f, point[1], 1e-5f);
+    }
+
+    public void testMatrixMapVectorsIgnoresTranslation() {
+        Matrix matrix = new Matrix();
+        matrix.setTranslate(10, 20);
+        float[] vector = { 1, 1 };
+        matrix.mapVectors(vector);
+        assertNear("vector x unchanged", 1f, vector[0], 0f);
+        assertNear("vector y unchanged", 1f, vector[1], 0f);
+    }
+
+    public void testMatrixMapRadius() {
+        Matrix matrix = new Matrix();
+        matrix.setScale(3, 3);
+        assertNear("mapRadius", 6f, matrix.mapRadius(2), 1e-5f);
+    }
+
+    public void testMatrixMapPointsOffsetCount() {
+        Matrix matrix = new Matrix();
+        matrix.setTranslate(100, 100);
+        float[] points = { 0, 0, 1, 1, 2, 2 };
+        matrix.mapPoints(points, 2, 1);
+        assertNear("first point untouched x", 0f, points[0], 0f);
+        assertNear("first point untouched y", 0f, points[1], 0f);
+        assertNear("mapped x", 101f, points[2], 0f);
+        assertNear("mapped y", 101f, points[3], 0f);
+        assertNear("last point untouched", 2f, points[4], 0f);
+    }
+
+    public void testMatrixGetValuesTranslate() {
+        Matrix matrix = new Matrix();
+        matrix.setTranslate(3, 4);
+        float[] values = new float[9];
+        matrix.getValues(values);
+        assertNear("MTRANS_X", 3f, values[Matrix.MTRANS_X], 1e-5f);
+        assertNear("MTRANS_Y", 4f, values[Matrix.MTRANS_Y], 1e-5f);
+        assertNear("MSCALE_X", 1f, values[Matrix.MSCALE_X], 1e-5f);
+    }
+
+    public void testMatrixEquals() {
+        Matrix a = new Matrix();
+        a.setTranslate(1, 2);
+        Matrix b = new Matrix();
+        b.setTranslate(1, 2);
+        assertTrue("equal matrices", a.equals(b));
+        b.postTranslate(1, 0);
+        assertFalse("different matrices", a.equals(b));
+    }
+
+    public void testMatrixReset() {
+        Matrix matrix = new Matrix();
+        matrix.setTranslate(1, 2);
+        matrix.reset();
+        assertTrue("reset makes identity", matrix.isIdentity());
+    }
+
+    // ---------------------------------------------------------------- Rect
+
+    public void testRectBasics() {
+        Rect rect = new Rect(1, 2, 11, 22);
+        assertIntEq("width", 10, rect.width());
+        assertIntEq("height", 20, rect.height());
+        assertFalse("not empty", rect.isEmpty());
+        assertTrue("contains inside", rect.contains(5, 5));
+        assertTrue("contains left/top edges", rect.contains(1, 2));
+        assertFalse("right edge excluded", rect.contains(11, 5));
+        assertFalse("bottom edge excluded", rect.contains(5, 22));
+    }
+
+    public void testRectEmptyAndSort() {
+        Rect rect = new Rect(10, 10, 0, 0);
+        assertTrue("inverted rect is empty", rect.isEmpty());
+        rect.sort();
+        assertRectEq("sort swaps edges", 0, 0, 10, 10, rect);
+    }
+
+    public void testRectIntersectFailureLeavesUnchanged() {
+        Rect rect = new Rect(0, 0, 10, 10);
+        boolean changed = rect.intersect(20, 20, 30, 30);
+        assertFalse("intersect returns false", changed);
+        assertRectEq("rect unchanged on failed intersect", 0, 0, 10, 10, rect);
+    }
+
+    public void testRectIntersectSuccess() {
+        Rect rect = new Rect(0, 0, 10, 10);
+        assertTrue("intersect returns true", rect.intersect(5, 5, 15, 15));
+        assertRectEq("intersection", 5, 5, 10, 10, rect);
+    }
+
+    public void testRectSetIntersect() {
+        Rect rect = new Rect();
+        assertTrue("setIntersect returns true",
+                rect.setIntersect(new Rect(0, 0, 10, 10), new Rect(5, 5, 15, 15)));
+        assertRectEq("setIntersect result", 5, 5, 10, 10, rect);
+        assertFalse("setIntersect returns false for disjoint",
+                rect.setIntersect(new Rect(0, 0, 1, 1), new Rect(5, 5, 6, 6)));
+    }
+
+    public void testRectUnion() {
+        Rect rect = new Rect(0, 0, 10, 10);
+        rect.union(5, 5, 20, 20);
+        assertRectEq("union", 0, 0, 20, 20, rect);
+    }
+
+    public void testRectUnionWithEmptyKeepsRect() {
+        Rect rect = new Rect(0, 0, 10, 10);
+        rect.union(20, 20, 20, 20);
+        assertRectEq("union with empty keeps rect", 0, 0, 10, 10, rect);
+    }
+
+    public void testRectUnionIntoEmpty() {
+        Rect rect = new Rect();
+        rect.union(1, 1, 5, 5);
+        assertRectEq("empty rect becomes union", 1, 1, 5, 5, rect);
+    }
+
+    public void testRectInsetOffset() {
+        Rect rect = new Rect(0, 0, 10, 10);
+        rect.inset(1, 2);
+        assertRectEq("inset", 1, 2, 9, 8, rect);
+        rect.offset(5, 5);
+        assertRectEq("offset", 6, 7, 14, 13, rect);
+    }
+
+    public void testRectEqualsHashCode() {
+        Rect a = new Rect(1, 2, 3, 4);
+        Rect b = new Rect(1, 2, 3, 4);
+        assertTrue("equal rects", a.equals(b));
+        assertIntEq("equal hash codes", a.hashCode(), b.hashCode());
+        b.offset(1, 0);
+        assertFalse("different rects", a.equals(b));
+    }
+
+    public void testRectToString() {
+        assertStrEq("Rect.toString", "[1,2][3,4]", new Rect(1, 2, 3, 4).toString());
+    }
+
+    public void testRectCopyConstructorIsIndependent() {
+        Rect src = new Rect(1, 2, 3, 4);
+        Rect copy = new Rect(src);
+        copy.offset(10, 10);
+        assertRectEq("copy offset", 11, 12, 13, 14, copy);
+        assertRectEq("source unchanged", 1, 2, 3, 4, src);
+    }
+
+    public void testRectContainsRect() {
+        Rect outer = new Rect(0, 0, 10, 10);
+        assertTrue("contains inner", outer.contains(2, 2, 8, 8));
+        assertFalse("does not contain overlapping", outer.contains(5, 5, 15, 15));
+        assertFalse("does not contain equal-right rect", outer.contains(0, 0, 11, 10));
+    }
+
+    // ---------------------------------------------------------------- RectF
+
+    public void testRectFBasics() {
+        RectF rect = new RectF(0, 0, 10, 20);
+        assertNear("width", 10f, rect.width(), 0f);
+        assertNear("height", 20f, rect.height(), 0f);
+        assertNear("centerX", 5f, rect.centerX(), 0f);
+        assertNear("centerY", 10f, rect.centerY(), 0f);
+        assertTrue("contains inside", rect.contains(5f, 5f));
+        assertFalse("right edge excluded", rect.contains(10f, 5f));
+    }
+
+    public void testRectFRound() {
+        RectF rect = new RectF(1.6f, 2.4f, 9.6f, 12.5f);
+        Rect out = new Rect();
+        rect.round(out);
+        assertRectEq("round", 2, 2, 10, 13, out);
+    }
+
+    public void testRectFRoundOut() {
+        RectF rect = new RectF(1.6f, 2.4f, 9.6f, 12.5f);
+        Rect out = new Rect();
+        rect.roundOut(out);
+        assertRectEq("roundOut", 1, 2, 10, 13, out);
+    }
+
+    public void testRectFIntersectFailureLeavesUnchanged() {
+        RectF rect = new RectF(0, 0, 10, 10);
+        assertFalse("intersect returns false", rect.intersect(new RectF(20, 20, 30, 30)));
+        assertRectNear("rectF unchanged", 0, 0, 10, 10, rect);
+    }
+
+    public void testRectFIntersectsStatic() {
+        assertTrue("overlapping rects intersect",
+                RectF.intersects(new RectF(0, 0, 10, 10), new RectF(5, 5, 15, 15)));
+        assertFalse("disjoint rects do not intersect",
+                RectF.intersects(new RectF(0, 0, 10, 10), new RectF(20, 20, 30, 30)));
+        assertFalse("touching rects do not intersect",
+                RectF.intersects(new RectF(0, 0, 10, 10), new RectF(10, 0, 20, 10)));
+    }
+
+    public void testRectFUnion() {
+        RectF rect = new RectF(0, 0, 10, 10);
+        rect.union(new RectF(5, 5, 20, 20));
+        assertRectNear("union", 0, 0, 20, 20, rect);
+    }
+
+    public void testRectFUnionWithEmptyKeepsRect() {
+        RectF rect = new RectF(0, 0, 10, 10);
+        rect.union(20, 20, 20, 20);
+        assertRectNear("union with empty keeps rect", 0, 0, 10, 10, rect);
+    }
+
+    public void testRectFSetIntersect() {
+        RectF rect = new RectF();
+        assertTrue("setIntersect returns true", rect.setIntersect(
+                new RectF(0, 0, 10, 10), new RectF(5, 5, 15, 15)));
+        assertRectNear("setIntersect result", 5, 5, 10, 10, rect);
+    }
+
+    public void testRectFOffsetInset() {
+        RectF rect = new RectF(0, 0, 10, 10);
+        rect.inset(1, 2);
+        assertRectNear("inset", 1, 2, 9, 8, rect);
+        rect.offset(5, 5);
+        assertRectNear("offset", 6, 7, 14, 13, rect);
+    }
+
+    public void testRectFEquals() {
+        RectF a = new RectF(1, 2, 3, 4);
+        RectF b = new RectF(1, 2, 3, 4);
+        assertTrue("equal rectF", a.equals(b));
+        b.offset(1, 0);
+        assertFalse("different rectF", a.equals(b));
+    }
+
+    // ---------------------------------------------------------------- Region
+
+    public void testRegionBasics() {
+        Region region = new Region(0, 0, 10, 10);
+        assertFalse("not empty", region.isEmpty());
+        assertTrue("contains(5,5)", region.contains(5, 5));
+        assertTrue("contains(0,0)", region.contains(0, 0));
+        assertFalse("contains(10,10) excluded", region.contains(10, 10));
+        assertFalse("contains(10,5) excluded", region.contains(10, 5));
+    }
+
+    public void testRegionBounds() {
+        Region region = new Region(0, 0, 10, 10);
+        Rect bounds = new Rect();
+        assertTrue("getBounds returns true", region.getBounds(bounds));
+        assertRectEq("bounds", 0, 0, 10, 10, bounds);
+    }
+
+    public void testRegionEmptyBounds() {
+        Region region = new Region();
+        assertTrue("default region is empty", region.isEmpty());
+        Rect bounds = new Rect(1, 1, 2, 2);
+        assertFalse("empty region getBounds returns false", region.getBounds(bounds));
+    }
+
+    public void testRegionOpIntersect() {
+        Region a = new Region(0, 0, 10, 10);
+        Region b = new Region(5, 5, 15, 15);
+        assertTrue("op INTERSECT non-empty", a.op(b, Region.Op.INTERSECT));
+        Rect bounds = new Rect();
+        a.getBounds(bounds);
+        assertRectEq("intersect bounds", 5, 5, 10, 10, bounds);
+    }
+
+    public void testRegionOpUnion() {
+        Region a = new Region(0, 0, 10, 10);
+        Region b = new Region(5, 5, 15, 15);
+        assertTrue("op UNION non-empty", a.op(b, Region.Op.UNION));
+        Rect bounds = new Rect();
+        a.getBounds(bounds);
+        assertRectEq("union bounds", 0, 0, 15, 15, bounds);
+    }
+
+    public void testRegionOpDifference() {
+        Region a = new Region(0, 0, 10, 10);
+        Region b = new Region(5, 5, 15, 15);
+        a.op(b, Region.Op.DIFFERENCE);
+        assertTrue("kept left strip", a.contains(7, 2));
+        assertTrue("kept top strip", a.contains(2, 2));
+        assertFalse("removed overlap", a.contains(7, 7));
+    }
+
+    public void testRegionOpXor() {
+        Region a = new Region(0, 0, 10, 10);
+        Region b = new Region(5, 5, 15, 15);
+        a.op(b, Region.Op.XOR);
+        assertTrue("only in a", a.contains(2, 2));
+        assertTrue("only in b", a.contains(12, 12));
+        assertFalse("in both removed", a.contains(7, 7));
+    }
+
+    public void testRegionOpReplace() {
+        Region a = new Region(0, 0, 10, 10);
+        Region b = new Region(5, 5, 15, 15);
+        a.op(b, Region.Op.REPLACE);
+        assertFalse("old area gone", a.contains(1, 1));
+        assertTrue("new area present", a.contains(12, 12));
+    }
+
+    public void testRegionTranslate() {
+        Region region = new Region(0, 0, 10, 10);
+        region.translate(5, 5);
+        assertTrue("translated contains", region.contains(6, 6));
+        assertFalse("original corner gone", region.contains(1, 1));
+    }
+
+    public void testRegionQuickContainsReject() {
+        Region region = new Region(0, 0, 10, 10);
+        assertTrue("quickContains inside", region.quickContains(1, 1, 9, 9));
+        assertFalse("quickContains outside", region.quickContains(0, 0, 11, 11));
+        assertTrue("quickReject outside", region.quickReject(20, 20, 30, 30));
+        assertFalse("quickReject overlapping", region.quickReject(5, 5, 15, 15));
+    }
+
+    public void testRegionEquals() {
+        Region a = new Region(0, 0, 10, 10);
+        Region b = new Region(0, 0, 10, 10);
+        assertTrue("equal regions", a.equals(b));
+        b.translate(1, 0);
+        assertFalse("different regions", a.equals(b));
+    }
+
+    public void testRegionSetPath() {
+        Path path = new Path();
+        path.addRect(0, 0, 5, 5, Path.Direction.CW);
+        Region clip = new Region(0, 0, 10, 10);
+        Region region = new Region();
+        assertTrue("setPath returns true", region.setPath(path, clip));
+        assertTrue("inside path", region.contains(2, 2));
+        assertFalse("outside path but inside clip", region.contains(7, 7));
+    }
+
+    public void testRegionGetBoundaryPath() {
+        Region region = new Region(0, 0, 10, 10);
+        Path path = new Path();
+        assertTrue("getBoundaryPath returns true", region.getBoundaryPath(path));
+        RectF bounds = new RectF();
+        path.computeBounds(bounds, true);
+        assertNear("boundary bounds right", 10f, bounds.right, 0.5f);
+        assertNear("boundary bounds bottom", 10f, bounds.bottom, 0.5f);
+    }
+
+    public void testRegionUnion() {
+        Region region = new Region(0, 0, 10, 10);
+        region.union(new Rect(5, 5, 15, 15));
+        assertTrue("union contains", region.contains(12, 12));
+        assertTrue("union keeps original", region.contains(2, 2));
+    }
+
+    // ---------------------------------------------------------------- Bitmap
+
+    public void testBitmapCreateArgb8888() {
+        Bitmap bitmap = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888);
+        assertNotNull("bitmap created", bitmap);
+        assertIntEq("width", 4, bitmap.getWidth());
+        assertIntEq("height", 4, bitmap.getHeight());
+        assertTrue("mutable", bitmap.isMutable());
+        assertIntEq("row bytes", 16, bitmap.getRowBytes());
+        assertTrue("has alpha", bitmap.hasAlpha());
+        assertTrue("config ARGB_8888", bitmap.getConfig() == Bitmap.Config.ARGB_8888);
+        assertIntEq("describeContents", 0, bitmap.describeContents());
+    }
+
+    public void testBitmapEraseAndPixel() {
+        Bitmap bitmap = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888);
+        bitmap.eraseColor(0xFF112233);
+        assertIntEq("pixel after erase", 0xFF112233, bitmap.getPixel(0, 0));
+        bitmap.setPixel(1, 2, 0x80445566);
+        assertIntEq("pixel after setPixel", 0x80445566, bitmap.getPixel(1, 2));
+    }
+
+    public void testBitmapGetSetPixelsRoundTrip() {
+        Bitmap bitmap = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888);
+        int[] src = { 0xFFFF0000, 0xFF00FF00, 0xFF0000FF, 0xFFFFFFFF };
+        bitmap.setPixels(src, 0, 2, 0, 0, 2, 2);
+        int[] dst = new int[4];
+        bitmap.getPixels(dst, 0, 2, 0, 0, 2, 2);
+        for (int i = 0; i < 4; i++) {
+            assertIntEq("pixel " + i + " round trip", src[i], dst[i]);
+        }
+    }
+
+    public void testBitmapCopy() {
+        Bitmap src = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888);
+        src.eraseColor(0xFF00FF00);
+        Bitmap copy = src.copy(Bitmap.Config.ARGB_8888, true);
+        assertNotNull("copy not null", copy);
+        assertTrue("copy mutable", copy.isMutable());
+        assertTrue("copy sameAs source", src.sameAs(copy));
+        copy.setPixel(0, 0, 0xFFFF0000);
+        assertFalse("copy independent of source", src.sameAs(copy));
+        Bitmap immutable = src.copy(Bitmap.Config.ARGB_8888, false);
+        assertFalse("immutable copy", immutable.isMutable());
+    }
+
+    public void testBitmapSameAsDifferentConfig() {
+        Bitmap a = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888);
+        Bitmap b = Bitmap.createBitmap(2, 2, Bitmap.Config.RGB_565);
+        assertFalse("different config is not sameAs", a.sameAs(b));
+        assertFalse("sameAs with null", a.sameAs(null));
+    }
+
+    public void testBitmapCreateScaled() {
+        Bitmap src = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888);
+        Bitmap scaled = Bitmap.createScaledBitmap(src, 4, 6, false);
+        assertIntEq("scaled width", 4, scaled.getWidth());
+        assertIntEq("scaled height", 6, scaled.getHeight());
+    }
+
+    public void testBitmapCreateFromSource() {
+        Bitmap src = Bitmap.createBitmap(3, 3, Bitmap.Config.ARGB_8888);
+        src.eraseColor(0xFFABCDEF);
+        Bitmap copy = Bitmap.createBitmap(src);
+        assertTrue("createBitmap(src) sameAs", src.sameAs(copy));
+    }
+
+    public void testBitmapCompressPngRoundTrip() {
+        Bitmap src = Bitmap.createBitmap(3, 2, Bitmap.Config.ARGB_8888);
+        int[] colors = { 0xFFFF0000, 0xFF00FF00, 0xFF0000FF, 0x80FFFFFF, 0xFF000000,
+                0xFF123456 };
+        src.setPixels(colors, 0, 3, 0, 0, 3, 2);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        assertTrue("compress returns true",
+                src.compress(Bitmap.CompressFormat.PNG, 100, out));
+        byte[] png = out.toByteArray();
+        assertTrue("png non-empty", png.length > 0);
+        Bitmap back = BitmapFactory.decodeByteArray(png, 0, png.length);
+        assertNotNull("decoded png", back);
+        assertIntEq("decoded width", 3, back.getWidth());
+        assertIntEq("decoded height", 2, back.getHeight());
+        assertTrue("png round trip pixel-exact", src.sameAs(back));
+    }
+
+    public void testBitmapCompressJpegDecodes() {
+        Bitmap src = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888);
+        src.eraseColor(0xFFFF0000);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        assertTrue("jpeg compress", src.compress(Bitmap.CompressFormat.JPEG, 90, out));
+        byte[] jpeg = out.toByteArray();
+        Bitmap back = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length);
+        assertNotNull("jpeg decoded", back);
+        assertIntEq("jpeg width", 4, back.getWidth());
+        assertIntEq("jpeg height", 4, back.getHeight());
+    }
+
+    public void testBitmapFactoryInvalidReturnsNull() {
+        byte[] junk = { 1, 2, 3, 4 };
+        assertNull("junk decodes to null", BitmapFactory.decodeByteArray(junk, 0, junk.length));
+    }
+
+    public void testBitmapExtractAlpha() {
+        Bitmap src = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888);
+        src.eraseColor(0x80FF0000);
+        Bitmap alpha = src.extractAlpha();
+        assertNotNull("extractAlpha", alpha);
+        assertIntEq("alpha width", 2, alpha.getWidth());
+        assertTrue("alpha config ALPHA_8", alpha.getConfig() == Bitmap.Config.ALPHA_8);
+    }
+
+    // ---------------------------------------------------------------- Canvas
+
+    public void testCanvasFromBitmapSize() {
+        Bitmap bitmap = Bitmap.createBitmap(5, 6, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bitmap);
+        assertIntEq("canvas width", 5, canvas.getWidth());
+        assertIntEq("canvas height", 6, canvas.getHeight());
+    }
+
+    public void testCanvasDrawColor() {
+        Bitmap bitmap = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bitmap);
+        canvas.drawColor(0xFFFF0000);
+        assertIntEq("pixel after drawColor", 0xFFFF0000, bitmap.getPixel(2, 2));
+    }
+
+    public void testCanvasDrawRect() {
+        Bitmap bitmap = Bitmap.createBitmap(10, 10, Bitmap.Config.ARGB_8888);
+        bitmap.eraseColor(0xFF000000);
+        Canvas canvas = new Canvas(bitmap);
+        Paint paint = new Paint();
+        paint.setColor(Color.GREEN);
+        canvas.drawRect(new RectF(2, 2, 8, 8), paint);
+        assertIntEq("inside rect green", Color.GREEN, bitmap.getPixel(5, 5));
+        assertIntEq("outside rect black", 0xFF000000, bitmap.getPixel(1, 1));
+    }
+
+    public void testCanvasDrawCircle() {
+        Bitmap bitmap = Bitmap.createBitmap(10, 10, Bitmap.Config.ARGB_8888);
+        bitmap.eraseColor(0xFF000000);
+        Canvas canvas = new Canvas(bitmap);
+        Paint paint = new Paint();
+        paint.setColor(Color.RED);

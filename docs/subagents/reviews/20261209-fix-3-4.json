@@ -1,0 +1,54 @@
+{
+ "role": "code-drafter",
+ "status": "ok",
+ "summary": "Both reported defects are real in the supplied file: there is no PriorityQueue(Comparator) constructor, and the generated spliterator() delegates to the collection-based Spliterators helper, which does not decrement estimateSize on tryAdvance. Two minimal edits add the Java 8 constructor and a size-tracking PriorityQueueSpliterator.",
+ "edits": [
+  {
+   "id": "E1",
+   "file": "aosp-art/libcore/luni/src/main/java/java/util/PriorityQueue.java",
+   "group": "comparator-ctor",
+   "find": "    public PriorityQueue(int initialCapacity) {\n        this(initialCapacity, null);\n    }",
+   "replace": "    public PriorityQueue(int initialCapacity) {\n        this(initialCapacity, null);\n    }\n\n    /**\n     * Constructs a priority queue with an initial capacity of 11 and the\n     * specified comparator.\n     *\n     * @param comparator\n     *            the specified comparator. If it is null, the natural ordering\n     *            will be used.\n     */\n    public PriorityQueue(Comparator<? super E> comparator) {\n        this(DEFAULT_CAPACITY, comparator);\n    }",
+   "why": "Android 10 PriorityQueue has this constructor; the comparator is stored in the existing field and all sift paths already go through compare().",
+   "risk": "low",
+   "api": 24
+  },
+  {
+   "id": "E2",
+   "file": "aosp-art/libcore/luni/src/main/java/java/util/PriorityQueue.java",
+   "group": "spliterator",
+   "find": "    public java.util.Spliterator<E> spliterator() { return java.util.Spliterators.spliterator(this, java.util.Spliterator.SIZED | java.util.Spliterator.SUBSIZED | java.util.Spliterator.NONNULL); }",
+   "replace": "    public java.util.Spliterator<E> spliterator() {\n        return new PriorityQueueSpliterator();\n    }",
+   "why": "Return a spliterator that tracks its own remaining count so estimateSize decrements after tryAdvance; the trailing // jbr-real marker is preserved.",
+   "risk": "medium",
+   "api": 24
+  },
+  {
+   "id": "E3",
+   "file": "aosp-art/libcore/luni/src/main/java/java/util/PriorityQueue.java",
+   "group": "spliterator",
+   "find": "    private void growToSize(int size) {\n        if (size > elements.length) {\n            E[] newElements = newElementArray(size * DEFAULT_CAPACITY_RATIO);\n            System.arraycopy(elements, 0, newElements, 0, elements.length);\n            elements = newElements;\n        }\n    }",
+   "replace": "    private void growToSize(int size) {\n        if (size > elements.length) {\n            E[] newElements = newElementArray(size * DEFAULT_CAPACITY_RATIO);\n            System.arraycopy(elements, 0, newElements, 0, elements.length);\n            elements = newElements;\n        }\n    }\n\n    private class PriorityQueueSpliterator implements Spliterator<E> {\n\n        private int index;\n\n        private int fence;\n\n        PriorityQueueSpliterator() {\n            this.index = 0;\n            this.fence = size;\n        }\n\n        PriorityQueueSpliterator(int index, int fence) {\n            this.index = index;\n            this.fence = fence;\n        }\n\n        public boolean tryAdvance(java.util.function.Consumer<? super E> action) {\n            if (action == null) {\n                throw new NullPointerException(\"action == null\");\n            }\n            if (index < fence) {\n                action.accept(elements[index++]);\n                return true;\n            }\n            return false;\n        }\n\n        public void forEachRemaining(java.util.function.Consumer<? super E> action) {\n            if (action == null) {\n                throw new NullPointerException(\"action == null\");\n            }\n            while (index < fence) {\n                action.accept(elements[index++]);\n            }\n        }\n\n        public Spliterator<E> trySplit() {\n            int lo = index;\n            int mid = (lo + fence) >>> 1;\n            if (lo >= mid) {\n                return null;\n            }\n            index = mid;\n            return new PriorityQueueSpliterator(lo, mid);\n        }\n\n        public long estimateSize() {\n            return fence - index;\n        }\n\n        public int characteristics() {\n            return Spliterator.SIZED | Spliterator.SUBSIZED | Spliterator.NONNULL;\n        }\n\n        public boolean hasCharacteristics(int value) {\n            return (characteristics() & value) == value;\n        }\n\n        public Comparator<? super E> getComparator() {\n            throw new IllegalStateException();\n        }\n    }",
+   "why": "Index/fence traversal over the heap array gives exact remaining size, correct trySplit halves and full coverage, matching Android 10 PriorityQueueSpliterator semantics.",
+   "risk": "medium",
+   "api": 24
+  }
+ ],
+ "new_files": [],
+ "skipped": [],
+ "questions": [
+  "aosp-4.2.2 mirror: the same PriorityQueue.java change is required by T5, but that tree's file was not supplied; apply the same two edits there after a diff.",
+  "The tree's Spliterator interface may carry default methods (A46). The draft implements hasCharacteristics/getComparator explicitly, so it compiles whether they are default or abstract; verify with the precheck.",
+  "Consumer.accept is called inside the spliterator, which is unavoidable for the tryAdvance/forEachRemaining contract; it is a Java 8 interface method already present as a libcore stub (T3)."
+ ],
+ "coverage": {
+  "files_read": 3,
+  "targets": 2,
+  "edited": 2
+ },
+ "_meta": {
+  "parts": 1,
+  "seconds": 290,
+  "unverified": 0
+ }
+}

@@ -1,0 +1,1537 @@
+=== FILE: com/jbr/selftest/tests/TextWidgetsEdgeTests.java ===
+package com.jbr.selftest.tests;
+
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Typeface;
+import android.os.Parcel;
+import android.text.Editable;
+import android.text.Html;
+import android.text.InputFilter;
+import android.text.Linkify;
+import android.text.NoCopySpan;
+import android.text.Selection;
+import android.text.Spannable;
+import android.text.SpannableString;
+import android.text.SpannableStringBuilder;
+import android.text.SpanWatcher;
+import android.text.Spanned;
+import android.text.SpannedString;
+import android.text.TextPaint;
+import android.text.TextUtils;
+import android.text.TextWatcher;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.ReplacementSpan;
+import android.text.style.StyleSpan;
+import android.text.style.UnderlineSpan;
+import android.text.style.URLSpan;
+
+import java.util.Arrays;
+import java.util.regex.Pattern;
+
+import static com.jbr.selftest.JbrCheck.*;
+
+/**
+ * Edge-case self tests for the Context-free android.text APIs:
+ * SpannableStringBuilder, SpannableString, TextUtils, InputFilter, Selection,
+ * Linkify, Html, Editable, Parcel round trips and ellipsize.
+ */
+public class TextWidgetsEdgeTests {
+
+    // ------------------------------------------------------------------
+    // helpers
+    // ------------------------------------------------------------------
+
+    private static void expectThrows(String message, Class<? extends Throwable> expected,
+            Runnable body) {
+        try {
+            body.run();
+        } catch (Throwable t) {
+            if (expected.isInstance(t)) {
+                return;
+            }
+            fail(message + ": expected " + expected.getSimpleName() + " but got " + t);
+            return;
+        }
+        fail(message + ": expected " + expected.getSimpleName() + " but nothing was thrown");
+    }
+
+    private static String repeat(char c, int count) {
+        char[] chars = new char[count];
+        for (int i = 0; i < count; i++) {
+            chars[i] = c;
+        }
+        return new String(chars);
+    }
+
+    // ------------------------------------------------------------------
+    // SpannableStringBuilder: construction and basic accessors
+    // ------------------------------------------------------------------
+
+    public void testSsbDefaultConstructorIsEmpty() {
+        SpannableStringBuilder sb = new SpannableStringBuilder();
+        assertEquals("default constructor length", 0, sb.length());
+        assertEquals("default constructor text", "", sb.toString());
+    }
+
+    public void testSsbConstructorCopiesText() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("hello");
+        assertEquals("length", 5, sb.length());
+        assertEquals("toString", "hello", sb.toString());
+        assertEquals("charAt 0", 'h', sb.charAt(0));
+        assertEquals("charAt 4", 'o', sb.charAt(4));
+    }
+
+    public void testSsbConstructorFromSpannedCopiesSpans() {
+        SpannableString src = new SpannableString("abcdef");
+        Object kept = new Object();
+        src.setSpan(kept, 1, 3, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        SpannableStringBuilder copy = new SpannableStringBuilder(src);
+        assertEquals("copied start", 1, copy.getSpanStart(kept));
+        assertEquals("copied end", 3, copy.getSpanEnd(kept));
+        assertEquals("copied flags", Spanned.SPAN_EXCLUSIVE_EXCLUSIVE, copy.getSpanFlags(kept));
+    }
+
+    public void testSsbConstructorSkipsNoCopySpan() {
+        SpannableString src = new SpannableString("abcdef");
+        final NoCopySpan noCopy = new NoCopySpan() { };
+        Object kept = new Object();
+        src.setSpan(noCopy, 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        src.setSpan(kept, 2, 4, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        SpannableStringBuilder copy = new SpannableStringBuilder(src);
+        assertEquals("NoCopySpan is not copied", -1, copy.getSpanStart(noCopy));
+        assertEquals("normal span is copied", 2, copy.getSpanStart(kept));
+        assertEquals("normal span end", 4, copy.getSpanEnd(kept));
+    }
+
+    public void testSsbConstructorSliceClipsSpans() {
+        SpannableString src = new SpannableString("abcdef");
+        Object marker = new Object();
+        src.setSpan(marker, 1, 5, Spanned.SPAN_INCLUSIVE_INCLUSIVE);
+        SpannableStringBuilder slice = new SpannableStringBuilder(src, 2, 4);
+        assertEquals("slice text", "cd", slice.toString());
+        assertEquals("clipped start", 0, slice.getSpanStart(marker));
+        assertEquals("clipped end", 2, slice.getSpanEnd(marker));
+        assertEquals("flags preserved", Spanned.SPAN_INCLUSIVE_INCLUSIVE,
+                slice.getSpanFlags(marker));
+    }
+
+    public void testSsbConstructorNegativeRangeThrows() {
+        expectThrows("new SpannableStringBuilder(text, 2, 1) throws",
+                StringIndexOutOfBoundsException.class, new Runnable() {
+                    public void run() {
+                        new SpannableStringBuilder("abc", 2, 1);
+                    }
+                });
+    }
+
+    public void testSsbValueOfReturnsSameInstance() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("abc");
+        assertSame("valueOf(SpannableStringBuilder) returns the same object", sb,
+                SpannableStringBuilder.valueOf(sb));
+        CharSequence fromString = SpannableStringBuilder.valueOf("xyz");
+        assertTrue("valueOf(String) returns a builder",
+                fromString instanceof SpannableStringBuilder);
+        assertEquals("valueOf(String) text", "xyz", fromString.toString());
+    }
+
+    public void testSsbCharAtBounds() {
+        final SpannableStringBuilder sb = new SpannableStringBuilder("abc");
+        expectThrows("charAt(-1) throws", IndexOutOfBoundsException.class, new Runnable() {
+            public void run() {
+                sb.charAt(-1);
+            }
+        });
+        expectThrows("charAt(length) throws", IndexOutOfBoundsException.class, new Runnable() {
+            public void run() {
+                sb.charAt(3);
+            }
+        });
+    }
+
+    public void testSsbCharAtAcrossGap() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("abcdef");
+        sb.insert(3, "XY");
+        assertEquals("text after middle insert", "abcXYdef", sb.toString());
+        assertEquals("charAt before gap", 'b', sb.charAt(1));
+        assertEquals("charAt at inserted X", 'X', sb.charAt(3));
+        assertEquals("charAt at inserted Y", 'Y', sb.charAt(4));
+        assertEquals("charAt after gap", 'd', sb.charAt(5));
+        assertEquals("charAt last", 'f', sb.charAt(8));
+    }
+
+    // ------------------------------------------------------------------
+    // SpannableStringBuilder: explicit span management
+    // ------------------------------------------------------------------
+
+    public void testSsbSetSpanRoundTrip() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("hello");
+        Object marker = new Object();
+        sb.setSpan(marker, 1, 4, Spanned.SPAN_EXCLUSIVE_INCLUSIVE);
+        assertEquals("span start", 1, sb.getSpanStart(marker));
+        assertEquals("span end", 4, sb.getSpanEnd(marker));
+        assertEquals("span flags", Spanned.SPAN_EXCLUSIVE_INCLUSIVE, sb.getSpanFlags(marker));
+    }
+
+    public void testSsbSetSpanSameObjectMovesSpan() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("hello");
+        Object marker = new Object();
+        sb.setSpan(marker, 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.setSpan(marker, 2, 5, Spanned.SPAN_POINT_POINT);
+        assertEquals("moved start", 2, sb.getSpanStart(marker));
+        assertEquals("moved end", 5, sb.getSpanEnd(marker));
+        assertEquals("updated flags", Spanned.SPAN_POINT_POINT, sb.getSpanFlags(marker));
+        assertEquals("span not duplicated", 1, sb.getSpans(0, 5, Object.class).length);
+    }
+
+    public void testSsbRemoveSpan() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("hello");
+        Object marker = new Object();
+        sb.setSpan(marker, 1, 3, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.removeSpan(marker);
+        assertEquals("removed span start", -1, sb.getSpanStart(marker));
+        assertEquals("removed span end", -1, sb.getSpanEnd(marker));
+        assertEquals("removed span flags", 0, sb.getSpanFlags(marker));
+    }
+
+    public void testSsbRemoveUnknownSpanIsNoOp() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("hello");
+        sb.removeSpan(new Object());
+        assertEquals("text untouched", "hello", sb.toString());
+    }
+
+    public void testSsbGetSpansFiltersByType() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("hello");
+        Object anything = new Object();
+        String tag = "tag";
+        sb.setSpan(anything, 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.setSpan(tag, 1, 3, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        assertEquals("Object query returns both", 2, sb.getSpans(0, 3, Object.class).length);
+        String[] strings = sb.getSpans(0, 3, String.class);
+        assertEquals("String query returns one", 1, strings.length);
+        assertSame("String query returns the tag", tag, strings[0]);
+        assertEquals("Integer query returns none", 0, sb.getSpans(0, 3, Integer.class).length);
+    }
+
+    public void testSsbGetSpansInsertionOrderWithoutPriority() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("hello");
+        Object first = new Object();
+        Object second = new Object();
+        sb.setSpan(first, 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.setSpan(second, 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        Object[] spans = sb.getSpans(0, 2, Object.class);
+        assertSame("first inserted span comes first", first, spans[0]);
+        assertSame("second inserted span comes second", second, spans[1]);
+    }
+
+    public void testSsbGetSpansPriorityOrder() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("hello");
+        Object low = new Object();
+        Object high = new Object();
+        sb.setSpan(low, 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.setSpan(high, 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE | Spanned.SPAN_PRIORITY);
+        Object[] spans = sb.getSpans(0, 2, Object.class);
+        assertSame("higher priority span comes first", high, spans[0]);
+        assertSame("lower priority span comes second", low, spans[1]);
+    }
+
+    public void testSsbGetSpansPointQueryIncludesSpanEndingThere() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("abcdef");
+        Object marker = new Object();
+        sb.setSpan(marker, 1, 3, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        assertEquals("span found at its end point", 1, sb.getSpans(3, 3, Object.class).length);
+        assertEquals("span found inside", 1, sb.getSpans(2, 2, Object.class).length);
+        assertEquals("span not found past its end", 0, sb.getSpans(4, 4, Object.class).length);
+    }
+
+    public void testSsbGetSpansExcludesSpanTouchingQuery() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("abcdef");
+        Object marker = new Object();
+        sb.setSpan(marker, 1, 3, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        assertEquals("span ending at query start excluded", 0,
+                sb.getSpans(3, 5, Object.class).length);
+        assertEquals("overlapping span included", 1, sb.getSpans(2, 5, Object.class).length);
+    }
+
+    public void testSsbNextSpanTransition() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("0123456789");
+        Object first = new Object();
+        Object second = new Object();
+        sb.setSpan(first, 1, 3, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.setSpan(second, 5, 7, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        assertEquals("first transition is span start", 1, sb.nextSpanTransition(0, 10, Object.class));
+        assertEquals("next after start is span end", 3, sb.nextSpanTransition(1, 10, Object.class));
+        assertEquals("second span start", 5, sb.nextSpanTransition(3, 10, Object.class));
+        assertEquals("second span end", 7, sb.nextSpanTransition(5, 10, Object.class));
+        assertEquals("no more transitions returns limit", 10,
+                sb.nextSpanTransition(7, 10, Object.class));
+    }
+
+    public void testSsbNextSpanTransitionFiltersByType() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("0123456789");
+        sb.setSpan(new Object(), 1, 3, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.setSpan("tag", 4, 6, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        assertEquals("Object sees first span", 1, sb.nextSpanTransition(0, 10, Object.class));
+        assertEquals("String kind skips Object span", 4,
+                sb.nextSpanTransition(0, 10, String.class));
+        assertEquals("String kind sees its end", 6, sb.nextSpanTransition(4, 10, String.class));
+    }
+
+    public void testSsbClearSpans() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("abcdef");
+        Object a = new Object();
+        Object b = new Object();
+        sb.setSpan(a, 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.setSpan(b, 3, 5, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.clearSpans();
+        assertEquals("no spans after clearSpans", 0, sb.getSpans(0, 6, Object.class).length);
+        assertEquals("span a removed", -1, sb.getSpanStart(a));
+        assertEquals("span b removed", -1, sb.getSpanStart(b));
+        assertEquals("text kept", "abcdef", sb.toString());
+    }
+
+    public void testSsbSetSpanOutOfRangeThrows() {
+        final SpannableStringBuilder sb = new SpannableStringBuilder("abc");
+        final Object marker = new Object();
+        expectThrows("setSpan end beyond length", IndexOutOfBoundsException.class, new Runnable() {
+            public void run() {
+                sb.setSpan(marker, 0, 4, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+        });
+        expectThrows("setSpan end before start", IndexOutOfBoundsException.class, new Runnable() {
+            public void run() {
+                sb.setSpan(marker, 2, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+        });
+        expectThrows("setSpan negative start", IndexOutOfBoundsException.class, new Runnable() {
+            public void run() {
+                sb.setSpan(marker, -1, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+        });
+    }
+
+    public void testSsbParagraphSpanMustStartAtBoundary() {
+        final SpannableStringBuilder sb = new SpannableStringBuilder("abc");
+        final Object marker = new Object();
+        expectThrows("PARAGRAPH start inside a paragraph throws", RuntimeException.class,
+                new Runnable() {
+                    public void run() {
+                        sb.setSpan(marker, 1, 2, Spanned.SPAN_PARAGRAPH);
+                    }
+                });
+        SpannableStringBuilder lines = new SpannableStringBuilder("a\nb");
+        lines.setSpan(marker, 2, 3, Spanned.SPAN_PARAGRAPH);
+        assertEquals("PARAGRAPH span accepted after newline", 2, lines.getSpanStart(marker));
+        assertEquals("PARAGRAPH span end", 3, lines.getSpanEnd(marker));
+    }
+
+    public void testSsbParagraphSpanMustEndAtBoundary() {
+        final SpannableStringBuilder sb = new SpannableStringBuilder("ab\nc");
+        final Object marker = new Object();
+        expectThrows("PARAGRAPH end inside a paragraph throws", RuntimeException.class,
+                new Runnable() {
+                    public void run() {
+                        sb.setSpan(marker, 0, 2, Spanned.SPAN_PARAGRAPH);
+                    }
+                });
+        sb.setSpan(marker, 0, 3, Spanned.SPAN_PARAGRAPH);
+        assertEquals("PARAGRAPH span on a full line", 0, sb.getSpanStart(marker));
+        assertEquals("PARAGRAPH span line end", 3, sb.getSpanEnd(marker));
+    }
+
+    public void testSsbZeroLengthExclusiveExclusiveIsIgnored() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("abc");
+        Object marker = new Object();
+        sb.setSpan(marker, 1, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        assertEquals("zero-length EXCLUSIVE_EXCLUSIVE is dropped", -1,
+                sb.getSpanStart(marker));
+    }
+
+    public void testSsbZeroLengthPointPointIsKept() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("abc");
+        Object marker = new Object();
+        sb.setSpan(marker, 1, 1, Spanned.SPAN_POINT_POINT);
+        assertEquals("zero-length POINT_POINT start", 1, sb.getSpanStart(marker));
+        assertEquals("zero-length POINT_POINT end", 1, sb.getSpanEnd(marker));
+    }
+
+    public void testSsbSubSequenceClipsSpans() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("abcdef");
+        Object marker = new Object();
+        sb.setSpan(marker, 1, 5, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        CharSequence sub = sb.subSequence(2, 4);
+        assertEquals("subSequence text", "cd", sub.toString());
+        assertTrue("subSequence is Spanned", sub instanceof Spanned);
+        Spanned spanned = (Spanned) sub;
+        assertEquals("clipped span start", 0, spanned.getSpanStart(marker));
+        assertEquals("clipped span end", 2, spanned.getSpanEnd(marker));
+    }
+
+    public void testSsbSubSequenceIsIndependentCopy() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("abcdef");
+        SpannableStringBuilder sub = (SpannableStringBuilder) sb.subSequence(1, 3);
+        sub.append("Z");
+        assertEquals("subSequence changed", "bcZ", sub.toString());
+        assertEquals("original unchanged", "abcdef", sb.toString());
+    }
+
+    // ------------------------------------------------------------------
+    // SpannableStringBuilder: append / insert / delete / replace / clear
+    // ------------------------------------------------------------------
+
+    public void testSsbAppendChains() {
+        SpannableStringBuilder sb = new SpannableStringBuilder();
+        assertSame("append returns this", sb, sb.append("abc"));
+        assertSame("append(char) returns this", sb, sb.append('d'));
+        assertSame("append(range) returns this", sb, sb.append("xefx", 1, 3));
+        assertEquals("appended text", "abcdef", sb.toString());
+        assertEquals("appended length", 6, sb.length());
+    }
+
+    public void testSsbAppendRange() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("ab");
+        sb.append("012345", 2, 4);
+        assertEquals("appended range", "ab23", sb.toString());
+    }
+
+    public void testSsbAppendWithSpan() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("ab");
+        Object first = new Object();
+        Object second = new Object();
+        sb.append("cd", first, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.append("ef", second, Spanned.SPAN_INCLUSIVE_INCLUSIVE);
+        assertEquals("text after append with spans", "abcdef", sb.toString());
+        assertEquals("first appended span start", 2, sb.getSpanStart(first));
+        assertEquals("first appended span end", 4, sb.getSpanEnd(first));
+        assertEquals("first appended span flags", Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                sb.getSpanFlags(first));
+        assertEquals("second appended span start", 4, sb.getSpanStart(second));
+        assertEquals("second appended span end", 6, sb.getSpanEnd(second));
+    }
+
+    public void testSsbInsertAtBeginningMiddleEnd() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("bcd");
+        sb.insert(0, "a");
+        assertEquals("insert at beginning", "abcd", sb.toString());
+        sb.insert(2, "XY");
+        assertEquals("insert in middle", "abXYcd", sb.toString());
+        sb.insert(sb.length(), "z");
+        assertEquals("insert at end", "abXYcdz", sb.toString());
+    }
+
+    public void testSsbInsertRange() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("ab");
+        sb.insert(1, "012345", 2, 4);
+        assertEquals("inserted range", "a23b", sb.toString());
+    }
+
+    public void testSsbDelete() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("abcdef");
+        sb.delete(1, 3);
+        assertEquals("text after delete", "adef", sb.toString());
+        assertEquals("length after delete", 4, sb.length());
+        sb.delete(0, 0);
+        assertEquals("delete empty range is a no-op", "adef", sb.toString());
+        sb.delete(0, sb.length());
+        assertEquals("delete everything", 0, sb.length());
+    }
+
+    public void testSsbReplaceShorter() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("abcdef");
+        sb.replace(1, 5, "X");
+        assertEquals("replace shorter", "aXf", sb.toString());
+    }
+
+    public void testSsbReplaceLonger() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("abcdef");
+        sb.replace(1, 3, "12345");
+        assertEquals("replace longer", "a12345def", sb.toString());
+    }
+
+    public void testSsbReplaceSameLength() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("abcdef");
+        sb.replace(1, 3, "XY");
+        assertEquals("replace same length", "aXYdef", sb.toString());
+    }
+
+    public void testSsbReplaceNoOpReturnsThis() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("abc");
+        assertSame("replace no-op returns this", sb, sb.replace(1, 1, ""));
+    }
+
+    public void testSsbReplaceOutOfRangeThrows() {
+        final SpannableStringBuilder sb = new SpannableStringBuilder("abc");
+        expectThrows("replace end beyond length", IndexOutOfBoundsException.class,
+                new Runnable() {
+                    public void run() {
+                        sb.replace(0, 4, "x");
+                    }
+                });
+        expectThrows("replace end before start", IndexOutOfBoundsException.class,
+                new Runnable() {
+                    public void run() {
+                        sb.replace(2, 1, "x");
+                    }
+                });
+        expectThrows("replace negative start", IndexOutOfBoundsException.class,
+                new Runnable() {
+                    public void run() {
+                        sb.replace(-1, 1, "x");
+                    }
+                });
+    }
+
+    public void testSsbReplaceWithSpannedCopiesSpans() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("abcd");
+        SpannableString src = new SpannableString("XY");
+        Object marker = new Object();
+        src.setSpan(marker, 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.replace(1, 3, src);
+        assertEquals("text after replace with spanned", "aXYd", sb.toString());
+        assertEquals("span copied from replacement", 1, sb.getSpanStart(marker));
+        assertEquals("span copied end", 3, sb.getSpanEnd(marker));
+    }
+
+    public void testSsbReplaceDoesNotDuplicateExistingSpanObject() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("abcd");
+        Object marker = new Object();
+        sb.setSpan(marker, 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        SpannableString src = new SpannableString("X");
+        src.setSpan(marker, 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.replace(2, 3, src);
+        assertEquals("text after replace", "abXd", sb.toString());
+        assertEquals("existing span start untouched", 0, sb.getSpanStart(marker));
+        assertEquals("existing span end untouched", 1, sb.getSpanEnd(marker));
+        assertEquals("span not duplicated", 1, sb.getSpans(0, 4, Object.class).length);
+    }
+
+    public void testSsbClear() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("abcdef");
+        sb.clear();
+        assertEquals("clear length", 0, sb.length());
+        assertEquals("clear text", "", sb.toString());
+        sb.append("x");
+        assertEquals("append after clear", "x", sb.toString());
+    }
+
+    public void testSsbLongMiddleEditsStayConsistent() {
+        SpannableStringBuilder sb = new SpannableStringBuilder();
+        StringBuilder expected = new StringBuilder();
+        for (int i = 0; i < 100; i++) {
+            char c = (char) ('a' + (i % 26));
+            sb.append(c);
+            expected.append(c);
+        }
+        sb.insert(50, "XYZ");
+        expected.insert(50, "XYZ");
+        sb.delete(10, 20);
+        expected.delete(10, 20);
+        sb.replace(5, 8, "123");
+        expected.replace(5, 8, "123");
+        assertEquals("text after middle edits", expected.toString(), sb.toString());
+        assertEquals("length after middle edits", expected.length(), sb.length());
+        for (int i = 0; i < sb.length(); i++) {
+            assertEquals("charAt " + i, expected.charAt(i), sb.charAt(i));
+        }
+    }
+
+    public void testSsbAppendKeepsExistingSpan() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("abc");
+        Object marker = new Object();
+        sb.setSpan(marker, 1, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.append("def");
+        assertEquals("span start after append", 1, sb.getSpanStart(marker));
+        assertEquals("span end after append", 2, sb.getSpanEnd(marker));
+    }
+
+    public void testSsbDeleteAfterSpanKeepsSpan() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("abcdef");
+        Object marker = new Object();
+        sb.setSpan(marker, 1, 3, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.delete(4, 6);
+        assertEquals("span start after deleting text after it", 1, sb.getSpanStart(marker));
+        assertEquals("span end after deleting text after it", 3, sb.getSpanEnd(marker));
+    }
+
+    public void testSsbDeleteBeforeSpanShiftsSpan() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("abcdef");
+        Object marker = new Object();
+        sb.setSpan(marker, 3, 5, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.delete(0, 2);
+        assertEquals("text after deleting before span", "cdef", sb.toString());
+        assertEquals("span start shifted", 1, sb.getSpanStart(marker));
+        assertEquals("span end shifted", 3, sb.getSpanEnd(marker));
+    }
+
+    public void testSsbDeleteInsideSpanRemovesExclusiveSpan() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("abcdef");
+        Object marker = new Object();
+        sb.setSpan(marker, 1, 3, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.delete(1, 4);
+        assertEquals("text after deleting the span", "aef", sb.toString());
+        assertEquals("EXCLUSIVE_EXCLUSIVE span fully deleted is removed", -1,
+                sb.getSpanStart(marker));
+    }
+
+    public void testSsbDeleteInsideLongerSpanShrinksIt() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("abcdef");
+        Object marker = new Object();
+        sb.setSpan(marker, 1, 5, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.delete(1, 4);
+        assertEquals("text after partial delete", "aef", sb.toString());
+        assertEquals("partially deleted span start", 1, sb.getSpanStart(marker));
+        assertEquals("partially deleted span end", 2, sb.getSpanEnd(marker));
+    }
+
+    // ------------------------------------------------------------------
+    // SpannableStringBuilder: filters
+    // ------------------------------------------------------------------
+
+    public void testSsbFiltersDefaultEmpty() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("abc");
+        assertEquals("default filter count", 0, sb.getFilters().length);
+    }
+
+    public void testSsbSetFiltersNullThrows() {
+        final SpannableStringBuilder sb = new SpannableStringBuilder("abc");
+        expectThrows("setFilters(null) throws", IllegalArgumentException.class, new Runnable() {
+            public void run() {
+                sb.setFilters(null);
+            }
+        });
+    }
+
+    public void testSsbSetFiltersReturnsSameArray() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("abc");
+        InputFilter[] filters = new InputFilter[] { new InputFilter.LengthFilter(2) };
+        sb.setFilters(filters);
+        assertSame("getFilters returns the array that was set", filters, sb.getFilters());
+    }
+
+    public void testSsbFilterAppliedOnAppend() {
+        SpannableStringBuilder sb = new SpannableStringBuilder();
+        sb.setFilters(new InputFilter[] { new InputFilter.LengthFilter(3) });
+        sb.append("abcdef");
+        assertEquals("append limited by filter", "abc", sb.toString());
+        sb.append("x");
+        assertEquals("append when full is rejected", "abc", sb.toString());
+    }
+
+    public void testSsbFilterAppliedOnReplace() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("hello");
+        sb.setFilters(new InputFilter[] { new InputFilter.LengthFilter(4) });
+        sb.replace(0, 5, "abcdef");
+        assertEquals("replace limited by filter", "abcd", sb.toString());
+    }
+
+    // ------------------------------------------------------------------
+    // SpannableStringBuilder: TextWatcher
+    // ------------------------------------------------------------------
+
+    public void testSsbTextWatcherCallbacksForReplace() {
+        final SpannableStringBuilder sb = new SpannableStringBuilder("hello");
+        final StringBuilder log = new StringBuilder();
+        TextWatcher watcher = new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+                log.append("before(").append(start).append(",").append(count).append(",")
+                        .append(after).append(")");
+            }
+
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+                log.append("changed(").append(start).append(",").append(before).append(",")
+                        .append(count).append(")");
+            }
+
+            public void afterTextChanged(Editable s) {
+                log.append("after:").append(s == sb);
+            }
+        };
+        sb.setSpan(watcher, 0, sb.length(), Spanned.SPAN_INCLUSIVE_INCLUSIVE);
+        sb.replace(1, 3, "XYZ");
+        assertEquals("TextWatcher callback order and arguments",
+                "before(1,2,3)changed(1,2,3)after:true", log.toString());
+    }
+
+    public void testSsbTextWatcherCallbacksForInsert() {
+        final SpannableStringBuilder sb = new SpannableStringBuilder("ab");
+        final StringBuilder log = new StringBuilder();
+        TextWatcher watcher = new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+                log.append("before(").append(start).append(",").append(count).append(",")
+                        .append(after).append(")");
+            }
+
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+                log.append("changed(").append(start).append(",").append(before).append(",")
+                        .append(count).append(")");
+            }
+
+            public void afterTextChanged(Editable s) {
+                log.append("after");
+            }
+        };
+        sb.setSpan(watcher, 0, sb.length(), Spanned.SPAN_INCLUSIVE_INCLUSIVE);
+        sb.insert(1, "XY");
+        assertEquals("TextWatcher for pure insertion", "before(1,0,2)changed(1,0,2)after",
+                log.toString());
+    }
+
+    public void testSsbTextWatcherNotCalledForNoOpReplace() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("hello");
+        final StringBuilder log = new StringBuilder();
+        TextWatcher watcher = new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+                log.append("before");
+            }
+
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+                log.append("changed");
+            }
+
+            public void afterTextChanged(Editable s) {
+                log.append("after");
+            }
+        };
+        sb.setSpan(watcher, 0, sb.length(), Spanned.SPAN_INCLUSIVE_INCLUSIVE);
+        sb.replace(2, 2, "");
+        assertEquals("no TextWatcher callbacks for an empty no-op replace", "", log.toString());
+    }
+
+    // ------------------------------------------------------------------
+    // SpannableStringBuilder: SpanWatcher
+    // ------------------------------------------------------------------
+
+    public void testSsbSpanWatcherNotifications() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("hello");
+        final StringBuilder log = new StringBuilder();
+        SpanWatcher watcher = new SpanWatcher() {
+            public void onSpanAdded(Spannable text, Object what, int start, int end) {
+                log.append("added(").append(start).append(",").append(end).append(")");
+            }
+
+            public void onSpanRemoved(Spannable text, Object what, int start, int end) {
+                log.append("removed(").append(start).append(",").append(end).append(")");
+            }
+
+            public void onSpanChanged(Spannable text, Object what, int ostart, int oend,
+                    int nstart, int nend) {
+                log.append("changed(").append(ostart).append(",").append(oend).append(",")
+                        .append(nstart).append(",").append(nend).append(")");
+            }
+        };
+        sb.setSpan(watcher, 0, sb.length(), Spanned.SPAN_INCLUSIVE_INCLUSIVE);
+        log.setLength(0);
+
+        Object marker = new Object();
+        sb.setSpan(marker, 1, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.setSpan(marker, 2, 4, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.removeSpan(marker);
+        assertEquals("SpanWatcher events", "added(1,2)changed(1,2,2,4)removed(2,4)",
+                log.toString());
+    }
+
+    public void testSsbSpanWatcherSeesClearSpans() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("hello");
+        final StringBuilder log = new StringBuilder();
+        SpanWatcher watcher = new SpanWatcher() {
+            public void onSpanAdded(Spannable text, Object what, int start, int end) {
+            }
+
+            public void onSpanRemoved(Spannable text, Object what, int start, int end) {
+                log.append("removed(").append(start).append(",").append(end).append(")");
+            }
+
+            public void onSpanChanged(Spannable text, Object what, int ostart, int oend,
+                    int nstart, int nend) {
+            }
+        };
+        sb.setSpan(watcher, 0, sb.length(), Spanned.SPAN_INCLUSIVE_INCLUSIVE);
+        sb.setSpan(new Object(), 1, 3, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        log.setLength(0);
+        sb.clearSpans();
+        assertEquals("clearSpans notifies the watcher", "removed(1,3)", log.toString());
+    }
+
+    // ------------------------------------------------------------------
+    // SpannableString
+    // ------------------------------------------------------------------
+
+    public void testSpannableStringBasics() {
+        SpannableString s = new SpannableString("abc");
+        assertEquals("length", 3, s.length());
+        assertEquals("charAt", 'b', s.charAt(1));
+        assertEquals("toString", "abc", s.toString());
+    }
+
+    public void testSpannableStringCharAtBounds() {
+        final SpannableString s = new SpannableString("abc");
+        expectThrows("charAt(3) throws", IndexOutOfBoundsException.class, new Runnable() {
+            public void run() {
+                s.charAt(3);
+            }
+        });
+        expectThrows("charAt(-1) throws", IndexOutOfBoundsException.class, new Runnable() {
+            public void run() {
+                s.charAt(-1);
+            }
+        });
+    }
+
+    public void testSpannableStringSpanRoundTrip() {
+        SpannableString s = new SpannableString("hello");
+        Object marker = new Object();
+        s.setSpan(marker, 1, 3, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        assertEquals("span start", 1, s.getSpanStart(marker));
+        assertEquals("span end", 3, s.getSpanEnd(marker));
+        assertEquals("span flags", Spanned.SPAN_EXCLUSIVE_EXCLUSIVE, s.getSpanFlags(marker));
+        s.setSpan(marker, 2, 5, Spanned.SPAN_INCLUSIVE_INCLUSIVE);
+        assertEquals("moved span start", 2, s.getSpanStart(marker));
+        assertEquals("moved span end", 5, s.getSpanEnd(marker));
+        s.removeSpan(marker);
+        assertEquals("removed span", -1, s.getSpanStart(marker));
+    }
+
+    public void testSpannableStringSetSpanOutOfRangeThrows() {
+        final SpannableString s = new SpannableString("abc");
+        final Object marker = new Object();
+        expectThrows("setSpan beyond length throws", IndexOutOfBoundsException.class,
+                new Runnable() {
+                    public void run() {
+                        s.setSpan(marker, 0, 4, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    }
+                });
+    }
+
+    public void testSpannableStringConstructorCopiesSpans() {
+        SpannableString src = new SpannableString("abcdef");
+        Object marker = new Object();
+        src.setSpan(marker, 1, 4, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        SpannableString copy = new SpannableString(src);
+        assertEquals("copied text", "abcdef", copy.toString());
+        assertEquals("copied span start", 1, copy.getSpanStart(marker));
+        assertEquals("copied span end", 4, copy.getSpanEnd(marker));
+    }
+
+    public void testSpannableStringSubSequenceClipsSpan() {
+        SpannableString s = new SpannableString("abcdef");
+        Object marker = new Object();
+        s.setSpan(marker, 1, 5, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        CharSequence sub = s.subSequence(2, 4);
+        assertEquals("subSequence text", "cd", sub.toString());
+        assertTrue("subSequence is Spanned", sub instanceof Spanned);
+        Spanned spanned = (Spanned) sub;
+        assertEquals("clipped start", 0, spanned.getSpanStart(marker));
+        assertEquals("clipped end", 2, spanned.getSpanEnd(marker));
+    }
+
+    public void testSpannableStringGetSpansOrder() {
+        SpannableString s = new SpannableString("hello");
+        Object first = new Object();
+        Object second = new Object();
+        s.setSpan(first, 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        s.setSpan(second, 1, 3, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        Object[] spans = s.getSpans(0, 3, Object.class);
+        assertEquals("both spans returned", 2, spans.length);
+        assertSame("insertion order kept", first, spans[0]);
+        assertSame("insertion order kept", second, spans[1]);
+    }
+
+    // ------------------------------------------------------------------
+    // Editable
+    // ------------------------------------------------------------------
+
+    public void testEditableAppendChar() {
+        Editable e = new SpannableStringBuilder("ab");
+        e.append('c');
+        assertEquals("append char", "abc", e.toString());
+    }
+
+    public void testEditableAppendRange() {
+        Editable e = new SpannableStringBuilder("ab");
+        e.append("x012x", 1, 4);
+        assertEquals("append range", "ab012", e.toString());
+    }
+
+    public void testEditableInsert() {
+        Editable e = new SpannableStringBuilder("ab");
+        e.insert(1, "XY");
+        assertEquals("insert", "aXYb", e.toString());
+    }
+
+    public void testEditableDelete() {
+        Editable e = new SpannableStringBuilder("abcdef");
+        e.delete(1, 3);
+        assertEquals("delete", "adef", e.toString());
+    }
+
+    public void testEditableReplace() {
+        Editable e = new SpannableStringBuilder("abcdef");
+        e.replace(1, 4, "Z");
+        assertEquals("replace", "aZef", e.toString());
+    }
+
+    public void testEditableClear() {
+        Editable e = new SpannableStringBuilder("abcdef");
+        e.clear();
+        assertEquals("clear length", 0, e.length());
+        assertEquals("clear text", "", e.toString());
+    }
+
+    public void testEditableGetFiltersDefault() {
+        Editable e = new SpannableStringBuilder("abc");
+        assertEquals("default filters", 0, e.getFilters().length);
+    }
+
+    public void testEditableFiltersApplied() {
+        Editable e = new SpannableStringBuilder();
+        e.setFilters(new InputFilter[] { new InputFilter.LengthFilter(3) });
+        e.append("abcdef");
+        assertEquals("editable filtered append", "abc", e.toString());
+    }
+
+    // ------------------------------------------------------------------
+    // InputFilter.LengthFilter
+    // ------------------------------------------------------------------
+
+    public void testLengthFilterGetMax() {
+        assertEquals("getMax 7", 7, new InputFilter.LengthFilter(7).getMax());
+        assertEquals("getMax 0", 0, new InputFilter.LengthFilter(0).getMax());
+    }
+
+    public void testLengthFilterKeepsShortInput() {
+        InputFilter filter = new InputFilter.LengthFilter(5);
+        Spanned dest = new SpannableString("");
+        assertNull("short input accepted unchanged",
+                filter.filter("abc", 0, 3, dest, 0, 0));
+    }
+
+    public void testLengthFilterTruncates() {
+        InputFilter filter = new InputFilter.LengthFilter(5);
+        Spanned dest = new SpannableString("");
+        assertEquals("truncated to max", "abcde",
+                filter.filter("abcdefg", 0, 7, dest, 0, 0).toString());
+    }
+
+    public void testLengthFilterRejectsWhenFull() {
+        InputFilter filter = new InputFilter.LengthFilter(3);
+        Spanned dest = new SpannableString("abc");
+        assertEquals("nothing fits", "",
+                filter.filter("x", 0, 1, dest, 3, 3).toString());
+    }
+
+    public void testLengthFilterWithExistingDest() {
+        InputFilter filter = new InputFilter.LengthFilter(5);
+        Spanned dest = new SpannableString("abc");
+        assertNull("two chars fit exactly", filter.filter("de", 0, 2, dest, 3, 3));
+
+        InputFilter tight = new InputFilter.LengthFilter(4);
+        assertEquals("only one char fits", "d",
+                tight.filter("de", 0, 2, dest, 3, 3).toString());
+    }
+
+    public void testLengthFilterAlwaysAllowsDeletion() {
+        InputFilter filter = new InputFilter.LengthFilter(3);
+        Spanned dest = new SpannableString("abc");
+        assertNull("deletion is never rejected", filter.filter("", 0, 0, dest, 1, 2));
+    }
+
+    public void testLengthFilterDoesNotSplitSurrogatePair() {
+        InputFilter filter = new InputFilter.LengthFilter(1);
+        Spanned dest = new SpannableString("");
+        String pair = "\uD834\uDD1E";
+        assertEquals("lone high surrogate rejected", "",
+                filter.filter(pair, 0, 2, dest, 0, 0).toString());
+    }
+
+    public void testLengthFilterKeepsBaseCharBeforeSurrogate() {
+        InputFilter filter = new InputFilter.LengthFilter(2);
+        Spanned dest = new SpannableString("");
+        String source = "a\uD834\uDD1E";
+        assertEquals("base char kept, surrogate pair dropped", "a",
+                filter.filter(source, 0, 3, dest, 0, 0).toString());
+    }
+
+    public void testLengthFilterHonoursStartOffset() {
+        InputFilter filter = new InputFilter.LengthFilter(1);
+        Spanned dest = new SpannableString("");
+        assertEquals("start offset respected", "a",
+                filter.filter("xxab", 2, 4, dest, 0, 0).toString());
+    }
+
+    // ------------------------------------------------------------------
+    // InputFilter.AllCaps
+    // ------------------------------------------------------------------
+
+    public void testAllCapsUppercases() {
+        InputFilter filter = new InputFilter.AllCaps();
+        Spanned dest = new SpannableString("");
+        assertEquals("lowercase converted", "ABC",
+                filter.filter("abc", 0, 3, dest, 0, 0).toString());
+    }
+
+    public void testAllCapsReturnsNullForUppercase() {
+        InputFilter filter = new InputFilter.AllCaps();
+        Spanned dest = new SpannableString("");
+        assertNull("uppercase input accepted unchanged",
+                filter.filter("ABC", 0, 3, dest, 0, 0));
+    }
+
+    public void testAllCapsReturnsNullForEmptyRange() {
+        InputFilter filter = new InputFilter.AllCaps();
+        Spanned dest = new SpannableString("");
+        assertNull("empty range accepted unchanged",
+                filter.filter("abc", 1, 1, dest, 0, 0));
+    }
+
+    public void testAllCapsOnlyConvertsRequestedRange() {
+        InputFilter filter = new InputFilter.AllCaps();
+        Spanned dest = new SpannableString("");
+        CharSequence out = filter.filter("xabcx", 1, 4, dest, 0, 0);
+        assertNotNull("range with lowercase is converted", out);
+        assertEquals("only the requested range is returned", "ABC", out.toString());
+    }
+
+    public void testAllCapsCopiesSpans() {
+        InputFilter filter = new InputFilter.AllCaps();
+        SpannableString source = new SpannableString("ab");
+        Object marker = new Object();
+        source.setSpan(marker, 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        Spanned dest = new SpannableString("");
+        CharSequence out = filter.filter(source, 0, 2, dest, 0, 0);
+        assertNotNull("converted output", out);
+        assertTrue("converted output keeps spans", out instanceof Spanned);
+        assertEquals("copied span start", 0, ((Spanned) out).getSpanStart(marker));
+        assertEquals("copied span end", 2, ((Spanned) out).getSpanEnd(marker));
+    }
+
+    // ------------------------------------------------------------------
+    // Selection
+    // ------------------------------------------------------------------
+
+    public void testSelectionDefaultIsMinusOne() {
+        SpannableString s = new SpannableString("abc");
+        assertEquals("default selection start", -1, Selection.getSelectionStart(s));
+        assertEquals("default selection end", -1, Selection.getSelectionEnd(s));
+    }
+
+    public void testSelectionSetSinglePosition() {
+        SpannableString s = new SpannableString("abc");
+        Selection.setSelection(s, 2);
+        assertEquals("selection start", 2, Selection.getSelectionStart(s));
+        assertEquals("selection end", 2, Selection.getSelectionEnd(s));
+        assertEquals("selection span stored", 2, s.getSpanStart(Selection.SELECTION_START));
+    }
+
+    public void testSelectionSetRange() {
+        SpannableString s = new SpannableString("abcdef");
+        Selection.setSelection(s, 1, 4);
+        assertEquals("selection start", 1, Selection.getSelectionStart(s));
+        assertEquals("selection end", 4, Selection.getSelectionEnd(s));
+    }
+
+    public void testSelectionSetAgainReplacesPrevious() {
+        SpannableString s = new SpannableString("abcdef");
+        Selection.setSelection(s, 1, 4);
+        Selection.setSelection(s, 0, 2);
+        assertEquals("new selection start", 0, Selection.getSelectionStart(s));
+        assertEquals("new selection end", 2, Selection.getSelectionEnd(s));
+    }
+
+    public void testSelectionRemove() {
+        SpannableString s = new SpannableString("abcdef");
+        Selection.setSelection(s, 1, 4);
+        Selection.removeSelection(s);
+        assertEquals("selection start removed", -1, Selection.getSelectionStart(s));
+        assertEquals("selection end removed", -1, Selection.getSelectionEnd(s));
+    }
+
+    public void testSelectionUnaffectedByReplaceAfterIt() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("abcdef");
+        Selection.setSelection(sb, 2, 4);
+        sb.replace(5, 6, "Z");
+        assertEquals("selection start untouched", 2, Selection.getSelectionStart(sb));
+        assertEquals("selection end untouched", 4, Selection.getSelectionEnd(sb));
+    }
+
+    public void testSelectionOnBuilder() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("hello");
+        Selection.setSelection(sb, 1, 3);
+        assertEquals("builder selection start", 1, Selection.getSelectionStart(sb));
+        assertEquals("builder selection end", 3, Selection.getSelectionEnd(sb));
+    }
+
+    // ------------------------------------------------------------------
+    // Linkify
+    // ------------------------------------------------------------------
+
+    public void testLinkifyWebUrl() {
+        SpannableString text = new SpannableString("see http://example.com now");
+        assertTrue("addLinks found the url", Linkify.addLinks(text, Linkify.WEB_URLS));
+        URLSpan[] spans = text.getSpans(0, text.length(), URLSpan.class);
+        assertEquals("one URLSpan", 1, spans.length);
+        int at = text.toString().indexOf("http://example.com");
+        assertEquals("url span start", at, text.getSpanStart(spans[0]));
+        assertEquals("url span end", at + "http://example.com".length(),
+                text.getSpanEnd(spans[0]));
+        assertTrue("span url mentions the host", spans[0].getURL().contains("example.com"));
+        assertEquals("text unchanged", "see http://example.com now", text.toString());
+    }
+
+    public void testLinkifyNoUrlReturnsFalse() {
+        SpannableString text = new SpannableString("nothing to link here");
+        assertFalse("addLinks returns false without matches",
+                Linkify.addLinks(text, Linkify.WEB_URLS));
+        assertEquals("no URLSpan added", 0, text.getSpans(0, text.length(), URLSpan.class).length);
+    }
+
+    public void testLinkifyTwoUrls() {
+        SpannableString text = new SpannableString("a http://one.com b http://two.com");
+        Linkify.addLinks(text, Linkify.WEB_URLS);
+        assertEquals("two URLSpans", 2, text.getSpans(0, text.length(), URLSpan.class).length);
+    }
+
+    // ------------------------------------------------------------------
+    // Html
+    // ------------------------------------------------------------------
+
+    public void testFromHtmlPlainText() {
+        assertEquals("plain html text", "plain", Html.fromHtml("plain").toString().trim());
+    }
+
+    public void testFromHtmlBold() {
+        Spanned sp = Html.fromHtml("<b>bold</b>");
+        assertEquals("bold text", "bold", sp.toString().trim());
+        StyleSpan[] spans = sp.getSpans(0, sp.length(), StyleSpan.class);
+        assertEquals("one StyleSpan", 1, spans.length);
+        assertTrue("bold style bit", (spans[0].getStyle() & Typeface.BOLD) != 0);
+        assertEquals("bold span start", 0, sp.getSpanStart(spans[0]));
+        assertEquals("bold span end", 4, sp.getSpanEnd(spans[0]));
+    }
+
+    public void testFromHtmlItalic() {
+        Spanned sp = Html.fromHtml("<i>it</i>");
+        assertEquals("italic text", "it", sp.toString().trim());
+        StyleSpan[] spans = sp.getSpans(0, sp.length(), StyleSpan.class);
+        assertEquals("one StyleSpan", 1, spans.length);
+        assertTrue("italic style bit", (spans[0].getStyle() & Typeface.ITALIC) != 0);
+    }
+
+    public void testFromHtmlUnderline() {
+        Spanned sp = Html.fromHtml("<u>u</u>");
+        assertEquals("underline text", "u", sp.toString().trim());
+        assertEquals("one UnderlineSpan", 1,
+                sp.getSpans(0, sp.length(), UnderlineSpan.class).length);
+    }
+
+    public void testFromHtmlAmpEntity() {
+        assertEquals("&amp; decoded", "a & b", Html.fromHtml("a &amp; b").toString());
+    }
+
+    public void testFromHtmlLtEntity() {
+        assertEquals("&lt; decoded", "<", Html.fromHtml("&lt;").toString());
+    }
+
+    public void testFromHtmlNumericEntity() {
+        assertEquals("&#65; decoded", "A", Html.fromHtml("&#65;").toString());
+    }
+
+    public void testFromHtmlBrBecomesNewline() {
+        String text = Html.fromHtml("a<br>b").toString();
+        assertTrue("br produces a newline", text.indexOf('\n') >= 0);
+        assertTrue("text before and after br", text.indexOf('a') >= 0 && text.indexOf('b') >= 0);
+    }
+
+    public void testToHtmlContainsText() {
+        String html = Html.toHtml(new SpannableString("hello"));
+        assertNotNull("toHtml result", html);
+        assertTrue("toHtml is not empty", html.length() > 0);
+        assertTrue("toHtml contains the text", html.contains("hello"));
+    }
+
+    public void testToHtmlRoundTripKeepsText() {
+        Spanned original = Html.fromHtml("<b>bold</b>");
+        Spanned back = Html.fromHtml(Html.toHtml(original));
+        assertEquals("text survives toHtml/fromHtml", "bold", back.toString().trim());
+    }
+
+    // ------------------------------------------------------------------
+    // TextUtils: isEmpty / equals / stringOrSpannedString
+    // ------------------------------------------------------------------
+
+    public void testIsEmpty() {
+        assertTrue("null is empty", TextUtils.isEmpty(null));
+        assertTrue("empty string is empty", TextUtils.isEmpty(""));
+        assertTrue("empty spannable is empty", TextUtils.isEmpty(new SpannableString("")));
+        assertFalse("space is not empty", TextUtils.isEmpty(" "));
+        assertFalse("text is not empty", TextUtils.isEmpty("a"));
+    }
+
+    public void testEqualsCharSequences() {
+        assertTrue("null equals null", TextUtils.equals(null, null));
+        assertFalse("null does not equal text", TextUtils.equals(null, "a"));
+        assertFalse("text does not equal null", TextUtils.equals("a", null));
+        assertTrue("same string", TextUtils.equals("a", "a"));
+        assertFalse("different strings", TextUtils.equals("a", "b"));
+        assertTrue("String equals StringBuilder contents",
+                TextUtils.equals("ab", new StringBuilder("ab")));
+        assertTrue("Spannable equals String contents",
+                TextUtils.equals(new SpannableString("ab"), "ab"));
+        assertFalse("different lengths", TextUtils.equals("ab", "abc"));
+    }
+
+    public void testStringOrSpannedString() {
+        assertNull("null stays null", TextUtils.stringOrSpannedString(null));
+        SpannedString spanned = new SpannedString("a");
+        assertSame("SpannedString returned as is", spanned,
+                TextUtils.stringOrSpannedString(spanned));
+        CharSequence fromSpannable = TextUtils.stringOrSpannedString(new SpannableString("a"));
+        assertTrue("other Spanned becomes SpannedString", fromSpannable instanceof SpannedString);
+        CharSequence fromPlain = TextUtils.stringOrSpannedString(new StringBuilder("a"));
+        assertTrue("plain becomes String", fromPlain instanceof String);
+        assertEquals("plain text kept", "a", fromPlain.toString());
+    }
+
+    // ------------------------------------------------------------------
+    // TextUtils: join / split / substring / getChars
+    // ------------------------------------------------------------------
+
+    public void testJoinArray() {
+        assertEquals("joined array", "a,b,c",
+                TextUtils.join(",", new Object[] { "a", "b", "c" }));
+        assertEquals("empty array joins to empty string", "",
+                TextUtils.join(",", new Object[] { }));
+        assertEquals("single element", "a",
+                TextUtils.join(",", new Object[] { "a" }));
+    }
+
+    public void testJoinIterable() {
+        assertEquals("joined list", "a-b-c", TextUtils.join("-", Arrays.asList("a", "b", "c")));
+        assertEquals("empty list joins to empty string", "",
+                TextUtils.join("-", Arrays.asList()));
+    }
+
+    public void testSplitEmptyTextReturnsEmptyArray() {
+        assertEquals("split of empty text", 0, TextUtils.split("", ",").length);
+    }
+
+    public void testSplitKeepsTrailingEmptyString() {
+        String[] parts = TextUtils.split("a,", ",");
+        assertEquals("two parts", 2, parts.length);
+        assertEquals("first part", "a", parts[0]);
+        assertEquals("trailing empty part kept", "", parts[1]);
+    }
+
+    public void testSplitBasic() {
+        String[] parts = TextUtils.split("a,b,c", ",");
+        assertEquals("three parts", 3, parts.length);
+        assertEquals("part 0", "a", parts[0]);
+        assertEquals("part 1", "b", parts[1]);
+        assertEquals("part 2", "c", parts[2]);
+    }
+
+    public void testSplitPattern() {
+        String[] parts = TextUtils.split("a1b22c", Pattern.compile("\\d+"));
+        assertEquals("three parts", 3, parts.length);
+        assertEquals("part 0", "a", parts[0]);
+        assertEquals("part 1", "b", parts[1]);
+        assertEquals("part 2", "c", parts[2]);
+    }
+
+    public void testSplitNullTextThrows() {
+        expectThrows("split(null, expression) throws", NullPointerException.class,
+                new Runnable() {
+                    public void run() {
+                        TextUtils.split((String) null, ",");
+                    }
+                });
+    }
+
+    public void testSubstringOnString() {
+        assertEquals("substring of String", "ell", TextUtils.substring("hello", 1, 4));
+        assertEquals("empty substring", "", TextUtils.substring("hello", 2, 2));
+    }
+
+    public void testSubstringOnStringBuilder() {
+        assertEquals("substring of StringBuilder", "ell",
+                TextUtils.substring(new StringBuilder("hello"), 1, 4));
+    }
+
+    public void testSubstringOnStringBuffer() {
+        assertEquals("substring of StringBuffer", "ell",
+                TextUtils.substring(new StringBuffer("hello"), 1, 4));
+    }
+
+    public void testSubstringOnSpannableStringBuilder() {
+        assertEquals("substring of SpannableStringBuilder", "ell",
+                TextUtils.substring(new SpannableStringBuilder("hello"), 1, 4));
+    }
+
+    public void testGetCharsIntoArray() {
+        char[] dest = new char[5];
+        TextUtils.getChars("abc", 0, 3, dest, 2);
+        assertEquals("offset 0 untouched", '\u0000', dest[0]);
+        assertEquals("offset 1 untouched", '\u0000', dest[1]);
+        assertEquals("first copied char", 'a', dest[2]);
+        assertEquals("second copied char", 'b', dest[3]);
+        assertEquals("third copied char", 'c', dest[4]);
+    }
+
+    public void testGetCharsFromSpannableStringBuilder() {
+        SpannableStringBuilder sb = new SpannableStringBuilder("abcdef");
+        sb.delete(3, 4);
+        char[] dest = new char[5];
+        TextUtils.getChars(sb, 0, 5, dest, 0);
+        assertEquals("copied text", "abcef", new String(dest));
+    }
+
+    // ------------------------------------------------------------------
+    // TextUtils: indexOf / lastIndexOf / regionMatches
+    // ------------------------------------------------------------------
+
+    public void testIndexOfChar() {
+        assertEquals("indexOf on String", 1, TextUtils.indexOf("abcabc", 'b'));
+        assertEquals("indexOf with start", 4, TextUtils.indexOf("abcabc", 'b', 2));
+        assertEquals("indexOf missing", -1, TextUtils.indexOf("abc", 'z'));
+        assertEquals("indexOf on builder", 1,
+                TextUtils.indexOf(new SpannableStringBuilder("abcabc"), 'b'));
+        assertEquals("indexOf with range", 4,
+                TextUtils.indexOf(new SpannableStringBuilder("abcabc"), 'b', 2, 6));
+    }
+
+    public void testIndexOfCharAcrossChunkBoundary() {
+        String longText = repeat('a', 600) + "b";
+        assertEquals("char after the 500-char chunk", 600, TextUtils.indexOf(longText, 'b'));
+        SpannableStringBuilder sb = new SpannableStringBuilder(longText);
+        assertEquals("same for SpannableStringBuilder", 600,
+                TextUtils.indexOf(sb, 'b', 0, sb.length()));
+    }
+
+    public void testLastIndexOfChar() {
+        assertEquals("lastIndexOf", 3, TextUtils.lastIndexOf("abcabc", 'a'));
+        assertEquals("lastIndexOf with last", 0, TextUtils.lastIndexOf("abcabc", 'a', 2));
+        assertEquals("lastIndexOf missing", -1, TextUtils.lastIndexOf("abc", 'z'));
+        assertEquals("lastIndexOf with range", 0,
+                TextUtils.lastIndexOf("abcabc", 'a', 0, 2));
+        assertEquals("lastIndexOf negative last", -1,
+                TextUtils.lastIndexOf("abc", 'a', -1));
+    }
+
+    public void testIndexOfNeedle() {
+        assertEquals("needle found", 6, TextUtils.indexOf("hello world", "world"));
+        assertEquals("empty needle returns start", 1, TextUtils.indexOf("abc", "", 1));
+        assertEquals("needle too long", -1, TextUtils.indexOf("abc", "abcd"));
+        assertEquals("needle with start", 4, TextUtils.indexOf("abcabc", "bc", 2));
+        assertEquals("needle not found", -1, TextUtils.indexOf("abc", "zz"));
+    }
+
+    public void testRegionMatches() {
+        assertTrue("matching regions", TextUtils.regionMatches("abcdef", 2, "cde", 0, 3));
+        assertFalse("non matching regions", TextUtils.regionMatches("abcdef", 2, "cdf", 0, 3));
+        assertTrue("zero length always matches",
+                TextUtils.regionMatches("abc", 1, "xyz", 2, 0));
+    }
+
+    // ------------------------------------------------------------------
+    // TextUtils: misc pure functions
+    // ------------------------------------------------------------------
+
+    public void testGetTrimmedLength() {
+        assertEquals("trimmed around text", 1, TextUtils.getTrimmedLength("  a  "));
+        assertEquals("all spaces", 0, TextUtils.getTrimmedLength("   "));
+        assertEquals("empty", 0, TextUtils.getTrimmedLength(""));
+        assertEquals("no spaces", 3, TextUtils.getTrimmedLength("abc"));
+        assertEquals("tabs and newlines", 1, TextUtils.getTrimmedLength("\t a\n"));
+    }
+
+    public void testHtmlEncode() {
+        assertEquals("less than", "&lt;", TextUtils.htmlEncode("<"));
+        assertEquals("greater than", "&gt;", TextUtils.htmlEncode(">"));
+        assertEquals("ampersand", "&amp;", TextUtils.htmlEncode("&"));
+        assertEquals("apostrophe", "&#39;", TextUtils.htmlEncode("'"));
+        assertEquals("quote", "&quot;", TextUtils.htmlEncode("\""));
+        assertEquals("plain text unchanged", "abc 123", TextUtils.htmlEncode("abc 123"));
+        assertEquals("mixed text",
+                "&lt;a href=&quot;x&quot;&gt;&#39;&amp;&#39;&lt;/a&gt;",
+                TextUtils.htmlEncode("<a href=\"x\">'&'</a>"));
+    }
+
+    public void testConcatEmpty() {
+        assertEquals("concat of nothing", "", TextUtils.concat().toString());
+    }
+
+    public void testConcatSingleReturnsSameInstance() {
+        String one = "a";
+        assertSame("concat of one returns it", one, TextUtils.concat(one));
+    }
+
+    public void testConcatPlainText() {
+        CharSequence out = TextUtils.concat("a", "b", "c");
+        assertEquals("concatenated text", "abc", out.toString());
+        assertTrue("plain concat is a String", out instanceof String);
+    }
+
+    public void testConcatKeepsSpans() {
+        SpannableString first = new SpannableString("ab");
+        Object marker = new Object();
+        first.setSpan(marker, 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        CharSequence out = TextUtils.concat(first, "cd");
+        assertEquals("concatenated text", "abcd", out.toString());
+        assertTrue("concat with spanned is Spanned", out instanceof Spanned);
+        Spanned spanned = (Spanned) out;
+        assertEquals("span start kept", 0, spanned.getSpanStart(marker));
+        assertEquals("span end kept", 1, spanned.getSpanEnd(marker));
+    }
+
+    public void testReplaceTemplate() {
+        CharSequence out = TextUtils.replace("the quick brown",
+                new String[] { "quick" }, new CharSequence[] { "slow" });
+        assertEquals("single replacement", "the slow brown", out.toString());
+    }
+
+    public void testReplaceTwoSources() {
+        CharSequence out = TextUtils.replace("a-b",
+                new String[] { "a", "b" }, new CharSequence[] { "1", "2" });
+        assertEquals("two replacements", "1-2", out.toString());
+    }
+
+    public void testReplaceMissingSourceKeepsText() {
+        CharSequence out = TextUtils.replace("abc",
+                new String[] { "zz" }, new CharSequence[] { "y" });
+        assertEquals("missing source leaves text", "abc", out.toString());
+    }
+
+    public void testExpandTemplateBasic() {
+        assertEquals("one value", "aXb", TextUtils.expandTemplate("a^1b", "X").toString());
+        assertEquals("two values", "ab",
+                TextUtils.expandTemplate("^1^2", "a", "b").toString());
+    }
+
+    public void testExpandTemplateCaretEscape() {
+        assertEquals("^^ becomes one caret", "^", TextUtils.expandTemplate("^^").toString());
+        assertEquals("caret in the middle", "a^b",
+                TextUtils.expandTemplate("a^^b").toString());
+    }
+
+    public void testExpandTemplateMissingValueThrows() {
+        expectThrows("^2 without second value throws", IllegalArgumentException.class,
+                new Runnable() {
+                    public void run() {
+                        TextUtils.expandTemplate("^2", "a");
+                    }
+                });
+    }
+
+    public void testExpandTemplateTooManyValuesThrows() {
+        expectThrows("more than 9 values throws", IllegalArgumentException.class,
+                new Runnable() {
+                    public void run() {
+                        TextUtils.expandTemplate("x", "1", "2", "3", "4", "5", "6", "7", "8",
+                                "9", "10");
+                    }
+                });
+    }
+
+    public void testExpandTemplateTrailingCaretIsKept() {
+        assertEquals("trailing caret has no value", "a^",
+                TextUtils.expandTemplate("a^", "b").toString());
+    }
+
+    public void testIsGraphicChar() {
+        assertTrue("letter is graphic", TextUtils.isGraphic('a'));
+        assertTrue("digit is graphic", TextUtils.isGraphic('0'));
+        assertFalse("space is not graphic", TextUtils.isGraphic(' '));
+        assertFalse("newline is not graphic", TextUtils.isGraphic('\n'));
+    }
+
+    public void testIsGraphicSequence() {
+        assertTrue("letters are graphic", TextUtils.isGraphic("abc"));
+        assertFalse("only whitespace", TextUtils.isGraphic(" \n"));
+        assertFalse("empty is not graphic", TextUtils.isGraphic(""));
+    }
+
+    public void testIsDigitsOnly() {
+        assertTrue("ascii digits", TextUtils.isDigitsOnly("123"));
+        assertTrue("empty is digits only", TextUtils.isDigitsOnly(""));
+        assertTrue("arabic indic digits", TextUtils.isDigitsOnly("\u0661\u0662\u0663"));
+        assertFalse("letter breaks it", TextUtils.isDigitsOnly("12a"));
+        assertFalse("space breaks it", TextUtils.isDigitsOnly("1 2"));
+    }
+
+    public void testGetCapsModeAtStartOfText() {
+        assertEquals("start of text requests words", TextUtils.CAP_MODE_WORDS,
+                TextUtils.getCapsMode("", 0, TextUtils.CAP_MODE_WORDS));
+        assertEquals("start of text with text", TextUtils.CAP_MODE_WORDS,
+                TextUtils.getCapsMode("abc", 0, TextUtils.CAP_MODE_WORDS));
+    }
+
+    public void testGetCapsModeAfterNewline() {
+        assertEquals("after newline requests words", TextUtils.CAP_MODE_WORDS,
+                TextUtils.getCapsMode("a\n", 2, TextUtils.CAP_MODE_WORDS));
+    }
+
+    public void testGetCapsModeAfterSpace() {
+        assertEquals("after space requests words", TextUtils.CAP_MODE_WORDS,
+                TextUtils.getCapsMode("a ", 2, TextUtils.CAP_MODE_WORDS));
+    }
+
+    public void testGetCapsModeCharactersModeAlwaysReturned() {
+        assertEquals("characters mode echoed", TextUtils.CAP_MODE_CHARACTERS,
+                TextUtils.getCapsMode("abc", 3, TextUtils.CAP_MODE_CHARACTERS));
+    }
+
+    public void testGetCapsModeNegativeOffset() {
+        assertEquals("negative offset returns 0", 0,
+                TextUtils.getCapsMode("abc", -1, TextUtils.CAP_MODE_WORDS));
+    }
+
+    public void testGetOffsetBeforeAndAfterBasics() {
+        assertEquals("offset before 0", 0, TextUtils.getOffsetBefore("abc", 0));
+        assertEquals("offset before 1", 0, TextUtils.getOffsetBefore("abc", 1));
+        assertEquals("offset before 2", 1, TextUtils.getOffsetBefore("abc", 2));
+        assertEquals("offset after length", 3, TextUtils.getOffsetAfter("abc", 3));
+        assertEquals("offset after last-1", 3, TextUtils.getOffsetAfter("abc", 2));
+        assertEquals("offset after 0", 1, TextUtils.getOffsetAfter("abc", 0));
+    }
+
+    public void testGetOffsetAroundSurrogatePair() {
+        String text = "a\uD834\uDD1Eb";
+        assertEquals("offset after skips the pair", 3, TextUtils.getOffsetAfter(text, 1));
+        assertEquals("offset before skips the pair", 1, TextUtils.getOffsetBefore(text, 3));
+    }
+
+    public void testGetOffsetAroundReplacementSpan() {
+        ReplacementSpan span = new ReplacementSpan() {
+            public int getSize(Paint paint, CharSequence text, int start, int end,
+                    Paint.FontMetricsInt fm) {
+                return 0;
+            }
+
+            public void draw(Canvas canvas, CharSequence text, int start, int end, float x,
+                    int top, int y, int bottom, Paint paint) {
+            }
+        };
+        SpannableString text = new SpannableString("abcd");
+        text.setSpan(span, 1, 3, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        assertEquals("offset after jumps over the span", 3,
+                TextUtils.getOffsetAfter(text, 1));
+        assertEquals("offset before jumps to the span start", 1,
+                TextUtils.getOffsetBefore(text, 3));
+    }
+
+    public void testGetReverse() {
+        assertEquals("reversed text", "cba", TextUtils.getReverse("abc", 0, 3).toString());
+        assertEquals("reversed range", "cb", TextUtils.getReverse("abcd", 1, 3).toString());
+    }
+
+    // ------------------------------------------------------------------
+    // TextUtils: Parcel round trips
+    // ------------------------------------------------------------------
+
+    public void testWriteToParcelPlainText() {
+        Parcel p = Parcel.obtain();
+        try {
+            TextUtils.writeToParcel("abc", p, 0);
+            p.setDataPosition(0);
+            CharSequence out = TextUtils.CHAR_SEQUENCE_CREATOR.createFromParcel(p);
+            assertTrue("plain text comes back as String", out instanceof String);
+           

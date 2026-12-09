@@ -1,0 +1,750 @@
+=== FILE: com/jbr/selftest/tests/LocaleCalendarEdgeTests.java ===
+package com.jbr.selftest.tests;
+
+import static com.jbr.selftest.JbrCheck.*;
+
+import java.time.Instant;
+import java.time.ZoneId;
+import java.util.Arrays;
+import java.util.Calendar;
+import java.util.Currency;
+import java.util.Date;
+import java.util.GregorianCalendar;
+import java.util.IllformedLocaleException;
+import java.util.Iterator;
+import java.util.Locale;
+import java.util.NoSuchElementException;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.SimpleTimeZone;
+import java.util.TimeZone;
+import java.util.TreeSet;
+
+/**
+ * Edge-case tests for the Locale / Calendar / Currency / TimeZone / Objects / Optional
+ * compat surface. Every test asserts documented Android 10 (API 29) behaviour.
+ */
+public class LocaleCalendarEdgeTests {
+
+    private static GregorianCalendar newUtcCalendar() {
+        GregorianCalendar c = new GregorianCalendar(TimeZone.getTimeZone("UTC"), Locale.US);
+        c.setFirstDayOfWeek(Calendar.SUNDAY);
+        c.setMinimalDaysInFirstWeek(1);
+        c.clear();
+        return c;
+    }
+
+    private static GregorianCalendar newIsoCalendar() {
+        GregorianCalendar c = new GregorianCalendar(TimeZone.getTimeZone("UTC"), Locale.US);
+        c.setFirstDayOfWeek(Calendar.MONDAY);
+        c.setMinimalDaysInFirstWeek(4);
+        c.clear();
+        return c;
+    }
+
+    private static void checkNumericCode(String code, int expected) {
+        Currency currency;
+        try {
+            currency = Currency.getInstance(code);
+        } catch (IllegalArgumentException notKnownToIcu) {
+            return; // this ICU build does not know the code; nothing to check
+        }
+        assertEquals("Currency.getNumericCode(" + code + ")", (long) expected,
+                (long) currency.getNumericCode());
+    }
+
+    // ------------------------------------------------------------------ Locale
+
+    public void testLocaleConstructorNormalizesLanguageAndCountry() {
+        Locale l = new Locale("EN", "us");
+        assertEquals("language is lower cased", "en", l.getLanguage());
+        assertEquals("country is upper cased", "US", l.getCountry());
+    }
+
+    public void testLocaleConstructorAcceptsInvalidCodes() {
+        Locale l = new Locale("123", "456");
+        assertEquals("invalid language kept", "123", l.getLanguage());
+        assertEquals("invalid country kept", "456", l.getCountry());
+    }
+
+    public void testLocaleLanguageCodesRewritten() {
+        assertEquals("he becomes iw", "iw", new Locale("he").getLanguage());
+        assertEquals("id becomes in", "in", new Locale("id").getLanguage());
+        assertEquals("yi becomes ji", "ji", new Locale("yi").getLanguage());
+    }
+
+    public void testLocaleToStringOmitsMissingParts() {
+        assertEquals("variant alone is empty", "", new Locale("", "", "POSIX").toString());
+        assertEquals("country alone", "_US", new Locale("", "US").toString());
+        assertEquals("variant without country", "en__POSIX",
+                new Locale("en", "", "POSIX").toString());
+    }
+
+    public void testLocaleToStringWithScriptUsesHash() {
+        Locale l = new Locale.Builder().setLanguage("zh").setScript("Hant").setRegion("TW").build();
+        String s = l.toString();
+        assertTrue("toString starts with zh_TW: " + s, s.startsWith("zh_TW"));
+        assertTrue("toString contains #Hant: " + s, s.contains("#Hant"));
+    }
+
+    public void testLocaleEqualsAcrossConstructionPaths() {
+        assertEquals("forLanguageTag equals constructor", new Locale("en", "US"),
+                Locale.forLanguageTag("en-US"));
+    }
+
+    public void testLocaleEqualsDifferentVariant() {
+        assertFalse("different variants are not equal",
+                new Locale("en", "US", "POSIX").equals(new Locale("en", "US")));
+    }
+
+    public void testLocaleEqualsNullOrOtherType() {
+        assertFalse("equals(null) is false", Locale.US.equals(null));
+        assertFalse("equals(String) is false", Locale.US.equals("en_US"));
+    }
+
+    public void testLocaleHashCodeAgreesWithEquals() {
+        assertEquals("equal locales have equal hashCodes",
+                (long) new Locale("en", "US").hashCode(),
+                (long) Locale.forLanguageTag("en-US").hashCode());
+    }
+
+    public void testLocaleCloneEqualsOriginal() {
+        Object copy = Locale.US.clone();
+        assertEquals("clone equals original", Locale.US, copy);
+        assertTrue("clone is a different object", copy != Locale.US);
+    }
+
+    public void testLocaleAvailableLocalesContainsUS() {
+        boolean found = false;
+        for (Locale l : Locale.getAvailableLocales()) {
+            if (Locale.US.equals(l)) {
+                found = true;
+                break;
+            }
+        }
+        assertTrue("Locale.US is available", found);
+    }
+
+    public void testLocaleISOListsContainCommonCodes() {
+        assertTrue("ISO languages contain en",
+                Arrays.asList(Locale.getISOLanguages()).contains("en"));
+        assertTrue("ISO countries contain US",
+                Arrays.asList(Locale.getISOCountries()).contains("US"));
+    }
+
+    public void testLocaleISO3Codes() {
+        assertEquals("English ISO3 language", "eng", Locale.ENGLISH.getISO3Language());
+        assertEquals("United States ISO3 country", "USA", Locale.US.getISO3Country());
+    }
+
+    public void testLocaleForLanguageTagLanguageAndCountry() {
+        Locale l = Locale.forLanguageTag("en-US");
+        assertEquals("language", "en", l.getLanguage());
+        assertEquals("country", "US", l.getCountry());
+    }
+
+    public void testLocaleForLanguageTagLanguageOnly() {
+        assertEquals("fr without region equals Locale.FRENCH", Locale.FRENCH,
+                Locale.forLanguageTag("fr"));
+    }
+
+    public void testLocaleForLanguageTagScript() {
+        Locale l = Locale.forLanguageTag("zh-Hant-TW");
+        assertEquals("script", "Hant", l.getScript());
+        assertEquals("country", "TW", l.getCountry());
+    }
+
+    public void testLocaleForLanguageTagVariant() {
+        assertEquals("variant", "POSIX", Locale.forLanguageTag("en-US-POSIX").getVariant());
+    }
+
+    public void testLocaleForLanguageTagUnicodeKeyword() {
+        Locale l = Locale.forLanguageTag("en-US-u-ca-buddhist");
+        assertEquals("unicode keyword ca", "buddhist", l.getUnicodeLocaleType("ca"));
+        assertTrue("unicode keys contain ca", l.getUnicodeLocaleKeys().contains("ca"));
+    }
+
+    public void testLocaleForLanguageTagUnicodeExtensionRaw() {
+        Locale l = Locale.forLanguageTag("en-US-u-ca-buddhist");
+        assertEquals("raw u extension", "ca-buddhist", l.getExtension('u'));
+    }
+
+    public void testLocaleForLanguageTagPrivateUse() {
+        assertEquals("private use extension", "private",
+                Locale.forLanguageTag("en-US-x-private").getExtension('x'));
+    }
+
+    public void testLocaleForLanguageTagNullThrows() {
+        assertThrows("forLanguageTag(null)", NullPointerException.class, new Block() {
+            public void run() {
+                Locale.forLanguageTag(null);
+            }
+        });
+    }
+
+    public void testLocaleBuilderBasic() {
+        assertEquals("builder en/US", Locale.US,
+                new Locale.Builder().setLanguage("en").setRegion("US").build());
+    }
+
+    public void testLocaleBuilderNormalizesLanguageAndRegion() {
+        Locale l = new Locale.Builder().setLanguage("EN").setRegion("us").build();
+        assertEquals("language lower cased", "en", l.getLanguage());
+        assertEquals("region upper cased", "US", l.getCountry());
+    }
+
+    public void testLocaleBuilderInvalidLanguageThrows() {
+        assertThrows("one letter language", IllformedLocaleException.class, new Block() {
+            public void run() {
+                new Locale.Builder().setLanguage("e");
+            }
+        });
+    }
+
+    public void testLocaleBuilderUnM49Region() {
+        assertEquals("numeric region kept", "419",
+                new Locale.Builder().setRegion("419").build().getCountry());
+    }
+
+    public void testLocaleBuilderInvalidRegionThrows() {
+        assertThrows("four character region", IllformedLocaleException.class, new Block() {
+            public void run() {
+                new Locale.Builder().setRegion("1234");
+            }
+        });
+    }
+
+    public void testLocaleBuilderVariantRules() {
+        assertEquals("dash becomes underscore", "posix_1901",
+                new Locale.Builder().setVariant("posix-1901").build().getVariant());
+        assertEquals("4 chars starting with a digit are valid", "1901",
+                new Locale.Builder().setVariant("1901").build().getVariant());
+    }
+
+    public void testLocaleBuilderFourLetterVariantThrows() {
+        assertThrows("abcd is not a valid variant", IllformedLocaleException.class, new Block() {
+            public void run() {
+                new Locale.Builder().setVariant("abcd");
+            }
+        });
+    }
+
+    public void testLocaleBuilderScriptTitleCased() {
+        assertEquals("script title cased", "Hant",
+                new Locale.Builder().setScript("hAnT").build().getScript());
+    }
+
+    public void testLocaleBuilderInvalidScriptThrows() {
+        assertThrows("script must be 4 letters", IllformedLocaleException.class, new Block() {
+            public void run() {
+                new Locale.Builder().setScript("Ha");
+            }
+        });
+    }
+
+    public void testLocaleBuilderSetLanguageTag() {
+        assertEquals("setLanguageTag en-US", Locale.US,
+                new Locale.Builder().setLanguageTag("en-US").build());
+    }
+
+    public void testLocaleBuilderMalformedLanguageTagThrows() {
+        assertThrows("trailing singleton", IllformedLocaleException.class, new Block() {
+            public void run() {
+                new Locale.Builder().setLanguageTag("en-US-@");
+            }
+        });
+    }
+
+    public void testLocaleBuilderEmptyLanguageTagClears() {
+        Locale.Builder b = new Locale.Builder().setLanguage("en").setRegion("US");
+        b.setLanguageTag("");
+        assertEquals("empty tag clears state", Locale.ROOT, b.build());
+    }
+
+    public void testLocaleBuilderSetLocale() {
+        assertEquals("setLocale copies state", Locale.FRANCE,
+                new Locale.Builder().setLocale(Locale.FRANCE).build());
+    }
+
+    public void testLocaleBuilderSetLocaleNullThrows() {
+        assertThrows("setLocale(null)", NullPointerException.class, new Block() {
+            public void run() {
+                new Locale.Builder().setLocale(null);
+            }
+        });
+    }
+
+    public void testLocaleBuilderIsReusable() {
+        Locale.Builder b = new Locale.Builder().setLanguage("en");
+        Locale first = b.build();
+        b.setLanguage("fr");
+        Locale second = b.build();
+        assertEquals("first locale unchanged", "en", first.getLanguage());
+        assertEquals("second locale uses new state", "fr", second.getLanguage());
+    }
+
+    public void testLocaleBuilderUnicodeAttribute() {
+        Locale l = new Locale.Builder().addUnicodeLocaleAttribute("FOO").build();
+        assertTrue("attribute is lower cased",
+                l.getUnicodeLocaleAttributes().contains("foo"));
+        assertEquals("attribute forms the u extension", "foo", l.getExtension('u'));
+    }
+
+    public void testLocaleBuilderInvalidUnicodeAttributeThrows() {
+        assertThrows("2 character attribute", IllformedLocaleException.class, new Block() {
+            public void run() {
+                new Locale.Builder().addUnicodeLocaleAttribute("ab");
+            }
+        });
+    }
+
+    public void testLocaleBuilderUnicodeAttributeNullThrows() {
+        assertThrows("null attribute", NullPointerException.class, new Block() {
+            public void run() {
+                new Locale.Builder().addUnicodeLocaleAttribute(null);
+            }
+        });
+    }
+
+    public void testLocaleBuilderRemoveUnicodeAttribute() {
+        Locale.Builder b = new Locale.Builder().addUnicodeLocaleAttribute("foo");
+        b.removeUnicodeLocaleAttribute("foo");
+        assertTrue("attribute removed", b.build().getUnicodeLocaleAttributes().isEmpty());
+    }
+
+    public void testLocaleBuilderUnicodeKeyword() {
+        Locale l = new Locale.Builder().setUnicodeLocaleKeyword("CA", "BUDDHIST").build();
+        assertEquals("keyword is lower cased", "buddhist", l.getUnicodeLocaleType("ca"));
+        assertEquals("keyword forms the u extension", "ca-buddhist", l.getExtension('u'));
+    }
+
+    public void testLocaleBuilderUnicodeKeywordRemoved() {
+        Locale.Builder b = new Locale.Builder().setUnicodeLocaleKeyword("ca", "buddhist");
+        b.setUnicodeLocaleKeyword("ca", null);
+        assertNull("keyword removed", b.build().getUnicodeLocaleType("ca"));
+    }
+
+    public void testLocaleBuilderUnicodeKeywordNullKeyThrows() {
+        assertThrows("null keyword key", NullPointerException.class, new Block() {
+            public void run() {
+                new Locale.Builder().setUnicodeLocaleKeyword(null, "x");
+            }
+        });
+    }
+
+    public void testLocaleBuilderUnicodeKeywordInvalidThrows() {
+        assertThrows("1 character key", IllformedLocaleException.class, new Block() {
+            public void run() {
+                new Locale.Builder().setUnicodeLocaleKeyword("c", "x");
+            }
+        });
+        assertThrows("2 character type", IllformedLocaleException.class, new Block() {
+            public void run() {
+                new Locale.Builder().setUnicodeLocaleKeyword("ca", "ab");
+            }
+        });
+    }
+
+    public void testLocaleBuilderPrivateUseExtension() {
+        assertEquals("private use extension", "a-b",
+                new Locale.Builder().setExtension('x', "a-b").build().getExtension('x'));
+    }
+
+    public void testLocaleBuilderUnicodeExtensionParsing() {
+        Locale l = new Locale.Builder().setExtension('u', "foo-bar-baz").build();
+        Set<String> attrs = l.getUnicodeLocaleAttributes();
+        assertTrue("contains foo", attrs.contains("foo"));
+        assertTrue("contains bar", attrs.contains("bar"));
+        assertTrue("contains baz", attrs.contains("baz"));
+        Locale k = new Locale.Builder().setExtension('u', "ca-buddhist").build();
+        assertEquals("keyword from raw extension", "buddhist", k.getUnicodeLocaleType("ca"));
+    }
+
+    public void testLocaleBuilderSetExtensionReplacesKeywords() {
+        Locale.Builder b = new Locale.Builder();
+        b.setUnicodeLocaleKeyword("ca", "buddhist");
+        b.setExtension('u', "attr");
+        assertNull("old keyword is replaced", b.build().getUnicodeLocaleType("ca"));
+    }
+
+    public void testLocaleBuilderClearExtensions() {
+        Locale.Builder b = new Locale.Builder()
+                .addUnicodeLocaleAttribute("foo")
+                .setUnicodeLocaleKeyword("ca", "buddhist")
+                .setExtension('x', "priv");
+        b.clearExtensions();
+        Locale l = b.build();
+        assertTrue("attributes cleared", l.getUnicodeLocaleAttributes().isEmpty());
+        assertNull("keyword cleared", l.getUnicodeLocaleType("ca"));
+        assertNull("private extension cleared", l.getExtension('x'));
+        assertFalse("no extensions left", l.hasExtensions());
+    }
+
+    public void testLocaleBuilderClear() {
+        Locale.Builder b = new Locale.Builder()
+                .setLanguage("en").setRegion("US").setVariant("POSIX");
+        b.clear();
+        assertEquals("clear resets to root", Locale.ROOT, b.build());
+    }
+
+    public void testLocaleHasExtensions() {
+        assertFalse("Locale.US has no extensions", Locale.US.hasExtensions());
+        assertTrue("u extension counts", Locale.forLanguageTag("en-u-ca-buddhist").hasExtensions());
+        assertTrue("x extension counts", Locale.forLanguageTag("en-x-priv").hasExtensions());
+    }
+
+    public void testLocaleStripExtensions() {
+        assertEquals("extensions stripped", Locale.US,
+                Locale.forLanguageTag("en-US-u-ca-buddhist").stripExtensions());
+    }
+
+    public void testLocaleStripExtensionsKeepsScript() {
+        Locale l = new Locale.Builder().setLanguage("zh").setScript("Hant").build();
+        assertEquals("script is not an extension", l, l.stripExtensions());
+    }
+
+    public void testLocaleGetDefaultCategory() {
+        assertNotNull("DISPLAY default", Locale.getDefault(Locale.Category.DISPLAY));
+        assertNotNull("FORMAT default", Locale.getDefault(Locale.Category.FORMAT));
+    }
+
+    public void testLocaleGetDefaultCategoryNullThrows() {
+        assertThrows("getDefault(null)", NullPointerException.class, new Block() {
+            public void run() {
+                Locale.getDefault((Locale.Category) null);
+            }
+        });
+    }
+
+    public void testLocaleSetDefaultCategoryNullThrows() {
+        assertThrows("setDefault(FORMAT, null)", NullPointerException.class, new Block() {
+            public void run() {
+                Locale.setDefault(Locale.Category.FORMAT, null);
+            }
+        });
+        assertThrows("setDefault(null, US)", NullPointerException.class, new Block() {
+            public void run() {
+                Locale.setDefault((Locale.Category) null, Locale.US);
+            }
+        });
+    }
+
+    public void testLocaleSetDefaultUpdatesGetDefault() {
+        Locale original = Locale.getDefault();
+        try {
+            Locale.setDefault(Locale.FRANCE);
+            assertEquals("default changed", Locale.FRANCE, Locale.getDefault());
+        } finally {
+            Locale.setDefault(original);
+        }
+    }
+
+    public void testLocaleSetDefaultNullThrows() {
+        assertThrows("setDefault(null)", NullPointerException.class, new Block() {
+            public void run() {
+                Locale.setDefault((Locale) null);
+            }
+        });
+    }
+
+    public void testLocaleDisplayNames() {
+        assertEquals("French in US", "French", Locale.FRENCH.getDisplayLanguage(Locale.US));
+        assertEquals("France in US", "France", Locale.FRANCE.getDisplayCountry(Locale.US));
+        assertEquals("en_US display name", "English (United States)",
+                Locale.US.getDisplayName(Locale.US));
+    }
+
+    public void testLocaleToLanguageTag() {
+        assertEquals("en_US tag", "en-US", Locale.US.toLanguageTag());
+        assertEquals("root tag", "und", Locale.ROOT.toLanguageTag());
+    }
+
+    public void testLocaleToLanguageTagRoundTripScriptRegion() {
+        Locale l = new Locale.Builder().setLanguage("zh").setScript("Hant").setRegion("TW").build();
+        assertEquals("round trip through language tag", l,
+                Locale.forLanguageTag(l.toLanguageTag()));
+    }
+
+    public void testLocaleToLanguageTagKeepsVariant() {
+        String tag = new Locale("en", "US", "POSIX").toLanguageTag();
+        assertTrue("tag starts with en-US: " + tag,
+                tag.toUpperCase(Locale.US).startsWith("EN-US"));
+        assertTrue("tag keeps the variant: " + tag,
+                tag.toUpperCase(Locale.US).contains("POSIX"));
+    }
+
+    public void testLocaleExtensionAndUnicodeKeys() {
+        Locale l = Locale.forLanguageTag("en-u-ca-buddhist");
+        assertTrue("extension keys contain u",
+                l.getExtensionKeys().contains(Character.valueOf('u')));
+        assertTrue("unicode keys contain ca", l.getUnicodeLocaleKeys().contains("ca"));
+    }
+
+    public void testLocaleUnicodeLocaleAttributesSorted() {
+        Locale l = new Locale.Builder()
+                .addUnicodeLocaleAttribute("ccc")
+                .addUnicodeLocaleAttribute("aaa")
+                .build();
+        Iterator<String> it = l.getUnicodeLocaleAttributes().iterator();
+        assertEquals("first attribute", "aaa", it.next());
+        assertEquals("second attribute", "ccc", it.next());
+    }
+
+    // ---------------------------------------------------------------- Calendar
+
+    public void testCalendarGetInstanceIsGregorian() {
+        Calendar c = Calendar.getInstance();
+        assertTrue("instance is a GregorianCalendar", c instanceof GregorianCalendar);
+        assertEquals("calendar type", "gregory", c.getCalendarType());
+    }
+
+    public void testCalendarAvailableTypesContainsGregory() {
+        assertTrue("gregory is available",
+                Calendar.getAvailableCalendarTypes().contains("gregory"));
+    }
+
+    public void testCalendarLocaleWeekSettings() {
+        Calendar us = Calendar.getInstance(Locale.US);
+        assertEquals("US first day", Calendar.SUNDAY, us.getFirstDayOfWeek());
+        assertEquals("US minimal days", 1, us.getMinimalDaysInFirstWeek());
+        Calendar uk = Calendar.getInstance(Locale.UK);
+        assertEquals("UK first day", Calendar.MONDAY, uk.getFirstDayOfWeek());
+        assertEquals("UK minimal days", 4, uk.getMinimalDaysInFirstWeek());
+        Calendar fr = Calendar.getInstance(Locale.FRANCE);
+        assertEquals("FR first day", Calendar.MONDAY, fr.getFirstDayOfWeek());
+        assertEquals("FR minimal days", 4, fr.getMinimalDaysInFirstWeek());
+    }
+
+    public void testCalendarGetInstanceTimeZone() {
+        Calendar c = Calendar.getInstance(TimeZone.getTimeZone("UTC"), Locale.US);
+        assertEquals("time zone id", "UTC", c.getTimeZone().getID());
+    }
+
+    public void testCalendarAvailableLocalesNotEmpty() {
+        assertTrue("calendar locales not empty", Calendar.getAvailableLocales().length > 0);
+    }
+
+    public void testCalendarSetAndGetRoundTrip() {
+        Calendar c = newUtcCalendar();
+        c.set(2000, Calendar.JANUARY, 1);
+        assertEquals("year", 2000, c.get(Calendar.YEAR));
+        assertEquals("month", Calendar.JANUARY, c.get(Calendar.MONTH));
+        assertEquals("date", 1, c.get(Calendar.DATE));
+    }
+
+    public void testCalendarSetTimeInMillisComputesFields() {
+        Calendar c = newUtcCalendar();
+        c.setTimeInMillis(946728000000L);
+        assertEquals("year", 2000, c.get(Calendar.YEAR));
+        assertEquals("month", Calendar.JANUARY, c.get(Calendar.MONTH));
+        assertEquals("date", 1, c.get(Calendar.DATE));
+        assertEquals("hour", 12, c.get(Calendar.HOUR_OF_DAY));
+    }
+
+    public void testCalendarGetTimeMatchesMillis() {
+        Calendar c = newUtcCalendar();
+        c.set(2015, Calendar.JUNE, 15, 10, 30, 45);
+        assertEquals("getTime matches getTimeInMillis",
+                c.getTimeInMillis(), c.getTime().getTime());
+    }
+
+    public void testCalendarTimeRoundTrip() {
+        Calendar c = newUtcCalendar();
+        c.set(2015, Calendar.JUNE, 15, 10, 30, 45);
+        Calendar d = newUtcCalendar();
+        d.setTimeInMillis(c.getTimeInMillis());
+        assertEquals("year", 2015, d.get(Calendar.YEAR));
+        assertEquals("month", Calendar.JUNE, d.get(Calendar.MONTH));
+        assertEquals("date", 15, d.get(Calendar.DATE));
+        assertEquals("hour", 10, d.get(Calendar.HOUR_OF_DAY));
+        assertEquals("minute", 30, d.get(Calendar.MINUTE));
+        assertEquals("second", 45, d.get(Calendar.SECOND));
+    }
+
+    public void testCalendarLenientNormalizesDate() {
+        Calendar c = newUtcCalendar();
+        c.set(2016, Calendar.FEBRUARY, 30);
+        assertEquals("year", 2016, c.get(Calendar.YEAR));
+        assertEquals("month", Calendar.MARCH, c.get(Calendar.MONTH));
+        assertEquals("date", 1, c.get(Calendar.DATE));
+    }
+
+    public void testCalendarLenientNormalizesMonth13() {
+        Calendar c = newUtcCalendar();
+        c.set(2015, Calendar.DECEMBER + 1, 1);
+        assertEquals("year rolled", 2016, c.get(Calendar.YEAR));
+        assertEquals("month", Calendar.JANUARY, c.get(Calendar.MONTH));
+    }
+
+    public void testCalendarNonLenientInvalidDateThrows() {
+        final Calendar c = newUtcCalendar();
+        c.setLenient(false);
+        c.set(2016, Calendar.FEBRUARY, 30);
+        assertThrows("Feb 30 is invalid", IllegalArgumentException.class, new Block() {
+            public void run() {
+                c.getTimeInMillis();
+            }
+        });
+    }
+
+    public void testCalendarNonLenientInvalidHourThrows() {
+        final Calendar c = newUtcCalendar();
+        c.setLenient(false);
+        c.set(Calendar.HOUR_OF_DAY, 24);
+        assertThrows("hour 24 is invalid", IllegalArgumentException.class, new Block() {
+            public void run() {
+                c.getTimeInMillis();
+            }
+        });
+    }
+
+    public void testCalendarNonLenientInvalidMonthThrows() {
+        final Calendar c = newUtcCalendar();
+        c.setLenient(false);
+        c.set(Calendar.MONTH, 12);
+        assertThrows("month 12 is invalid", IllegalArgumentException.class, new Block() {
+            public void run() {
+                c.getTimeInMillis();
+            }
+        });
+    }
+
+    public void testCalendarAddMonthClampsDay() {
+        Calendar c = newUtcCalendar();
+        c.set(2015, Calendar.JANUARY, 31);
+        c.add(Calendar.MONTH, 1);
+        assertEquals("year", 2015, c.get(Calendar.YEAR));
+        assertEquals("month", Calendar.FEBRUARY, c.get(Calendar.MONTH));
+        assertEquals("date clamped", 28, c.get(Calendar.DATE));
+    }
+
+    public void testCalendarAddMonthClampsToLeapDay() {
+        Calendar c = newUtcCalendar();
+        c.set(2016, Calendar.JANUARY, 31);
+        c.add(Calendar.MONTH, 1);
+        assertEquals("month", Calendar.FEBRUARY, c.get(Calendar.MONTH));
+        assertEquals("leap date", 29, c.get(Calendar.DATE));
+    }
+
+    public void testCalendarAddYearClampsLeapDay() {
+        Calendar c = newUtcCalendar();
+        c.set(2016, Calendar.FEBRUARY, 29);
+        c.add(Calendar.YEAR, 1);
+        assertEquals("year", 2017, c.get(Calendar.YEAR));
+        assertEquals("date clamped", 28, c.get(Calendar.DATE));
+    }
+
+    public void testCalendarAddDateCrossesMonth() {
+        Calendar c = newUtcCalendar();
+        c.set(2015, Calendar.JANUARY, 31);
+        c.add(Calendar.DATE, 1);
+        assertEquals("month", Calendar.FEBRUARY, c.get(Calendar.MONTH));
+        assertEquals("date", 1, c.get(Calendar.DATE));
+    }
+
+    public void testCalendarAddNegativeMonth() {
+        Calendar c = newUtcCalendar();
+        c.set(2015, Calendar.MARCH, 31);
+        c.add(Calendar.MONTH, -1);
+        assertEquals("month", Calendar.FEBRUARY, c.get(Calendar.MONTH));
+        assertEquals("date clamped", 28, c.get(Calendar.DATE));
+    }
+
+    public void testCalendarAddZeroDoesNothing() {
+        Calendar c = newUtcCalendar();
+        c.set(2015, Calendar.JUNE, 15, 10, 0);
+        long before = c.getTimeInMillis();
+        c.add(Calendar.MONTH, 0);
+        assertEquals("no change", before, c.getTimeInMillis());
+    }
+
+    public void testCalendarAddInvalidFieldThrows() {
+        final Calendar c = newUtcCalendar();
+        assertThrows("add(ZONE_OFFSET)", IllegalArgumentException.class, new Block() {
+            public void run() {
+                c.add(Calendar.ZONE_OFFSET, 1);
+            }
+        });
+    }
+
+    public void testCalendarRollMonthKeepsYear() {
+        Calendar c = newUtcCalendar();
+        c.set(2015, Calendar.JANUARY, 31);
+        c.roll(Calendar.MONTH, 1);
+        assertEquals("year unchanged", 2015, c.get(Calendar.YEAR));
+        assertEquals("month", Calendar.FEBRUARY, c.get(Calendar.MONTH));
+        assertEquals("date clamped", 28, c.get(Calendar.DATE));
+    }
+
+    public void testCalendarRollDateWrapsWithinMonth() {
+        Calendar c = newUtcCalendar();
+        c.set(2015, Calendar.JANUARY, 31);
+        c.roll(Calendar.DATE, 1);
+        assertEquals("year", 2015, c.get(Calendar.YEAR));
+        assertEquals("month", Calendar.JANUARY, c.get(Calendar.MONTH));
+        assertEquals("date wrapped", 1, c.get(Calendar.DATE));
+    }
+
+    public void testCalendarRollDayOfWeekWraps() {
+        Calendar c = newUtcCalendar();
+        c.set(2015, Calendar.JANUARY, 31); // Saturday
+        assertEquals("setup is Saturday", Calendar.SATURDAY, c.get(Calendar.DAY_OF_WEEK));
+        c.roll(Calendar.DAY_OF_WEEK, 1);
+        assertEquals("Saturday rolls to Sunday", Calendar.SUNDAY, c.get(Calendar.DAY_OF_WEEK));
+    }
+
+    public void testCalendarRollInvalidFieldThrows() {
+        final Calendar c = newUtcCalendar();
+        assertThrows("roll(ZONE_OFFSET)", IllegalArgumentException.class, new Block() {
+            public void run() {
+                c.roll(Calendar.ZONE_OFFSET, 1);
+            }
+        });
+    }
+
+    public void testCalendarActualMaximumDate() {
+        Calendar c = newUtcCalendar();
+        c.set(2015, Calendar.FEBRUARY, 1);
+        assertEquals("Feb 2015", 28, c.getActualMaximum(Calendar.DATE));
+        c.set(2016, Calendar.FEBRUARY, 1);
+        assertEquals("Feb 2016", 29, c.getActualMaximum(Calendar.DATE));
+        c.set(2016, Calendar.APRIL, 1);
+        assertEquals("April", 30, c.getActualMaximum(Calendar.DATE));
+        c.set(2016, Calendar.JANUARY, 1);
+        assertEquals("January", 31, c.getActualMaximum(Calendar.DATE));
+    }
+
+    public void testCalendarActualMaximumDayOfYear() {
+        Calendar c = newUtcCalendar();
+        c.set(2016, Calendar.JUNE, 1);
+        assertEquals("leap year has 366 days", 366, c.getActualMaximum(Calendar.DAY_OF_YEAR));
+    }
+
+    public void testCalendarActualMinimumDate() {
+        Calendar c = newUtcCalendar();
+        c.set(2016, Calendar.JUNE, 15);
+        assertEquals("minimum date", 1, c.getActualMinimum(Calendar.DATE));
+    }
+
+    public void testCalendarMaximumMinimumDate() {
+        Calendar c = newUtcCalendar();
+        assertEquals("maximum", 31, c.getMaximum(Calendar.DATE));
+        assertEquals("minimum", 1, c.getMinimum(Calendar.DATE));
+        assertEquals("least maximum", 28, c.getLeastMaximum(Calendar.DATE));
+    }
+
+    public void testCalendarBeforeAfter() {
+        Calendar a = newUtcCalendar();
+        a.set(2000, Calendar.JANUARY, 1);
+        Calendar b = newUtcCalendar();
+        b.set(2001, Calendar.JANUARY, 1);
+        assertTrue("a before b", a.before(b));
+        assertFalse("a not after b", a.after(b));
+        assertTrue("b after a", b.after(a));
+    }
+
+    public void testCalendarBeforeAfterNonCalendar() {
+        Calendar a = newUtcCalendar();
+        a.set(2000, Calendar.JANUARY, 1);
+        assertFalse("before non-cal

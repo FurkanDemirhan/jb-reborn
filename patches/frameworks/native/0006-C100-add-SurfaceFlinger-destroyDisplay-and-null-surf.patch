@@ -1,0 +1,204 @@
+From 544b3d0dfbefbbdef69675de7d8e27320a3c53e0 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Sun, 6 Dec 2026 18:48:14 +0300
+Subject: [PATCH] C100: add SurfaceFlinger::destroyDisplay and null-surface
+ guards for virtual displays
+
+Change-Id: I4683bfb9041088acf1501cba7fcc11d11d24cad0
+---
+ include/gui/ISurfaceComposer.h             |  4 +++
+ include/gui/SurfaceComposerClient.h        |  3 ++
+ libs/gui/ISurfaceComposer.cpp              | 14 ++++++++++
+ libs/gui/SurfaceComposerClient.cpp         |  9 ++++++
+ services/surfaceflinger/SurfaceFlinger.cpp | 32 ++++++++++++++++++----
+ services/surfaceflinger/SurfaceFlinger.h   |  1 +
+ 6 files changed, 58 insertions(+), 5 deletions(-)
+
+diff --git a/include/gui/ISurfaceComposer.h b/include/gui/ISurfaceComposer.h
+index 6500ad5..93f7163 100644
+--- a/include/gui/ISurfaceComposer.h
++++ b/include/gui/ISurfaceComposer.h
+@@ -72,6 +72,9 @@ public:
+     virtual sp<IBinder> createDisplay(const String8& displayName,
+             bool secure) = 0;
+ 
++    /* destroy a virtual display */
++    virtual void destroyDisplay(const sp<IBinder>& display) = 0;
++
+     /* get the token for the existing default displays. possible values
+      * for id are eDisplayIdMain and eDisplayIdHdmi.
+      */
+@@ -131,6 +134,7 @@ public:
+         UNBLANK,
+         GET_DISPLAY_INFO,
+         CONNECT_DISPLAY,
++        DESTROY_DISPLAY,
+     };
+ 
+     virtual status_t onTransact(uint32_t code, const Parcel& data,
+diff --git a/include/gui/SurfaceComposerClient.h b/include/gui/SurfaceComposerClient.h
+index ae5d69a..e1d1343 100644
+--- a/include/gui/SurfaceComposerClient.h
++++ b/include/gui/SurfaceComposerClient.h
+@@ -88,6 +88,9 @@ public:
+     //! Create a display
+     static sp<IBinder> createDisplay(const String8& displayName, bool secure);
+ 
++    //! Destroy a virtual display
++    static void destroyDisplay(const sp<IBinder>& display);
++
+     //! Get the token for the existing default displays.
+     //! Possible values for id are eDisplayIdMain and eDisplayIdHdmi.
+     static sp<IBinder> getBuiltInDisplay(int32_t id);
+diff --git a/libs/gui/ISurfaceComposer.cpp b/libs/gui/ISurfaceComposer.cpp
+index 85a9488..650c7d9 100644
+--- a/libs/gui/ISurfaceComposer.cpp
++++ b/libs/gui/ISurfaceComposer.cpp
+@@ -189,6 +189,14 @@ public:
+         return reply.readStrongBinder();
+     }
+ 
++    virtual void destroyDisplay(const sp<IBinder>& display)
++    {
++        Parcel data, reply;
++        data.writeInterfaceToken(ISurfaceComposer::getInterfaceDescriptor());
++        data.writeStrongBinder(display);
++        remote()->transact(BnSurfaceComposer::DESTROY_DISPLAY, data, &reply);
++    }
++
+     virtual sp<IBinder> getBuiltInDisplay(int32_t id)
+     {
+         Parcel data, reply;
+@@ -307,6 +315,12 @@ status_t BnSurfaceComposer::onTransact(
+             reply->writeStrongBinder(display);
+             return NO_ERROR;
+         } break;
++        case DESTROY_DISPLAY: {
++            CHECK_INTERFACE(ISurfaceComposer, data, reply);
++            sp<IBinder> display = data.readStrongBinder();
++            destroyDisplay(display);
++            return NO_ERROR;
++        } break;
+         case GET_BUILT_IN_DISPLAY: {
+             CHECK_INTERFACE(ISurfaceComposer, data, reply);
+             int32_t id = data.readInt32();
+diff --git a/libs/gui/SurfaceComposerClient.cpp b/libs/gui/SurfaceComposerClient.cpp
+index 80dd6ee..bd722dd 100644
+--- a/libs/gui/SurfaceComposerClient.cpp
++++ b/libs/gui/SurfaceComposerClient.cpp
+@@ -132,6 +132,7 @@ class Composer : public Singleton<Composer>
+ 
+ public:
+     sp<IBinder> createDisplay(const String8& displayName, bool secure);
++    void destroyDisplay(const sp<IBinder>& display);
+     sp<IBinder> getBuiltInDisplay(int32_t id);
+ 
+     status_t setPosition(const sp<SurfaceComposerClient>& client, SurfaceID id,
+@@ -180,6 +181,10 @@ sp<IBinder> Composer::createDisplay(const String8& displayName, bool secure) {
+             secure);
+ }
+ 
++void Composer::destroyDisplay(const sp<IBinder>& display) {
++    ComposerService::getComposerService()->destroyDisplay(display);
++}
++
+ sp<IBinder> Composer::getBuiltInDisplay(int32_t id) {
+     return ComposerService::getComposerService()->getBuiltInDisplay(id);
+ }
+@@ -465,6 +470,10 @@ sp<IBinder> SurfaceComposerClient::createDisplay(const String8& displayName,
+     return Composer::getInstance().createDisplay(displayName, secure);
+ }
+ 
++void SurfaceComposerClient::destroyDisplay(const sp<IBinder>& display) {
++    Composer::getInstance().destroyDisplay(display);
++}
++
+ sp<IBinder> SurfaceComposerClient::getBuiltInDisplay(int32_t id) {
+     return Composer::getInstance().getBuiltInDisplay(id);
+ }
+diff --git a/services/surfaceflinger/SurfaceFlinger.cpp b/services/surfaceflinger/SurfaceFlinger.cpp
+index 842471f..450f3c7 100644
+--- a/services/surfaceflinger/SurfaceFlinger.cpp
++++ b/services/surfaceflinger/SurfaceFlinger.cpp
+@@ -191,6 +191,22 @@ sp<IBinder> SurfaceFlinger::createDisplay(const String8& displayName,
+     return token;
+ }
+ 
++void SurfaceFlinger::destroyDisplay(const sp<IBinder>& display)
++{
++    Mutex::Autolock _l(mStateLock);
++    ssize_t idx = mCurrentState.displays.indexOfKey(display);
++    if (idx < 0) {
++        return;
++    }
++    const DisplayDeviceState& info(mCurrentState.displays.valueAt(idx));
++    if (!info.isVirtualDisplay()) {
++        ALOGE("destroyDisplay called for non-virtual display");
++        return;
++    }
++    mCurrentState.displays.removeItemsAt(idx);
++    setTransactionFlags(eDisplayTransactionNeeded);
++}
++
+ sp<IBinder> SurfaceFlinger::getBuiltInDisplay(int32_t id) {
+     if (uint32_t(id) >= DisplayDevice::NUM_DISPLAY_TYPES) {
+         ALOGE("getDefaultDisplay: id=%d is not a valid default display id", id);
+@@ -1109,8 +1125,10 @@ void SurfaceFlinger::handleTransactionLocked(uint32_t transactionFlags)
+                         const sp<const DisplayDevice> hw(getDefaultDisplayDevice());
+                         DisplayDevice::makeCurrent(mEGLDisplay, hw, mEGLContext);
+                         mDisplays.removeItem(draw.keyAt(i));
+-                        getHwComposer().disconnectDisplay(draw[i].type);
+-                        mEventThread->onHotplugReceived(draw[i].type, false);
++                        if (!draw[i].isVirtualDisplay()) {
++                            getHwComposer().disconnectDisplay(draw[i].type);
++                            mEventThread->onHotplugReceived(draw[i].type, false);
++                        }
+                     } else {
+                         ALOGW("trying to remove the main display");
+                     }
+@@ -1118,7 +1136,8 @@ void SurfaceFlinger::handleTransactionLocked(uint32_t transactionFlags)
+                     // this display is in both lists. see if something changed.
+                     const DisplayDeviceState& state(curr[j]);
+                     const wp<IBinder>& display(curr.keyAt(j));
+-                    if (state.surface->asBinder() != draw[i].surface->asBinder()) {
++                    if ((state.surface != NULL ? state.surface->asBinder() : NULL)
++                            != (draw[i].surface != NULL ? draw[i].surface->asBinder() : NULL)) {
+                         // changing the surface is like destroying and
+                         // recreating the DisplayDevice, so we just remove it
+                         // from the drawing state, so that it get re-added
+@@ -1189,7 +1208,9 @@ void SurfaceFlinger::handleTransactionLocked(uint32_t transactionFlags)
+                                 state.viewport, state.frame);
+                         hw->setDisplayName(state.displayName);
+                         mDisplays.add(display, hw);
+-                        mEventThread->onHotplugReceived(state.type, true);
++                        if (!state.isVirtualDisplay()) {
++                            mEventThread->onHotplugReceived(state.type, true);
++                        }
+                     }
+                 }
+             }
+@@ -1804,7 +1825,8 @@ uint32_t SurfaceFlinger::setDisplayStateLocked(const DisplayState& s)
+     if (disp.isValid()) {
+         const uint32_t what = s.what;
+         if (what & DisplayState::eSurfaceChanged) {
+-            if (disp.surface->asBinder() != s.surface->asBinder()) {
++            if ((disp.surface != NULL ? disp.surface->asBinder() : NULL)
++                    != (s.surface != NULL ? s.surface->asBinder() : NULL)) {
+                 disp.surface = s.surface;
+                 flags |= eDisplayTransactionNeeded;
+             }
+diff --git a/services/surfaceflinger/SurfaceFlinger.h b/services/surfaceflinger/SurfaceFlinger.h
+index b0d3bac..6c13af4 100644
+--- a/services/surfaceflinger/SurfaceFlinger.h
++++ b/services/surfaceflinger/SurfaceFlinger.h
+@@ -190,6 +190,7 @@ private:
+     virtual sp<ISurfaceComposerClient> createConnection();
+     virtual sp<IGraphicBufferAlloc> createGraphicBufferAlloc();
+     virtual sp<IBinder> createDisplay(const String8& displayName, bool secure);
++    virtual void destroyDisplay(const sp<IBinder>& display);
+     virtual sp<IBinder> getBuiltInDisplay(int32_t id);
+     virtual void setTransactionState(const Vector<ComposerState>& state,
+             const Vector<DisplayState>& displays, uint32_t flags);
+-- 
+2.56.1
+

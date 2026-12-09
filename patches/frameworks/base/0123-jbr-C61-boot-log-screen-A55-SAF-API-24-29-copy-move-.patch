@@ -1,0 +1,564 @@
+From b83ff1623421f54c8783180f95bcee68ad6b6d32 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Tue, 8 Dec 2026 21:20:29 +0300
+Subject: [PATCH] jbr [C61]: boot log screen (A55), SAF API 24-29
+ (copy/move/remove/findDocumentPath/eject), StorageVolume state, AppOps
+ unsafeCheckOp, Notification.getLargeIcon, MediaMetadataRetriever
+ AutoCloseable
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Change-Id: I48bb8d2fbf2ed8369cf5c4eb44bdd18a8b094eb7
+---
+ cmds/bootanimation/Android.mk                 |   3 +-
+ cmds/bootanimation/BootLog.cpp                | 146 ++++++++++++++++++
+ cmds/bootanimation/bootanimation_main.cpp     |   5 +
+ core/java/android/app/AppOpsManager.java      |   4 +
+ core/java/android/app/Notification.java       |   2 +
+ .../android/os/storage/StorageVolume.java     |  16 ++
+ .../android/provider/DocumentsContract.java   | 145 +++++++++++++++++
+ .../android/provider/DocumentsProvider.java   |  65 ++++++++
+ core/java/android/text/style/BulletSpan.java  |   3 +
+ .../android/media/MediaMetadataRetriever.java |   5 +-
+ 10 files changed, 392 insertions(+), 2 deletions(-)
+ create mode 100644 cmds/bootanimation/BootLog.cpp
+
+diff --git a/cmds/bootanimation/Android.mk b/cmds/bootanimation/Android.mk
+index 8c46b212..ebf80cb0 100644
+--- a/cmds/bootanimation/Android.mk
++++ b/cmds/bootanimation/Android.mk
+@@ -3,7 +3,8 @@ include $(CLEAR_VARS)
+ 
+ LOCAL_SRC_FILES:= \
+ 	bootanimation_main.cpp \
+-	BootAnimation.cpp
++	BootAnimation.cpp \
++	BootLog.cpp
+ 
+ LOCAL_CFLAGS += -DGL_GLEXT_PROTOTYPES -DEGL_EGLEXT_PROTOTYPES
+ 
+diff --git a/cmds/bootanimation/BootLog.cpp b/cmds/bootanimation/BootLog.cpp
+new file mode 100644
+index 00000000..0a0d0538
+--- /dev/null
++++ b/cmds/bootanimation/BootLog.cpp
+@@ -0,0 +1,146 @@
++/*
++ * jbr: boot log screen. Replaces the boot animation (user request 2026-12-08): while the system boots, the last lines of `logcat` are
++ * drawn on the screen (green = info, yellow = warning, red = error).  persist.jbr.bootlog=0 brings the stock animation back.
++ * Runs inside the `bootanim` service, which SurfaceFlinger starts as soon as it is up and which is told to stop (service.bootanim.exit=1)
++ * when the home screen is ready.  Software drawing only (Skia on a locked surface): no GL, so it works on every GPU, including the emulator.
++ */
++#define LOG_TAG "BootLog"
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <errno.h>
++#include <signal.h>
++#include <sys/types.h>
++#include <sys/wait.h>
++
++#include <cutils/properties.h>
++#include <utils/Log.h>
++#include <binder/ProcessState.h>
++#include <ui/PixelFormat.h>
++#include <ui/DisplayInfo.h>
++#include <gui/ISurfaceComposer.h>
++#include <gui/Surface.h>
++#include <gui/SurfaceComposerClient.h>
++
++#include <core/SkBitmap.h>
++#include <core/SkCanvas.h>
++#include <core/SkPaint.h>
++#include <core/SkTypeface.h>
++
++namespace android {
++
++enum { MAX_LINES = 256, LINE_LEN = 192 };
++
++static char sLines[MAX_LINES][LINE_LEN];
++static int sCount = 0;                       // number of lines ever added
++
++static void addLine(const char* s, size_t n) {
++    char* d = sLines[sCount % MAX_LINES];
++    if (n >= LINE_LEN) n = LINE_LEN - 1;
++    memcpy(d, s, n);
++    d[n] = 0;
++    sCount++;
++}
++
++static SkColor colorFor(const char* line) {
++    switch (line[0]) {
++        case 'E': case 'F': return SkColorSetRGB(255, 96, 96);
++        case 'W': return SkColorSetRGB(255, 214, 64);
++        case 'I': return SkColorSetRGB(120, 230, 120);
++        default:  return SkColorSetRGB(170, 170, 170);
++    }
++}
++
++int jbrRunBootLog() {
++    sp<ProcessState> proc(ProcessState::self());
++    proc->startThreadPool();
++
++    sp<SurfaceComposerClient> client = new SurfaceComposerClient();
++    if (client->initCheck() != NO_ERROR) return 1;
++    sp<IBinder> dtoken(SurfaceComposerClient::getBuiltInDisplay(ISurfaceComposer::eDisplayIdMain));
++    DisplayInfo dinfo;
++    if (SurfaceComposerClient::getDisplayInfo(dtoken, &dinfo) != NO_ERROR) return 1;
++
++    sp<SurfaceControl> control = client->createSurface(String8("BootLog"), dinfo.w, dinfo.h, PIXEL_FORMAT_RGBX_8888);
++    if (control == NULL || !control->isValid()) return 1;
++    SurfaceComposerClient::openGlobalTransaction();
++    control->setLayer(0x40000000);
++    SurfaceComposerClient::closeGlobalTransaction();
++    sp<Surface> surface = control->getSurface();
++
++    int pfd[2];
++    if (pipe(pfd) != 0) return 1;
++    pid_t child = fork();
++    if (child < 0) { ALOGE("cannot fork logcat"); return 1; }
++    if (child == 0) {
++        dup2(pfd[1], 1); dup2(pfd[1], 2);
++        close(pfd[0]); close(pfd[1]);
++        execl("/system/bin/logcat", "logcat", "-v", "brief", (char*) NULL);
++        _exit(127);
++    }
++    close(pfd[1]);
++    int fd = pfd[0];
++    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
++
++    const float ts = dinfo.w / 60.0f < 11.0f ? 11.0f : dinfo.w / 60.0f;
++    const float lineH = ts * 1.18f;
++    SkPaint paint;
++    paint.setAntiAlias(false);
++    paint.setTextSize(SkFloatToScalar(ts));
++    SkTypeface* tf = SkTypeface::CreateFromName("monospace", SkTypeface::kNormal);
++    if (tf) { paint.setTypeface(tf); tf->unref(); }
++    const int rows = (int) (dinfo.h / lineH) - 1;
++    const int cols = (int) (dinfo.w / (ts * 0.6f));
++
++    char buf[1024];
++    char partial[LINE_LEN]; size_t plen = 0;
++    int drawn = -1;
++    char exitProp[PROPERTY_VALUE_MAX];
++    for (;;) {
++        struct pollfd p = { fd, POLLIN, 0 };
++        poll(&p, 1, 250);
++        ssize_t n;
++        while ((n = read(fd, buf, sizeof(buf))) > 0) {
++            for (ssize_t i = 0; i < n; i++) {
++                if (buf[i] == '\n') { addLine(partial, plen); plen = 0; }
++                else if (buf[i] != '\r' && plen < LINE_LEN - 1) partial[plen++] = buf[i];
++            }
++        }
++        if (n == 0) break;                                     // logcat ended
++        if (n < 0 && errno != EAGAIN && errno != EINTR) break;
++
++        if (sCount != drawn) {
++            Surface::SurfaceInfo info;
++            if (surface->lock(&info, NULL) == NO_ERROR) {
++                SkBitmap bm;
++                bm.setConfig(SkBitmap::kARGB_8888_Config, info.w, info.h, info.s * 4);
++                bm.setPixels(info.bits);
++                SkCanvas canvas(bm);
++                canvas.drawColor(SK_ColorBLACK);
++                int first = sCount > rows ? sCount - rows : 0;
++                float y = lineH;
++                for (int i = first; i < sCount; i++, y += lineH) {
++                    const char* l = sLines[i % MAX_LINES];
++                    size_t len = strlen(l);
++                    if ((int) len > cols) len = cols;
++                    paint.setColor(colorFor(l));
++                    canvas.drawText(l, len, SkFloatToScalar(2.0f), SkFloatToScalar(y), paint);
++                }
++                surface->unlockAndPost();
++                drawn = sCount;
++            }
++        }
++        property_get("service.bootanim.exit", exitProp, "0");
++        if (atoi(exitProp) == 1) break;
++    }
++    kill(child, SIGKILL);
++    waitpid(child, NULL, 0);
++    close(fd);
++    return 0;
++}
++
++}  // namespace android
+diff --git a/cmds/bootanimation/bootanimation_main.cpp b/cmds/bootanimation/bootanimation_main.cpp
+index 417e138b..9d82f2bf 100644
+--- a/cmds/bootanimation/bootanimation_main.cpp
++++ b/cmds/bootanimation/bootanimation_main.cpp
+@@ -34,6 +34,8 @@
+ 
+ using namespace android;
+ 
++namespace android { int jbrRunBootLog(); }   // BootLog.cpp
++
+ // ---------------------------------------------------------------------------
+ 
+ int main(int argc, char** argv)
+@@ -46,6 +48,9 @@ int main(int argc, char** argv)
+     property_get("debug.sf.nobootanimation", value, "0");
+     int noBootAnimation = atoi(value);
+     ALOGI_IF(noBootAnimation,  "boot animation disabled");
++    char bootlog[PROPERTY_VALUE_MAX];
++    property_get("persist.jbr.bootlog", bootlog, "1");        // jbr: logcat on the screen instead of the animation
++    if (!noBootAnimation && atoi(bootlog)) return jbrRunBootLog();
+     if (!noBootAnimation) {
+ 
+         sp<ProcessState> proc(ProcessState::self());
+diff --git a/core/java/android/app/AppOpsManager.java b/core/java/android/app/AppOpsManager.java
+index 0255940b..f4ffb261 100644
+--- a/core/java/android/app/AppOpsManager.java
++++ b/core/java/android/app/AppOpsManager.java
+@@ -15,6 +15,10 @@ public class AppOpsManager {
+ 
+     public int checkOp(String op, int uid, String packageName) { return MODE_ALLOWED; }
+     public int checkOpNoThrow(String op, int uid, String packageName) { return MODE_ALLOWED; }
++    public int unsafeCheckOp(String op, int uid, String packageName) { return MODE_ALLOWED; }          // jbr [compat API 29]
++    public int unsafeCheckOpNoThrow(String op, int uid, String packageName) { return MODE_ALLOWED; }
++    public int unsafeCheckOpRaw(String op, int uid, String packageName) { return MODE_ALLOWED; }
++    public int unsafeCheckOpRawNoThrow(String op, int uid, String packageName) { return MODE_ALLOWED; }
+     public int noteOp(String op, int uid, String packageName) { return MODE_ALLOWED; }
+     public int noteProxyOp(String op, String proxiedPackageName) { return MODE_ALLOWED; }   // jbr [compat API 23]
+     public int noteProxyOpNoThrow(String op, String proxiedPackageName) { return MODE_ALLOWED; }
+diff --git a/core/java/android/app/Notification.java b/core/java/android/app/Notification.java
+index 8c445912..983e7c0d 100644
+--- a/core/java/android/app/Notification.java
++++ b/core/java/android/app/Notification.java
+@@ -2723,6 +2723,8 @@ public class Notification implements Parcelable
+      * @hide
+      */
+     public android.graphics.drawable.Icon getSmallIcon() { return null; }
++    /** jbr compat API 23: the large icon bitmap as an Icon. */
++    public android.graphics.drawable.Icon getLargeIcon() { return largeIcon == null ? null : android.graphics.drawable.Icon.createWithBitmap(largeIcon); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/os/storage/StorageVolume.java b/core/java/android/os/storage/StorageVolume.java
+index 177a9554..b75c1b7f 100644
+--- a/core/java/android/os/storage/StorageVolume.java
++++ b/core/java/android/os/storage/StorageVolume.java
+@@ -89,6 +89,22 @@ public class StorageVolume implements Parcelable {
+      *
+      * @return the mount path
+      */
++    /** jbr compat API 24: the mount state of this volume ({@link android.os.Environment#MEDIA_MOUNTED} etc.). */
++    public String getState() {
++        return isPrimary() ? android.os.Environment.getExternalStorageState() : android.os.Environment.MEDIA_MOUNTED;
++    }
++
++    /** jbr compat API 24: no volume UUIDs on this platform (the primary volume answers null like on A10). */
++    public String getUuid() { return null; }
++
++    /** jbr compat API 29: lets the user pick a directory on this volume with the document tree picker. */
++    public android.content.Intent createOpenDocumentTreeIntent() {
++        return new android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT_TREE);
++    }
++
++    /** jbr compat API 24: directory access requests were replaced by the document tree picker. */
++    public android.content.Intent createAccessIntent(String directoryName) { return null; }
++
+     public String getPath() {
+         return mPath.toString();
+     }
+diff --git a/core/java/android/provider/DocumentsContract.java b/core/java/android/provider/DocumentsContract.java
+index c9fe1d5f..c2d67047 100644
+--- a/core/java/android/provider/DocumentsContract.java
++++ b/core/java/android/provider/DocumentsContract.java
+@@ -513,8 +513,25 @@ public final class DocumentsContract {
+     /** {@hide} */
+     public static final String METHOD_DELETE_DOCUMENT = "android:deleteDocument";
+ 
++    /** {@hide} */
++    public static final String METHOD_COPY_DOCUMENT = "android:copyDocument";
++    /** {@hide} */
++    public static final String METHOD_MOVE_DOCUMENT = "android:moveDocument";
++    /** {@hide} */
++    public static final String METHOD_REMOVE_DOCUMENT = "android:removeDocument";
++    /** {@hide} */
++    public static final String METHOD_EJECT_ROOT = "android:ejectRoot";
++    /** {@hide} */
++    public static final String METHOD_FIND_DOCUMENT_PATH = "android:findDocumentPath";
++
+     /** {@hide} */
+     public static final String EXTRA_URI = "uri";
++    /** {@hide} */
++    public static final String EXTRA_PARENT_URI = "parentUri";
++    /** {@hide} */
++    public static final String EXTRA_TARGET_URI = "android.content.extra.TARGET_URI";
++    /** {@hide} */
++    public static final String EXTRA_RESULT = "result";
+ 
+     private static final String PATH_ROOT = "root";
+     private static final String PATH_RECENT = "recent";
+@@ -981,6 +998,134 @@ public final class DocumentsContract {
+         }
+     }
+ 
++    /**
++     * jbr compat API 24: copy a document to another directory (same provider).
++     *
++     * @return the new document, or null if the copy failed
++     */
++    public static Uri copyDocument(ContentResolver resolver, Uri sourceDocumentUri, Uri targetParentDocumentUri)
++            throws FileNotFoundException {
++        final ContentProviderClient client = resolver.acquireUnstableContentProviderClient(sourceDocumentUri.getAuthority());
++        try {
++            final Bundle in = new Bundle();
++            in.putParcelable(EXTRA_URI, sourceDocumentUri);
++            in.putParcelable(EXTRA_TARGET_URI, targetParentDocumentUri);
++            final Bundle out = client.call(METHOD_COPY_DOCUMENT, null, in);
++            return out == null ? null : (Uri) out.getParcelable(EXTRA_URI);
++        } catch (Exception e) {
++            Log.w(TAG, "Failed to copy document", e);
++            return null;
++        } finally {
++            ContentProviderClient.releaseQuietly(client);
++        }
++    }
++
++    /** jbr compat API 24: move a document to another directory (same provider). */
++    public static Uri moveDocument(ContentResolver resolver, Uri sourceDocumentUri, Uri sourceParentDocumentUri,
++            Uri targetParentDocumentUri) throws FileNotFoundException {
++        final ContentProviderClient client = resolver.acquireUnstableContentProviderClient(sourceDocumentUri.getAuthority());
++        try {
++            final Bundle in = new Bundle();
++            in.putParcelable(EXTRA_URI, sourceDocumentUri);
++            in.putParcelable(EXTRA_PARENT_URI, sourceParentDocumentUri);
++            in.putParcelable(EXTRA_TARGET_URI, targetParentDocumentUri);
++            final Bundle out = client.call(METHOD_MOVE_DOCUMENT, null, in);
++            return out == null ? null : (Uri) out.getParcelable(EXTRA_URI);
++        } catch (Exception e) {
++            Log.w(TAG, "Failed to move document", e);
++            return null;
++        } finally {
++            ContentProviderClient.releaseQuietly(client);
++        }
++    }
++
++    /** jbr compat API 24: remove a document from one parent (deletes it when it has no other parent). */
++    public static boolean removeDocument(ContentResolver resolver, Uri documentUri, Uri parentDocumentUri)
++            throws FileNotFoundException {
++        final ContentProviderClient client = resolver.acquireUnstableContentProviderClient(documentUri.getAuthority());
++        try {
++            final Bundle in = new Bundle();
++            in.putParcelable(EXTRA_URI, documentUri);
++            in.putParcelable(EXTRA_PARENT_URI, parentDocumentUri);
++            client.call(METHOD_REMOVE_DOCUMENT, null, in);
++            return true;
++        } catch (Exception e) {
++            Log.w(TAG, "Failed to remove document", e);
++            return false;
++        } finally {
++            ContentProviderClient.releaseQuietly(client);
++        }
++    }
++
++    /** jbr compat API 29: eject a removable root. */
++    public static void ejectRoot(ContentResolver resolver, Uri rootUri) {
++        final ContentProviderClient client = resolver.acquireUnstableContentProviderClient(rootUri.getAuthority());
++        try {
++            final Bundle in = new Bundle();
++            in.putParcelable(EXTRA_URI, rootUri);
++            client.call(METHOD_EJECT_ROOT, null, in);
++        } catch (Exception e) {
++            Log.w(TAG, "Failed to eject", e);
++        } finally {
++            ContentProviderClient.releaseQuietly(client);
++        }
++    }
++
++    /** jbr compat API 26: path from a root (or the tree root) to a document; null when the provider cannot tell. */
++    public static Path findDocumentPath(ContentResolver resolver, Uri treeUri) throws FileNotFoundException {
++        final ContentProviderClient client = resolver.acquireUnstableContentProviderClient(treeUri.getAuthority());
++        try {
++            final Bundle in = new Bundle();
++            in.putParcelable(EXTRA_URI, treeUri);
++            final Bundle out = client.call(METHOD_FIND_DOCUMENT_PATH, null, in);
++            return out == null ? null : (Path) out.getParcelable(EXTRA_RESULT);
++        } catch (Exception e) {
++            Log.w(TAG, "Failed to find path", e);
++            return null;
++        } finally {
++            ContentProviderClient.releaseQuietly(client);
++        }
++    }
++
++    /** jbr compat API 29: is this a {@code content://authority/root/id} URI? */
++    public static boolean isRootUri(Context context, Uri uri) {
++        final java.util.List<String> p = uri == null ? null : uri.getPathSegments();
++        return p != null && p.size() == 2 && PATH_ROOT.equals(p.get(0)) && ContentResolver.SCHEME_CONTENT.equals(uri.getScheme());
++    }
++
++    /** jbr compat API 29: is this a {@code content://authority/root} URI? */
++    public static boolean isRootsUri(Context context, Uri uri) {
++        final java.util.List<String> p = uri == null ? null : uri.getPathSegments();
++        return p != null && p.size() == 1 && PATH_ROOT.equals(p.get(0)) && ContentResolver.SCHEME_CONTENT.equals(uri.getScheme());
++    }
++
++    /** jbr compat API 26: the path of a document inside a provider. */
++    public static final class Path implements android.os.Parcelable {
++        private final String mRootId;
++        private final java.util.List<String> mPath;
++
++        public Path(String rootId, java.util.List<String> path) {
++            if (path == null || path.isEmpty()) throw new IllegalArgumentException("path must have at least one element");
++            mRootId = rootId;
++            mPath = path;
++        }
++
++        public String getRootId() { return mRootId; }
++        public java.util.List<String> getPath() { return mPath; }
++
++        @Override public boolean equals(Object o) {
++            return o instanceof Path && ((Path) o).mPath.equals(mPath) && (mRootId == null ? ((Path) o).mRootId == null : mRootId.equals(((Path) o).mRootId));
++        }
++        @Override public int hashCode() { return mPath.hashCode() * 31 + (mRootId == null ? 0 : mRootId.hashCode()); }
++        @Override public String toString() { return "DocumentsContract.Path{rootId=" + mRootId + ", path=" + mPath + "}"; }
++        public int describeContents() { return 0; }
++        public void writeToParcel(android.os.Parcel dest, int flags) { dest.writeString(mRootId); dest.writeStringList(mPath); }
++        public static final android.os.Parcelable.Creator<Path> CREATOR = new android.os.Parcelable.Creator<Path>() {
++            public Path createFromParcel(android.os.Parcel in) { return new Path(in.readString(), in.createStringArrayList()); }
++            public Path[] newArray(int size) { return new Path[size]; }
++        };
++    }
++
+     /** {@hide} */
+     public static void deleteDocument(ContentProviderClient client, Uri documentUri)
+             throws RemoteException {
+diff --git a/core/java/android/provider/DocumentsProvider.java b/core/java/android/provider/DocumentsProvider.java
+index 29d512ff..2443db8c 100644
+--- a/core/java/android/provider/DocumentsProvider.java
++++ b/core/java/android/provider/DocumentsProvider.java
+@@ -18,6 +18,7 @@ package android.provider;
+ 
+ import static android.provider.DocumentsContract.METHOD_CREATE_DOCUMENT;
+ import static android.provider.DocumentsContract.METHOD_DELETE_DOCUMENT;
++import static android.provider.DocumentsContract.METHOD_EJECT_ROOT;
+ import static android.provider.DocumentsContract.METHOD_RENAME_DOCUMENT;
+ import static android.provider.DocumentsContract.buildDocumentUri;
+ import static android.provider.DocumentsContract.buildDocumentUriMaybeUsingTree;
+@@ -627,6 +628,13 @@ public abstract class DocumentsProvider extends ContentProvider {
+         }
+ 
+         final Context context = getContext();
++        if (METHOD_EJECT_ROOT.equals(method)) {   // jbr: the argument is a root URI, not a document URI
++            final Uri rootUri = extras.getParcelable(DocumentsContract.EXTRA_URI);
++            if (!mAuthority.equals(rootUri.getAuthority())) throw new SecurityException("Requested authority " + rootUri.getAuthority() + " doesn't match provider " + mAuthority);
++            getContext().enforceCallingOrSelfPermission("android.permission.MANAGE_DOCUMENTS", null);
++            ejectRoot(rootUri.getPathSegments().get(1));
++            return new Bundle();
++        }
+         final Uri documentUri = extras.getParcelable(DocumentsContract.EXTRA_URI);
+         final String authority = documentUri.getAuthority();
+         final String documentId = DocumentsContract.getDocumentId(documentUri);
+@@ -677,6 +685,37 @@ public abstract class DocumentsProvider extends ContentProvider {
+                     revokeDocumentPermission(documentId);
+                 }
+ 
++            } else if (DocumentsContract.METHOD_COPY_DOCUMENT.equals(method)) {
++                final Uri targetUri = extras.getParcelable(DocumentsContract.EXTRA_TARGET_URI);
++                final String targetId = DocumentsContract.getDocumentId(targetUri);
++                enforceTree(targetUri);
++                context.enforceCallingOrSelfUriPermission(documentUri, Intent.FLAG_GRANT_READ_URI_PERMISSION, "Copy source");
++                enforceWritePermissionInner(targetUri, null);
++                final String newId = copyDocument(documentId, targetId);
++                out.putParcelable(DocumentsContract.EXTRA_URI, buildDocumentUriMaybeUsingTree(targetUri, newId));
++
++            } else if (DocumentsContract.METHOD_MOVE_DOCUMENT.equals(method)) {
++                final Uri parentUri = extras.getParcelable(DocumentsContract.EXTRA_PARENT_URI);
++                final Uri targetUri = extras.getParcelable(DocumentsContract.EXTRA_TARGET_URI);
++                enforceTree(parentUri);
++                enforceTree(targetUri);
++                enforceWritePermissionInner(documentUri, null);
++                enforceWritePermissionInner(targetUri, null);
++                final String newId = moveDocument(documentId, DocumentsContract.getDocumentId(parentUri), DocumentsContract.getDocumentId(targetUri));
++                out.putParcelable(DocumentsContract.EXTRA_URI, buildDocumentUriMaybeUsingTree(targetUri, newId));
++                revokeDocumentPermission(documentId);
++
++            } else if (DocumentsContract.METHOD_REMOVE_DOCUMENT.equals(method)) {
++                final Uri parentUri = extras.getParcelable(DocumentsContract.EXTRA_PARENT_URI);
++                enforceTree(parentUri);
++                enforceWritePermissionInner(documentUri, null);
++                removeDocument(documentId, DocumentsContract.getDocumentId(parentUri));
++                revokeDocumentPermission(documentId);
++
++            } else if (DocumentsContract.METHOD_FIND_DOCUMENT_PATH.equals(method)) {
++                final String parentId = DocumentsContract.isTreeUri(documentUri) ? DocumentsContract.getTreeDocumentId(documentUri) : null;
++                out.putParcelable(DocumentsContract.EXTRA_RESULT, findDocumentPath(parentId, documentId));
++
+             } else if (METHOD_DELETE_DOCUMENT.equals(method)) {
+                 enforceWritePermissionInner(documentUri, null);
+                 deleteDocument(documentId);
+@@ -693,6 +732,32 @@ public abstract class DocumentsProvider extends ContentProvider {
+         return out;
+     }
+ 
++    /** jbr compat API 24: copy a document into another directory; returns the new document id. */
++    public String copyDocument(String sourceDocumentId, String targetParentDocumentId) throws FileNotFoundException {
++        throw new UnsupportedOperationException("Copy not supported");
++    }
++
++    /** jbr compat API 24: move a document; returns the new document id (may be the same). */
++    public String moveDocument(String sourceDocumentId, String sourceParentDocumentId, String targetParentDocumentId)
++            throws FileNotFoundException {
++        throw new UnsupportedOperationException("Move not supported");
++    }
++
++    /** jbr compat API 24: remove a document from a parent. */
++    public void removeDocument(String documentId, String parentDocumentId) throws FileNotFoundException {
++        throw new UnsupportedOperationException("Remove not supported");
++    }
++
++    /** jbr compat API 26: path of a document (parentDocumentId may be null = from the root). */
++    public DocumentsContract.Path findDocumentPath(String parentDocumentId, String childDocumentId) throws FileNotFoundException {
++        throw new UnsupportedOperationException("findDocumentPath not supported.");
++    }
++
++    /** jbr compat API 29: eject a removable root. */
++    public void ejectRoot(String rootId) {
++        throw new UnsupportedOperationException("Eject not supported");
++    }
++
+     /**
+      * Revoke any active permission grants for the given
+      * {@link Document#COLUMN_DOCUMENT_ID}, usually called when a document
+diff --git a/core/java/android/text/style/BulletSpan.java b/core/java/android/text/style/BulletSpan.java
+index 6ab7be08..bfe2d965 100644
+--- a/core/java/android/text/style/BulletSpan.java
++++ b/core/java/android/text/style/BulletSpan.java
+@@ -31,6 +31,9 @@ public class BulletSpan implements LeadingMarginSpan, ParcelableSpan {
+     private final boolean mWantColor;
+     private final int mColor;
+ 
++    /** jbr compat API 28 */
++    public int getColor() { return mColor; }
++
+     private static final int BULLET_RADIUS = 3;
+     private static Path sBulletPath = null;
+     public static final int STANDARD_GAP_WIDTH = 2;
+diff --git a/media/java/android/media/MediaMetadataRetriever.java b/media/java/android/media/MediaMetadataRetriever.java
+index 483be765..b972c0c4 100644
+--- a/media/java/android/media/MediaMetadataRetriever.java
++++ b/media/java/android/media/MediaMetadataRetriever.java
+@@ -33,8 +33,11 @@ import java.util.Map;
+  * MediaMetadataRetriever class provides a unified interface for retrieving
+  * frame and meta data from an input media file.
+  */
+-public class MediaMetadataRetriever
++public class MediaMetadataRetriever implements AutoCloseable   // jbr [compat API 29]
+ {
++    /** jbr compat API 29: AutoCloseable. */
++    public void close() { release(); }
++
+     static {
+         System.loadLibrary("media_jni");
+         native_init();
+-- 
+2.56.1
+

@@ -1,0 +1,778 @@
+=== FILE: com/jbr/selftest/tests/MiscJavaTests.java ===
+package com.jbr.selftest.tests;
+
+import static com.jbr.selftest.JbrCheck.*;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.BufferedReader;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.EOFException;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.NotSerializableException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
+import java.io.PrintWriter;
+import java.io.RandomAccessFile;
+import java.io.StringReader;
+import java.io.StringWriter;
+import java.net.IDN;
+import java.net.MalformedURLException;
+import java.net.URI;
+import java.net.URL;
+import java.net.URLDecoder;
+import java.net.URLEncoder;
+import java.net.UnsupportedEncodingException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.BufferUnderflowException;
+import java.nio.CharBuffer;
+import java.nio.InvalidMarkException;
+import java.nio.ReadOnlyBufferException;
+import java.nio.charset.Charset;
+import java.nio.charset.IllegalCharsetNameException;
+import java.nio.charset.UnsupportedCharsetException;
+import java.text.DateFormat;
+import java.text.DecimalFormat;
+import java.text.DecimalFormatSymbols;
+import java.text.MessageFormat;
+import java.text.NumberFormat;
+import java.text.ParseException;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Date;
+import java.util.IllegalFormatConversionException;
+import java.util.InputMismatchException;
+import java.util.List;
+import java.util.ListResourceBundle;
+import java.util.Locale;
+import java.util.Map;
+import java.util.MissingFormatArgumentException;
+import java.util.MissingResourceException;
+import java.util.NoSuchElementException;
+import java.util.PropertyResourceBundle;
+import java.util.ResourceBundle;
+import java.util.Scanner;
+import java.util.StringTokenizer;
+import java.util.TimeZone;
+import java.util.UnknownFormatConversionException;
+import java.util.concurrent.TimeUnit;
+import java.util.logging.Filter;
+import java.util.logging.Formatter;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.zip.Adler32;
+import java.util.zip.CRC32;
+
+/**
+ * Self tests for the "misc Java" area: checksums, buffers, charsets, java.io,
+ * java.net, string builders/format, java.text, Scanner, StringTokenizer, regex,
+ * logging with ResourceBundle and Process/ProcessBuilder.
+ */
+public class MiscJavaTests {
+
+    // ---------------------------------------------------------------- helpers
+
+    private interface ThrowingRunnable {
+        void run() throws Throwable;
+    }
+
+    private static void expectThrows(String message, Class<? extends Throwable> expected,
+            ThrowingRunnable runnable) {
+        try {
+            runnable.run();
+        } catch (Throwable thrown) {
+            if (expected.isInstance(thrown)) {
+                return;
+            }
+            fail(message + ": expected " + expected.getName() + " but got " + thrown);
+            return;
+        }
+        fail(message + ": expected " + expected.getName() + " but nothing was thrown");
+    }
+
+    private static String readFully(InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buffer = new byte[512];
+        int read;
+        while ((read = in.read(buffer)) != -1) {
+            out.write(buffer, 0, read);
+        }
+        return new String(out.toByteArray(), "UTF-8");
+    }
+
+    private static String readFile(File file) throws IOException {
+        InputStream in = new FileInputStream(file);
+        try {
+            return readFully(in);
+        } finally {
+            in.close();
+        }
+    }
+
+    private static final class CapturingHandler extends Handler {
+        final List<LogRecord> records = new ArrayList<LogRecord>();
+
+        @Override
+        public void publish(LogRecord record) {
+            records.add(record);
+        }
+
+        @Override
+        public void flush() {
+        }
+
+        @Override
+        public void close() {
+        }
+    }
+
+    private static final class RejectAllFilter implements Filter {
+        public boolean isLoggable(LogRecord record) {
+            return false;
+        }
+    }
+
+    private static final class TestBundle extends ListResourceBundle {
+        @Override
+        protected Object[][] getContents() {
+            return new Object[][] {
+                    { "greeting", "hello" },
+                    { "number", Integer.valueOf(7) },
+                    { "array", new String[] { "a", "b" } },
+            };
+        }
+    }
+
+    // -------------------------------------------------------------- checksums
+
+    public void testCrc32KnownValue() throws Exception {
+        CRC32 crc = new CRC32();
+        crc.update("123456789".getBytes("UTF-8"));
+        assertEquals("CRC32 of 123456789", 3421780262L, crc.getValue());
+    }
+
+    public void testAdler32KnownValue() throws Exception {
+        Adler32 adler = new Adler32();
+        adler.update("123456789".getBytes("UTF-8"));
+        assertEquals("Adler32 of 123456789", 152961502L, adler.getValue());
+    }
+
+    public void testCrc32InitialAndReset() {
+        CRC32 crc = new CRC32();
+        assertEquals("initial CRC32 value", 0L, crc.getValue());
+        crc.update(1);
+        assertTrue("CRC32 changes after update", crc.getValue() != 0L);
+        crc.reset();
+        assertEquals("CRC32 after reset", 0L, crc.getValue());
+    }
+
+    public void testAdler32InitialAndReset() {
+        Adler32 adler = new Adler32();
+        assertEquals("initial Adler32 value", 1L, adler.getValue());
+        adler.update(2);
+        assertTrue("Adler32 changes after update", adler.getValue() != 1L);
+        adler.reset();
+        assertEquals("Adler32 after reset", 1L, adler.getValue());
+    }
+
+    public void testCrc32UpdateIntMatchesBytes() {
+        CRC32 fromBytes = new CRC32();
+        fromBytes.update(new byte[] { (byte) 0x7f, (byte) 0x80 });
+        CRC32 fromInts = new CRC32();
+        fromInts.update(0x7f);
+        fromInts.update(0x80);
+        assertEquals("CRC32 update(int) per byte", fromBytes.getValue(), fromInts.getValue());
+    }
+
+    public void testCrc32OffsetAndCount() {
+        byte[] data = { 1, 2, 3, 4, 5 };
+        CRC32 partial = new CRC32();
+        partial.update(data, 1, 3);
+        CRC32 reference = new CRC32();
+        reference.update(new byte[] { 2, 3, 4 });
+        assertEquals("CRC32 respects offset/count", reference.getValue(), partial.getValue());
+    }
+
+    public void testCrc32InvalidRangeThrows() {
+        final CRC32 crc = new CRC32();
+        expectThrows("CRC32.update offset beyond length", ArrayIndexOutOfBoundsException.class,
+                () -> crc.update(new byte[2], 1, 5));
+        expectThrows("CRC32.update negative count", ArrayIndexOutOfBoundsException.class,
+                () -> crc.update(new byte[2], 0, -1));
+    }
+
+    public void testCrc32UpdateByteBufferMatchesArray() throws Exception {
+        byte[] data = "The quick brown fox".getBytes("UTF-8");
+        CRC32 fromArray = new CRC32();
+        fromArray.update(data);
+        CRC32 fromBuffer = new CRC32();
+        fromBuffer.update(ByteBuffer.wrap(data));
+        assertEquals("CRC32 of ByteBuffer equals byte[]", fromArray.getValue(), fromBuffer.getValue());
+    }
+
+    public void testCrc32UpdateDirectByteBuffer() throws Exception {
+        byte[] data = "direct".getBytes("UTF-8");
+        ByteBuffer direct = ByteBuffer.allocateDirect(data.length);
+        direct.put(data);
+        direct.flip();
+        CRC32 crc = new CRC32();
+        crc.update(direct);
+        CRC32 reference = new CRC32();
+        reference.update(data);
+        assertEquals("CRC32 of direct ByteBuffer", reference.getValue(), crc.getValue());
+    }
+
+    public void testCrc32UpdateByteBufferHonoursPosition() {
+        byte[] data = { 9, 8, 7, 6, 5 };
+        ByteBuffer slice = ByteBuffer.wrap(data, 1, 3);
+        CRC32 crc = new CRC32();
+        crc.update(slice);
+        CRC32 reference = new CRC32();
+        reference.update(new byte[] { 8, 7, 6 });
+        assertEquals("CRC32 uses remaining bytes", reference.getValue(), crc.getValue());
+    }
+
+    public void testAdler32UpdateByteBufferMatchesArray() throws Exception {
+        byte[] data = "adler buffer".getBytes("UTF-8");
+        Adler32 fromArray = new Adler32();
+        fromArray.update(data);
+        Adler32 fromBuffer = new Adler32();
+        fromBuffer.update(ByteBuffer.wrap(data));
+        assertEquals("Adler32 of ByteBuffer equals byte[]", fromArray.getValue(), fromBuffer.getValue());
+    }
+
+    public void testAdler32EmptyBufferKeepsValue() {
+        Adler32 adler = new Adler32();
+        adler.update(ByteBuffer.allocate(4));
+        assertEquals("Adler32 empty buffer", 1L, adler.getValue());
+    }
+
+    // ------------------------------------------------------------- byte buffer
+
+    public void testByteBufferAllocateDefaults() {
+        ByteBuffer buffer = ByteBuffer.allocate(10);
+        assertEquals("capacity", 10L, buffer.capacity());
+        assertEquals("limit", 10L, buffer.limit());
+        assertEquals("position", 0L, buffer.position());
+        assertEquals("remaining", 10L, buffer.remaining());
+        assertTrue("hasArray", buffer.hasArray());
+        assertEquals("arrayOffset", 0L, buffer.arrayOffset());
+        assertFalse("isReadOnly", buffer.isReadOnly());
+        assertFalse("isDirect", buffer.isDirect());
+        assertEquals("default order", ByteOrder.BIG_ENDIAN, buffer.order());
+    }
+
+    public void testByteBufferPutFlipGet() {
+        ByteBuffer buffer = ByteBuffer.allocate(4);
+        buffer.put((byte) 1);
+        buffer.put((byte) 2);
+        assertEquals("position after put", 2L, buffer.position());
+        buffer.flip();
+        assertEquals("limit after flip", 2L, buffer.limit());
+        assertEquals("position after flip", 0L, buffer.position());
+        assertEquals("first byte", 1L, buffer.get());
+        assertEquals("remaining", 1L, buffer.remaining());
+        assertEquals("second byte", 2L, buffer.get());
+        assertFalse("hasRemaining", buffer.hasRemaining());
+    }
+
+    public void testByteBufferUnderflow() {
+        final ByteBuffer buffer = ByteBuffer.wrap(new byte[] { 1 });
+        buffer.get();
+        expectThrows("get past limit", BufferUnderflowException.class, () -> buffer.get());
+    }
+
+    public void testByteBufferMarkReset() {
+        ByteBuffer buffer = ByteBuffer.wrap(new byte[] { 1, 2, 3 });
+        buffer.get();
+        buffer.mark();
+        buffer.get();
+        buffer.reset();
+        assertEquals("position after reset", 1L, buffer.position());
+    }
+
+    public void testByteBufferResetWithoutMark() {
+        final ByteBuffer buffer = ByteBuffer.wrap(new byte[] { 1 });
+        expectThrows("reset without mark", InvalidMarkException.class, () -> buffer.reset());
+    }
+
+    public void testByteBufferRewindDiscardsMark() {
+        final ByteBuffer buffer = ByteBuffer.wrap(new byte[] { 1, 2, 3 });
+        buffer.mark();
+        buffer.get();
+        buffer.rewind();
+        assertEquals("position after rewind", 0L, buffer.position());
+        expectThrows("mark discarded by rewind", InvalidMarkException.class, () -> buffer.reset());
+    }
+
+    public void testByteBufferClear() {
+        ByteBuffer buffer = ByteBuffer.wrap(new byte[] { 1, 2, 3 });
+        buffer.get();
+        buffer.clear();
+        assertEquals("position after clear", 0L, buffer.position());
+        assertEquals("limit after clear", 3L, buffer.limit());
+    }
+
+    public void testByteBufferCompact() {
+        ByteBuffer buffer = ByteBuffer.wrap(new byte[] { 1, 2, 3, 4 });
+        buffer.get();
+        buffer.compact();
+        assertEquals("position after compact", 3L, buffer.position());
+        assertEquals("limit after compact", 4L, buffer.limit());
+        assertEquals("shifted byte 0", 2L, buffer.get(0));
+        assertEquals("shifted byte 1", 3L, buffer.get(1));
+    }
+
+    public void testByteBufferDuplicateSharesContent() {
+        ByteBuffer buffer = ByteBuffer.wrap(new byte[] { 1, 2, 3 });
+        buffer.position(1);
+        ByteBuffer duplicate = buffer.duplicate();
+        assertEquals("duplicate position", 1L, duplicate.position());
+        duplicate.position(2);
+        assertEquals("original position unchanged", 1L, buffer.position());
+        assertEquals("shared content", 3L, duplicate.get());
+    }
+
+    public void testByteBufferSlice() {
+        ByteBuffer buffer = ByteBuffer.wrap(new byte[] { 1, 2, 3, 4 });
+        buffer.position(2);
+        ByteBuffer slice = buffer.slice();
+        assertEquals("slice capacity", 2L, slice.capacity());
+        assertEquals("slice first byte", 3L, slice.get());
+        assertEquals("original position", 2L, buffer.position());
+    }
+
+    public void testByteBufferReadOnly() {
+        ByteBuffer readOnly = ByteBuffer.wrap(new byte[] { 1 }).asReadOnlyBuffer();
+        assertTrue("isReadOnly", readOnly.isReadOnly());
+        expectThrows("put on read-only", ReadOnlyBufferException.class, () -> readOnly.put((byte) 1));
+    }
+
+    public void testByteBufferIntRoundTrip() {
+        ByteBuffer buffer = ByteBuffer.allocate(4);
+        buffer.putInt(0x01020304);
+        assertEquals("big endian byte 0", 1L, buffer.get(0));
+        assertEquals("big endian byte 3", 4L, buffer.get(3));
+        buffer.flip();
+        assertEquals("getInt", 0x01020304L, buffer.getInt());
+    }
+
+    public void testByteBufferLittleEndian() {
+        ByteBuffer buffer = ByteBuffer.allocate(4);
+        buffer.order(ByteOrder.LITTLE_ENDIAN);
+        buffer.putInt(0x01020304);
+        assertEquals("LE byte 0", 4L, buffer.get(0));
+        assertEquals("LE byte 3", 1L, buffer.get(3));
+    }
+
+    public void testByteBufferPrimitiveRoundTrips() {
+        ByteBuffer buffer = ByteBuffer.allocate(32);
+        buffer.putShort((short) 0x1234);
+        buffer.putLong(0x0102030405060708L);
+        buffer.putFloat(1.5f);
+        buffer.putDouble(3.5);
+        buffer.putChar('A');
+        buffer.flip();
+        assertEquals("short", 0x1234L, buffer.getShort());
+        assertEquals("long", 0x0102030405060708L, buffer.getLong());
+        assertEquals("float", 1.5, buffer.getFloat(), 0.0);
+        assertEquals("double", 3.5, buffer.getDouble(), 0.0);
+        assertEquals("char", 'A', buffer.getChar());
+    }
+
+    public void testByteBufferEqualsAndCompare() {
+        ByteBuffer a = ByteBuffer.wrap(new byte[] { 1, 2, 3 });
+        ByteBuffer b = ByteBuffer.wrap(new byte[] { 1, 2, 3 });
+        assertTrue("equal buffers", a.equals(b));
+        assertEquals("equal hash codes", a.hashCode(), b.hashCode());
+        assertEquals("compareTo equal", 0L, a.compareTo(b));
+        ByteBuffer c = ByteBuffer.wrap(new byte[] { 1, 2, 4 });
+        assertTrue("compareTo less", a.compareTo(c) < 0);
+    }
+
+    public void testByteBufferWrapWithOffset() {
+        byte[] array = { 1, 2, 3, 4, 5 };
+        ByteBuffer buffer = ByteBuffer.wrap(array, 1, 3);
+        assertEquals("position", 1L, buffer.position());
+        assertEquals("limit", 4L, buffer.limit());
+        assertEquals("remaining", 3L, buffer.remaining());
+        assertEquals("first visible byte", 2L, buffer.get());
+    }
+
+    public void testByteBufferBulkGet() {
+        ByteBuffer buffer = ByteBuffer.wrap(new byte[] { 1, 2, 3 });
+        byte[] destination = new byte[3];
+        buffer.get(destination);
+        assertEquals("bulk get consumed", 3L, buffer.position());
+        assertTrue("bulk get content", Arrays.equals(new byte[] { 1, 2, 3 }, destination));
+    }
+
+    public void testByteBufferInvalidArguments() {
+        final ByteBuffer buffer = ByteBuffer.allocate(4);
+        expectThrows("negative position", IllegalArgumentException.class, () -> buffer.position(-1));
+        expectThrows("limit above capacity", IllegalArgumentException.class, () -> buffer.limit(5));
+    }
+
+    public void testDirectByteBuffer() {
+        ByteBuffer direct = ByteBuffer.allocateDirect(4);
+        assertTrue("isDirect", direct.isDirect());
+        assertFalse("direct hasArray", direct.hasArray());
+        direct.putInt(7);
+        direct.flip();
+        assertEquals("direct getInt", 7L, direct.getInt());
+    }
+
+    // ------------------------------------------------------------- char buffer
+
+    public void testCharBufferBasics() {
+        CharBuffer buffer = CharBuffer.allocate(8);
+        assertEquals("capacity", 8L, buffer.capacity());
+        buffer.put('a');
+        buffer.append("bc");
+        assertEquals("position after puts", 3L, buffer.position());
+        buffer.flip();
+        assertEquals("charAt", 'a', buffer.charAt(0));
+        assertEquals("remaining", 3L, buffer.remaining());
+        assertEquals("toString", "abc", buffer.toString());
+        buffer.get();
+        assertEquals("position after get", 1L, buffer.position());
+    }
+
+    public void testCharBufferSubSequence() {
+        CharBuffer buffer = CharBuffer.wrap("abcd");
+        assertEquals("subSequence", "bc", buffer.subSequence(1, 3).toString());
+    }
+
+    public void testCharBufferEquals() {
+        assertTrue("equal char buffers", CharBuffer.wrap("ab").equals(CharBuffer.wrap("ab")));
+        assertFalse("different char buffers", CharBuffer.wrap("ab").equals(CharBuffer.wrap("ac")));
+    }
+
+    public void testByteBufferAsCharBuffer() {
+        ByteBuffer bytes = ByteBuffer.allocate(4);
+        bytes.put((byte) 0);
+        bytes.put((byte) 'A');
+        bytes.put((byte) 0);
+        bytes.put((byte) 'B');
+        bytes.flip();
+        CharBuffer chars = bytes.asCharBuffer();
+        assertEquals("asCharBuffer length", 2L, chars.length());
+        assertEquals("first char", 'A', chars.get());
+        assertEquals("second char", 'B', chars.get());
+    }
+
+    // ---------------------------------------------------------------- charset
+
+    public void testCharsetUtf8() throws Exception {
+        Charset utf8 = Charset.forName("UTF-8");
+        assertEquals("canonical name", "UTF-8", utf8.name());
+        assertTrue("isSupported", Charset.isSupported("utf-8"));
+        byte[] bytes = "héllo".getBytes(utf8);
+        assertEquals("UTF-8 byte length", 6L, bytes.length);
+        assertEquals("round trip", "héllo", new String(bytes, utf8));
+    }
+
+    public void testCharsetEncodeDecode() throws Exception {
+        Charset utf8 = Charset.forName("UTF-8");
+        byte[] bytes = "héllo".getBytes(utf8);
+        CharBuffer decoded = utf8.decode(ByteBuffer.wrap(bytes));
+        assertEquals("decode", "héllo", decoded.toString());
+        ByteBuffer encoded = utf8.encode("héllo");
+        assertEquals("encode remaining", 6L, encoded.remaining());
+    }
+
+    public void testCharsetAsciiCannotEncodeNonAscii() {
+        Charset ascii = Charset.forName("US-ASCII");
+        assertTrue("ascii can encode abc", ascii.newEncoder().canEncode("abc"));
+        assertFalse("ascii cannot encode ü", ascii.newEncoder().canEncode("ü"));
+    }
+
+    public void testCharsetLatin1() throws Exception {
+        Charset latin1 = Charset.forName("ISO-8859-1");
+        byte[] bytes = "ü".getBytes(latin1);
+        assertEquals("latin1 length", 1L, bytes.length);
+        assertEquals("latin1 byte", 0xfcL, (long) (bytes[0] & 0xff));
+        assertEquals("latin1 round trip", "ü", new String(bytes, latin1));
+    }
+
+    public void testCharsetUtf16RoundTrip() throws Exception {
+        Charset utf16 = Charset.forName("UTF-16");
+        assertEquals("utf16 round trip", "A", new String("A".getBytes(utf16), utf16));
+    }
+
+    public void testCharsetUnknownAndIllegalNames() {
+        assertFalse("unknown charset not supported", Charset.isSupported("x-no-such"));
+        expectThrows("unknown charset", UnsupportedCharsetException.class,
+                () -> Charset.forName("x-no-such"));
+        expectThrows("illegal charset name", IllegalCharsetNameException.class,
+                () -> Charset.forName("bad name"));
+    }
+
+    public void testCharsetDefault() {
+        assertNotNull("default charset", Charset.defaultCharset());
+        assertEquals("default charset is UTF-8", "UTF-8", Charset.defaultCharset().name());
+        assertTrue("available charsets contain UTF-8", Charset.availableCharsets().containsKey("UTF-8"));
+    }
+
+    // ----------------------------------------------------------------- file io
+
+    public void testFileBasics() {
+        File file = new File("/a/b/c.txt");
+        assertEquals("getName", "c.txt", file.getName());
+        assertEquals("getParent", "/a/b", file.getParent());
+        assertEquals("getPath", "/a/b/c.txt", file.getPath());
+        assertEquals("toString", "/a/b/c.txt", file.toString());
+        assertTrue("isAbsolute", file.isAbsolute());
+    }
+
+    public void testFileRelativePath() {
+        File file = new File("dir/file.txt");
+        assertFalse("relative isAbsolute", file.isAbsolute());
+        assertEquals("parent", "dir", file.getParent());
+        assertEquals("name", "file.txt", file.getName());
+    }
+
+    public void testFileParentConstructors() {
+        assertEquals("parent child path", "/tmp/x.txt", new File("/tmp", "x.txt").getPath());
+        assertEquals("File parent dir", "/tmp/y.txt", new File(new File("/tmp"), "y.txt").getPath());
+    }
+
+    public void testFileEqualsAndCompare() {
+        assertEquals("equal files", new File("/a/b"), new File("/a/b"));
+        assertEquals("equal hash", new File("/a/b").hashCode(), new File("/a/b").hashCode());
+        assertTrue("compareTo less", new File("/a").compareTo(new File("/b")) < 0);
+        assertEquals("absolute path unchanged", "/data/local/tmp/jbrtest-abs",
+                new File("/data/local/tmp/jbrtest-abs").getAbsolutePath());
+    }
+
+    public void testFileCreateWriteReadDelete() throws Exception {
+        File file = new File("/data/local/tmp/jbrtest-misc-file.txt");
+        file.delete();
+        assertFalse("does not exist initially", file.exists());
+        assertTrue("createNewFile", file.createNewFile());
+        assertTrue("exists after create", file.exists());
+        assertTrue("isFile", file.isFile());
+        assertFalse("isDirectory", file.isDirectory());
+        byte[] written = "data".getBytes("UTF-8");
+        FileOutputStream out = new FileOutputStream(file);
+        try {
+            out.write(written);
+        } finally {
+            out.close();
+        }
+        assertEquals("length", 4L, file.length());
+        FileInputStream in = new FileInputStream(file);
+        byte[] read = new byte[4];
+        try {
+            assertEquals("read count", 4L, in.read(read));
+        } finally {
+            in.close();
+        }
+        assertTrue("file content", Arrays.equals(written, read));
+        assertTrue("delete", file.delete());
+        assertFalse("exists after delete", file.exists());
+    }
+
+    public void testFileDirectoryOperations() throws Exception {
+        File dir = new File("/data/local/tmp/jbrtest-dir-" + System.nanoTime());
+        assertTrue("mkdirs", dir.mkdirs());
+        assertTrue("isDirectory", dir.isDirectory());
+        assertEquals("empty list", 0L, dir.list().length);
+        File a = new File(dir, "a.txt");
+        File b = new File(dir, "b.txt");
+        assertTrue("create a", a.createNewFile());
+        assertTrue("create b", b.createNewFile());
+        assertEquals("list length", 2L, dir.list().length);
+        assertEquals("listFiles length", 2L, dir.listFiles().length);
+        assertTrue("delete a", a.delete());
+        assertTrue("delete b", b.delete());
+        assertTrue("delete dir", dir.delete());
+        assertFalse("dir gone", dir.exists());
+    }
+
+    public void testFileCreateTempFile() throws Exception {
+        File temp = File.createTempFile("jbrtest-", ".tmp", new File("/data/local/tmp"));
+        try {
+            assertTrue("temp exists", temp.exists());
+            assertTrue("temp name prefix", temp.getName().startsWith("jbrtest-"));
+        } finally {
+            temp.delete();
+        }
+    }
+
+    public void testRandomAccessFileRoundTrip() throws Exception {
+        File file = new File("/data/local/tmp/jbrtest-raf-" + System.nanoTime() + ".bin");
+        RandomAccessFile raf = new RandomAccessFile(file, "rw");
+        try {
+            raf.writeUTF("hello");
+            raf.writeInt(7);
+            raf.writeLong(1L << 40);
+            assertEquals("length after writes", 19L, raf.length());
+            raf.seek(0);
+            assertEquals("readUTF", "hello", raf.readUTF());
+            assertEquals("readInt", 7L, raf.readInt());
+            assertEquals("readLong", 1L << 40, raf.readLong());
+            assertEquals("read at EOF", -1L, raf.read());
+            raf.seek(4);
+            assertEquals("file pointer", 4L, raf.getFilePointer());
+            assertEquals("read at offset 4", (long) 'l', raf.read());
+            assertEquals("file pointer after read", 5L, raf.getFilePointer());
+        } finally {
+            raf.close();
+            file.delete();
+        }
+    }
+
+    public void testDataStreamRoundTrip() throws Exception {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(bytes);
+        out.writeInt(0x01020304);
+        out.writeLong(-5L);
+        out.writeBoolean(true);
+        out.writeUTF("héllo");
+        out.writeDouble(2.5);
+        out.writeShort((short) -2);
+        out.flush();
+        assertEquals("size", (long) bytes.size(), out.size());
+        DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()));
+        assertEquals("readInt", 0x01020304L, in.readInt());
+        assertEquals("readLong", -5L, in.readLong());
+        assertTrue("readBoolean", in.readBoolean());
+        assertEquals("readUTF", "héllo", in.readUTF());
+        assertEquals("readDouble", 2.5, in.readDouble(), 0.0);
+        assertEquals("readShort", -2L, in.readShort());
+    }
+
+    public void testDataStreamEof() throws Exception {
+        DataInputStream in = new DataInputStream(new ByteArrayInputStream(new byte[2]));
+        in.readShort();
+        expectThrows("read past end", EOFException.class, () -> in.readByte());
+    }
+
+    public void testObjectStreamRoundTrip() throws Exception {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        ObjectOutputStream out = new ObjectOutputStream(bytes);
+        ArrayList<String> list = new ArrayList<String>(Arrays.asList("a", "b"));
+        out.writeObject(list);
+        out.writeObject(Integer.valueOf(42));
+        out.writeObject(null);
+        out.writeObject(new int[] { 1, 2, 3 });
+        out.close();
+        ObjectInputStream in = new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()));
+        assertEquals("list round trip", list, in.readObject());
+        assertEquals("integer round trip", 42L, ((Integer) in.readObject()).intValue());
+        assertNull("null round trip", in.readObject());
+        assertTrue("int[] round trip", Arrays.equals(new int[] { 1, 2, 3 }, (int[]) in.readObject()));
+    }
+
+    public void testObjectStreamRejectsNonSerializable() throws Exception {
+        ObjectOutputStream out = new ObjectOutputStream(new ByteArrayOutputStream());
+        expectThrows("non-serializable object", NotSerializableException.class,
+                () -> out.writeObject(new Object()));
+    }
+
+    public void testByteArrayStreams() throws Exception {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(new byte[] { 1, 2, 3 });
+        out.write(4);
+        byte[] data = out.toByteArray();
+        assertTrue("written bytes", Arrays.equals(new byte[] { 1, 2, 3, 4 }, data));
+        ByteArrayInputStream in = new ByteArrayInputStream(data);
+        assertEquals("read first", 1L, in.read());
+        byte[] buffer = new byte[3];
+        assertEquals("bulk read count", 3L, in.read(buffer));
+        assertTrue("bulk read content", Arrays.equals(new byte[] { 2, 3, 4 }, buffer));
+        assertEquals("EOF", -1L, in.read());
+    }
+
+    public void testPrintWriterToLineSeparator() {
+        StringWriter writer = new StringWriter();
+        PrintWriter printWriter = new PrintWriter(writer);
+        printWriter.println("hi");
+        printWriter.print(12);
+        printWriter.flush();
+        String separator = System.getProperty("line.separator");
+        assertEquals("print writer output", "hi" + separator + "12", writer.toString());
+    }
+
+    public void testBufferedReaderReadLine() throws Exception {
+        BufferedReader reader = new BufferedReader(new StringReader("a\nb\nc"));
+        assertEquals("line 1", "a", reader.readLine());
+        assertEquals("line 2", "b", reader.readLine());
+        assertEquals("line 3", "c", reader.readLine());
+        assertNull("EOF", reader.readLine());
+    }
+
+    public void testInputStreamReaderCharset() throws Exception {
+        InputStream in = new ByteArrayInputStream("ü".getBytes("ISO-8859-1"));
+        BufferedReader reader = new BufferedReader(new InputStreamReader(in, "ISO-8859-1"));
+        assertEquals("ISO-8859-1 decode", "ü", reader.readLine());
+    }
+
+    // ----------------------------------------------------------------- net URI
+
+    public void testUriComponents() {
+        URI uri = URI.create("http://user@example.com:8080/a/b?x=1#frag");
+        assertEquals("scheme", "http", uri.getScheme());
+        assertEquals("host", "example.com", uri.getHost());
+        assertEquals("port", 8080L, uri.getPort());
+        assertEquals("userInfo", "user", uri.getUserInfo());
+        assertEquals("path", "/a/b", uri.getPath());
+        assertEquals("query", "x=1", uri.getQuery());
+        assertEquals("fragment", "frag", uri.getFragment());
+        assertEquals("authority", "user@example.com:8080", uri.getAuthority());
+        assertTrue("absolute", uri.isAbsolute());
+        assertFalse("opaque", uri.isOpaque());
+    }
+
+    public void testUriDefaultPort() {
+        assertEquals("default port", -1L, URI.create("http://example.com/").getPort());
+    }
+
+    public void testUriEscaping() {
+        URI uri = URI.create("http://example.com/a%20b?q=a%20b");
+        assertEquals("raw path", "/a%20b", uri.getRawPath());
+        assertEquals("decoded path", "/a b", uri.getPath());
+        assertEquals("raw query", "q=a%20b", uri.getRawQuery());
+        assertEquals("decoded query", "q=a b", uri.getQuery());
+    }
+
+    public void testUriNormalizeAndResolve() {
+        assertEquals("normalize", "/a/c", URI.create("/a/./b/../c").normalize().getPath());
+        assertEquals("resolve relative", "http://a/b/d",
+                URI.create("http://a/b/c").resolve("d").toString());
+        assertEquals("resolve absolute path", "http://a/x",
+                URI.create("http://a/b/c").resolve("/x").toString());
+        assertEquals("relativize", "c",
+                URI.create("http://a/b/").relativize(URI.create("http://a/b/c")).toString());
+    }
+
+    public void testUriEqualsAndHash() {
+        assertEquals("URI equality", URI.create("http://a/b"), URI.create("http://a/b"));
+        assertEquals("URI hash", URI.create("http://a/b").hashCode(),
+                URI.create("http://a/b").hashCode());
+        assertFalse("URI inequality", URI.create("http://a/b").equals(URI.create("http://a/c")));
+    }
+
+    public void testUriInvalid() {
+        expectThrows("URI with space", IllegalArgumentException.class,
+                () -> URI.create("http://a b/"));
+    }
+
+    public void testUriOpaque() {
+        URI mail = URI.create("mailto:a@b");
+        assertTrue("opaque", mail.isOpaque());
+        assertTrue("absolute", mail.isAbsolute());
+        assertEquals("scheme", "

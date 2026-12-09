@@ -1,0 +1,36 @@
+# QEMU harness: root fs from the ramdisk, /system and /data on virtio-blk (vda, vdb), /cache on tmpfs.
+# The yaffs2 mounts in init.rc fail harmlessly (no mtd) before these run.
+on early-init
+    export EXTERNAL_STORAGE /mnt/sdcard
+    mkdir /mnt/sdcard 0000 system system
+    symlink /mnt/sdcard /sdcard
+    # mount point for the optional test-corpus disk; must be created now (rootfs goes read-only in post-fs)
+    mkdir /mnt/corpus 0755 root root
+
+on fs
+    mount ext4 /dev/block/vda /system ro
+    mount ext4 /dev/block/vdb /data nosuid nodev
+    mount tmpfs tmpfs /cache nosuid nodev size=64m
+    # emulated external storage (ro.jbr.fakesd=1 makes MountService report the volume as mounted); RAM-backed, capped
+    mount tmpfs tmpfs /mnt/sdcard nosuid nodev size=96m,mode=0775,uid=1000,gid=1015
+
+on boot
+    setprop ro.radio.use-ppp no
+    setprop ro.setupwizard.mode DISABLED
+
+# Optional test-corpus disk (scripts/corpus-run.py attaches a virtual FAT disk as vdc); harmless when absent.
+on early-boot
+    mount vfat /dev/block/vdc1 /mnt/corpus ro nosuid nodev uid=1000,gid=1000,fmask=0222,dmask=0222
+
+# QEMU user-mode network (harness only): static address, default route and DNS of QEMU's slirp (10.0.2.2 gateway, 10.0.2.3 DNS).
+# 4.2's init has no working "exec", so a oneshot service configures eth0.
+on boot
+    setprop net.dns1 10.0.2.3
+    setprop net.eth0.dns1 10.0.2.3
+    start jbrnet
+
+service jbrnet /system/bin/sh -c "ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up; route add default gw 10.0.2.2 dev eth0"
+    class core
+    user root
+    oneshot
+    disabled

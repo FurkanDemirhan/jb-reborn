@@ -1,0 +1,787 @@
+From b63d92adb0751973ae65a1cd6ca0e711b70d5125 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Wed, 9 Dec 2026 00:18:35 +0300
+Subject: [PATCH] jbr [C64]: code-drafter batch 1 (Color sRGB value class,
+ AudioTrack/AudioRecord delegates, WebResourceResponse state,
+ NinePatch/Sparse*/PFD/CursorWrapper members, TextView/Paint state holders)
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Change-Id: I603fac83f5fb378e6e46280e0fbfe74ed3f1210d
+---
+ core/java/android/database/CursorWrapper.java |  7 +-
+ .../java/android/os/ParcelFileDescriptor.java | 22 +++++-
+ core/java/android/util/SparseArray.java       |  7 +-
+ .../java/android/util/SparseBooleanArray.java |  8 ++-
+ core/java/android/util/SparseIntArray.java    |  2 +-
+ .../android/webkit/WebResourceResponse.java   | 35 +++++++--
+ core/java/android/widget/TextView.java        | 49 +++++++------
+ graphics/java/android/graphics/Color.java     | 72 +++++++++++++++----
+ graphics/java/android/graphics/NinePatch.java |  6 +-
+ graphics/java/android/graphics/Paint.java     | 39 +++++-----
+ media/java/android/media/AudioRecord.java     |  6 +-
+ media/java/android/media/AudioTrack.java      | 23 ++++--
+ 12 files changed, 204 insertions(+), 72 deletions(-)
+
+diff --git a/core/java/android/database/CursorWrapper.java b/core/java/android/database/CursorWrapper.java
+index e61c4a01..9c886fea 100644
+--- a/core/java/android/database/CursorWrapper.java
++++ b/core/java/android/database/CursorWrapper.java
+@@ -256,7 +256,12 @@ public class CursorWrapper implements Cursor {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.net.Uri getNotificationUri() { return null; }
++    public android.net.Uri getNotificationUri() {
++        if (mCursor instanceof AbstractCursor) {
++            return ((AbstractCursor) mCursor).getNotificationUri();
++        }
++        return null;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/os/ParcelFileDescriptor.java b/core/java/android/os/ParcelFileDescriptor.java
+index 1893b3ad..165ecd99 100644
+--- a/core/java/android/os/ParcelFileDescriptor.java
++++ b/core/java/android/os/ParcelFileDescriptor.java
+@@ -567,7 +567,27 @@ public class ParcelFileDescriptor implements Parcelable, Closeable {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static android.os.ParcelFileDescriptor[] createSocketPair() throws java.io.IOException { return new android.os.ParcelFileDescriptor[0]; }
++    public static android.os.ParcelFileDescriptor[] createSocketPair() throws java.io.IOException {
++        return createSocketPair(libcore.io.OsConstants.SOCK_STREAM);
++    }
++
++    /**
++     * @hide
++     */
++    public static android.os.ParcelFileDescriptor[] createSocketPair(int type) throws java.io.IOException {
++        FileDescriptor fd0 = new FileDescriptor();
++        FileDescriptor fd1 = new FileDescriptor();
++        try {
++            libcore.io.Libcore.os.socketpair(libcore.io.OsConstants.AF_UNIX, type, 0, fd0, fd1);
++        } catch (libcore.io.ErrnoException e) {
++            java.io.IOException ioe = new java.io.IOException(e.getMessage());
++            ioe.initCause(e);
++            throw ioe;
++        }
++        return new ParcelFileDescriptor[] {
++                new ParcelFileDescriptor(fd0), new ParcelFileDescriptor(fd1)
++        };
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/util/SparseArray.java b/core/java/android/util/SparseArray.java
+index 261e2f1b..f5ceb887 100644
+--- a/core/java/android/util/SparseArray.java
++++ b/core/java/android/util/SparseArray.java
+@@ -407,6 +407,11 @@ public class SparseArray<E> implements Cloneable {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void removeAtRange(int p0, int p1) {  }
++    public void removeAtRange(int p0, int p1) {
++        final int end = Math.min(mSize, p0 + p1);
++        for (int i = p0; i < end; i++) {
++            removeAt(i);
++        }
++    }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/util/SparseBooleanArray.java b/core/java/android/util/SparseBooleanArray.java
+index fdc0f024..23777c00 100644
+--- a/core/java/android/util/SparseBooleanArray.java
++++ b/core/java/android/util/SparseBooleanArray.java
+@@ -298,11 +298,15 @@ public class SparseBooleanArray implements Cloneable {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void removeAt(int p0) {  }
++    public void removeAt(int p0) {
++        System.arraycopy(mKeys, p0 + 1, mKeys, p0, mSize - (p0 + 1));
++        System.arraycopy(mValues, p0 + 1, mValues, p0, mSize - (p0 + 1));
++        mSize--;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setValueAt(int p0, boolean p1) {  }
++    public void setValueAt(int p0, boolean p1) { mValues[p0] = p1; }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/util/SparseIntArray.java b/core/java/android/util/SparseIntArray.java
+index 025e02aa..b5f5aeae 100644
+--- a/core/java/android/util/SparseIntArray.java
++++ b/core/java/android/util/SparseIntArray.java
+@@ -305,6 +305,6 @@ public class SparseIntArray implements Cloneable {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setValueAt(int p0, int p1) {  }
++    public void setValueAt(int p0, int p1) { mValues[p0] = p1; }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/webkit/WebResourceResponse.java b/core/java/android/webkit/WebResourceResponse.java
+index e2841b0d..8bcd2071 100644
+--- a/core/java/android/webkit/WebResourceResponse.java
++++ b/core/java/android/webkit/WebResourceResponse.java
+@@ -30,6 +30,10 @@ public class WebResourceResponse {
+     private String mMimeType;
+     private String mEncoding;
+     private InputStream mInputStream;
++    private int mStatusCode = 200;
++    private String mReasonPhrase = "OK";
++    private java.util.Map<String, String> mResponseHeaders =
++            java.util.Collections.<String, String>emptyMap();
+ 
+     /**
+      * Constructs a resource response with the given MIME type, encoding, and
+@@ -158,26 +162,47 @@ public class WebResourceResponse {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public String getReasonPhrase() { return null; }
++    public String getReasonPhrase() { return mReasonPhrase; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public java.util.Map<java.lang.String,java.lang.String> getResponseHeaders() { return java.util.Collections.emptyMap(); }
++    public java.util.Map<java.lang.String,java.lang.String> getResponseHeaders() { return mResponseHeaders; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int getStatusCode() { return 0; }
++    public int getStatusCode() { return mStatusCode; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setResponseHeaders(java.util.Map<java.lang.String,java.lang.String> p0) {  }
++    public void setResponseHeaders(java.util.Map<java.lang.String,java.lang.String> p0) {
++        mResponseHeaders = p0 == null
++                ? java.util.Collections.<String, String>emptyMap() : p0;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setStatusCodeAndReasonPhrase(int p0, String p1) {  }
++    public void setStatusCodeAndReasonPhrase(int p0, String p1) {
++        if (p0 < 100 || p0 > 599) {
++            throw new IllegalArgumentException("statusCode must be in [100, 599]");
++        }
++        if (p0 >= 300 && p0 <= 399) {
++            throw new IllegalArgumentException("statusCode must not be 3xx");
++        }
++        if (p1 == null || p1.length() == 0) {
++            throw new IllegalArgumentException("reasonPhrase must not be empty");
++        }
++        for (int i = 0; i < p1.length(); i++) {
++            char c = p1.charAt(i);
++            if (c <= 0x1f || c == 0x7f) {
++                throw new IllegalArgumentException("reasonPhrase contains control characters");
++            }
++        }
++        mStatusCode = p0;
++        mReasonPhrase = p1;
++    }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/widget/TextView.java b/core/java/android/widget/TextView.java
+index d6a2da51..5863ba6c 100644
+--- a/core/java/android/widget/TextView.java
++++ b/core/java/android/widget/TextView.java
+@@ -508,6 +508,16 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
+ 
+     private TextDirectionHeuristic mTextDir;
+ 
++    private float mLetterSpacing = 0f;
++    private String mFontFeatureSettings;
++    private boolean mElegantTextHeight = false;
++    private boolean mFallbackLineSpacing = true;
++    private int mBreakStrategy = 0;
++    private int mHyphenationFrequency = 0;
++    private int mJustificationMode = 0;
++    private int mAutoSizeTextType = 0;
++    private boolean mAllCaps = false;
++
+     private InputFilter[] mFilters = NO_FILTERS;
+ 
+     private volatile Locale mCurrentTextServicesLocaleCache;
+@@ -1185,9 +1195,7 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
+         }
+         setRawTextSize(textSize);
+ 
+-        if (allCaps) {
+-            setTransformationMethod(new AllCapsTransformationMethod(getContext()));
+-        }
++        setAllCaps(allCaps);
+ 
+         if (password || passwordInputType || webPasswordInputType || numberPasswordInputType) {
+             setTransformationMethod(PasswordTransformationMethod.getInstance());
+@@ -6893,6 +6901,7 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
+      * @attr ref android.R.styleable#TextView_textAllCaps
+      */
+     public void setAllCaps(boolean allCaps) {
++        mAllCaps = allCaps;
+         if (allCaps) {
+             setTransformationMethod(new AllCapsTransformationMethod(getContext()));
+         } else {
+@@ -8988,12 +8997,12 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int getAutoSizeTextType() { return 0; }
++    public int getAutoSizeTextType() { return mAutoSizeTextType; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int getBreakStrategy() { return 0; }
++    public int getBreakStrategy() { return mBreakStrategy; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -9023,7 +9032,7 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public String getFontFeatureSettings() { return null; }
++    public String getFontFeatureSettings() { return mFontFeatureSettings; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -9033,7 +9042,7 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int getHyphenationFrequency() { return 0; }
++    public int getHyphenationFrequency() { return mHyphenationFrequency; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -9043,7 +9052,7 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int getJustificationMode() { return 0; }
++    public int getJustificationMode() { return mJustificationMode; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -9053,7 +9062,7 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public float getLetterSpacing() { return 0; }
++    public float getLetterSpacing() { return mLetterSpacing; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -9093,17 +9102,17 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean isAllCaps() { return false; }
++    public boolean isAllCaps() { return mAllCaps; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean isElegantTextHeight() { return false; }
++    public boolean isElegantTextHeight() { return mElegantTextHeight; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean isFallbackLineSpacing() { return false; }
++    public boolean isFallbackLineSpacing() { return mFallbackLineSpacing; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -9123,12 +9132,12 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setAutoSizeTextTypeWithDefaults(int p0) {  }
++    public void setAutoSizeTextTypeWithDefaults(int p0) { mAutoSizeTextType = p0; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setBreakStrategy(int p0) {  }
++    public void setBreakStrategy(int p0) { mBreakStrategy = p0; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -9153,12 +9162,12 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setElegantTextHeight(boolean p0) {  }
++    public void setElegantTextHeight(boolean p0) { mElegantTextHeight = p0; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setFallbackLineSpacing(boolean p0) {  }
++    public void setFallbackLineSpacing(boolean p0) { mFallbackLineSpacing = p0; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -9168,7 +9177,7 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setFontFeatureSettings(String p0) {  }
++    public void setFontFeatureSettings(String p0) { mFontFeatureSettings = p0; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -9178,7 +9187,7 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setHyphenationFrequency(int p0) {  }
++    public void setHyphenationFrequency(int p0) { mHyphenationFrequency = p0; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -9188,7 +9197,7 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setJustificationMode(int p0) {  }
++    public void setJustificationMode(int p0) { mJustificationMode = p0; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -9198,7 +9207,7 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setLetterSpacing(float p0) {  }
++    public void setLetterSpacing(float p0) { mLetterSpacing = p0; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/graphics/java/android/graphics/Color.java b/graphics/java/android/graphics/Color.java
+index 309c7c5f..90246f52 100644
+--- a/graphics/java/android/graphics/Color.java
++++ b/graphics/java/android/graphics/Color.java
+@@ -431,13 +431,25 @@ public class Color {
+ 
+ 
+ 
++
++    private final float mRed;
++    private final float mGreen;
++    private final float mBlue;
++    private final float mAlpha;
++
++    private Color(float red, float green, float blue, float alpha) {
++        mRed = red;
++        mGreen = green;
++        mBlue = blue;
++        mAlpha = alpha;
++    }
+ 
+     // jbr-stubgen begin
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public float alpha() { return 0; }
++    public float alpha() { return mAlpha; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -452,7 +464,7 @@ public class Color {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public float blue() { return 0; }
++    public float blue() { return mBlue; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -502,22 +514,39 @@ public class Color {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public float getComponent(int p0) { return 0; }
++    public float getComponent(int p0) {
++        switch (p0) {
++        case 0: return mRed;
++        case 1: return mGreen;
++        case 2: return mBlue;
++        case 3: return mAlpha;
++        default: throw new IndexOutOfBoundsException("index " + p0);
++        }
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int getComponentCount() { return 0; }
++    public int getComponentCount() { return 4; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public float[] getComponents() { return new float[0]; }
++    public float[] getComponents() { return new float[] { mRed, mGreen, mBlue, mAlpha }; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public float[] getComponents(float[] p0) { return new float[0]; }
++    public float[] getComponents(float[] p0) {
++        if (p0 == null || p0.length < 4) {
++            throw new IllegalArgumentException("array must have at least 4 entries");
++        }
++        p0[0] = mRed;
++        p0[1] = mGreen;
++        p0[2] = mBlue;
++        p0[3] = mAlpha;
++        return p0;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -527,7 +556,7 @@ public class Color {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public float green() { return 0; }
++    public float green() { return mGreen; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -542,7 +571,7 @@ public class Color {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean isSrgb() { return false; }
++    public boolean isSrgb() { return true; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -562,7 +591,7 @@ public class Color {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public float luminance() { return 0; }
++    public float luminance() { return luminance(toArgb()); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -577,7 +606,7 @@ public class Color {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public long pack() { return 0; }
++    public long pack() { return pack(toArgb()); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -602,7 +631,7 @@ public class Color {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public float red() { return 0; }
++    public float red() { return mRed; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -617,7 +646,7 @@ public class Color {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int toArgb() { return 0; }
++    public int toArgb() { return argb(mAlpha, mRed, mGreen, mBlue); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -627,12 +656,20 @@ public class Color {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static android.graphics.Color valueOf(int p0) { return null; }
++    public static android.graphics.Color valueOf(int p0) {
++        return new Color(((p0 >> 16) & 0xff) / 255.0f, ((p0 >> 8) & 0xff) / 255.0f,
++                (p0 & 0xff) / 255.0f, (p0 >>> 24) / 255.0f);
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static android.graphics.Color valueOf(long p0) { return null; }
++    public static android.graphics.Color valueOf(long p0) {
++        if (!isSrgb(p0)) {
++            throw new IllegalArgumentException("Unsupported color space");
++        }
++        return valueOf((int) (p0 >> 32));
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -642,7 +679,12 @@ public class Color {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static android.graphics.Color valueOf(float p0, float p1, float p2, float p3) { return null; }
++    public static android.graphics.Color valueOf(float p0, float p1, float p2, float p3) {
++        if (p0 < 0 || p0 > 1 || p1 < 0 || p1 > 1 || p2 < 0 || p2 > 1 || p3 < 0 || p3 > 1) {
++            throw new IllegalArgumentException("Component out of range");
++        }
++        return new Color(p0, p1, p2, p3);
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/graphics/java/android/graphics/NinePatch.java b/graphics/java/android/graphics/NinePatch.java
+index a6db3dde..f335788a 100644
+--- a/graphics/java/android/graphics/NinePatch.java
++++ b/graphics/java/android/graphics/NinePatch.java
+@@ -217,16 +217,16 @@ public class NinePatch {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.graphics.Bitmap getBitmap() { return null; }
++    public android.graphics.Bitmap getBitmap() { return mBitmap; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public String getName() { return null; }
++    public String getName() { return mSrcName; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.graphics.Paint getPaint() { return null; }
++    public android.graphics.Paint getPaint() { return mPaint; }
+     // jbr-stubgen end
+ }
+diff --git a/graphics/java/android/graphics/Paint.java b/graphics/java/android/graphics/Paint.java
+index 8325f490..c5f155c7 100644
+--- a/graphics/java/android/graphics/Paint.java
++++ b/graphics/java/android/graphics/Paint.java
+@@ -49,6 +49,13 @@ public class Paint {
+ 
+     private Locale      mLocale;
+ 
++    private float mLetterSpacing = 0f;
++    private float mWordSpacing = 0f;
++    private String mFontFeatureSettings;
++    private boolean mElegantTextHeight = false;
++    private int mStartHyphenEdit = 0;
++    private int mEndHyphenEdit = 0;
++
+     /**
+      * @hide
+      */
+@@ -2416,12 +2423,12 @@ public class Paint {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int getEndHyphenEdit() { return 0; }
++    public int getEndHyphenEdit() { return mEndHyphenEdit; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public String getFontFeatureSettings() { return null; }
++    public String getFontFeatureSettings() { return mFontFeatureSettings; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -2431,7 +2438,7 @@ public class Paint {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public float getLetterSpacing() { return 0; }
++    public float getLetterSpacing() { return mLetterSpacing; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -2481,17 +2488,17 @@ public class Paint {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int getStartHyphenEdit() { return 0; }
++    public int getStartHyphenEdit() { return mStartHyphenEdit; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public float getStrikeThruPosition() { return 0; }
++    public float getStrikeThruPosition() { return ascent() * 0.35f; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public float getStrikeThruThickness() { return 0; }
++    public float getStrikeThruThickness() { return Math.max(1.0f, getTextSize() * 0.05f); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -2521,22 +2528,22 @@ public class Paint {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public float getUnderlinePosition() { return 0; }
++    public float getUnderlinePosition() { return -ascent() * 0.1f; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public float getUnderlineThickness() { return 0; }
++    public float getUnderlineThickness() { return Math.max(1.0f, getTextSize() * 0.05f); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public float getWordSpacing() { return 0; }
++    public float getWordSpacing() { return mWordSpacing; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean isElegantTextHeight() { return false; }
++    public boolean isElegantTextHeight() { return mElegantTextHeight; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -2551,17 +2558,17 @@ public class Paint {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setElegantTextHeight(boolean p0) {  }
++    public void setElegantTextHeight(boolean p0) { mElegantTextHeight = p0; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setEndHyphenEdit(int p0) {  }
++    public void setEndHyphenEdit(int p0) { mEndHyphenEdit = p0; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setFontFeatureSettings(String p0) {  }
++    public void setFontFeatureSettings(String p0) { mFontFeatureSettings = p0; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -2571,7 +2578,7 @@ public class Paint {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setLetterSpacing(float p0) {  }
++    public void setLetterSpacing(float p0) { mLetterSpacing = p0; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -2581,7 +2588,7 @@ public class Paint {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setStartHyphenEdit(int p0) {  }
++    public void setStartHyphenEdit(int p0) { mStartHyphenEdit = p0; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -2591,6 +2598,6 @@ public class Paint {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setWordSpacing(float p0) {  }
++    public void setWordSpacing(float p0) { mWordSpacing = p0; }
+     // jbr-stubgen end
+ }
+diff --git a/media/java/android/media/AudioRecord.java b/media/java/android/media/AudioRecord.java
+index f1258f77..8ec0a6e7 100644
+--- a/media/java/android/media/AudioRecord.java
++++ b/media/java/android/media/AudioRecord.java
+@@ -1006,12 +1006,12 @@ public class AudioRecord
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int read(byte[] p0, int p1, int p2, int p3) { return 0; }
++    public int read(byte[] p0, int p1, int p2, int p3) { return read(p0, p1, p2); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int read(short[] p0, int p1, int p2, int p3) { return 0; }
++    public int read(short[] p0, int p1, int p2, int p3) { return read(p0, p1, p2); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -1021,7 +1021,7 @@ public class AudioRecord
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int read(java.nio.ByteBuffer p0, int p1, int p2) { return 0; }
++    public int read(java.nio.ByteBuffer p0, int p1, int p2) { return read(p0, p1); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/media/java/android/media/AudioTrack.java b/media/java/android/media/AudioTrack.java
+index 0b6dbfe7..b7827dc3 100644
+--- a/media/java/android/media/AudioTrack.java
++++ b/media/java/android/media/AudioTrack.java
+@@ -1437,12 +1437,12 @@ public class AudioTrack
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int write(byte[] p0, int p1, int p2, int p3) { return 0; }
++    public int write(byte[] p0, int p1, int p2, int p3) { return write(p0, p1, p2); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int write(short[] p0, int p1, int p2, int p3) { return 0; }
++    public int write(short[] p0, int p1, int p2, int p3) { return write(p0, p1, p2); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -1452,11 +1452,26 @@ public class AudioTrack
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int write(java.nio.ByteBuffer p0, int p1, int p2) { return 0; }
++    public int write(java.nio.ByteBuffer p0, int p1, int p2) {
++        if (p0 == null || p1 < 0) {
++            return ERROR_BAD_VALUE;
++        }
++        int toWrite = Math.min(p1, p0.remaining());
++        byte[] tmp = new byte[toWrite];
++        int oldPosition = p0.position();
++        p0.get(tmp, 0, toWrite);
++        int written = write(tmp, 0, toWrite);
++        if (written > 0) {
++            p0.position(oldPosition + written);
++        } else {
++            p0.position(oldPosition);
++        }
++        return written;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int write(java.nio.ByteBuffer p0, int p1, int p2, long p3) { return 0; }
++    public int write(java.nio.ByteBuffer p0, int p1, int p2, long p3) { return write(p0, p1, p2); }
+     // jbr-stubgen end
+ }
+-- 
+2.56.1
+

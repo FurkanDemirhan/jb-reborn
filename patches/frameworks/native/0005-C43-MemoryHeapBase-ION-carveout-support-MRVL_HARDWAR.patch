@@ -1,0 +1,218 @@
+From f055762020bd34bf0a09bc323c74c7ab9b201308 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Fri, 4 Dec 2026 22:03:22 +0300
+Subject: [PATCH] C43: MemoryHeapBase ION carveout support (MRVL_HARDWARE)
+
+Change-Id: I2aa02d3e7093559eebc413c65a3e8a569b6edd96
+---
+ include/binder/MemoryHeapBase.h |   6 ++
+ libs/binder/MemoryHeapBase.cpp  | 119 ++++++++++++++++++++++++++++++--
+ 2 files changed, 121 insertions(+), 4 deletions(-)
+
+diff --git a/include/binder/MemoryHeapBase.h b/include/binder/MemoryHeapBase.h
+index ea9b66c..abf7213 100644
+--- a/include/binder/MemoryHeapBase.h
++++ b/include/binder/MemoryHeapBase.h
+@@ -87,6 +87,9 @@ protected:
+ 
+ private:
+     status_t mapfd(int fd, size_t size, uint32_t offset = 0);
++#ifdef MRVL_HARDWARE
++    status_t mapion(int fd, size_t size, uint32_t offset = 0);   // jbr [device C43]
++#endif
+ 
+     int         mFD;
+     size_t      mSize;
+@@ -95,6 +98,9 @@ private:
+     const char* mDevice;
+     bool        mNeedUnmap;
+     uint32_t    mOffset;
++#ifdef MRVL_HARDWARE
++    int         mIonFd;   // jbr [device C43]: stock Samsung layout (+32, sizeof 60)
++#endif
+ };
+ 
+ // ---------------------------------------------------------------------------
+diff --git a/libs/binder/MemoryHeapBase.cpp b/libs/binder/MemoryHeapBase.cpp
+index d1cbf1c..6b7114f 100644
+--- a/libs/binder/MemoryHeapBase.cpp
++++ b/libs/binder/MemoryHeapBase.cpp
+@@ -31,6 +31,33 @@
+ 
+ #include <binder/MemoryHeapBase.h>
+ 
++#ifdef MRVL_HARDWARE
++// jbr [device C43]: Marvell PXA986 3.4 kernel ION ABI (verified against stock libbinder.so and kernel_i8200 ion.h)
++#include <stdio.h>
++#include <string.h>
++struct jbr_ion_allocation_data { size_t len; size_t align; unsigned int heap_mask; unsigned int flags; void* handle; };
++struct jbr_ion_fd_data { void* handle; int fd; };
++struct jbr_ion_handle_data { void* handle; };
++#define JBR_ION_IOC_ALLOC  0xc0144900
++#define JBR_ION_IOC_FREE   0xc0044901
++#define JBR_ION_IOC_SHARE  0xc0084904
++#define JBR_ION_IOC_IMPORT 0xc0084905
++#define JBR_ION_HEAP_CARVEOUT_MASK (1 << 2)
++#define JBR_ION_FLAG_CACHED 1
++#define JBR_ION_FLAG_CACHED_NEEDS_SYNC 2
++static bool jbr_is_ion_fd(int fd) {
++    char path[32], target[64];
++    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
++    ssize_t n = readlink(path, target, sizeof(target) - 1);
++    if (n <= 0) return false;
++    target[n] = 0;
++    return strcmp(target, "/dev/ion") == 0;
++}
++#define JBR_ION_INIT , mIonFd(-1)
++#else
++#define JBR_ION_INIT
++#endif
++
+ #ifdef HAVE_ANDROID_OS
+ #include <linux/android_pmem.h>
+ #endif
+@@ -42,13 +69,13 @@ namespace android {
+ 
+ MemoryHeapBase::MemoryHeapBase()
+     : mFD(-1), mSize(0), mBase(MAP_FAILED),
+-      mDevice(NULL), mNeedUnmap(false), mOffset(0)
++      mDevice(NULL), mNeedUnmap(false), mOffset(0) JBR_ION_INIT
+ {
+ }
+ 
+ MemoryHeapBase::MemoryHeapBase(size_t size, uint32_t flags, char const * name)
+     : mFD(-1), mSize(0), mBase(MAP_FAILED), mFlags(flags),
+-      mDevice(0), mNeedUnmap(false), mOffset(0)
++      mDevice(0), mNeedUnmap(false), mOffset(0) JBR_ION_INIT
+ {
+     const size_t pagesize = getpagesize();
+     size = ((size + pagesize-1) & ~(pagesize-1));
+@@ -65,7 +92,7 @@ MemoryHeapBase::MemoryHeapBase(size_t size, uint32_t flags, char const * name)
+ 
+ MemoryHeapBase::MemoryHeapBase(const char* device, size_t size, uint32_t flags)
+     : mFD(-1), mSize(0), mBase(MAP_FAILED), mFlags(flags),
+-      mDevice(0), mNeedUnmap(false), mOffset(0)
++      mDevice(0), mNeedUnmap(false), mOffset(0) JBR_ION_INIT
+ {
+     int open_flags = O_RDWR;
+     if (flags & NO_CACHING)
+@@ -76,6 +103,12 @@ MemoryHeapBase::MemoryHeapBase(const char* device, size_t size, uint32_t flags)
+     if (fd >= 0) {
+         const size_t pagesize = getpagesize();
+         size = ((size + pagesize-1) & ~(pagesize-1));
++#ifdef MRVL_HARDWARE
++        if (strcmp(device, "/dev/ion") == 0) {   // jbr [device C43]
++            if (mapion(fd, size) == NO_ERROR) mDevice = device;
++            return;
++        }
++#endif
+         if (mapfd(fd, size) == NO_ERROR) {
+             mDevice = device;
+         }
+@@ -84,10 +117,16 @@ MemoryHeapBase::MemoryHeapBase(const char* device, size_t size, uint32_t flags)
+ 
+ MemoryHeapBase::MemoryHeapBase(int fd, size_t size, uint32_t flags, uint32_t offset)
+     : mFD(-1), mSize(0), mBase(MAP_FAILED), mFlags(flags),
+-      mDevice(0), mNeedUnmap(false), mOffset(0)
++      mDevice(0), mNeedUnmap(false), mOffset(0) JBR_ION_INIT
+ {
+     const size_t pagesize = getpagesize();
+     size = ((size + pagesize-1) & ~(pagesize-1));
++#ifdef MRVL_HARDWARE
++    if (jbr_is_ion_fd(fd)) {   // jbr [device C43]
++        mapion(dup(fd), size, offset);
++        return;
++    }
++#endif
+     mapfd(dup(fd), size, offset);
+ }
+ 
+@@ -145,6 +184,64 @@ status_t MemoryHeapBase::mapfd(int fd, size_t size, uint32_t offset)
+     return NO_ERROR;
+ }
+ 
++#ifdef MRVL_HARDWARE
++// jbr [device C43]: allocate from the ION carveout heap, share it as a dma-buf fd and map that (stock Samsung libbinder behaviour)
++status_t MemoryHeapBase::mapion(int ion_fd, size_t size, uint32_t offset)
++{
++    if (size == 0) {
++        close(ion_fd);
++        return -EINVAL;
++    }
++    jbr_ion_allocation_data alloc;
++    memset(&alloc, 0, sizeof(alloc));
++    alloc.len = size;
++    alloc.align = 4096;
++    alloc.heap_mask = JBR_ION_HEAP_CARVEOUT_MASK;
++    alloc.flags = (mFlags & NO_CACHING) ? 0 : (JBR_ION_FLAG_CACHED | JBR_ION_FLAG_CACHED_NEEDS_SYNC);
++    if (ioctl(ion_fd, JBR_ION_IOC_ALLOC, &alloc) < 0) {
++        int err = errno;
++        ALOGE("ION_IOC_ALLOC(size=%u) failed (%s)", uint32_t(size), strerror(err));
++        close(ion_fd);
++        return -err;
++    }
++    jbr_ion_fd_data share;
++    share.handle = alloc.handle;
++    share.fd = -1;
++    if (ioctl(ion_fd, JBR_ION_IOC_SHARE, &share) < 0) {
++        int err = errno;
++        ALOGE("ION_IOC_SHARE failed (%s)", strerror(err));
++        jbr_ion_handle_data h;
++        h.handle = alloc.handle;
++        ioctl(ion_fd, JBR_ION_IOC_FREE, &h);
++        close(ion_fd);
++        return -err;
++    }
++    if ((mFlags & DONT_MAP_LOCALLY) == 0) {
++        void* base = mmap(0, size, PROT_READ|PROT_WRITE, MAP_SHARED, share.fd, offset);
++        if (base == MAP_FAILED) {
++            int err = errno;
++            ALOGE("mmap(ion fd=%d, size=%u) failed (%s)", share.fd, uint32_t(size), strerror(err));
++            jbr_ion_handle_data h;
++            h.handle = alloc.handle;
++            ioctl(ion_fd, JBR_ION_IOC_FREE, &h);
++            close(share.fd);
++            close(ion_fd);
++            return -err;
++        }
++        mBase = base;
++        mNeedUnmap = true;
++    } else {
++        mBase = 0;
++        mNeedUnmap = false;
++    }
++    mIonFd = ion_fd;
++    mFD = share.fd;
++    mSize = size;
++    mOffset = offset;
++    return NO_ERROR;
++}
++#endif
++
+ MemoryHeapBase::~MemoryHeapBase()
+ {
+     dispose();
+@@ -160,6 +257,20 @@ void MemoryHeapBase::dispose()
+         }
+         mBase = 0;
+         mSize = 0;
++#ifdef MRVL_HARDWARE
++        if (mIonFd >= 0) {   // jbr [device C43]: release the ION buffer behind the shared fd
++            jbr_ion_fd_data imp;
++            imp.handle = 0;
++            imp.fd = fd;
++            if (ioctl(mIonFd, JBR_ION_IOC_IMPORT, &imp) >= 0) {
++                jbr_ion_handle_data h;
++                h.handle = imp.handle;
++                ioctl(mIonFd, JBR_ION_IOC_FREE, &h);
++            }
++            close(mIonFd);
++            mIonFd = -1;
++        }
++#endif
+         close(fd);
+     }
+ }
+-- 
+2.56.1
+

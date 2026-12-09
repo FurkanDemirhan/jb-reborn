@@ -1,0 +1,252 @@
+From b6d8b0192dabc12c7e89063482db7869ac8db005 Mon Sep 17 00:00:00 2001
+From: jbr <jbr@localhost>
+Date: Thu, 3 Dec 2026 06:04:33 +0300
+Subject: [PATCH] [compat AC3 backports] RippleDrawable (static), <ripple> tag,
+ android.R.id.mask, Activity lifecycle callbacks,
+ PackageManager.queryIntentContentProviders, CookieManager clears,
+ InsetDrawable.getDrawable
+
+Change-Id: I880e084da0945c8597de1b4615599b4e157c8d4e
+---
+ core/java/android/app/Activity.java           |   9 ++
+ .../android/content/pm/PackageManager.java    |   5 +
+ core/java/android/webkit/CookieManager.java   |  20 ++++
+ core/res/res/values/ids.xml                   |   2 +
+ core/res/res/values/public.xml                |   1 +
+ .../android/graphics/drawable/Drawable.java   |   2 +
+ .../graphics/drawable/InsetDrawable.java      |   5 +
+ .../graphics/drawable/RippleDrawable.java     | 108 ++++++++++++++++++
+ 8 files changed, 152 insertions(+)
+ create mode 100644 graphics/java/android/graphics/drawable/RippleDrawable.java
+
+diff --git a/core/java/android/app/Activity.java b/core/java/android/app/Activity.java
+index 91067753..b6161f34 100644
+--- a/core/java/android/app/Activity.java
++++ b/core/java/android/app/Activity.java
+@@ -5326,4 +5326,13 @@ public class Activity extends ContextThemeWrapper
+     public boolean shouldShowRequestPermissionRationale(String permission) {
+         return false;
+     }
++
++    /** jbr [compat API 29]: delegates to the application-wide registration. */
++    public void registerActivityLifecycleCallbacks(Application.ActivityLifecycleCallbacks callback) {
++        getApplication().registerActivityLifecycleCallbacks(callback);
++    }
++
++    public void unregisterActivityLifecycleCallbacks(Application.ActivityLifecycleCallbacks callback) {
++        getApplication().unregisterActivityLifecycleCallbacks(callback);
++    }
+ }
+diff --git a/core/java/android/content/pm/PackageManager.java b/core/java/android/content/pm/PackageManager.java
+index 8ba19881..f8e4382a 100644
+--- a/core/java/android/content/pm/PackageManager.java
++++ b/core/java/android/content/pm/PackageManager.java
+@@ -2957,4 +2957,9 @@ public abstract class PackageManager {
+         return Environment.getDataDirectory().toString() + "/user/" + userId
+                 + "/" + packageName;
+     }
++
++    /** jbr [compat API 19]: providers are not discoverable by intent on this platform; empty result. */
++    public java.util.List<ResolveInfo> queryIntentContentProviders(android.content.Intent intent, int flags) {
++        return new java.util.ArrayList<ResolveInfo>();
++    }
+ }
+diff --git a/core/java/android/webkit/CookieManager.java b/core/java/android/webkit/CookieManager.java
+index 5692c4d1..f7714093 100644
+--- a/core/java/android/webkit/CookieManager.java
++++ b/core/java/android/webkit/CookieManager.java
+@@ -137,6 +137,26 @@ public class CookieManager {
+     /**
+      * Removes all cookies.
+      */
++    /** jbr [compat API 21] */
++    public void removeSessionCookies(ValueCallback<Boolean> callback) {
++        removeSessionCookie();
++        if (callback != null) {
++            callback.onReceiveValue(Boolean.TRUE);
++        }
++    }
++
++    /** jbr [compat API 21] */
++    public void removeAllCookies(ValueCallback<Boolean> callback) {
++        removeAllCookie();
++        if (callback != null) {
++            callback.onReceiveValue(Boolean.TRUE);
++        }
++    }
++
++    /** jbr [compat API 21]: cookies are persisted by the WebKit cookie store; nothing to flush. */
++    public void flush() {
++    }
++
+     public void removeAllCookie() {
+         throw new MustOverrideException();
+     }
+diff --git a/core/res/res/values/ids.xml b/core/res/res/values/ids.xml
+index 547a192f..a2712fc0 100644
+--- a/core/res/res/values/ids.xml
++++ b/core/res/res/values/ids.xml
+@@ -79,4 +79,6 @@
+   <item type="id" name="action_menu_presenter" />
+   <item type="id" name="overflow_menu_presenter" />
+   <item type="id" name="popup_submenu_presenter" />
++  <!-- jbr [compat API 21]: mask layer of a <ripple> drawable -->
++  <item type="id" name="mask" />
+ </resources>
+diff --git a/core/res/res/values/public.xml b/core/res/res/values/public.xml
+index 7aea5351..4cf874e9 100644
+--- a/core/res/res/values/public.xml
++++ b/core/res/res/values/public.xml
+@@ -1471,6 +1471,7 @@
+   <!-- Context menu ID for the "Select text..." menu item to switch to text
+        selection context mode in text views. -->
+   <public type="id" name="selectTextMode" id="0x0102002d" />
++  <public type="id" name="mask" id="0x0102002e" />   <!-- jbr [compat API 21] -->
+ 
+   <public type="dimen" name="dialog_min_width_major" id="0x01050003" />
+   <public type="dimen" name="dialog_min_width_minor" id="0x01050004" />
+diff --git a/graphics/java/android/graphics/drawable/Drawable.java b/graphics/java/android/graphics/drawable/Drawable.java
+index ae2723ae..d9f308c2 100644
+--- a/graphics/java/android/graphics/drawable/Drawable.java
++++ b/graphics/java/android/graphics/drawable/Drawable.java
+@@ -925,6 +925,8 @@ public abstract class Drawable {
+ 
+         if (name.equals("vector")) {
+             drawable = new VectorDrawable();   // jbr [compat API 21]
++        } else if (name.equals("ripple")) {
++            drawable = new RippleDrawable();   // jbr [compat API 21]: static pass-through
+         } else if (name.equals("selector")) {
+             drawable = new StateListDrawable();
+         } else if (name.equals("level-list")) {
+diff --git a/graphics/java/android/graphics/drawable/InsetDrawable.java b/graphics/java/android/graphics/drawable/InsetDrawable.java
+index 231234cf..85e082a9 100644
+--- a/graphics/java/android/graphics/drawable/InsetDrawable.java
++++ b/graphics/java/android/graphics/drawable/InsetDrawable.java
+@@ -312,5 +312,10 @@ public class InsetDrawable extends Drawable implements Drawable.Callback
+     private InsetDrawable(InsetState state, Resources res) {
+         mInsetState = new InsetState(state, this, res);
+     }
++
++    /** jbr [compat API 23] */
++    public Drawable getDrawable() {
++        return mInsetState.mDrawable;
++    }
+ }
+ 
+diff --git a/graphics/java/android/graphics/drawable/RippleDrawable.java b/graphics/java/android/graphics/drawable/RippleDrawable.java
+new file mode 100644
+index 00000000..5c73298e
+--- /dev/null
++++ b/graphics/java/android/graphics/drawable/RippleDrawable.java
+@@ -0,0 +1,108 @@
++/*
++ * jbr [compat]: backport of an API missing in Android 4.2; own implementation of the public API surface (Apache-2.0).
++ */
++package android.graphics.drawable;
++
++import android.content.res.ColorStateList;
++import android.content.res.Resources;
++import android.graphics.Canvas;
++import android.graphics.ColorFilter;
++import android.graphics.Rect;
++import android.util.AttributeSet;
++import java.io.IOException;
++import org.xmlpull.v1.XmlPullParser;
++import org.xmlpull.v1.XmlPullParserException;
++
++/**
++ * Ripple drawable (API 21). The touch ripple is not animated on this platform: the drawable shows its content layer
++ * (the mask layer, which only shapes the ripple, is dropped).
++ */
++public class RippleDrawable extends Drawable implements Drawable.Callback {
++    private static final int MASK_ID = 0x0102002e;      // android.R.id.mask
++    private Drawable mContent;
++    private ColorStateList mColor;
++    private int mRadius = -1;
++
++    public RippleDrawable() {
++    }
++
++    public RippleDrawable(ColorStateList color, Drawable content, Drawable mask) {
++        mColor = color;
++        setContent(content);
++    }
++
++    private void setContent(Drawable content) {
++        if (mContent != null) {
++            mContent.setCallback(null);
++        }
++        mContent = content;
++        if (content != null) {
++            content.setCallback(this);
++            content.setBounds(getBounds());
++        }
++    }
++
++    public void setColor(ColorStateList color) { mColor = color; }
++    public void setRadius(int radius) { mRadius = radius; }
++    public int getRadius() { return mRadius; }
++
++    @Override
++    public void inflate(Resources r, XmlPullParser parser, AttributeSet attrs)
++            throws XmlPullParserException, IOException {
++        final int depth = parser.getDepth();
++        int type;
++        while ((type = parser.next()) != XmlPullParser.END_DOCUMENT
++                && (parser.getDepth() > depth || type != XmlPullParser.END_TAG)) {
++            if (type != XmlPullParser.START_TAG || parser.getDepth() != depth + 1 || !"item".equals(parser.getName())) {
++                continue;
++            }
++            int id = attrs.getAttributeResourceValue("http://schemas.android.com/apk/res/android", "id", 0);
++            int drawableRes = attrs.getAttributeResourceValue("http://schemas.android.com/apk/res/android", "drawable", 0);
++            Drawable d = drawableRes != 0 ? r.getDrawable(drawableRes) : null;
++            if (d == null) {
++                int t2;
++                while ((t2 = parser.next()) == XmlPullParser.TEXT) {
++                }
++                if (t2 == XmlPullParser.START_TAG) {
++                    d = Drawable.createFromXmlInner(r, parser, attrs);
++                }
++            }
++            if (id != MASK_ID && d != null && mContent == null) {
++                setContent(d);
++            }
++        }
++    }
++
++    @Override
++    public void draw(Canvas canvas) {
++        if (mContent != null) {
++            mContent.draw(canvas);
++        }
++    }
++
++    @Override
++    protected void onBoundsChange(Rect bounds) {
++        if (mContent != null) {
++            mContent.setBounds(bounds);
++        }
++    }
++
++    @Override public boolean isStateful() { return true; }
++
++    @Override
++    protected boolean onStateChange(int[] state) {
++        return mContent != null && mContent.setState(state);
++    }
++
++    @Override protected boolean onLevelChange(int level) { return mContent != null && mContent.setLevel(level); }
++    @Override public void setAlpha(int alpha) { if (mContent != null) mContent.setAlpha(alpha); }
++    @Override public void setColorFilter(ColorFilter cf) { if (mContent != null) mContent.setColorFilter(cf); }
++    @Override public int getOpacity() { return mContent != null ? mContent.getOpacity() : android.graphics.PixelFormat.TRANSPARENT; }
++    @Override public int getIntrinsicWidth() { return mContent != null ? mContent.getIntrinsicWidth() : -1; }
++    @Override public int getIntrinsicHeight() { return mContent != null ? mContent.getIntrinsicHeight() : -1; }
++    @Override public boolean getPadding(Rect padding) { return mContent != null && mContent.getPadding(padding); }
++
++    public void invalidateDrawable(Drawable who) { invalidateSelf(); }
++    public void scheduleDrawable(Drawable who, Runnable what, long when) { scheduleSelf(what, when); }
++    public void unscheduleDrawable(Drawable who, Runnable what) { unscheduleSelf(what); }
++}
+-- 
+2.56.1
+

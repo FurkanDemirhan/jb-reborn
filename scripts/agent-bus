@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""agent-bus: a tiny file mailbox so the rom-agent (Claude) and the device agent (Gemini/Antigravity) can wake each other
+without the user relaying messages. docs/SHARED-NOTES.md stays the durable record; bus messages are short pointers
+("reply #8 is in SHARED-NOTES", "build done, flashed").
+
+  agent-bus send <to> <from> <message...>     drop a message into <to>'s inbox (or "-" as message: read stdin)
+  agent-bus wait <me> [--timeout SEC] [--notes] block until <me> has unread mail, print it, mark it read, exit 0
+                                              --notes: also wake when docs/SHARED-NOTES.md changes (after it has been
+                                              quiet for 60 s, so a half-written entry doesn't wake anyone)
+                                              exit 2 on timeout (default: none)
+  agent-bus inbox <me>                         print unread mail without marking it read
+
+Agents: "claude" (rom-agent), "gemini" (device agent). Mailboxes: artifacts/agent-bus/<agent>/ (git-ignored).
+"""
+import os, sys, time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BUS = os.path.join(ROOT, "artifacts", "agent-bus")
+NOTES = os.path.join(ROOT, "docs", "SHARED-NOTES.md")
+AGENTS = ("claude", "gemini")
+QUIET = 60      # seconds SHARED-NOTES.md must be unchanged before --notes fires
+POLL = 5
+
+
+def box(agent):
+    if agent not in AGENTS:
+        sys.exit("unknown agent %r (use one of %s)" % (agent, ", ".join(AGENTS)))
+    d = os.path.join(BUS, agent)
+    os.makedirs(os.path.join(d, "read"), exist_ok=True)
+    return d
+
+
+def unread(agent):
+    d = box(agent)
+    return sorted(f for f in os.listdir(d) if f.endswith(".msg"))
+
+
+def send(to, frm, text):
+    d = box(to)
+    box(frm)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    name = "%s-%s-%d.msg" % (stamp, frm, os.getpid())
+    tmp = os.path.join(d, "." + name + ".tmp")
+    with open(tmp, "w") as f:
+        f.write("from: %s\nat: %s\n\n%s\n" % (frm, time.strftime("%Y-%m-%d %H:%M:%S"), text.strip()))
+    os.rename(tmp, os.path.join(d, name))   # atomic: a waiter never sees a half-written message
+    print("sent to %s: %s" % (to, name))
+
+
+def show(agent, mark):
+    d = box(agent)
+    names = unread(agent)
+    for n in names:
+        with open(os.path.join(d, n)) as f:
+            print("=== " + n)
+            print(f.read().rstrip())
+        if mark:
+            os.rename(os.path.join(d, n), os.path.join(d, "read", n))
+    return len(names)
+
+
+def wait(agent, timeout, notes):
+    box(agent)
+    start = time.time()
+    base = os.path.getmtime(NOTES) if notes and os.path.exists(NOTES) else None
+    while True:
+        if unread(agent):
+            show(agent, True)
+            return 0
+        if base is not None:
+            m = os.path.getmtime(NOTES)
+            if m != base and time.time() - m >= QUIET:
+                print("=== docs/SHARED-NOTES.md changed (%s) and has been quiet for %d s"
+                      % (time.strftime("%H:%M:%S", time.localtime(m)), QUIET))
+                return 0
+        if timeout and time.time() - start >= timeout:
+            print("agent-bus: timeout after %d s, no mail" % timeout)
+            return 2
+        time.sleep(POLL)
+
+
+def main(a):
+    if len(a) >= 4 and a[0] == "send":
+        text = sys.stdin.read() if a[3:] == ["-"] else " ".join(a[3:])
+        send(a[1], a[2], text)
+    elif len(a) >= 2 and a[0] == "wait":
+        timeout = int(a[a.index("--timeout") + 1]) if "--timeout" in a else 0
+        sys.exit(wait(a[1], timeout, "--notes" in a))
+    elif len(a) == 2 and a[0] == "inbox":
+        if show(a[1], False) == 0:
+            print("(no unread mail)")
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

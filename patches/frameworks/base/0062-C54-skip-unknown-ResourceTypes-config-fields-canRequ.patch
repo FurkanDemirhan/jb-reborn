@@ -1,0 +1,80 @@
+From 5aba3fa42867d5bd4953d271d1b7facc91a8a604 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Sat, 5 Dec 2026 01:24:13 +0300
+Subject: [PATCH] C54: skip unknown ResourceTypes config fields +
+ canRequestPackageInstalls for bundled stores
+
+Change-Id: I797bfad10cac1da739677586497c1a341f664ac7
+---
+ .../app/ApplicationPackageManager.java        | 28 +++++++++++++++++++
+ libs/androidfw/ResourceTypes.cpp              | 15 +++++++++-
+ 2 files changed, 42 insertions(+), 1 deletion(-)
+
+diff --git a/core/java/android/app/ApplicationPackageManager.java b/core/java/android/app/ApplicationPackageManager.java
+index 53f9ed96..2fbd7bc6 100644
+--- a/core/java/android/app/ApplicationPackageManager.java
++++ b/core/java/android/app/ApplicationPackageManager.java
+@@ -1297,6 +1297,34 @@ final class ApplicationPackageManager extends PackageManager {
+     }
+ 
+     private final ContextImpl mContext;
++
++    private static Boolean sJbrTrustedInstaller;   // jbr [C54]
++
++    /** jbr [C54, compat API 26]: unknown sources on, or the bundled F-Droid / Aurora Store (signer checked against /system/jbr-apps). */
++    @Override
++    public boolean canRequestPackageInstalls() {
++        if (android.provider.Settings.Global.getInt(mContext.getContentResolver(),
++                android.provider.Settings.Global.INSTALL_NON_MARKET_APPS, 0) > 0) return true;
++        synchronized (ApplicationPackageManager.class) {
++            if (sJbrTrustedInstaller == null) sJbrTrustedInstaller = jbrIsBundledStore(mContext.getPackageName());
++            return sJbrTrustedInstaller;
++        }
++    }
++
++    private boolean jbrIsBundledStore(String p) {
++        String apk = "org.fdroid.fdroid".equals(p) ? "/system/jbr-apps/40-fdroid.apk"
++                : "com.aurora.store".equals(p) ? "/system/jbr-apps/50-aurora-store.apk" : null;
++        if (apk == null || !new java.io.File(apk).exists()) return false;
++        try {
++            PackageInfo installed = getPackageInfo(p, PackageManager.GET_SIGNATURES);
++            PackageInfo bundled = getPackageArchiveInfo(apk, PackageManager.GET_SIGNATURES);
++            return installed != null && bundled != null && installed.signatures != null && bundled.signatures != null
++                    && installed.signatures.length > 0 && java.util.Arrays.equals(installed.signatures, bundled.signatures);
++        } catch (Exception e) {
++            Log.w(TAG, "jbr: bundled-store check failed for " + p, e);
++            return false;
++        }
++    }
+     private final IPackageManager mPM;
+ 
+     private static final Object sSync = new Object();
+diff --git a/libs/androidfw/ResourceTypes.cpp b/libs/androidfw/ResourceTypes.cpp
+index 2b807d14..029c7111 100644
+--- a/libs/androidfw/ResourceTypes.cpp
++++ b/libs/androidfw/ResourceTypes.cpp
+@@ -5161,7 +5161,20 @@ status_t ResTable::parsePackage(const ResTable_package* const pkg,
+                 thisConfig.copyFromDtoH(type->config);
+                 ALOGI("Adding config to type %d: %s\n",
+                       type->id, thisConfig.toString().string()));
+-            t->configs.add(type);
++            // jbr [C54]: skip configs that set fields this platform does not know (locale script/variant, round, colour mode):
++            // matching them as if those fields were empty picks e.g. "en-Shaw" (Shavian) strings for en_US.
++            bool jbrUnknownConfig = false;
++            {
++                const uint8_t* cfg = (const uint8_t*)&type->config;
++                const size_t cfgSize = dtohl(type->config.size);
++                const size_t hdrRoom = dtohs(type->header.headerSize) - (size_t)(cfg - (const uint8_t*)type);
++                for (size_t b = sizeof(ResTable_config); b < cfgSize && b < hdrRoom; b++) {
++                    if (cfg[b] != 0) { jbrUnknownConfig = true; break; }
++                }
++            }
++            if (!jbrUnknownConfig) {
++                t->configs.add(type);
++            }
+         } else {
+             status_t err = validate_chunk(chunk, sizeof(ResChunk_header),
+                                           endPos, "ResTable_package:unknown");
+-- 
+2.56.1
+

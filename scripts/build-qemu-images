@@ -1,0 +1,15 @@
+#!/bin/sh
+# Build the QEMU harness images (product jbr_qemu_arm) and put raw ext4 + ramdisk into artifacts/qemu_arm/.
+R=$(cd "$(dirname "$0")/.." && pwd)
+"$R/scripts/apply-overlay" || exit 1
+# build.prop does not depend on the product makefile content: force regeneration so property changes land
+"$R/scripts/dsh" sh -c 'rm -f /work/src/out/target/product/qemu_arm/userdata.img /work/src/out/target/product/qemu_arm/system/build.prop /work/src/out/target/product/qemu_arm/obj/ETC/system_build_prop_intermediates/build.prop'
+LOG="$R/artifacts/logs/R6-qemu_arm-$(date +%H%M).log"
+"$R/scripts/dsh" env JBR_LUNCH=jbr_qemu_arm-eng /work/scripts/jbr-make systemimage userdataimage ramdisk > "$LOG" 2>&1
+# make -k can hide failures behind a stale image: treat any failed rule as fatal
+if grep -q "^make: \*\*\*" "$LOG"; then echo "BUILD FAILED (see $LOG):"; grep "error:" "$LOG" | head -20 | cut -c1-200; exit 1; fi
+mkdir -p "$R/artifacts/qemu_arm"
+docker run --rm --platform linux/amd64 -v jbr-out:/o -v "$R/artifacts:/a" jbr-builder sh -c '
+  P=/o/target/product/qemu_arm; S=/o/host/linux-x86/bin/simg2img
+  cp $P/ramdisk.img /a/qemu_arm/ramdisk.img
+  for f in system userdata; do $S $P/$f.img /a/qemu_arm/$f.raw.img; done; cp /a/qemu_arm/userdata.raw.img /a/qemu_arm/userdata.pristine.img; ls -la /a/qemu_arm'

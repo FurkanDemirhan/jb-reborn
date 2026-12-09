@@ -1,0 +1,152 @@
+From 0796e9aa2583a63866bf3791b952729dfdcc2333 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Sun, 6 Dec 2026 22:33:13 +0300
+Subject: [PATCH] C106 (AC87): SurfaceFlinger opt-in force-dark invert pass (tx
+ 1014)
+
+Co-Authored-By: Gemini 4 Hydrogen <noreply@google.com>
+Change-Id: I706883c4e07d2e3c0193717fbd4153f8b051a951
+---
+ services/surfaceflinger/SurfaceFlinger.cpp | 58 ++++++++++++++++++++--
+ services/surfaceflinger/SurfaceFlinger.h   |  2 +
+ 2 files changed, 56 insertions(+), 4 deletions(-)
+
+diff --git a/services/surfaceflinger/SurfaceFlinger.cpp b/services/surfaceflinger/SurfaceFlinger.cpp
+index 450f3c7..84f670e 100644
+--- a/services/surfaceflinger/SurfaceFlinger.cpp
++++ b/services/surfaceflinger/SurfaceFlinger.cpp
+@@ -97,6 +97,7 @@ SurfaceFlinger::SurfaceFlinger()
+         mDebugDDMS(0),
+         mDebugDisableHWC(0),
+         mDebugDisableTransformHint(0),
++        mJbrForceDark(0),
+         mDebugInSwapBuffers(0),
+         mLastSwapBufferTime(0),
+         mDebugInTransaction(0),
+@@ -951,7 +952,7 @@ void SurfaceFlinger::setUpHWComposer() {
+                         for (size_t i=0 ; cur!=end && i<count ; ++i, ++cur) {
+                             const sp<LayerBase>& layer(currentLayers[i]);
+                             layer->setGeometry(hw, *cur);
+-                            if (mDebugDisableHWC || mDebugRegion) {
++                            if (mDebugDisableHWC || mDebugRegion || mJbrForceDark) {
+                                 cur->setSkip(true);
+                             }
+                         }
+@@ -1503,7 +1504,11 @@ void SurfaceFlinger::doDisplayComposition(const sp<const DisplayDevice>& hw,
+     hw->swapRegion.orSelf(dirtyRegion);
+ 
+     uint32_t flags = hw->getFlags();
+-    if (flags & DisplayDevice::SWAP_RECTANGLE) {
++    if (mJbrForceDark) {
++        // jbr [C106]: force-dark invert quad spans the screen, so compose full bounds cleanly
++        dirtyRegion.set(hw->bounds());
++        hw->swapRegion = dirtyRegion;
++    } else if (flags & DisplayDevice::SWAP_RECTANGLE) {
+         // we can redraw only what's dirty, but since SWAP_RECTANGLE only
+         // takes a rectangle, we must make sure to update that whole
+         // rectangle in that case
+@@ -1639,10 +1644,37 @@ void SurfaceFlinger::doComposeSurfaces(const sp<const DisplayDevice>& hw, const
+         }
+     }
+ 
++    if (hasGlesComposition && CC_UNLIKELY(mJbrForceDark)) {
++        drawJbrForceDarkOverlay(hw);
++    }
++
+     // disable scissor at the end of the frame
+     glDisable(GL_SCISSOR_TEST);
+ }
+ 
++void SurfaceFlinger::drawJbrForceDarkOverlay(const sp<const DisplayDevice>& hw) const
++{
++    const GLfloat w = hw->getWidth();
++    const GLfloat h = hw->getHeight();
++    const GLfloat vertices[4][2] = {
++            { 0, 0 },
++            { 0, h },
++            { w, h },
++            { w, 0 },
++    };
++    glDisable(GL_TEXTURE_EXTERNAL_OES);
++    glDisable(GL_TEXTURE_2D);
++    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
++    glEnable(GL_BLEND);
++    glBlendFunc(GL_ONE_MINUS_DST_COLOR, GL_ZERO);
++    glColor4f(0.90f, 0.90f, 0.90f, 1.0f);
++    glVertexPointer(2, GL_FLOAT, 0, vertices);
++    glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
++    glDisable(GL_BLEND);
++    glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
++    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++}
++
+ void SurfaceFlinger::drawWormhole(const sp<const DisplayDevice>& hw,
+         const Region& region) const
+ {
+@@ -2439,9 +2471,10 @@ void SurfaceFlinger::dumpAllLocked(
+      */
+     snprintf(buffer, SIZE, "h/w composer state:\n");
+     result.append(buffer);
+-    snprintf(buffer, SIZE, "  h/w composer %s and %s\n",
++    snprintf(buffer, SIZE, "  h/w composer %s and %s (jbr_force_dark=%d)\n",
+             hwc.initCheck()==NO_ERROR ? "present" : "not present",
+-                    (mDebugDisableHWC || mDebugRegion) ? "disabled" : "enabled");
++                    (mDebugDisableHWC || mDebugRegion) ? "disabled" : "enabled",
++                    mJbrForceDark);
+     result.append(buffer);
+     hwc.dump(result, buffer, SIZE);
+ 
+@@ -2517,6 +2550,20 @@ status_t SurfaceFlinger::onTransact(
+     status_t err = BnSurfaceComposer::onTransact(code, data, reply, flags);
+     if (err == UNKNOWN_TRANSACTION || err == PERMISSION_DENIED) {
+         CHECK_INTERFACE(ISurfaceComposer, data, reply);
++        if (code == 1014) { // jbr [C106]: opt-in force-dark toggle (system_server / root / hardware test)
++            IPCThreadState* ipc = IPCThreadState::self();
++            const int uid = ipc->getCallingUid();
++            if (uid != AID_SYSTEM && uid != 0
++                    && CC_UNLIKELY(!PermissionCache::checkCallingPermission(sHardwareTest))) {
++                ALOGE("Permission Denial: "
++                        "can't access SurfaceFlinger pid=%d, uid=%d", ipc->getCallingPid(), uid);
++                return PERMISSION_DENIED;
++            }
++            mJbrForceDark = data.readInt32() ? 1 : 0;
++            invalidateHwcGeometry();
++            repaintEverything();
++            return NO_ERROR;
++        }
+         if (CC_UNLIKELY(!PermissionCache::checkCallingPermission(sHardwareTest))) {
+             IPCThreadState* ipc = IPCThreadState::self();
+             const int pid = ipc->getCallingPid();
+@@ -2747,6 +2794,9 @@ status_t SurfaceFlinger::captureScreenImplLocked(const sp<IBinder>& display,
+                 if (filtering) layer->setFiltering(false);
+             }
+         }
++        if (CC_UNLIKELY(mJbrForceDark) && minLayerZ == 0 && maxLayerZ >= 0x7fffffffU) {
++            drawJbrForceDarkOverlay(hw);
++        }
+ 
+         // check for errors and return screen capture
+         if (glGetError() != GL_NO_ERROR) {
+diff --git a/services/surfaceflinger/SurfaceFlinger.h b/services/surfaceflinger/SurfaceFlinger.h
+index 6c13af4..f39f666 100644
+--- a/services/surfaceflinger/SurfaceFlinger.h
++++ b/services/surfaceflinger/SurfaceFlinger.h
+@@ -371,6 +371,7 @@ private:
+     void postFramebuffer();
+     void drawWormhole(const sp<const DisplayDevice>& hw,
+             const Region& region) const;
++    void drawJbrForceDarkOverlay(const sp<const DisplayDevice>& hw) const; // jbr [C106]
+     GLuint getProtectedTexName() const {
+         return mProtectedTexName;
+     }
+@@ -440,6 +441,7 @@ private:
+     int mDebugDDMS;
+     int mDebugDisableHWC;
+     int mDebugDisableTransformHint;
++    int mJbrForceDark; // jbr [C106]
+     volatile nsecs_t mDebugInSwapBuffers;
+     nsecs_t mLastSwapBufferTime;
+     volatile nsecs_t mDebugInTransaction;
+-- 
+2.56.1
+

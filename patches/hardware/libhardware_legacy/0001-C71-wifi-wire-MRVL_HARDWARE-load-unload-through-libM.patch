@@ -1,0 +1,72 @@
+From 46115fc282362e61fe43ced0c97cceccc2376675 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Sun, 6 Dec 2026 05:19:58 +0300
+Subject: [PATCH] C71: wifi: wire MRVL_HARDWARE load/unload through
+ libMarvellWireless
+
+Change-Id: I053792203d6ad179e9e1cec786bb3d5017a515e1
+---
+ wifi/wifi.c | 33 +++++++++++++++++++++++++++++++++
+ 1 file changed, 33 insertions(+)
+
+diff --git a/wifi/wifi.c b/wifi/wifi.c
+index b905897..5e69078 100644
+--- a/wifi/wifi.c
++++ b/wifi/wifi.c
+@@ -28,6 +28,20 @@
+ 
+ #define LOG_TAG "WifiHW"
+ #include "cutils/log.h"
++#ifdef MRVL_HARDWARE
++#include <dlfcn.h>
++/* jbr [C71]: tell MarvellWirelessDaemon that Wi-Fi is on/off (stock libhardware_legacy does), otherwise its BT_DISABLE
++   handling sees wifi_on=0 and runs "rfkill block all", killing wlan0. Same dlopen pattern as goldenve3g libbt. */
++static int jbr_mrvl_call(const char *sym) {
++    static void *h = NULL;
++    int (*fn)(void);
++    if (h == NULL) h = dlopen("/system/lib/libMarvellWireless.so", RTLD_NOW);
++    if (h == NULL) { ALOGE("dlopen libMarvellWireless.so failed: %s", dlerror()); return -1; }
++    fn = (int (*)(void)) dlsym(h, sym);
++    if (fn == NULL) { ALOGE("libMarvellWireless.so: missing %s", sym); return -1; }
++    return fn();
++}
++#endif
+ #include "cutils/memory.h"
+ #include "cutils/misc.h"
+ #include "cutils/properties.h"
+@@ -260,6 +274,22 @@ int wifi_load_driver()
+     wifi_unload_driver();
+     return -1;
+ #else
++#ifdef MRVL_HARDWARE
++    {   /* jbr [C71]: stock: up to 3 tries, forcing the uAP/Wi-Fi power off between them */
++        int i, ret = -1;
++        for (i = 0; i < 3 && ret != 0; i++) {
++            ret = jbr_mrvl_call("wifi_enable");
++            if (ret != 0) {
++                ALOGW("wifi_enable attempt %d failed (ret=0x%x)", i + 1, ret);
++                jbr_mrvl_call("wifi_uap_force_poweroff");
++            }
++        }
++        if (ret != 0) {
++            property_set(DRIVER_PROP_NAME, "failed");
++            return -1;
++        }
++    }
++#endif
+     property_set(DRIVER_PROP_NAME, "ok");
+     return 0;
+ #endif
+@@ -284,6 +314,9 @@ int wifi_unload_driver()
+     } else
+         return -1;
+ #else
++#ifdef MRVL_HARDWARE
++    if (jbr_mrvl_call("wifi_disable") != 0) ALOGW("wifi_disable failed");   /* jbr [C71] */
++#endif
+     property_set(DRIVER_PROP_NAME, "unloaded");
+     return 0;
+ #endif
+-- 
+2.56.1
+

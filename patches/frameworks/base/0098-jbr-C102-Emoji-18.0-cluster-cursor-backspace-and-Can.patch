@@ -1,0 +1,627 @@
+From 6ce5fc4d1c8dd624c9130cd522156576865ad7ef Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <nebulafdv2@Furkans-MacBook-Pro.local>
+Date: Sun, 6 Dec 2026 19:28:21 +0300
+Subject: [PATCH] jbr [C102]: Emoji 18.0 cluster cursor/backspace and
+ Canvas.drawText
+
+Change-Id: Ia5a9ff7f50d57b707f5b413a0123abd4ba98f990
+---
+ core/java/android/text/EmojiSprites.java      | 151 +++++++++++++++++-
+ core/java/android/text/Layout.java            |   4 +
+ core/java/android/text/TextLine.java          |  12 ++
+ core/java/android/text/TextUtils.java         |  42 +++--
+ .../view/inputmethod/BaseInputConnection.java |   7 +
+ graphics/java/android/graphics/Canvas.java    |  84 +++++++++-
+ graphics/java/android/graphics/Paint.java     |  91 ++++++++++-
+ 7 files changed, 367 insertions(+), 24 deletions(-)
+
+diff --git a/core/java/android/text/EmojiSprites.java b/core/java/android/text/EmojiSprites.java
+index 8030d3a5..ae48b4da 100644
+--- a/core/java/android/text/EmojiSprites.java
++++ b/core/java/android/text/EmojiSprites.java
+@@ -124,6 +124,19 @@ public final class EmojiSprites {
+         return c < sFirstBmp.length && sFirstBmp[c];
+     }
+ 
++    private static boolean isClusterBodyChar(char c) {
++        return c == 0x200D || c == 0xFE0F || c == 0x20E3
++                || (c >= 0xD800 && c <= 0xDFFF)
++                || maybeLoaded(c);
++    }
++
++    private static boolean isKeycapOrSignPrefix(char c, char next) {
++        if (c == '#' || c == '*' || (c >= '0' && c <= '9')) {
++            return next == 0xFE0F || next == 0x20E3;
++        }
++        return (c == 0xA9 || c == 0xAE) && next == 0xFE0F;
++    }
++
+     /** True if an emoji cluster may start at chs[i] (handles ASCII keycap bases with their context). */
+     public static boolean startsAt(char[] chs, int i, int end) {
+         char c = chs[i];
+@@ -137,9 +150,30 @@ public final class EmojiSprites {
+         return maybe(c);
+     }
+ 
++    /** @hide */
++    public static boolean startsAt(CharSequence cs, int i, int end) {
++        char c = cs.charAt(i);
++        if (c < 0x80) {
++            return (c == '#' || c == '*' || (c >= '0' && c <= '9')) && i + 1 < end
++                    && (cs.charAt(i + 1) == 0xFE0F || cs.charAt(i + 1) == 0x20E3) && available();
++        }
++        if (c == 0xA9 || c == 0xAE) {
++            return i + 1 < end && cs.charAt(i + 1) == 0xFE0F && available();
++        }
++        return maybe(c);
++    }
++
+     /** True if any char in [start,end) may belong to an emoji cluster (callers then use clusterEnd). */
+     public static boolean mayContain(char[] chs, int start, int end) {
+-        for (int i = start; i < end; i++) if (maybe(chs[i])) return true;
++        if (start >= end || !available()) return false;
++        for (int i = start; i < end; i++) if (maybeLoaded(chs[i])) return true;
++        return false;
++    }
++
++    /** @hide */
++    public static boolean mayContain(CharSequence cs, int start, int end) {
++        if (start >= end || !available()) return false;
++        for (int i = start; i < end; i++) if (maybeLoaded(cs.charAt(i))) return true;
+         return false;
+     }
+ 
+@@ -156,13 +190,126 @@ public final class EmojiSprites {
+ 
+     /** Same for a CharSequence (used by StaticLayout's paragraph array: pass the char[]; this is for Spanned callers). */
+     public static int clusterEnd(CharSequence cs, int i, int end) {
+-        if (i >= end) return i;
++        if (i >= end || !startsAt(cs, i, end)) return i;
+         char[] tmp = new char[Math.min(end - i, sMaxLen)];
+         for (int k = 0; k < tmp.length; k++) tmp[k] = cs.charAt(i + k);
+         int e = clusterEnd(tmp, 0, tmp.length);
+         return e == 0 ? i : i + e;
+     }
+ 
++    private static long findClusterRange(CharSequence cs, int minStart, int maxEnd, int offset, boolean lookAtOffset) {
++        if (!available()) return -1L;
++        int targetLo = lookAtOffset ? offset : offset - 1;
++        if (targetLo < minStart || targetLo >= maxEnd) return -1L;
++        char tc = cs.charAt(targetLo);
++        if (!isClusterBodyChar(tc) && !(targetLo + 1 < maxEnd && isKeycapOrSignPrefix(tc, cs.charAt(targetLo + 1)))) {
++            return -1L;
++        }
++        int p = targetLo;
++        while (p > minStart && (targetLo - p) < 2048) {
++            char prev = cs.charAt(p - 1);
++            if (isClusterBodyChar(prev)) {
++                p--;
++            } else if (isKeycapOrSignPrefix(prev, cs.charAt(p))) {
++                p--;
++                break;
++            } else {
++                break;
++            }
++        }
++        int i = p;
++        while (i <= targetLo && i < maxEnd) {
++            int ee = clusterEnd(cs, i, maxEnd);
++            if (ee > i) {
++                if (i <= targetLo && targetLo < ee) {
++                    return (((long) i) << 32) | (ee & 0xFFFFFFFFL);
++                }
++                i = ee;
++            } else {
++                char c = cs.charAt(i);
++                if (Character.isHighSurrogate(c) && i + 1 < maxEnd && Character.isLowSurrogate(cs.charAt(i + 1))) {
++                    i += 2;
++                } else {
++                    i++;
++                }
++            }
++        }
++        return -1L;
++    }
++
++    private static long findClusterRange(char[] chs, int minStart, int maxEnd, int offset, boolean lookAtOffset) {
++        if (!available()) return -1L;
++        int targetLo = lookAtOffset ? offset : offset - 1;
++        if (targetLo < minStart || targetLo >= maxEnd) return -1L;
++        char tc = chs[targetLo];
++        if (!isClusterBodyChar(tc) && !(targetLo + 1 < maxEnd && isKeycapOrSignPrefix(tc, chs[targetLo + 1]))) {
++            return -1L;
++        }
++        int p = targetLo;
++        while (p > minStart && (targetLo - p) < 2048) {
++            char prev = chs[p - 1];
++            if (isClusterBodyChar(prev)) {
++                p--;
++            } else if (isKeycapOrSignPrefix(prev, chs[p])) {
++                p--;
++                break;
++            } else {
++                break;
++            }
++        }
++        int i = p;
++        while (i <= targetLo && i < maxEnd) {
++            int ee = clusterEnd(chs, i, maxEnd);
++            if (ee > i) {
++                if (i <= targetLo && targetLo < ee) {
++                    return (((long) i) << 32) | (ee & 0xFFFFFFFFL);
++                }
++                i = ee;
++            } else {
++                char c = chs[i];
++                if (Character.isHighSurrogate(c) && i + 1 < maxEnd && Character.isLowSurrogate(chs[i + 1])) {
++                    i += 2;
++                } else {
++                    i++;
++                }
++            }
++        }
++        return -1L;
++    }
++
++    /** jbr [C102]: start of emoji cluster ending at or enclosing `offset`, or -1. @hide */
++    public static int offsetBefore(CharSequence cs, int minStart, int maxEnd, int offset) {
++        long r = findClusterRange(cs, minStart, maxEnd, offset, false);
++        return r < 0 ? -1 : (int) (r >>> 32);
++    }
++
++    /** @hide */
++    public static int offsetBefore(char[] chs, int minStart, int maxEnd, int offset) {
++        long r = findClusterRange(chs, minStart, maxEnd, offset, false);
++        return r < 0 ? -1 : (int) (r >>> 32);
++    }
++
++    /** jbr [C102]: end of emoji cluster starting at or enclosing `offset`, or -1. @hide */
++    public static int offsetAfter(CharSequence cs, int minStart, int maxEnd, int offset) {
++        long r = findClusterRange(cs, minStart, maxEnd, offset, true);
++        return r < 0 ? -1 : (int) r;
++    }
++
++    /** @hide */
++    public static int offsetAfter(char[] chs, int minStart, int maxEnd, int offset) {
++        long r = findClusterRange(chs, minStart, maxEnd, offset, true);
++        return r < 0 ? -1 : (int) r;
++    }
++
++    /** jbr [C102]: cluster start if `offset` lies strictly inside an emoji cluster, else -1. @hide */
++    public static int clusterStartAt(CharSequence cs, int minStart, int maxEnd, int offset) {
++        long r = findClusterRange(cs, minStart, maxEnd, offset, true);
++        if (r < 0) return -1;
++        int start = (int) (r >>> 32);
++        int end = (int) r;
++        return (start < offset && offset < end) ? start : -1;
++    }
++
+     /** Sprite bitmap for chs[i,e) (a range returned by clusterEnd), or null. */
+     public static Bitmap bitmap(char[] chs, int i, int e) {
+         if (!available()) return null;
+diff --git a/core/java/android/text/Layout.java b/core/java/android/text/Layout.java
+index 48f2d8c3..87481b16 100644
+--- a/core/java/android/text/Layout.java
++++ b/core/java/android/text/Layout.java
+@@ -1231,6 +1231,10 @@ public abstract class Layout {
+             return 0;
+ 
+         CharSequence text = mText;
++        int ec = EmojiSprites.clusterStartAt(text, 0, text.length(), offset); // jbr [C102]
++        if (ec >= 0) {
++            offset = ec;
++        }
+         char c = text.charAt(offset);
+ 
+         if (c >= '\uDC00' && c <= '\uDFFF') {
+diff --git a/core/java/android/text/TextLine.java b/core/java/android/text/TextLine.java
+index 47fc28ae..3be797a6 100644
+--- a/core/java/android/text/TextLine.java
++++ b/core/java/android/text/TextLine.java
+@@ -692,9 +692,21 @@ class TextLine {
+         int flags = runIsRtl ? Paint.DIRECTION_RTL : Paint.DIRECTION_LTR;
+         int cursorOpt = after ? Paint.CURSOR_AFTER : Paint.CURSOR_BEFORE;
+         if (mCharsValid) {
++            int ec = after // jbr [C102]
++                    ? EmojiSprites.offsetAfter(mChars, spanStart, spanLimit, offset)
++                    : EmojiSprites.offsetBefore(mChars, spanStart, spanLimit, offset);
++            if (ec >= 0) {
++                return ec;
++            }
+             return wp.getTextRunCursor(mChars, spanStart, spanLimit - spanStart,
+                     flags, offset, cursorOpt);
+         } else {
++            int ec = after // jbr [C102]
++                    ? EmojiSprites.offsetAfter(mText, mStart + spanStart, mStart + spanLimit, mStart + offset)
++                    : EmojiSprites.offsetBefore(mText, mStart + spanStart, mStart + spanLimit, mStart + offset);
++            if (ec >= 0) {
++                return ec - mStart;
++            }
+             return wp.getTextRunCursor(mText, mStart + spanStart,
+                     mStart + spanLimit, flags, mStart + offset, cursorOpt) - mStart;
+         }
+diff --git a/core/java/android/text/TextUtils.java b/core/java/android/text/TextUtils.java
+index f6dce889..bd5282d1 100644
+--- a/core/java/android/text/TextUtils.java
++++ b/core/java/android/text/TextUtils.java
+@@ -899,17 +899,22 @@ public class TextUtils {
+         if (offset == 1)
+             return 0;
+ 
+-        char c = text.charAt(offset - 1);
++        int ec = EmojiSprites.offsetBefore(text, 0, text.length(), offset); // jbr [C102]
++        if (ec >= 0) {
++            offset = ec;
++        } else {
++            char c = text.charAt(offset - 1);
+ 
+-        if (c >= '\uDC00' && c <= '\uDFFF') {
+-            char c1 = text.charAt(offset - 2);
++            if (c >= '\uDC00' && c <= '\uDFFF') {
++                char c1 = text.charAt(offset - 2);
+ 
+-            if (c1 >= '\uD800' && c1 <= '\uDBFF')
+-                offset -= 2;
+-            else
++                if (c1 >= '\uD800' && c1 <= '\uDBFF')
++                    offset -= 2;
++                else
++                    offset -= 1;
++            } else {
+                 offset -= 1;
+-        } else {
+-            offset -= 1;
++            }
+         }
+ 
+         if (text instanceof Spanned) {
+@@ -936,17 +941,22 @@ public class TextUtils {
+         if (offset == len - 1)
+             return len;
+ 
+-        char c = text.charAt(offset);
++        int ec = EmojiSprites.offsetAfter(text, 0, len, offset); // jbr [C102]
++        if (ec >= 0) {
++            offset = ec;
++        } else {
++            char c = text.charAt(offset);
+ 
+-        if (c >= '\uD800' && c <= '\uDBFF') {
+-            char c1 = text.charAt(offset + 1);
++            if (c >= '\uD800' && c <= '\uDBFF') {
++                char c1 = text.charAt(offset + 1);
+ 
+-            if (c1 >= '\uDC00' && c1 <= '\uDFFF')
+-                offset += 2;
+-            else
++                if (c1 >= '\uDC00' && c1 <= '\uDFFF')
++                    offset += 2;
++                else
++                    offset += 1;
++            } else {
+                 offset += 1;
+-        } else {
+-            offset += 1;
++            }
+         }
+ 
+         if (text instanceof Spanned) {
+diff --git a/core/java/android/view/inputmethod/BaseInputConnection.java b/core/java/android/view/inputmethod/BaseInputConnection.java
+index 458628af..7e231378 100644
+--- a/core/java/android/view/inputmethod/BaseInputConnection.java
++++ b/core/java/android/view/inputmethod/BaseInputConnection.java
+@@ -21,6 +21,7 @@ import android.content.res.TypedArray;
+ import android.os.Bundle;
+ import android.os.SystemClock;
+ import android.text.Editable;
++import android.text.EmojiSprites;
+ import android.text.NoCopySpan;
+ import android.text.Selection;
+ import android.text.Spannable;
+@@ -238,6 +239,12 @@ public class BaseInputConnection implements InputConnection {
+ 
+         if (beforeLength > 0) {
+             int start = a - beforeLength;
++            if (beforeLength == 1 && afterLength == 0 && a > 0 && EmojiSprites.available()) {
++                int ec = EmojiSprites.offsetBefore(content, 0, content.length(), a); // jbr [C102]
++                if (ec >= 0 && ec < start) {
++                    start = ec;
++                }
++            }
+             if (start < 0) start = 0;
+             content.delete(start, a);
+             deleted = a - start;
+diff --git a/graphics/java/android/graphics/Canvas.java b/graphics/java/android/graphics/Canvas.java
+index 688cd728..c8449a3e 100644
+--- a/graphics/java/android/graphics/Canvas.java
++++ b/graphics/java/android/graphics/Canvas.java
+@@ -16,6 +16,7 @@
+ 
+ package android.graphics;
+ 
++import android.text.EmojiSprites;
+ import android.text.GraphicsOperations;
+ import android.text.SpannableString;
+ import android.text.SpannedString;
+@@ -1328,10 +1329,71 @@ public class Canvas {
+             (text.length - index - count)) < 0) {
+             throw new IndexOutOfBoundsException();
+         }
++        if (EmojiSprites.mayContain(text, index, index + count)) { // jbr [C102]
++            drawTextWithEmoji(text, index, count, x, y, paint);
++            return;
++        }
+         native_drawText(mNativeCanvas, text, index, count, x, y, paint.mBidiFlags,
+                 paint.mNativePaint);
+     }
+ 
++    private void drawTextWithEmoji(char[] text, int index, int count,
++            float x, float y, Paint paint) {
++        int end = index + count;
++        Paint.Align origAlign = paint.getTextAlign();
++        float curX = x;
++        if (origAlign != Paint.Align.LEFT) {
++            float totalW = paint.measureText(text, index, count);
++            curX = (origAlign == Paint.Align.CENTER) ? x - totalW * 0.5f : x - totalW;
++            paint.setTextAlign(Paint.Align.LEFT);
++        }
++        float side = -1f;
++        RectF dst = null;
++        Paint spritePaint = null;
++        int segStart = index;
++        try {
++            for (int j = index; j < end; j++) {
++                if (EmojiSprites.startsAt(text, j, end)) {
++                    int ee = EmojiSprites.clusterEnd(text, j, end);
++                    if (ee > j) {
++                        Bitmap bm = EmojiSprites.bitmap(text, j, ee);
++                        if (bm != null) {
++                            if (segStart < j) {
++                                int segLen = j - segStart;
++                                native_drawText(mNativeCanvas, text, segStart, segLen,
++                                        curX, y, paint.mBidiFlags, paint.mNativePaint);
++                                curX += paint.measureText(text, segStart, segLen);
++                            }
++                            if (side < 0f) {
++                                side = EmojiSprites.width(paint.ascent());
++                                dst = new RectF();
++                                spritePaint = EmojiSprites.paint();
++                                int alpha = paint.getAlpha();
++                                if (alpha != 255) {
++                                    spritePaint = new Paint(spritePaint);
++                                    spritePaint.setAlpha(alpha);
++                                }
++                            }
++                            dst.set(curX, y - 0.80f * side, curX + side, y + 0.20f * side);
++                            drawBitmap(bm, null, dst, spritePaint);
++                            curX += side;
++                            segStart = ee;
++                            j = ee - 1;
++                        }
++                    }
++                }
++            }
++            if (segStart < end) {
++                native_drawText(mNativeCanvas, text, segStart, end - segStart,
++                        curX, y, paint.mBidiFlags, paint.mNativePaint);
++            }
++        } finally {
++            if (origAlign != Paint.Align.LEFT) {
++                paint.setTextAlign(origAlign);
++            }
++        }
++    }
++
+     /**
+      * Draw the text, with origin at (x,y), using the specified paint. The
+      * origin is interpreted based on the Align setting in the paint.
+@@ -1342,6 +1404,14 @@ public class Canvas {
+      * @param paint The paint used for the text (e.g. color, size, style)
+      */
+     public void drawText(String text, float x, float y, Paint paint) {
++        if (EmojiSprites.mayContain(text, 0, text.length())) { // jbr [C102]
++            int len = text.length();
++            char[] buf = TemporaryBuffer.obtain(len);
++            text.getChars(0, len, buf, 0);
++            drawTextWithEmoji(buf, 0, len, x, y, paint);
++            TemporaryBuffer.recycle(buf);
++            return;
++        }
+         native_drawText(mNativeCanvas, text, 0, text.length(), x, y, paint.mBidiFlags,
+                 paint.mNativePaint);
+     }
+@@ -1361,6 +1431,14 @@ public class Canvas {
+         if ((start | end | (end - start) | (text.length() - end)) < 0) {
+             throw new IndexOutOfBoundsException();
+         }
++        if (EmojiSprites.mayContain(text, start, end)) { // jbr [C102]
++            int len = end - start;
++            char[] buf = TemporaryBuffer.obtain(len);
++            text.getChars(start, end, buf, 0);
++            drawTextWithEmoji(buf, 0, len, x, y, paint);
++            TemporaryBuffer.recycle(buf);
++            return;
++        }
+         native_drawText(mNativeCanvas, text, start, end, x, y, paint.mBidiFlags,
+                 paint.mNativePaint);
+     }
+@@ -1381,16 +1459,14 @@ public class Canvas {
+     public void drawText(CharSequence text, int start, int end, float x, float y, Paint paint) {
+         if (text instanceof String || text instanceof SpannedString ||
+             text instanceof SpannableString) {
+-            native_drawText(mNativeCanvas, text.toString(), start, end, x, y,
+-                            paint.mBidiFlags, paint.mNativePaint);
++            drawText(text.toString(), start, end, x, y, paint);
+         } else if (text instanceof GraphicsOperations) {
+             ((GraphicsOperations) text).drawText(this, start, end, x, y,
+                                                      paint);
+         } else {
+             char[] buf = TemporaryBuffer.obtain(end - start);
+             TextUtils.getChars(text, start, end, buf, 0);
+-            native_drawText(mNativeCanvas, buf, 0, end - start, x, y,
+-                    paint.mBidiFlags, paint.mNativePaint);
++            drawText(buf, 0, end - start, x, y, paint);
+             TemporaryBuffer.recycle(buf);
+         }
+     }
+diff --git a/graphics/java/android/graphics/Paint.java b/graphics/java/android/graphics/Paint.java
+index ebd468f9..8325f490 100644
+--- a/graphics/java/android/graphics/Paint.java
++++ b/graphics/java/android/graphics/Paint.java
+@@ -16,6 +16,7 @@
+ 
+ package android.graphics;
+ 
++import android.text.EmojiSprites;
+ import android.text.GraphicsOperations;
+ import android.text.SpannableString;
+ import android.text.SpannedString;
+@@ -1297,16 +1298,45 @@ public class Paint {
+             return 0f;
+         }
+         if (!mHasCompatScaling) {
++            if (EmojiSprites.mayContain(text, index, index + count)) {
++                return measureTextWithEmoji(text, index, index + count); // jbr [C102]
++            }
+             return native_measureText(text, index, count);
+         }
+ 
+         final float oldSize = getTextSize();
+         setTextSize(oldSize*mCompatScaling);
+-        float w = native_measureText(text, index, count);
++        float w = EmojiSprites.mayContain(text, index, index + count)
++                ? measureTextWithEmoji(text, index, index + count)
++                : native_measureText(text, index, count);
+         setTextSize(oldSize);
+         return w*mInvCompatScaling;
+     }
+ 
++    private float measureTextWithEmoji(char[] text, int start, int end) {
++        float total = 0f;
++        float spriteW = -1f;
++        int segStart = start;
++        for (int j = start; j < end; j++) {
++            if (EmojiSprites.startsAt(text, j, end)) {
++                int ee = EmojiSprites.clusterEnd(text, j, end);
++                if (ee > j) {
++                    if (segStart < j) {
++                        total += native_measureText(text, segStart, j - segStart);
++                    }
++                    if (spriteW < 0f) spriteW = EmojiSprites.width(ascent());
++                    total += spriteW;
++                    segStart = ee;
++                    j = ee - 1;
++                }
++            }
++        }
++        if (segStart < end) {
++            total += native_measureText(text, segStart, end - segStart);
++        }
++        return total;
++    }
++
+     private native float native_measureText(char[] text, int index, int count);
+     
+     /**
+@@ -1328,6 +1358,14 @@ public class Paint {
+         if (text.length() == 0 || start == end) {
+             return 0f;
+         }
++        if (EmojiSprites.mayContain(text, start, end)) { // jbr [C102]
++            int len = end - start;
++            char[] buf = TemporaryBuffer.obtain(len);
++            text.getChars(start, end, buf, 0);
++            float w = measureText(buf, 0, len);
++            TemporaryBuffer.recycle(buf);
++            return w;
++        }
+         if (!mHasCompatScaling) {
+             return native_measureText(text, start, end);
+         }
+@@ -1356,6 +1394,10 @@ public class Paint {
+             return 0f;
+         }
+ 
++        if (EmojiSprites.mayContain(text, 0, text.length())) { // jbr [C102]
++            return measureText(text, 0, text.length());
++        }
++
+         if (!mHasCompatScaling) return native_measureText(text);
+         final float oldSize = getTextSize();
+         setTextSize(oldSize*mCompatScaling);
+@@ -1560,12 +1602,17 @@ public class Paint {
+             return 0;
+         }
+         if (!mHasCompatScaling) {
++            if (EmojiSprites.mayContain(text, index, index + count)) {
++                return getTextWidthsWithEmoji(text, index, index + count, widths); // jbr [C102]
++            }
+             return native_getTextWidths(mNativePaint, text, index, count, widths);
+         }
+ 
+         final float oldSize = getTextSize();
+         setTextSize(oldSize*mCompatScaling);
+-        int res = native_getTextWidths(mNativePaint, text, index, count, widths);
++        int res = EmojiSprites.mayContain(text, index, index + count)
++                ? getTextWidthsWithEmoji(text, index, index + count, widths)
++                : native_getTextWidths(mNativePaint, text, index, count, widths);
+         setTextSize(oldSize);
+         for (int i=0; i<res; i++) {
+             widths[i] *= mInvCompatScaling;
+@@ -1573,6 +1620,38 @@ public class Paint {
+         return res;
+     }
+ 
++    private int getTextWidthsWithEmoji(char[] text, int start, int end, float[] widths) {
++        float spriteW = -1f;
++        int segStart = start;
++        for (int j = start; j < end; j++) {
++            if (EmojiSprites.startsAt(text, j, end)) {
++                int ee = EmojiSprites.clusterEnd(text, j, end);
++                if (ee > j) {
++                    if (segStart < j) {
++                        int segLen = j - segStart;
++                        float[] tmp = new float[segLen];
++                        native_getTextWidths(mNativePaint, text, segStart, segLen, tmp);
++                        System.arraycopy(tmp, 0, widths, segStart - start, segLen);
++                    }
++                    if (spriteW < 0f) spriteW = EmojiSprites.width(ascent());
++                    widths[j - start] = spriteW;
++                    for (int k = j + 1; k < ee; k++) {
++                        widths[k - start] = 0f;
++                    }
++                    segStart = ee;
++                    j = ee - 1;
++                }
++            }
++        }
++        if (segStart < end) {
++            int segLen = end - segStart;
++            float[] tmp = new float[segLen];
++            native_getTextWidths(mNativePaint, text, segStart, segLen, tmp);
++            System.arraycopy(tmp, 0, widths, segStart - start, segLen);
++        }
++        return end - start;
++    }
++
+     /**
+      * Return the advance widths for the characters in the string.
+      *
+@@ -1654,6 +1733,14 @@ public class Paint {
+         if (text.length() == 0 || start == end) {
+             return 0;
+         }
++        if (EmojiSprites.mayContain(text, start, end)) { // jbr [C102]
++            int len = end - start;
++            char[] buf = TemporaryBuffer.obtain(len);
++            text.getChars(start, end, buf, 0);
++            int res = getTextWidths(buf, 0, len, widths);
++            TemporaryBuffer.recycle(buf);
++            return res;
++        }
+         if (!mHasCompatScaling) {
+             return native_getTextWidths(mNativePaint, text, start, end, widths);
+         }
+-- 
+2.56.1
+

@@ -1,0 +1,310 @@
+=== FILE: com/jbr/selftest/tests/JavaTimeTests.java ===
+package com.jbr.selftest.tests;
+
+import static com.jbr.selftest.JbrCheck.assertEquals;
+import static com.jbr.selftest.JbrCheck.assertFalse;
+import static com.jbr.selftest.JbrCheck.assertNotNull;
+import static com.jbr.selftest.JbrCheck.assertTrue;
+import static com.jbr.selftest.JbrCheck.fail;
+
+import java.time.Clock;
+import java.time.DateTimeException;
+import java.time.DayOfWeek;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.Month;
+import java.time.MonthDay;
+import java.time.OffsetDateTime;
+import java.time.Period;
+import java.time.Year;
+import java.time.YearMonth;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
+import java.time.chrono.Chronology;
+import java.time.chrono.IsoChronology;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
+import java.time.format.DateTimeParseException;
+import java.time.temporal.ChronoField;
+import java.time.temporal.ChronoUnit;
+import java.time.temporal.TemporalAccessor;
+import java.time.temporal.TemporalAdjuster;
+import java.time.temporal.TemporalAdjusters;
+import java.time.temporal.UnsupportedTemporalTypeException;
+import java.time.temporal.ValueRange;
+import java.util.Locale;
+
+/**
+ * Self-tests for the merged Java 8 java.time library on the ROM.
+ *
+ * <p>Every expected value is the documented Android 10 / Java 8 behaviour of the
+ * member under test. Region-zone tests (Europe/Istanbul) only use historical
+ * instants whose offsets are stable in every tzdata vintage, plus instant round
+ * trips; DST gap/overlap resolution is deliberately not asserted here because it
+ * depends on the tzdata shipped in the image.</p>
+ */
+public class JavaTimeTests {
+
+    /** Minimal throwing body so this file needs no helper type from outside. */
+    private interface ThrowingRunnable {
+        void run() throws Throwable;
+    }
+
+    private static void expectThrows(String msg, Class<? extends Throwable> type, ThrowingRunnable body) {
+        try {
+            body.run();
+        } catch (Throwable thrown) {
+            if (!type.isInstance(thrown)) {
+                fail(msg + ": expected " + type.getSimpleName() + " but got " + thrown.getClass().getSimpleName());
+            }
+            return;
+        }
+        fail(msg + ": expected " + type.getSimpleName() + " but nothing was thrown");
+    }
+
+    // ------------------------------------------------------------------
+    // LocalDate
+    // ------------------------------------------------------------------
+
+    public void testLocalDateOfGetters() {
+        LocalDate date = LocalDate.of(2012, 2, 29);
+        assertEquals("LocalDate.of year", 2012, date.getYear());
+        assertEquals("LocalDate.of month value", 2, date.getMonthValue());
+        assertEquals("LocalDate.of month", Month.FEBRUARY, date.getMonth());
+        assertEquals("LocalDate.of day", 29, date.getDayOfMonth());
+        assertEquals("LocalDate.of day of year", 60, date.getDayOfYear());
+        assertEquals("LocalDate.of day of week", DayOfWeek.WEDNESDAY, date.getDayOfWeek());
+        assertEquals("LocalDate.of length of month", 29, date.lengthOfMonth());
+        assertEquals("LocalDate.of length of year", 366, date.lengthOfYear());
+        assertTrue("LocalDate.of isLeapYear", date.isLeapYear());
+    }
+
+    public void testLocalDateLeapYears() {
+        assertTrue("2000 is a leap year", LocalDate.of(2000, 2, 29).isLeapYear());
+        assertFalse("1900 is not a leap year", LocalDate.of(1900, 2, 28).isLeapYear());
+        assertFalse("2011 is not a leap year", LocalDate.of(2011, 1, 1).isLeapYear());
+        assertEquals("1900 length of year", 365, LocalDate.of(1900, 1, 1).lengthOfYear());
+        assertEquals("Feb 1900 length of month", 28, LocalDate.of(1900, 2, 1).lengthOfMonth());
+        expectThrows("LocalDate.of(1900,2,29)", DateTimeException.class, () -> LocalDate.of(1900, 2, 29));
+    }
+
+    public void testLocalDatePlusMinus() {
+        LocalDate date = LocalDate.of(2012, 2, 29);
+        assertEquals("plusDays over month end", LocalDate.of(2012, 3, 1), date.plusDays(1));
+        assertEquals("plusYears clamps Feb 29", LocalDate.of(2013, 2, 28), date.plusYears(1));
+        assertEquals("plusYears(4) reaches leap day", LocalDate.of(2016, 2, 29), date.plusYears(4));
+        assertEquals("plusMonths", LocalDate.of(2012, 3, 29), date.plusMonths(1));
+        assertEquals("plusWeeks", LocalDate.of(2012, 3, 7), date.plusWeeks(1));
+        assertEquals("minusDays", LocalDate.of(2012, 1, 31), date.minusDays(29));
+        assertEquals("minusYears", LocalDate.of(2011, 2, 28), date.minusYears(1));
+        assertEquals("plusDays zero", date, date.plusDays(0));
+    }
+
+    public void testLocalDateWith() {
+        LocalDate date = LocalDate.of(2012, 2, 29);
+        assertEquals("withYear clamps", LocalDate.of(2011, 2, 28), date.withYear(2011));
+        assertEquals("withMonth", LocalDate.of(2012, 1, 29), date.withMonth(1));
+        assertEquals("withDayOfMonth", LocalDate.of(2012, 2, 1), date.withDayOfMonth(1));
+        assertEquals("withDayOfYear", LocalDate.of(2012, 1, 1), date.withDayOfYear(1));
+        assertEquals("with lastDayOfMonth", LocalDate.of(2012, 2, 29), date.with(TemporalAdjusters.lastDayOfMonth()));
+    }
+
+    public void testLocalDateEpochDay() {
+        assertEquals("epoch day of 1970-01-01", 0L, LocalDate.of(1970, 1, 1).toEpochDay());
+        assertEquals("epoch day of 1970-01-02", 1L, LocalDate.of(1970, 1, 2).toEpochDay());
+        assertEquals("epoch day of 1969-12-31", -1L, LocalDate.of(1969, 12, 31).toEpochDay());
+        assertEquals("ofEpochDay(0)", LocalDate.of(1970, 1, 1), LocalDate.ofEpochDay(0));
+        assertEquals("ofEpochDay(365)", LocalDate.of(1971, 1, 1), LocalDate.ofEpochDay(365));
+        assertEquals("epoch day round trip", LocalDate.of(2012, 2, 29), LocalDate.ofEpochDay(LocalDate.of(2012, 2, 29).toEpochDay()));
+    }
+
+    public void testLocalDateParseAndToString() {
+        LocalDate date = LocalDate.parse("2011-12-03");
+        assertEquals("parse", LocalDate.of(2011, 12, 3), date);
+        assertEquals("toString", "2011-12-03", date.toString());
+        assertEquals("ISO_LOCAL_DATE format", "2011-12-03", DateTimeFormatter.ISO_LOCAL_DATE.format(date));
+        assertEquals("parse from formatter", LocalDate.of(2011, 12, 3), LocalDate.parse("2011-12-03", DateTimeFormatter.ISO_LOCAL_DATE));
+    }
+
+    public void testLocalDateComparisons() {
+        LocalDate a = LocalDate.of(2011, 11, 13);
+        LocalDate b = LocalDate.of(2012, 1, 1);
+        assertTrue("isBefore", a.isBefore(b));
+        assertFalse("isAfter", a.isAfter(b));
+        assertTrue("compareTo negative", a.compareTo(b) < 0);
+        assertTrue("compareTo positive", b.compareTo(a) > 0);
+        assertEquals("compareTo equal", 0, a.compareTo(LocalDate.of(2011, 11, 13)));
+        assertEquals("equals", LocalDate.of(2011, 11, 13), a);
+        assertFalse("equals differs", a.equals(b));
+    }
+
+    public void testLocalDateUntil() {
+        LocalDate start = LocalDate.of(2011, 1, 1);
+        LocalDate end = LocalDate.of(2012, 3, 15);
+        assertEquals("until period", Period.of(1, 2, 14), start.until(end));
+        assertEquals("until days", 439L, start.until(end, ChronoUnit.DAYS));
+        assertEquals("until months", 14L, start.until(end, ChronoUnit.MONTHS));
+    }
+
+    public void testLocalDateMinMax() {
+        assertEquals("MAX year", 999999999, LocalDate.MAX.getYear());
+        assertEquals("MIN year", -999999999, LocalDate.MIN.getYear());
+        assertEquals("MAX month", 12, LocalDate.MAX.getMonthValue());
+        assertEquals("MAX day", 31, LocalDate.MAX.getDayOfMonth());
+        expectThrows("MAX plus one day", DateTimeException.class, () -> LocalDate.MAX.plusDays(1));
+        expectThrows("MIN minus one day", DateTimeException.class, () -> LocalDate.MIN.minusDays(1));
+    }
+
+    public void testLocalDateOfInvalid() {
+        expectThrows("Feb 29 in 2011", DateTimeException.class, () -> LocalDate.of(2011, 2, 29));
+        expectThrows("month 13", DateTimeException.class, () -> LocalDate.of(2011, 13, 1));
+        expectThrows("month 0", DateTimeException.class, () -> LocalDate.of(2011, 0, 1));
+        expectThrows("day 32", DateTimeException.class, () -> LocalDate.of(2011, 1, 32));
+        expectThrows("day 0", DateTimeException.class, () -> LocalDate.of(2011, 1, 0));
+    }
+
+    public void testLocalDateAtTime() {
+        LocalDate date = LocalDate.of(2012, 2, 29);
+        assertEquals("atTime NOON", LocalDateTime.of(2012, 2, 29, 12, 0), date.atTime(LocalTime.NOON));
+        assertEquals("atTime h m", LocalDateTime.of(2012, 2, 29, 10, 30), date.atTime(10, 30));
+        assertEquals("atStartOfDay", LocalDateTime.of(2012, 2, 29, 0, 0), date.atStartOfDay());
+        assertEquals("atStartOfDay zone", ZonedDateTime.of(2012, 2, 29, 0, 0, 0, 0, ZoneOffset.UTC), date.atStartOfDay(ZoneOffset.UTC));
+    }
+
+    public void testLocalDateClampingArithmetic() {
+        assertEquals("Jan 31 plus 1 month", LocalDate.of(2012, 2, 29), LocalDate.of(2012, 1, 31).plusMonths(1));
+        assertEquals("Mar 31 minus 1 month", LocalDate.of(2012, 2, 29), LocalDate.of(2012, 3, 31).minusMonths(1));
+        assertEquals("Jan 31 plus 2 months", LocalDate.of(2012, 3, 31), LocalDate.of(2012, 1, 31).plusMonths(2));
+        assertEquals("old century plus one day", LocalDate.of(1900, 3, 1), LocalDate.of(1900, 2, 28).plusDays(1));
+    }
+
+    public void testLocalDateKnownDays() {
+        assertEquals("1970-01-01 was Thursday", DayOfWeek.THURSDAY, LocalDate.of(1970, 1, 1).getDayOfWeek());
+        assertEquals("2000-01-01 was Saturday", DayOfWeek.SATURDAY, LocalDate.of(2000, 1, 1).getDayOfWeek());
+        assertEquals("2011-11-13 was Sunday", DayOfWeek.SUNDAY, LocalDate.of(2011, 11, 13).getDayOfWeek());
+        assertEquals("2012-12-31 day of year", 366, LocalDate.of(2012, 12, 31).getDayOfYear());
+        assertEquals("2011-12-31 day of year", 365, LocalDate.of(2011, 12, 31).getDayOfYear());
+    }
+
+    public void testLocalDateRange() {
+        assertEquals("leap DAY_OF_YEAR max", 366L, LocalDate.of(2012, 2, 1).range(ChronoField.DAY_OF_YEAR).getMaximum());
+        assertEquals("common DAY_OF_YEAR max", 365L, LocalDate.of(2011, 2, 1).range(ChronoField.DAY_OF_YEAR).getMaximum());
+        assertEquals("DAY_OF_MONTH max", 29L, LocalDate.of(2012, 2, 1).range(ChronoField.DAY_OF_MONTH).getMaximum());
+    }
+
+    // ------------------------------------------------------------------
+    // LocalTime
+    // ------------------------------------------------------------------
+
+    public void testLocalTimeOfGetters() {
+        LocalTime time = LocalTime.of(10, 15, 30, 500000000);
+        assertEquals("hour", 10, time.getHour());
+        assertEquals("minute", 15, time.getMinute());
+        assertEquals("second", 30, time.getSecond());
+        assertEquals("nano", 500000000, time.getNano());
+        assertEquals("NOON", LocalTime.of(12, 0), LocalTime.NOON);
+        assertEquals("MIDNIGHT", LocalTime.of(0, 0), LocalTime.MIDNIGHT);
+        assertEquals("MAX", LocalTime.of(23, 59, 59, 999999999), LocalTime.MAX);
+    }
+
+    public void testLocalTimeOfInvalid() {
+        expectThrows("hour 24", DateTimeException.class, () -> LocalTime.of(24, 0));
+        expectThrows("minute 60", DateTimeException.class, () -> LocalTime.of(10, 60));
+        expectThrows("second 60", DateTimeException.class, () -> LocalTime.of(10, 15, 60));
+        expectThrows("nano 1e9", DateTimeException.class, () -> LocalTime.of(10, 15, 30, 1000000000));
+        expectThrows("negative hour", DateTimeException.class, () -> LocalTime.of(-1, 0));
+    }
+
+    public void testLocalTimeArithmeticWraps() {
+        assertEquals("plusHours wraps midnight", LocalTime.of(1, 0), LocalTime.of(23, 0).plusHours(2));
+        assertEquals("minusNanos wraps midnight", LocalTime.of(23, 59, 59, 999999999), LocalTime.of(0, 0).minusNanos(1));
+        assertEquals("plusMinutes", LocalTime.of(11, 5), LocalTime.of(10, 15).plusMinutes(50));
+        assertEquals("plusSeconds", LocalTime.of(11, 0), LocalTime.of(10, 0).plusSeconds(3600));
+        assertEquals("minusSeconds wraps", LocalTime.of(23, 59, 59), LocalTime.of(0, 0).minusSeconds(1));
+    }
+
+    public void testLocalTimeTruncatedTo() {
+        LocalTime time = LocalTime.of(10, 15, 30);
+        assertEquals("truncate hours", LocalTime.of(10, 0), time.truncatedTo(ChronoUnit.HOURS));
+        assertEquals("truncate minutes", LocalTime.of(10, 15), time.truncatedTo(ChronoUnit.MINUTES));
+        assertEquals("truncate seconds", time, time.truncatedTo(ChronoUnit.SECONDS));
+        assertEquals("truncate days", LocalTime.MIDNIGHT, time.truncatedTo(ChronoUnit.DAYS));
+    }
+
+    public void testLocalTimeSecondOfDay() {
+        LocalTime time = LocalTime.of(10, 15, 30);
+        assertEquals("toSecondOfDay", 36930, time.toSecondOfDay());
+        assertEquals("ofSecondOfDay", time, LocalTime.ofSecondOfDay(36930));
+        assertEquals("toNanoOfDay", 36930000000000L, time.toNanoOfDay());
+        assertEquals("ofNanoOfDay", time, LocalTime.ofNanoOfDay(36930000000000L));
+        assertEquals("ofSecondOfDay 0", LocalTime.MIDNIGHT, LocalTime.ofSecondOfDay(0));
+        assertEquals("ofSecondOfDay 86399", LocalTime.of(23, 59, 59), LocalTime.ofSecondOfDay(86399));
+    }
+
+    public void testLocalTimeSecondOfDayInvalid() {
+        expectThrows("ofSecondOfDay 86400", DateTimeException.class, () -> LocalTime.ofSecondOfDay(86400));
+        expectThrows("ofSecondOfDay -1", DateTimeException.class, () -> LocalTime.ofSecondOfDay(-1));
+        expectThrows("ofNanoOfDay -1", DateTimeException.class, () -> LocalTime.ofNanoOfDay(-1));
+        expectThrows("ofNanoOfDay day", DateTimeException.class, () -> LocalTime.ofNanoOfDay(86400000000000L));
+    }
+
+    public void testLocalTimeParseAndToString() {
+        assertEquals("parse", LocalTime.of(10, 15, 30), LocalTime.parse("10:15:30"));
+        assertEquals("parse hh:mm", LocalTime.of(10, 15), LocalTime.parse("10:15"));
+        assertEquals("parse max", LocalTime.MAX, LocalTime.parse("23:59:59.999999999"));
+        assertEquals("toString hh:mm", "10:15", LocalTime.of(10, 15).toString());
+        assertEquals("toString with seconds", "10:15:30", LocalTime.of(10, 15, 30).toString());
+        assertEquals("toString millis", "10:15:30.500", LocalTime.of(10, 15, 30, 500000000).toString());
+    }
+
+    public void testLocalTimeComparisons() {
+        LocalTime late = LocalTime.of(23, 0);
+        LocalTime early = LocalTime.of(1, 0);
+        assertFalse("23:00 is not before 01:00", late.isBefore(early));
+        assertTrue("01:00 is before 23:00", early.isBefore(late));
+        assertTrue("compareTo", LocalTime.of(10, 15).compareTo(LocalTime.of(10, 15, 1)) < 0);
+        assertEquals("equals", LocalTime.of(10, 15), LocalTime.of(10, 15, 0, 0));
+    }
+
+    public void testLocalTimeWith() {
+        LocalTime time = LocalTime.of(10, 15);
+        assertEquals("withHour", LocalTime.of(11, 15), time.withHour(11));
+        assertEquals("withMinute", LocalTime.of(10, 0), time.withMinute(0));
+        assertEquals("withSecond", LocalTime.of(10, 15, 42), time.withSecond(42));
+        assertEquals("withNano", LocalTime.of(10, 15, 0, 7), time.withNano(7));
+    }
+
+    // ------------------------------------------------------------------
+    // LocalDateTime
+    // ------------------------------------------------------------------
+
+    public void testLocalDateTimeOfGetters() {
+        LocalDateTime dateTime = LocalDateTime.of(2011, 11, 13, 10, 15, 30);
+        assertEquals("year", 2011, dateTime.getYear());
+        assertEquals("month", 11, dateTime.getMonthValue());
+        assertEquals("day", 13, dateTime.getDayOfMonth());
+        assertEquals("hour", 10, dateTime.getHour());
+        assertEquals("minute", 15, dateTime.getMinute());
+        assertEquals("second", 30, dateTime.getSecond());
+        assertEquals("toLocalDate", LocalDate.of(2011, 11, 13), dateTime.toLocalDate());
+        assertEquals("toLocalTime", LocalTime.of(10, 15, 30), dateTime.toLocalTime());
+        assertEquals("of(date,time)", dateTime, LocalDateTime.of(LocalDate.of(2011, 11, 13), LocalTime.of(10, 15, 30)));
+    }
+
+    public void testLocalDateTimeArithmetic() {
+        LocalDateTime dateTime = LocalDateTime.of(2012, 2, 29, 23, 30);
+        assertEquals("plusMinutes crosses month", LocalDateTime.of(2012, 3, 1, 0, 15), dateTime.plusMinutes(45));
+        assertEquals("plusDays", LocalDateTime.of(2012, 3, 1, 23, 30), dateTime.plusDays(1));
+        assertEquals("minusHours", LocalDateTime.of(2012, 2, 28, 23, 30), dateTime.minusHours(24));
+        assertEquals("plusNanos", LocalDateTime.of(2012, 3, 1, 0, 0), LocalDateTime.of(2012, 2, 29, 23, 59, 59, 999999999).plusNanos(1));
+        assertEquals("minusDays", LocalDateTime.of(2012, 2, 28, 23, 30), dateTime.minusDays(1));
+    }
+
+    public void testLocalDateTimeEpochAndZone() {
+        LocalDateTime dateTime = LocalDateTime.of(2011, 11, 13, 10, 15, 30);
+        Instant expected = Instant.parse("2011-11-13T10:15:30Z");
+        assertEquals("atZone UTC instant",
