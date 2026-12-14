@@ -21,6 +21,10 @@ public class TimeZone implements java.io.Serializable, Cloneable {
     public int getRawOffset() { return mZone.getRawOffset(); }
     public boolean inDaylightTime(java.util.Date d) { return mZone.inDaylightTime(d); }
     public String getDisplayName() { return mZone.getDisplayName(); }
+    /** jbr [compat API 24]: the java.util zone ids. */
+    public static String[] getAvailableIDs() { return java.util.TimeZone.getAvailableIDs(); }
+    /** jbr [compat API 24]: no alias canonicalisation; returns id when java.util knows it, else null. */
+    public static String getCanonicalID(String id) { return java.util.TimeZone.getTimeZone(id).getID().equals(id) ? id : null; }
     /** @hide */
     public java.util.TimeZone jbrToJava() { return mZone; }
     @Override public Object clone() { return new TimeZone((java.util.TimeZone) mZone.clone()); }

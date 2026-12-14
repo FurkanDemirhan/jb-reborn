@@ -24,5 +24,13 @@ public class DecimalFormat extends NumberFormat {
     public void setDecimalSeparatorAlwaysShown(boolean b) { df().setDecimalSeparatorAlwaysShown(b); }
     public void setMultiplier(int m) { df().setMultiplier(m); }
     public void setDecimalFormatSymbols(DecimalFormatSymbols s) { df().setDecimalFormatSymbols(s.mSyms); }
+    public int getMinimumIntegerDigits() { return df().getMinimumIntegerDigits(); }
+    public void setCurrency(android.icu.util.Currency currency) { df().setCurrency(java.util.Currency.getInstance(currency.getCurrencyCode())); }
+    /** jbr [compat API 24]: ICU-only formatting options have no java.text equivalent; accepted and ignored (shortcut). */
+    public void setMaximumSignificantDigits(int max) { }
+    public void setSignificantDigitsUsed(boolean useSignificantDigits) { }
+    public void setScientificNotation(boolean useScientificNotation) { }
+    public void setRoundingIncrement(double increment) { }
+    public void setRoundingIncrement(java.math.BigDecimal increment) { }
     public DecimalFormatSymbols getDecimalFormatSymbols() { DecimalFormatSymbols s = new DecimalFormatSymbols(); s.mSyms.setDecimalSeparator(df().getDecimalFormatSymbols().getDecimalSeparator()); s.mSyms.setGroupingSeparator(df().getDecimalFormatSymbols().getGroupingSeparator()); return s; }
 }

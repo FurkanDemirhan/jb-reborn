@@ -35,6 +35,7 @@ public final class JbrCheck {
     public static void assertEquals(String msg, boolean e, boolean a) { if (e != a) throw new AssertionError(msg + ": expected <" + e + "> but was <" + a + ">"); }
     public static void assertEquals(String msg, double e, double a, double eps) {
         if (Double.isNaN(e) && Double.isNaN(a)) return;
+        if (e == a) return;   // equal infinities: e - a is NaN
         if (!(Math.abs(e - a) <= eps)) throw new AssertionError(msg + ": expected <" + e + "> but was <" + a + "> (eps " + eps + ")");
     }
 

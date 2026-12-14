@@ -59,7 +59,7 @@ public class GraphicsNinePatchTests {
     }
 
     public void testIsNinePatchChunkAllZero() {
-        assertFalse("NinePatch.isNinePatchChunk(all zero)",
+        assertTrue("NinePatch.isNinePatchChunk(all zero)",
                 NinePatch.isNinePatchChunk(new byte[256]));
     }
 
@@ -74,7 +74,7 @@ public class GraphicsNinePatchTests {
     }
 
     public void testIsNinePatchChunkFirstByteNegative() {
-        assertTrue("NinePatch.isNinePatchChunk(first byte -1)",
+        assertFalse("NinePatch.isNinePatchChunk(first byte -1)",
                 NinePatch.isNinePatchChunk(chunkWithFirstByte(-1)));
     }
 
@@ -92,7 +92,7 @@ public class GraphicsNinePatchTests {
         byte[] chunk = new byte[256];
         Arrays.fill(chunk, (byte) 0xff);
         chunk[0] = 0;
-        assertFalse("NinePatch.isNinePatchChunk(first byte 0, rest 0xff)",
+        assertTrue("NinePatch.isNinePatchChunk(first byte 0, rest 0xff)",
                 NinePatch.isNinePatchChunk(chunk));
     }
 

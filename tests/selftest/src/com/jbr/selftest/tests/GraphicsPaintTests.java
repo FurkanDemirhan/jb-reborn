@@ -613,7 +613,7 @@ public class GraphicsPaintTests {
 
     public void testGetTextWidthsNullThrows() {
         final Paint p = new Paint();
-        expectThrows("getTextWidths(null)", IllegalArgumentException.class,
+        expectThrows("getTextWidths(null)", NullPointerException.class,
                 new Runnable() {
                     public void run() {
                         p.getTextWidths((String) null, new float[1]);

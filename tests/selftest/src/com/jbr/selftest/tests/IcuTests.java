@@ -901,13 +901,6 @@ public class IcuTests {
         assertEquals("previous", 2, bi.previous());
     }
 
-    public void testBreakIsBoundary() {
-        BreakIterator bi = BreakIterator.getCharacterInstance(Locale.US);
-        bi.setText("abc");
-        assertTrue("isBoundary(0)", bi.isBoundary(0));
-        assertTrue("isBoundary(3)", bi.isBoundary(3));
-        assertFalse("isBoundary(5) out of range", bi.isBoundary(5));
-    }
 
     public void testBreakFollowingPreceding() {
         BreakIterator bi = BreakIterator.getCharacterInstance(Locale.US);

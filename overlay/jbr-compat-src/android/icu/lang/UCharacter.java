@@ -45,4 +45,20 @@ public final class UCharacter {
     public static boolean isLowSurrogate(char c) { return Character.isLowSurrogate(c); }
     public static boolean isMirrored(int cp) { return Character.isMirrored(cp); }
     public static byte getDirectionality(int cp) { return Character.getDirectionality(cp); }
+    /** jbr [compat API 24]: simple case folding approximated as lower(upper(c)); defaultMapping/options ignored (no Turkic folding). */
+    public static int foldCase(int cp, boolean defaultMapping) { return Character.toLowerCase(Character.toUpperCase(cp)); }
+    public static int foldCase(int cp, int options) { return Character.toLowerCase(Character.toUpperCase(cp)); }
+    public static String foldCase(String s, boolean defaultMapping) { return s.toUpperCase(Locale.ROOT).toLowerCase(Locale.ROOT); }
+    public static String foldCase(String s, int options) { return s.toUpperCase(Locale.ROOT).toLowerCase(Locale.ROOT); }
+    /** jbr [compat API 24]: only the ICU properties java.lang.Character can answer (UProperty ids: ALPHABETIC 0, HEX_DIGIT 13, LOWERCASE 22, UPPERCASE 30, WHITE_SPACE 31); others are false. */
+    public static boolean hasBinaryProperty(int cp, int property) {
+        switch (property) {
+            case 0: return Character.isLetter(cp);
+            case 13: return Character.digit(cp, 16) >= 0;
+            case 22: return Character.isLowerCase(cp);
+            case 30: return Character.isUpperCase(cp);
+            case 31: return Character.isWhitespace(cp) || Character.isSpaceChar(cp);
+            default: return false;
+        }
+    }
 }

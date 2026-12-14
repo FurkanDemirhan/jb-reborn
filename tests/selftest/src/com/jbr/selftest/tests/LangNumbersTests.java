@@ -172,12 +172,12 @@ public class LangNumbersTests {
         assertTrue("Integer.parseUnsignedInt(empty) throws NumberFormatException", threw);
     }
 
-    public void testIntegerParseUnsignedIntNull() {
+    public void testIntegerParseUnsignedIntNull() throws Exception {
         boolean threw = false;
         try {
-            Integer.parseUnsignedInt(null);
-        } catch (NumberFormatException expected) {
-            threw = true;
+            Integer.class.getMethod("parseUnsignedInt", String.class).invoke(null, (Object) null);   // reflection: D8 backports parseUnsignedInt into the test jar without the null check
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            threw = e.getCause() instanceof NumberFormatException;
         }
         assertTrue("Integer.parseUnsignedInt(null) throws NumberFormatException", threw);
     }
@@ -392,12 +392,12 @@ public class LangNumbersTests {
         assertTrue("Long.parseUnsignedLong(empty) throws NumberFormatException", threw);
     }
 
-    public void testLongParseUnsignedLongNull() {
+    public void testLongParseUnsignedLongNull() throws Exception {
         boolean threw = false;
         try {
-            Long.parseUnsignedLong(null);
-        } catch (NumberFormatException expected) {
-            threw = true;
+            Long.class.getMethod("parseUnsignedLong", String.class).invoke(null, (Object) null);   // reflection: D8 backports parseUnsignedLong into the test jar without the null check
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            threw = e.getCause() instanceof NumberFormatException;
         }
         assertTrue("Long.parseUnsignedLong(null) throws NumberFormatException", threw);
     }

@@ -12,10 +12,14 @@ public class Collator implements Comparator<Object>, Cloneable {
             TERTIARY = java.text.Collator.TERTIARY, QUATERNARY = 3, IDENTICAL = 15;   // ICU values; java.text has PRIMARY 0..IDENTICAL 3
     public static final int NO_DECOMPOSITION = java.text.Collator.NO_DECOMPOSITION, CANONICAL_DECOMPOSITION = java.text.Collator.CANONICAL_DECOMPOSITION;
 
-    private final java.text.Collator mC;
+    final java.text.Collator mC;
     private final Locale mLocale;
 
-    private Collator(java.text.Collator c, Locale l) { mC = c; mLocale = l; }
+    /** jbr [compat API 24]: package-private ctor so RuleBasedCollator can subclass. */
+    Collator(java.text.Collator c, Locale l) { mC = c; mLocale = l; }
+
+    /** jbr [compat API 24]: java.text's locales. */
+    public static Locale[] getAvailableLocales() { return java.text.Collator.getAvailableLocales(); }
 
     public static Collator getInstance() { return getInstance(Locale.getDefault()); }
     public static Collator getInstance(Locale l) { return new Collator(java.text.Collator.getInstance(l), l); }

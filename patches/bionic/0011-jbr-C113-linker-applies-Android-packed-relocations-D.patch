@@ -1,0 +1,408 @@
+From ce88ad3064a850e8581663e9a13c3ca6236bb9f7 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <FurkanDemirhan@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 17:25:09 +0300
+Subject: [PATCH] jbr [C113]: linker applies Android packed relocations
+ (DT_ANDROID_REL)
+
+Modern linkers emit the relocations SLEB128-packed in DT_ANDROID_REL(SZ)
+instead of DT_REL(SZ). The 4.2.2 linker ignored those tags, so R_ARM_RELATIVE
+rebasing never happened for such libraries and init_array entries were
+jumped to unrebased: com.openai.chatgpt crashed in
+libopenai_xplat_export.so (init_array[0] on disk 0x330cf1, jumped to
+0x330cf0) because that .so carries only DT_ANDROID_REL + PLT relocs.
+
+Decode the "APS2" stream on the fly: soinfo_relocate() is now a template
+over a relocation source (plain_reloc_iterator for DT_REL/DT_JMPREL,
+packed_reloc_iterator for DT_ANDROID_REL), so packed relocations go through
+the exact same relocation code, in file order, with the same page
+protection. The decoder is bounds-checked (stream end, 32-bit overflow,
+group size, alignment, r_offset inside a writable PT_LOAD) and fails the
+load with DL_ERR instead of crashing. DT_ANDROID_RELA is refused, like
+DT_RELA. No soinfo array survives the relocate stage, so the soinfo only
+records the payload address/size.
+
+Host-tested by decoding libopenai_xplat_export.so's real stream (30,558
+relocations, all inside PT_LOAD, init_array[0] slot gets R_ARM_RELATIVE)
+plus 780 truncated/corrupted streams; container build of linker + libdl
+for jbr_goldenve3g-eng passes.
+
+Change-Id: I581f340d8484aac69cd28ef34b87c1cd75a0d669
+---
+ linker/linker.cpp | 262 ++++++++++++++++++++++++++++++++++++++++++++--
+ linker/linker.h   |  22 ++++
+ 2 files changed, 275 insertions(+), 9 deletions(-)
+
+diff --git a/linker/linker.cpp b/linker/linker.cpp
+index c52dc61..80b6f9e 100644
+--- a/linker/linker.cpp
++++ b/linker/linker.cpp
+@@ -974,20 +974,46 @@ int soinfo_unload(soinfo* si) {
+     return 0;
+ }
+ 
++/* Returns true if [offset, offset + size) lies inside one PT_LOAD segment of
++ * |si|. |offset| is relative to the segment addresses (no load_bias). */
++static bool address_range_is_in_load_segments(const soinfo *si, Elf32_Addr offset,
++                                             Elf32_Word size) {
++    for (int p = 0; p < si->phnum; ++p) {
++        const Elf32_Phdr *ph = &si->phdr[p];
++        if (ph->p_type != PT_LOAD || size > ph->p_memsz) {
++            continue;
++        }
++        if (offset >= ph->p_vaddr && offset - ph->p_vaddr <= ph->p_memsz - size) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ /* TODO: don't use unsigned for addrs below. It works, but is not
+  * ideal. They should probably be either uint32_t, Elf32_Addr, or unsigned
+  * long.
+  */
+-static int soinfo_relocate(soinfo *si, Elf32_Rel *rel, unsigned count,
+-                           soinfo *needed[])
++/* The relocation source is either a plain Elf32_Rel array (DT_REL, DT_JMPREL)
++ * or a packed stream (DT_ANDROID_REL): both expose has_next()/next(). The
++ * iterator is taken by value: it is a couple of words of state and the caller
++ * does not use it afterwards (C++98, so no rvalue references here). */
++template <typename RelIteratorT>
++static int soinfo_relocate(soinfo *si, RelIteratorT rels, soinfo *needed[])
+ {
+     Elf32_Sym *symtab = si->symtab;
+     const char *strtab = si->strtab;
+     Elf32_Sym *s;
+     Elf32_Addr offset;
+-    Elf32_Rel *start = rel;
++    Elf32_Rel *rel;
++    size_t idx = 0;
+ 
+-    for (size_t idx = 0; idx < count; ++idx, ++rel) {
++    while (rels.has_next()) {
++        rel = rels.next();
++        if (rel == NULL) {
++            /* The relocation stream itself is broken; it has already reported why. */
++            return -1;
++        }
+         unsigned type = ELF32_R_TYPE(rel->r_info);
+         unsigned sym = ELF32_R_SYM(rel->r_info);
+         unsigned reloc = (unsigned)(rel->r_offset + si->load_bias);
+@@ -995,8 +1021,9 @@ static int soinfo_relocate(soinfo *si, Elf32_Rel *rel, unsigned count,
+         char *sym_name = NULL;
+ 
+         DEBUG("%5d Processing '%s' relocation at index %d\n", pid,
+-              si->name, idx);
++              si->name, (int) idx);
+         if (type == 0) { // R_*_NONE
++            ++idx;
+             continue;
+         }
+         if(sym != 0) {
+@@ -1058,7 +1085,7 @@ static int soinfo_relocate(soinfo *si, Elf32_Rel *rel, unsigned count,
+ #endif /* ANDROID_ARM_LINKER */
+                 default:
+                     DL_ERR("unknown weak reloc type %d @ %p (%d)",
+-                                 type, rel, (int) (rel - start));
++                                 type, rel, (int) idx);
+                     return -1;
+                 }
+             } else {
+@@ -1214,13 +1241,201 @@ static int soinfo_relocate(soinfo *si, Elf32_Rel *rel, unsigned count,
+ 
+         default:
+             DL_ERR("unknown reloc type %d @ %p (%d)",
+-                   type, rel, (int) (rel - start));
++                   type, rel, (int) idx);
+             return -1;
+         }
++        ++idx;
+     }
+     return 0;
+ }
+ 
++/* jbr [compat]: Android packed relocations. Modern linkers emit DT_ANDROID_REL(SZ)
++ * (or DT_ANDROID_RELA(SZ)) instead of DT_REL(SZ): the same relocations, SLEB128
++ * delta-encoded. The payload starts with "APS2", then the relocation count, the
++ * first r_offset, and a sequence of groups: group size, group flags, and (per
++ * flag) the offset delta, r_info and r_addend shared by the group's entries.
++ * Each entry's r_offset is a delta from the previous one, so the entries must be
++ * applied in file order. The stream is decoded on the fly into the same
++ * soinfo_relocate() loop that handles DT_REL: no memory is allocated here, as
++ * the linker is not allowed to use malloc() and friends.
++ * Format: Android's linker_reloc_iterators.h / linker_sleb128.h. */
++static const unsigned kPackedRelocGroupedByInfo = 1;
++static const unsigned kPackedRelocGroupedByOffsetDelta = 2;
++static const unsigned kPackedRelocGroupHasAddend = 8;
++
++/* A relocation source for soinfo_relocate(): a plain Elf32_Rel array
++ * (DT_REL / DT_JMPREL) or a packed stream (DT_ANDROID_REL). */
++struct plain_reloc_iterator {
++    Elf32_Rel *cur;
++    Elf32_Rel *end;
++
++    plain_reloc_iterator(Elf32_Rel *rels, unsigned count)
++        : cur(rels), end(rels + count) {}
++
++    bool has_next() const { return cur < end; }
++    Elf32_Rel *next() { return cur++; }
++};
++
++struct packed_reloc_decoder {
++    const unsigned char *cur;
++    const unsigned char *end;
++    bool overflow;
++
++    /* Decodes one SLEB128 value. Sets |overflow| (and returns 0) when the input
++     * ends in the middle of a value or the value does not fit in 32 bits. */
++    unsigned pop_front() {
++        unsigned value = 0;
++        unsigned shift = 0;
++        unsigned char byte;
++        do {
++            if (cur >= end || shift >= 35) {
++                overflow = true;
++                return 0;
++            }
++            byte = *cur++;
++            if (shift < 32) {
++                value |= (unsigned)(byte & 127) << shift;
++            } else if ((byte & 127) != 0) {
++                overflow = true;   /* more than 32 significant bits */
++                return 0;
++            }
++            shift += 7;
++        } while (byte & 128);
++        if (shift < 32 && (byte & 64)) {
++            value |= ~(unsigned)0 << shift;   /* sign extend */
++        }
++        return value;
++    }
++};
++
++/* Yields the relocations of a DT_ANDROID_REL payload one at a time, in file
++ * order. It borrows Android's packed_reloc_iterator state machine
++ * (linker_reloc_iterators.h), rewritten for this linker: bounded input,
++ * 32-bit values, no addend support (this linker only applies Elf32_Rel, so a
++ * RELA stream is refused), and every r_offset is checked against the library's
++ * PT_LOAD segments before it is handed out, so a malformed stream can never
++ * make soinfo_relocate() write through a wild pointer. */
++struct packed_reloc_iterator {
++    packed_reloc_decoder decoder;
++    const soinfo *si;
++    unsigned relocation_count;
++    unsigned relocation_index;
++    unsigned group_size;
++    unsigned group_flags;
++    unsigned group_r_offset_delta;
++    unsigned group_index;
++    Elf32_Rel reloc;
++
++    /* Returns false (after DL_ERR) if the payload is malformed. */
++    bool init(const unsigned char *data, size_t data_size, const soinfo *info) {
++        memset(&reloc, 0, sizeof(reloc));
++        si = info;
++        group_size = group_flags = group_r_offset_delta = group_index = 0;
++        relocation_index = 0;
++        if (data_size < 4 || memcmp(data, "APS2", 4) != 0) {
++            DL_ERR("bad android relocation header");
++            return false;
++        }
++        decoder.cur = data + 4;
++        decoder.end = data + data_size;
++        decoder.overflow = false;
++        relocation_count = decoder.pop_front();
++        reloc.r_offset = decoder.pop_front();
++        if (decoder.overflow) {
++            DL_ERR("malformed android relocation stream");
++            return false;
++        }
++        return true;
++    }
++
++    bool has_next() const { return relocation_index < relocation_count; }
++
++    /* Returns NULL (and has_next() becomes false) on malformed input. */
++    Elf32_Rel *next() {
++        if (group_index == group_size) {
++            if (!read_group_fields()) {
++                relocation_index = relocation_count = 0;
++                return NULL;
++            }
++        }
++
++        if (group_flags & kPackedRelocGroupedByOffsetDelta) {
++            reloc.r_offset += group_r_offset_delta;
++        } else {
++            reloc.r_offset += decoder.pop_front();
++        }
++        if (!(group_flags & kPackedRelocGroupedByInfo)) {
++            reloc.r_info = decoder.pop_front();
++        }
++        if (decoder.overflow) {
++            DL_ERR("malformed android relocation stream (entry %u)", relocation_index);
++            relocation_index = relocation_count = 0;
++            return NULL;
++        }
++        if (!r_offset_is_ok(reloc.r_offset)) {
++            relocation_index = relocation_count = 0;
++            return NULL;
++        }
++
++        ++relocation_index;
++        ++group_index;
++        return &reloc;
++    }
++
++  private:
++    /* The relocation writes one 32-bit word at r_offset: it must lie entirely
++     * inside a PT_LOAD segment. A non-writable segment is only allowed when the
++     * library asked for text relocations, which soinfo_link_image() has already
++     * made writable by now. */
++    bool r_offset_is_ok(Elf32_Addr offset) const {
++        for (int p = 0; p < si->phnum; ++p) {
++            const Elf32_Phdr *ph = &si->phdr[p];
++            if (ph->p_type != PT_LOAD || ph->p_memsz < sizeof(Elf32_Addr)) {
++                continue;
++            }
++            /* The relocated word must be entirely inside the segment: a write
++             * at p_memsz - 1 would run past its end. */
++            if (offset >= ph->p_vaddr && offset - ph->p_vaddr <= ph->p_memsz - sizeof(Elf32_Addr)) {
++                if (!(ph->p_flags & PF_W) && !si->has_text_relocations) {
++                    DL_ERR("android relocation %u at 0x%08x targets a read-only "
++                           "segment of \"%s\" (text relocations not allowed)",
++                           relocation_index, offset, si->name);
++                    return false;
++                }
++                return true;
++            }
++        }
++        DL_ERR("android relocation %u has r_offset 0x%08x outside the "
++               "loadable segments of \"%s\"", relocation_index, offset, si->name);
++        return false;
++    }
++
++    bool read_group_fields() {
++        group_size = decoder.pop_front();
++        group_flags = decoder.pop_front();
++        if (group_flags & kPackedRelocGroupedByOffsetDelta) {
++            group_r_offset_delta = decoder.pop_front();
++        }
++        if (group_flags & kPackedRelocGroupedByInfo) {
++            reloc.r_info = decoder.pop_front();
++        }
++        if (group_flags & kPackedRelocGroupHasAddend) {
++            /* The addend belongs to the section contents for a REL relocation
++             * and an Elf32_Rel has nowhere to put it: refuse the library rather
++             * than apply it with a wrong addend. Android 10's 32-bit linker
++             * rejects DT_ANDROID_RELA the same way. */
++            DL_ERR("unexpected r_addend in android.rel section");
++            return false;
++        }
++        if (decoder.overflow || group_size == 0) {
++            DL_ERR("malformed android relocation stream (group at %u)", relocation_index);
++            return false;
++        }
++        group_index = 0;
++        return true;
++    }
++};
++
+ #ifdef ANDROID_MIPS_LINKER
+ static int mips_relocate_got(soinfo* si, soinfo* needed[]) {
+     unsigned *got;
+@@ -1547,6 +1762,19 @@ static int soinfo_link_image(soinfo *si)
+         case DT_RELSZ:
+             si->rel_count = *d / 8;
+             break;
++        /* jbr [compat]: Android packed relocations. Linkers newer than this one
++         * emit these instead of DT_REL/DT_RELSZ; decode them below, once the
++         * whole dynamic section (and thus the sizes) has been read. */
++        case DT_ANDROID_REL:
++            si->android_rel_data = (const unsigned char *) (base + *d);
++            break;
++        case DT_ANDROID_RELSZ:
++            si->android_rel_size = *d;
++            break;
++        case DT_ANDROID_RELA:
++        case DT_ANDROID_RELASZ:
++            DL_ERR("DT_ANDROID_RELA not supported");
++            goto fail;
+         case DT_PLTGOT:
+             /* Save this in case we decide to do lazy binding. We don't yet. */
+             si->plt_got = (unsigned *)(base + *d);
+@@ -1707,14 +1935,30 @@ static int soinfo_link_image(soinfo *si)
+         }
+     }
+ 
++    if(si->android_rel_data) {
++        /* jbr [compat]: the packed stream stays mapped with the library, so it
++         * is decoded on the fly, into the same relocation loop as DT_REL. It is
++         * applied before DT_REL/DT_JMPREL, like Android does. */
++        packed_reloc_iterator it;
++        if (!address_range_is_in_load_segments(si, (Elf32_Addr)(si->android_rel_data - (const unsigned char *) base),
++                                               si->android_rel_size) ||
++            !it.init(si->android_rel_data, si->android_rel_size, si)) {
++            DL_ERR("bad android relocations in \"%s\"", si->name);
++            goto fail;
++        }
++        DEBUG("[ %5d relocating %s android rel ]\n", pid, si->name );
++        if (soinfo_relocate(si, it, needed))
++            goto fail;
++    }
++
+     if(si->plt_rel) {
+         DEBUG("[ %5d relocating %s plt ]\n", pid, si->name );
+-        if(soinfo_relocate(si, si->plt_rel, si->plt_rel_count, needed))
++        if(soinfo_relocate(si, plain_reloc_iterator(si->plt_rel, si->plt_rel_count), needed))
+             goto fail;
+     }
+     if(si->rel) {
+         DEBUG("[ %5d relocating %s ]\n", pid, si->name );
+-        if(soinfo_relocate(si, si->rel, si->rel_count, needed))
++        if(soinfo_relocate(si, plain_reloc_iterator(si->rel, si->rel_count), needed))
+             goto fail;
+     }
+ 
+diff --git a/linker/linker.h b/linker/linker.h
+index 8286e39..ff0bfae 100644
+--- a/linker/linker.h
++++ b/linker/linker.h
+@@ -137,6 +137,12 @@ struct soinfo
+     Elf32_Rel *rel;
+     unsigned rel_count;
+ 
++    /* jbr [compat]: Android packed relocations (DT_ANDROID_REL / DT_ANDROID_RELA).
++     * Recorded from the dynamic section; soinfo_link_image() decodes the stream
++     * on the fly into the same relocation loop as DT_REL. */
++    const unsigned char *android_rel_data;
++    unsigned android_rel_size;
++
+     unsigned *preinit_array;
+     unsigned preinit_array_count;
+ 
+@@ -226,6 +232,22 @@ extern soinfo libdl_info;
+ #define DT_PREINIT_ARRAYSZ 33
+ #endif
+ 
++/* jbr [compat]: Android packed relocations (DT_LOOS + 2 .. DT_LOOS + 5), as
++ * emitted by all modern linkers. The payload is "APS2" + SLEB128 deltas.
++ * DT_LOOS is 0x6000000d on ARM. */
++#ifndef DT_ANDROID_REL
++#define DT_ANDROID_REL    0x6000000f
++#endif
++#ifndef DT_ANDROID_RELSZ
++#define DT_ANDROID_RELSZ  0x60000010
++#endif
++#ifndef DT_ANDROID_RELA
++#define DT_ANDROID_RELA   0x60000011
++#endif
++#ifndef DT_ANDROID_RELASZ
++#define DT_ANDROID_RELASZ 0x60000012
++#endif
++
+ soinfo *find_library(const char *name);
+ void android_update_LD_LIBRARY_PATH(const char* ld_library_path);
+ void linker_update_ldpaths(const char* path);
+-- 
+2.56.1
+

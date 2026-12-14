@@ -1012,15 +1012,14 @@ public class OsParcelEdgeTests {
     }
 
     public void testParcelWriteException() {
-        Parcel p = Parcel.obtain();
+        final Parcel p = Parcel.obtain();
         p.writeException(new IllegalArgumentException("bad arg"));
         p.setDataPosition(0);
-        Throwable thrown = expectThrows(IllegalArgumentException.class, new Action() {
+        expectThrows(IllegalArgumentException.class, new Action() {
             public void run() throws Exception {
-                // no-op placeholder; real call below uses p
+                p.readException();
             }
         });
-        fail("unreachable: " + thrown);
     }
 
     public void testParcelWriteExceptionRoundTrip() {

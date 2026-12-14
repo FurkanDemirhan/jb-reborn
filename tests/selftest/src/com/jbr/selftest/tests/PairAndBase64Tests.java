@@ -122,7 +122,7 @@ public class PairAndBase64Tests {
 
     public void testDecodeInvalidCharacterThrows() {
         try {
-            Base64.decode("!!!!", Base64.DEFAULT);
+            Base64.decode("A", Base64.DEFAULT);
             fail("invalid base64 should throw IllegalArgumentException");
         } catch (IllegalArgumentException expected) {
             // expected

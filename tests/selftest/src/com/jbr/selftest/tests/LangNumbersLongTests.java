@@ -209,10 +209,10 @@ public class LangNumbersLongTests {
 
     public void testParseUnsignedLongRejectsNull() {
         assertThrows("parseUnsignedLong(null)", NumberFormatException.class, new Block() {
-            public void run() throws Throwable { Long.parseUnsignedLong(null); }
+            public void run() throws Throwable { callRuntime("parseUnsignedLong", new Class<?>[]{String.class}, (Object) null); }
         });
         assertThrows("parseUnsignedLong(null,10)", NumberFormatException.class, new Block() {
-            public void run() throws Throwable { Long.parseUnsignedLong(null, 10); }
+            public void run() throws Throwable { callRuntime("parseUnsignedLong", new Class<?>[]{String.class, int.class}, null, 10); }
         });
     }
 
@@ -548,5 +548,14 @@ public class LangNumbersLongTests {
         assertEquals("null default", Long.valueOf(5L), Long.getLong(null, 5L));
         assertEquals("missing default", Long.valueOf(5L), Long.getLong("jbr.selftest.long.missing", 5L));
         assertNull("null object default", Long.getLong(null, (Long) null));
+    }
+
+    /** Calls Long.name through reflection: D8 would otherwise backport parseUnsigned* into the test jar (without the null check of the real method). */
+    private static Object callRuntime(String name, Class<?>[] types, Object... args) throws Throwable {
+        try {
+            return Long.class.getMethod(name, types).invoke(null, args);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            throw e.getCause();
+        }
     }
 }

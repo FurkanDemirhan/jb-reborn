@@ -1,0 +1,748 @@
+From a1f775a12deb09b5ae172241b9929e158c88e437 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <FurkanDemirhan@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 01:49:28 +0300
+Subject: [PATCH] jbr [C83]: API gap batch 2
+ (Cursor.getNotificationUri/setExtras, lifecycle callbacks, RecentTaskInfo
+ fields, SurfaceHolder.lockHardwareCanvas, TextClassifier, ICU/PKIX/SSL stubs,
+ ElementType.TYPE_PARAMETER; AppOps @hide for doclava)
+
+Change-Id: I5f0a371145d88ac08c057c6aac301d39571317c1
+---
+ core/java/android/app/ActivityManager.java    | 23 ++++++-
+ core/java/android/app/AppOpsManager.java      |  3 +
+ core/java/android/app/Application.java        | 16 +++++
+ core/java/android/app/job/JobInfo.java        |  4 ++
+ core/java/android/database/Cursor.java        | 11 +++
+ core/java/android/database/CursorWrapper.java |  7 +-
+ core/java/android/icu/lang/UCharacter.java    | 16 +++++
+ core/java/android/icu/text/BreakIterator.java |  2 +
+ core/java/android/icu/text/Collator.java      |  8 ++-
+ core/java/android/icu/text/DateFormat.java    |  6 ++
+ core/java/android/icu/text/DecimalFormat.java |  8 +++
+ .../icu/text/DecimalFormatSymbols.java        |  2 +
+ core/java/android/icu/text/IDNA.java          | 67 +++++++++++++++++++
+ .../android/icu/text/NumberingSystem.java     | 30 +++++++++
+ .../android/icu/text/RuleBasedCollator.java   | 15 +++++
+ .../android/icu/text/SimpleDateFormat.java    | 21 ++++++
+ core/java/android/icu/util/Calendar.java      |  7 ++
+ core/java/android/icu/util/TimeZone.java      |  4 ++
+ core/java/android/nfc/NfcActivityManager.java | 16 +++++
+ core/java/android/view/SurfaceHolder.java     |  7 ++
+ core/java/android/view/SurfaceView.java       |  5 ++
+ core/java/android/view/ViewRootImpl.java      |  5 ++
+ .../view/textclassifier/TextClassifier.java   | 27 +++++++-
+ .../internal/view/BaseSurfaceHolder.java      |  5 ++
+ .../java/android/renderscript/Allocation.java | 17 +++++
+ jbr-compat-classes.list                       |  8 +++
+ .../server/am/ActivityManagerService.java     |  3 +
+ .../src/android/test/mock/MockCursor.java     |  8 +++
+ .../bridge/src/android/view/SurfaceView.java  |  5 ++
+ 29 files changed, 345 insertions(+), 11 deletions(-)
+ create mode 100644 core/java/android/icu/text/IDNA.java
+ create mode 100644 core/java/android/icu/text/NumberingSystem.java
+ create mode 100644 core/java/android/icu/text/RuleBasedCollator.java
+ create mode 100644 core/java/android/icu/text/SimpleDateFormat.java
+
+diff --git a/core/java/android/app/ActivityManager.java b/core/java/android/app/ActivityManager.java
+index b34ec3b3..c932255b 100644
+--- a/core/java/android/app/ActivityManager.java
++++ b/core/java/android/app/ActivityManager.java
+@@ -458,7 +458,22 @@ public class ActivityManager {
+          * Description of the task's last state.
+          */
+         public CharSequence description;
+-        
++
++        /**
++         * jbr [compat API 29]: the task id, same value as persistentId. Filled by the server.
++         */
++        public int taskId;
++
++        /**
++         * jbr [compat API 29]: number of activities in the task. 0 when the server did not fill it.
++         */
++        public int numActivities;
++
++        /**
++         * jbr [compat API 29]: the top activity of the task, or null when the server did not fill it.
++         */
++        public ComponentName topActivity;
++
+         public RecentTaskInfo() {
+         }
+ 
+@@ -478,6 +493,9 @@ public class ActivityManager {
+             ComponentName.writeToParcel(origActivity, dest);
+             TextUtils.writeToParcel(description, dest,
+                     Parcelable.PARCELABLE_WRITE_RETURN_VALUE);
++            dest.writeInt(taskId);
++            dest.writeInt(numActivities);
++            ComponentName.writeToParcel(topActivity, dest);
+         }
+ 
+         public void readFromParcel(Parcel source) {
+@@ -490,6 +508,9 @@ public class ActivityManager {
+             }
+             origActivity = ComponentName.readFromParcel(source);
+             description = TextUtils.CHAR_SEQUENCE_CREATOR.createFromParcel(source);
++            taskId = source.readInt();
++            numActivities = source.readInt();
++            topActivity = ComponentName.readFromParcel(source);
+         }
+         
+         public static final Creator<RecentTaskInfo> CREATOR
+diff --git a/core/java/android/app/AppOpsManager.java b/core/java/android/app/AppOpsManager.java
+index a473bfda..198d500d 100644
+--- a/core/java/android/app/AppOpsManager.java
++++ b/core/java/android/app/AppOpsManager.java
+@@ -29,8 +29,11 @@ public class AppOpsManager {
+     public void checkPackage(int uid, String packageName) { }
+ 
+     // jbr [compat API 23/29]: no per-app operation control here, so nothing ever changes: registering a listener is accepted and never called
++    /** @hide */   // jbr: doclava error 110/111 (hidden types in the public surface)
+     public void startWatchingMode(String op, String packageName, OnOpChangedListener callback) { }
++    /** @hide */   // jbr: doclava error 110/111 (hidden types in the public surface)
+     public void startWatchingMode(String op, String packageName, int flags, OnOpChangedListener callback) { }
++    /** @hide */   // jbr: doclava error 110/111 (hidden types in the public surface)
+     public void stopWatchingMode(OnOpChangedListener callback) { }
+     public static final int WATCH_FOREGROUND_CHANGES = 1;   // API 29
+ 
+diff --git a/core/java/android/app/Application.java b/core/java/android/app/Application.java
+index 5259468a..434a79e2 100644
+--- a/core/java/android/app/Application.java
++++ b/core/java/android/app/Application.java
+@@ -57,6 +57,22 @@ public class Application extends ContextWrapper implements ComponentCallbacks2 {
+         void onActivityStopped(Activity activity);
+         void onActivitySaveInstanceState(Activity activity, Bundle outState);
+         void onActivityDestroyed(Activity activity);
++        // jbr [compat API 29]: abstract on purpose (Java 7 interface, no default methods). Declared so
++        // callers resolve; the framework does not dispatch the pre/post events yet.
++        void onActivityPreCreated(Activity activity, Bundle savedInstanceState);
++        void onActivityPostCreated(Activity activity, Bundle savedInstanceState);
++        void onActivityPreStarted(Activity activity);
++        void onActivityPostStarted(Activity activity);
++        void onActivityPreResumed(Activity activity);
++        void onActivityPostResumed(Activity activity);
++        void onActivityPrePaused(Activity activity);
++        void onActivityPostPaused(Activity activity);
++        void onActivityPreStopped(Activity activity);
++        void onActivityPostStopped(Activity activity);
++        void onActivityPreSaveInstanceState(Activity activity, Bundle outState);
++        void onActivityPostSaveInstanceState(Activity activity, Bundle outState);
++        void onActivityPreDestroyed(Activity activity);
++        void onActivityPostDestroyed(Activity activity);
+     }
+ 
+     public Application() {
+diff --git a/core/java/android/app/job/JobInfo.java b/core/java/android/app/job/JobInfo.java
+index e64518c6..fcfeb2ed 100644
+--- a/core/java/android/app/job/JobInfo.java
++++ b/core/java/android/app/job/JobInfo.java
+@@ -183,6 +183,10 @@ public class JobInfo implements Parcelable {
+         public Builder setExtras(PersistableBundle extras) { mExtras = extras; return this; }
+         public Builder setTransientExtras(Bundle extras) { mTransientExtras = extras; return this; }
+         public Builder setRequiredNetworkType(int networkType) { mNetworkType = networkType; return this; }
++        /** jbr [compat API 24]: null requires no network; any other NetworkRequest maps to NETWORK_TYPE_ANY (shortcut: no transport matching). */
++        public Builder setRequiredNetwork(android.net.NetworkRequest networkRequest) {
++            mNetworkType = networkRequest == null ? NETWORK_TYPE_NONE : NETWORK_TYPE_ANY; return this;
++        }
+         public Builder setRequiresCharging(boolean b) { mRequiresCharging = b; return this; }
+         public Builder setRequiresDeviceIdle(boolean b) { mRequiresDeviceIdle = b; return this; }
+         public Builder setRequiresBatteryNotLow(boolean b) { mRequiresBatteryNotLow = b; return this; }
+diff --git a/core/java/android/database/Cursor.java b/core/java/android/database/Cursor.java
+index 907833d9..eb4c9f04 100644
+--- a/core/java/android/database/Cursor.java
++++ b/core/java/android/database/Cursor.java
+@@ -424,6 +424,17 @@ public interface Cursor extends Closeable {
+      */
+     void setNotificationUri(ContentResolver cr, Uri uri);
+ 
++    /**
++     * jbr [compat API 17-29]: the URI given to setNotificationUri(), or null. Abstract (Java 7
++     * interface); AbstractCursor and CursorWrapper implement it.
++     */
++    Uri getNotificationUri();
++
++    /**
++     * jbr [compat API 29]: sets the Bundle that getExtras() returns. Null means Bundle.EMPTY.
++     */
++    void setExtras(Bundle extras);
++
+     /**
+      * onMove() will only be called across processes if this method returns true.
+      * @return whether all cursor movement should result in a call to onMove().
+diff --git a/core/java/android/database/CursorWrapper.java b/core/java/android/database/CursorWrapper.java
+index 9c886fea..9f5dca05 100644
+--- a/core/java/android/database/CursorWrapper.java
++++ b/core/java/android/database/CursorWrapper.java
+@@ -257,16 +257,13 @@ public class CursorWrapper implements Cursor {
+      * @hide
+      */
+     public android.net.Uri getNotificationUri() {
+-        if (mCursor instanceof AbstractCursor) {
+-            return ((AbstractCursor) mCursor).getNotificationUri();
+-        }
+-        return null;
++        return mCursor.getNotificationUri();
+     }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setExtras(android.os.Bundle p0) {  }
++    public void setExtras(android.os.Bundle p0) { mCursor.setExtras(p0); }
+     // jbr-stubgen end
+ }
+ 
+diff --git a/core/java/android/icu/lang/UCharacter.java b/core/java/android/icu/lang/UCharacter.java
+index 8f8ee449..cd6af583 100644
+--- a/core/java/android/icu/lang/UCharacter.java
++++ b/core/java/android/icu/lang/UCharacter.java
+@@ -45,4 +45,20 @@ public final class UCharacter {
+     public static boolean isLowSurrogate(char c) { return Character.isLowSurrogate(c); }
+     public static boolean isMirrored(int cp) { return Character.isMirrored(cp); }
+     public static byte getDirectionality(int cp) { return Character.getDirectionality(cp); }
++    /** jbr [compat API 24]: simple case folding approximated as lower(upper(c)); defaultMapping/options ignored (no Turkic folding). */
++    public static int foldCase(int cp, boolean defaultMapping) { return Character.toLowerCase(Character.toUpperCase(cp)); }
++    public static int foldCase(int cp, int options) { return Character.toLowerCase(Character.toUpperCase(cp)); }
++    public static String foldCase(String s, boolean defaultMapping) { return s.toUpperCase(Locale.ROOT).toLowerCase(Locale.ROOT); }
++    public static String foldCase(String s, int options) { return s.toUpperCase(Locale.ROOT).toLowerCase(Locale.ROOT); }
++    /** jbr [compat API 24]: only the ICU properties java.lang.Character can answer (UProperty ids: ALPHABETIC 0, HEX_DIGIT 13, LOWERCASE 22, UPPERCASE 30, WHITE_SPACE 31); others are false. */
++    public static boolean hasBinaryProperty(int cp, int property) {
++        switch (property) {
++            case 0: return Character.isLetter(cp);
++            case 13: return Character.digit(cp, 16) >= 0;
++            case 22: return Character.isLowerCase(cp);
++            case 30: return Character.isUpperCase(cp);
++            case 31: return Character.isWhitespace(cp) || Character.isSpaceChar(cp);
++            default: return false;
++        }
++    }
+ }
+diff --git a/core/java/android/icu/text/BreakIterator.java b/core/java/android/icu/text/BreakIterator.java
+index 9a08bc6a..b293c31f 100644
+--- a/core/java/android/icu/text/BreakIterator.java
++++ b/core/java/android/icu/text/BreakIterator.java
+@@ -9,6 +9,8 @@ import java.text.StringCharacterIterator;
+ import java.util.Locale;
+ 
+ public class BreakIterator implements Cloneable {
++    /** jbr [compat API 24]: java.text's locales (ICU's are java.util.Locale in Android 10 too). */
++    public static Locale[] getAvailableLocales() { return java.text.BreakIterator.getAvailableLocales(); }
+     public static final int DONE = java.text.BreakIterator.DONE;
+     public static final int KIND_CHARACTER = 0, KIND_WORD = 1, KIND_LINE = 2, KIND_SENTENCE = 3, KIND_TITLE = 4;
+ 
+diff --git a/core/java/android/icu/text/Collator.java b/core/java/android/icu/text/Collator.java
+index 10a6eb52..946beeb4 100644
+--- a/core/java/android/icu/text/Collator.java
++++ b/core/java/android/icu/text/Collator.java
+@@ -12,10 +12,14 @@ public class Collator implements Comparator<Object>, Cloneable {
+             TERTIARY = java.text.Collator.TERTIARY, QUATERNARY = 3, IDENTICAL = 15;   // ICU values; java.text has PRIMARY 0..IDENTICAL 3
+     public static final int NO_DECOMPOSITION = java.text.Collator.NO_DECOMPOSITION, CANONICAL_DECOMPOSITION = java.text.Collator.CANONICAL_DECOMPOSITION;
+ 
+-    private final java.text.Collator mC;
++    final java.text.Collator mC;
+     private final Locale mLocale;
+ 
+-    private Collator(java.text.Collator c, Locale l) { mC = c; mLocale = l; }
++    /** jbr [compat API 24]: package-private ctor so RuleBasedCollator can subclass. */
++    Collator(java.text.Collator c, Locale l) { mC = c; mLocale = l; }
++
++    /** jbr [compat API 24]: java.text's locales. */
++    public static Locale[] getAvailableLocales() { return java.text.Collator.getAvailableLocales(); }
+ 
+     public static Collator getInstance() { return getInstance(Locale.getDefault()); }
+     public static Collator getInstance(Locale l) { return new Collator(java.text.Collator.getInstance(l), l); }
+diff --git a/core/java/android/icu/text/DateFormat.java b/core/java/android/icu/text/DateFormat.java
+index 58f66b3e..9c938609 100644
+--- a/core/java/android/icu/text/DateFormat.java
++++ b/core/java/android/icu/text/DateFormat.java
+@@ -8,6 +8,7 @@
+ 
+ package android.icu.text;
+ 
++import android.icu.util.Calendar;
+ import android.icu.util.TimeZone;
+ import android.icu.util.ULocale;
+ import java.text.FieldPosition;
+@@ -33,6 +34,11 @@ public class DateFormat extends java.text.Format {
+     public static DateFormat getDateTimeInstance(int d, int t) { return new DateFormat(java.text.DateFormat.getDateTimeInstance(d, t)); }
+     public static DateFormat getDateTimeInstance() { return new DateFormat(java.text.DateFormat.getDateTimeInstance()); }
+ 
++    /** jbr [compat API 24]: java.text's locales. */
++    public static Locale[] getAvailableLocales() { return java.text.DateFormat.getAvailableLocales(); }
++    /** jbr [compat API 24]: a view of the underlying java.util.Calendar (anonymous subclass: the ctor is protected). */
++    public Calendar getCalendar() { return new Calendar(mFmt.getCalendar()) { }; }
++
+     public final String format(Date d) { return mFmt.format(d); }
+     @Override public StringBuffer format(Object o, StringBuffer to, FieldPosition pos) { return mFmt.format(o, to, pos); }
+     @Override public Object parseObject(String s, ParsePosition pos) { return mFmt.parseObject(s, pos); }
+diff --git a/core/java/android/icu/text/DecimalFormat.java b/core/java/android/icu/text/DecimalFormat.java
+index eb5cb4a5..12e18432 100644
+--- a/core/java/android/icu/text/DecimalFormat.java
++++ b/core/java/android/icu/text/DecimalFormat.java
+@@ -24,5 +24,13 @@ public class DecimalFormat extends NumberFormat {
+     public void setDecimalSeparatorAlwaysShown(boolean b) { df().setDecimalSeparatorAlwaysShown(b); }
+     public void setMultiplier(int m) { df().setMultiplier(m); }
+     public void setDecimalFormatSymbols(DecimalFormatSymbols s) { df().setDecimalFormatSymbols(s.mSyms); }
++    public int getMinimumIntegerDigits() { return df().getMinimumIntegerDigits(); }
++    public void setCurrency(android.icu.util.Currency currency) { df().setCurrency(java.util.Currency.getInstance(currency.getCurrencyCode())); }
++    /** jbr [compat API 24]: ICU-only formatting options have no java.text equivalent; accepted and ignored (shortcut). */
++    public void setMaximumSignificantDigits(int max) { }
++    public void setSignificantDigitsUsed(boolean useSignificantDigits) { }
++    public void setScientificNotation(boolean useScientificNotation) { }
++    public void setRoundingIncrement(double increment) { }
++    public void setRoundingIncrement(java.math.BigDecimal increment) { }
+     public DecimalFormatSymbols getDecimalFormatSymbols() { DecimalFormatSymbols s = new DecimalFormatSymbols(); s.mSyms.setDecimalSeparator(df().getDecimalFormatSymbols().getDecimalSeparator()); s.mSyms.setGroupingSeparator(df().getDecimalFormatSymbols().getGroupingSeparator()); return s; }
+ }
+diff --git a/core/java/android/icu/text/DecimalFormatSymbols.java b/core/java/android/icu/text/DecimalFormatSymbols.java
+index 55849ad5..9346f057 100644
+--- a/core/java/android/icu/text/DecimalFormatSymbols.java
++++ b/core/java/android/icu/text/DecimalFormatSymbols.java
+@@ -29,6 +29,8 @@ public class DecimalFormatSymbols implements Cloneable, java.io.Serializable {
+     public char getDecimalSeparator() { return mSyms.getDecimalSeparator(); }
+     public char getGroupingSeparator() { return mSyms.getGroupingSeparator(); }
+     public char getMinusSign() { return mSyms.getMinusSign(); }
++    /** jbr [compat API 24]: java.text has no plus-sign symbol; '+' is what ICU returns for the locales this ROM ships. */
++    public char getPlusSign() { return '+'; }
+     public char getPercent() { return mSyms.getPercent(); }
+     public String getInfinity() { return mSyms.getInfinity(); }
+     public String getNaN() { return mSyms.getNaN(); }
+diff --git a/core/java/android/icu/text/IDNA.java b/core/java/android/icu/text/IDNA.java
+new file mode 100644
+index 00000000..eb3f8094
+--- /dev/null
++++ b/core/java/android/icu/text/IDNA.java
+@@ -0,0 +1,67 @@
++/*
++ * jbr [compat API 24], hand-written: android.icu IDNA over java.net.IDN (IDNA2003 rules, not the
++ * UTS #46 tables). the convertTo..., convertIDNTo... and compare methods are not provided: they need UCharacterIterator
++ * and StringPrepParseException, which this ROM does not ship.
++ */
++package android.icu.text;
++
++import java.util.Collections;
++import java.util.EnumSet;
++import java.util.Set;
++
++public abstract class IDNA {
++    public static final int DEFAULT = 0;
++    public static final int ALLOW_UNASSIGNED = 1;
++    public static final int USE_STD3_RULES = 2;
++    public static final int CHECK_BIDI = 4;
++    public static final int CHECK_CONTEXTJ = 8;
++    public static final int NONTRANSITIONAL_TO_ASCII = 0x10;
++    public static final int NONTRANSITIONAL_TO_UNICODE = 0x20;
++    public static final int CHECK_CONTEXTO = 0x40;
++
++    IDNA() { }
++
++    public static IDNA getUTS46Instance(int options) { return new Uts46(options); }
++
++    public abstract StringBuilder labelToASCII(CharSequence label, StringBuilder dest, Info info);
++    public abstract StringBuilder labelToUnicode(CharSequence label, StringBuilder dest, Info info);
++    public abstract StringBuilder nameToASCII(CharSequence name, StringBuilder dest, Info info);
++    public abstract StringBuilder nameToUnicode(CharSequence name, StringBuilder dest, Info info);
++
++    public static final class Info {
++        private final EnumSet<Error> mErrors = EnumSet.noneOf(Error.class);
++        public Info() { }
++        public boolean hasErrors() { return !mErrors.isEmpty(); }
++        public Set<Error> getErrors() { return Collections.unmodifiableSet(mErrors); }
++        public boolean isTransitionalDifferent() { return false; }
++    }
++
++    public static enum Error {
++        EMPTY_LABEL, LABEL_TOO_LONG, DOMAIN_NAME_TOO_LONG, LEADING_HYPHEN, TRAILING_HYPHEN, HYPHEN_3_4,
++        LEADING_COMBINING_MARK, DISALLOWED, PUNYCODE, LABEL_HAS_DOT, INVALID_ACE_LABEL, BIDI, CONTEXTJ,
++        CONTEXTO_PUNCTUATION, CONTEXTO_DIGITS
++    }
++
++    /** Delegates to java.net.IDN; a conversion java.net.IDN rejects is reported as DISALLOWED. */
++    private static final class Uts46 extends IDNA {
++        private final int mFlags;
++
++        Uts46(int options) { mFlags = options & (ALLOW_UNASSIGNED | USE_STD3_RULES); }
++
++        private StringBuilder convert(CharSequence in, StringBuilder dest, Info info, boolean toAscii) {
++            try {
++                String s = in.toString();
++                dest.append(toAscii ? java.net.IDN.toASCII(s, mFlags) : java.net.IDN.toUnicode(s, mFlags));
++            } catch (IllegalArgumentException e) {
++                if (info != null) info.mErrors.add(Error.DISALLOWED);
++                dest.append(in);
++            }
++            return dest;
++        }
++
++        public StringBuilder labelToASCII(CharSequence label, StringBuilder dest, Info info) { return convert(label, dest, info, true); }
++        public StringBuilder labelToUnicode(CharSequence label, StringBuilder dest, Info info) { return convert(label, dest, info, false); }
++        public StringBuilder nameToASCII(CharSequence name, StringBuilder dest, Info info) { return convert(name, dest, info, true); }
++        public StringBuilder nameToUnicode(CharSequence name, StringBuilder dest, Info info) { return convert(name, dest, info, false); }
++    }
++}
+diff --git a/core/java/android/icu/text/NumberingSystem.java b/core/java/android/icu/text/NumberingSystem.java
+new file mode 100644
+index 00000000..d52ec0e8
+--- /dev/null
++++ b/core/java/android/icu/text/NumberingSystem.java
+@@ -0,0 +1,30 @@
++/*
++ * jbr [compat API 24], hand-written: this ROM ships only the latn (Western digits) numbering system.
++ */
++package android.icu.text;
++
++import android.icu.util.ULocale;
++import java.util.Locale;
++
++public class NumberingSystem {
++    public static final NumberingSystem LATIN = new NumberingSystem();
++
++    public NumberingSystem() { }
++
++    public static NumberingSystem getInstance(int radix, boolean isAlgorithmic, String desc) { return LATIN; }
++    public static NumberingSystem getInstance(Locale inLocale) { return LATIN; }
++    public static NumberingSystem getInstance(ULocale locale) { return LATIN; }
++    public static NumberingSystem getInstance() { return LATIN; }
++    public static NumberingSystem getInstanceByName(String name) { return "latn".equals(name) ? LATIN : null; }
++    public static String[] getAvailableNames() { return new String[] { "latn" }; }
++    public static boolean isValidDigitString(String str) {
++        for (int i = 0; i < str.length(); i++) {
++            if (str.charAt(i) < '0' || str.charAt(i) > '9') return false;
++        }
++        return true;
++    }
++    public int getRadix() { return 10; }
++    public String getDescription() { return "0123456789"; }
++    public String getName() { return "latn"; }
++    public boolean isAlgorithmic() { return false; }
++}
+diff --git a/core/java/android/icu/text/RuleBasedCollator.java b/core/java/android/icu/text/RuleBasedCollator.java
+new file mode 100644
+index 00000000..c75885ba
+--- /dev/null
++++ b/core/java/android/icu/text/RuleBasedCollator.java
+@@ -0,0 +1,15 @@
++/*
++ * jbr [compat API 24], hand-written: android.icu RuleBasedCollator over java.text.RuleBasedCollator.
++ * The rule string is passed through unchanged, so only rules java.text accepts work (shortcut).
++ */
++package android.icu.text;
++
++import java.util.Locale;
++
++public class RuleBasedCollator extends Collator {
++    public RuleBasedCollator(String rules) throws Exception {
++        super(new java.text.RuleBasedCollator(rules), Locale.ROOT);
++    }
++
++    public String getRules() { return ((java.text.RuleBasedCollator) mC).getRules(); }
++}
+diff --git a/core/java/android/icu/text/SimpleDateFormat.java b/core/java/android/icu/text/SimpleDateFormat.java
+new file mode 100644
+index 00000000..134d55c2
+--- /dev/null
++++ b/core/java/android/icu/text/SimpleDateFormat.java
+@@ -0,0 +1,21 @@
++/*
++ * jbr [compat API 24], hand-written: android.icu SimpleDateFormat over java.text.SimpleDateFormat.
++ * Pattern letters are java.text's; ICU-only letters are not supported (shortcut).
++ */
++package android.icu.text;
++
++import android.icu.util.ULocale;
++import java.util.Date;
++import java.util.Locale;
++
++public class SimpleDateFormat extends DateFormat {
++    public SimpleDateFormat() { super(new java.text.SimpleDateFormat()); }
++    public SimpleDateFormat(String pattern) { super(new java.text.SimpleDateFormat(pattern)); }
++    public SimpleDateFormat(String pattern, Locale locale) { super(new java.text.SimpleDateFormat(pattern, locale)); }
++    public SimpleDateFormat(String pattern, ULocale locale) { this(pattern, locale.toLocale()); }
++    private java.text.SimpleDateFormat sdf() { return (java.text.SimpleDateFormat) mFmt; }
++    public void applyPattern(String pattern) { sdf().applyPattern(pattern); }
++    public String toPattern() { return sdf().toPattern(); }
++    public void set2DigitYearStart(Date startDate) { sdf().set2DigitYearStart(startDate); }
++    public Date get2DigitYearStart() { return sdf().get2DigitYearStart(); }
++}
+diff --git a/core/java/android/icu/util/Calendar.java b/core/java/android/icu/util/Calendar.java
+index f9ece3ae..14fb4f5d 100644
+--- a/core/java/android/icu/util/Calendar.java
++++ b/core/java/android/icu/util/Calendar.java
+@@ -64,6 +64,13 @@ public class Calendar implements java.io.Serializable, Cloneable, Comparable<Cal
+     public boolean after(Object when) { return when instanceof Calendar && getTimeInMillis() > ((Calendar) when).getTimeInMillis(); }
+     public int compareTo(Calendar o) { long a = getTimeInMillis(), b = o.getTimeInMillis(); return a < b ? -1 : a == b ? 0 : 1; }
+     public int getDayOfWeekType(int dayOfWeek) { return dayOfWeek == SATURDAY || dayOfWeek == SUNDAY ? WEEKEND : WEEKDAY; }
++    /** jbr [compat API 24]: only the gregorian calendar exists on this ROM. */
++    public static String[] getKeywordValuesForLocale(String key, ULocale locale, boolean commonlyUsed) {
++        return "calendar".equals(key) ? new String[] { "gregorian" } : new String[0];
++    }
++    /** jbr [compat API 24]: weekend = Saturday/Sunday (ICU's per-locale weekend table is not shipped). */
++    public boolean isWeekend() { return getDayOfWeekType(get(DAY_OF_WEEK)) == WEEKEND; }
++    public boolean isWeekend(Date date) { Calendar c = (Calendar) clone(); c.setTime(date); return c.isWeekend(); }
+     public int fieldDifference(Date when, int field) {
+         int n = 0; long t = when.getTime();
+         java.util.Calendar c = (java.util.Calendar) mCal.clone();
+diff --git a/core/java/android/icu/util/TimeZone.java b/core/java/android/icu/util/TimeZone.java
+index 4f081a5f..fd1f5d8a 100644
+--- a/core/java/android/icu/util/TimeZone.java
++++ b/core/java/android/icu/util/TimeZone.java
+@@ -21,6 +21,10 @@ public class TimeZone implements java.io.Serializable, Cloneable {
+     public int getRawOffset() { return mZone.getRawOffset(); }
+     public boolean inDaylightTime(java.util.Date d) { return mZone.inDaylightTime(d); }
+     public String getDisplayName() { return mZone.getDisplayName(); }
++    /** jbr [compat API 24]: the java.util zone ids. */
++    public static String[] getAvailableIDs() { return java.util.TimeZone.getAvailableIDs(); }
++    /** jbr [compat API 24]: no alias canonicalisation; returns id when java.util knows it, else null. */
++    public static String getCanonicalID(String id) { return java.util.TimeZone.getTimeZone(id).getID().equals(id) ? id : null; }
+     /** @hide */
+     public java.util.TimeZone jbrToJava() { return mZone; }
+     @Override public Object clone() { return new TimeZone((java.util.TimeZone) mZone.clone()); }
+diff --git a/core/java/android/nfc/NfcActivityManager.java b/core/java/android/nfc/NfcActivityManager.java
+index 53b41d5f..f83502d9 100644
+--- a/core/java/android/nfc/NfcActivityManager.java
++++ b/core/java/android/nfc/NfcActivityManager.java
+@@ -378,6 +378,22 @@ public final class NfcActivityManager extends INdefPushCallback.Stub
+     @Override
+     public void onActivitySaveInstanceState(Activity activity, Bundle outState) { /* NO-OP */ }
+ 
++    // jbr [compat API 29]: pre/post lifecycle callbacks declared on the (Java 7) interface; NO-OP.
++    @Override public void onActivityPreCreated(Activity activity, Bundle savedInstanceState) { /* NO-OP */ }
++    @Override public void onActivityPostCreated(Activity activity, Bundle savedInstanceState) { /* NO-OP */ }
++    @Override public void onActivityPreStarted(Activity activity) { /* NO-OP */ }
++    @Override public void onActivityPostStarted(Activity activity) { /* NO-OP */ }
++    @Override public void onActivityPreResumed(Activity activity) { /* NO-OP */ }
++    @Override public void onActivityPostResumed(Activity activity) { /* NO-OP */ }
++    @Override public void onActivityPrePaused(Activity activity) { /* NO-OP */ }
++    @Override public void onActivityPostPaused(Activity activity) { /* NO-OP */ }
++    @Override public void onActivityPreStopped(Activity activity) { /* NO-OP */ }
++    @Override public void onActivityPostStopped(Activity activity) { /* NO-OP */ }
++    @Override public void onActivityPreSaveInstanceState(Activity activity, Bundle outState) { /* NO-OP */ }
++    @Override public void onActivityPostSaveInstanceState(Activity activity, Bundle outState) { /* NO-OP */ }
++    @Override public void onActivityPreDestroyed(Activity activity) { /* NO-OP */ }
++    @Override public void onActivityPostDestroyed(Activity activity) { /* NO-OP */ }
++
+     /** Callback from Activity life-cycle, on main thread */
+     @Override
+     public void onActivityDestroyed(Activity activity) {
+diff --git a/core/java/android/view/SurfaceHolder.java b/core/java/android/view/SurfaceHolder.java
+index 015a78e0..64521a9d 100644
+--- a/core/java/android/view/SurfaceHolder.java
++++ b/core/java/android/view/SurfaceHolder.java
+@@ -237,6 +237,13 @@ public interface SurfaceHolder {
+      */
+     public Canvas lockCanvas(Rect dirty);
+ 
++    /**
++     * jbr [compat API 26]: canvas that may be hardware accelerated. This ROM has no hardware
++     * surface canvas, so implementations hand back the software canvas of lockCanvas().
++     * @return Canvas Use to draw into the surface.
++     */
++    public Canvas lockHardwareCanvas();
++
+     /**
+      * Finish editing pixels in the surface.  After this call, the surface's
+      * current pixels will be shown on the screen, but its content is lost,
+diff --git a/core/java/android/view/SurfaceView.java b/core/java/android/view/SurfaceView.java
+index 84a9ee9f..e8b479ff 100644
+--- a/core/java/android/view/SurfaceView.java
++++ b/core/java/android/view/SurfaceView.java
+@@ -761,6 +761,11 @@ public class SurfaceView extends View {
+             return internalLockCanvas(dirty);
+         }
+ 
++        /** jbr [compat API 26]: no hardware surface canvas on this ROM; software canvas. */
++        public Canvas lockHardwareCanvas() {
++            return lockCanvas();
++        }
++
+         private final Canvas internalLockCanvas(Rect dirty) {
+             mSurfaceLock.lock();
+ 
+diff --git a/core/java/android/view/ViewRootImpl.java b/core/java/android/view/ViewRootImpl.java
+index afb9a34e..4a8bca00 100644
+--- a/core/java/android/view/ViewRootImpl.java
++++ b/core/java/android/view/ViewRootImpl.java
+@@ -5191,6 +5191,11 @@ public final class ViewRootImpl implements ViewParent,
+             return null;
+         }
+ 
++        /** jbr [compat API 26]: no hardware surface canvas on this ROM; software canvas. */
++        public Canvas lockHardwareCanvas() {
++            return lockCanvas();
++        }
++
+         public void unlockCanvasAndPost(Canvas canvas) {
+         }
+         public Rect getSurfaceFrame() {
+diff --git a/core/java/android/view/textclassifier/TextClassifier.java b/core/java/android/view/textclassifier/TextClassifier.java
+index 1dbfc4d2..2b897c48 100644
+--- a/core/java/android/view/textclassifier/TextClassifier.java
++++ b/core/java/android/view/textclassifier/TextClassifier.java
+@@ -1,9 +1,13 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/*
++ * jbr [compat API 26], hand-written overlay of the generated stub (overlay wins over
++ * scripts/api-stubgen-classes.py output). Licensed under the Apache License, Version 2.0.
++ */
+ 
+ package android.view.textclassifier;
+ 
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [compat API 26]: API surface only. This ROM has no text classifier service, so
++ * suggestSelection() and classifyText() return null and isDestroyed() is false.
+  * @hide
+  */
+ public interface TextClassifier {
+@@ -30,8 +34,25 @@ public interface TextClassifier {
+      String WIDGET_TYPE_UNKNOWN = "unknown";
+      String WIDGET_TYPE_UNSELECTABLE_TEXTVIEW = "nosel-textview";
+      String WIDGET_TYPE_WEBVIEW = "webview";
++
++    /**
++     * jbr [compat API 26]: no text classifier on this ROM, always null.
++     */
++    android.view.textclassifier.TextSelection suggestSelection(java.lang.CharSequence p0, int p1, int p2, android.os.LocaleList p3);
++
++    /**
++     * jbr [compat API 26]: no text classifier on this ROM, always null.
++     */
++    android.view.textclassifier.TextClassification classifyText(java.lang.CharSequence p0, int p1, int p2, android.os.LocaleList p3);
++
++    /**
++     * jbr [compat API 26]: no classifier is ever created here, so nothing is destroyed.
++     */
++    boolean isDestroyed();
++
+     /**
+-     * jbr [compat stub]. @hide
++     * jbr [compat stub]: API 26-29 type, default behaviour only.
++     * @hide
+      */
+     public static final class EntityConfig implements android.os.Parcelable {
+         public static final android.os.Parcelable.Creator<android.view.textclassifier.TextClassifier.EntityConfig> CREATOR = null;
+diff --git a/core/java/com/android/internal/view/BaseSurfaceHolder.java b/core/java/com/android/internal/view/BaseSurfaceHolder.java
+index f9f94be9..1cd06edd 100644
+--- a/core/java/com/android/internal/view/BaseSurfaceHolder.java
++++ b/core/java/com/android/internal/view/BaseSurfaceHolder.java
+@@ -161,6 +161,11 @@ public abstract class BaseSurfaceHolder implements SurfaceHolder {
+         return internalLockCanvas(dirty);
+     }
+ 
++    /** jbr [compat API 26]: no hardware surface canvas on this ROM; software canvas. */
++    public Canvas lockHardwareCanvas() {
++        return lockCanvas();
++    }
++
+     private final Canvas internalLockCanvas(Rect dirty) {
+         if (mType == SURFACE_TYPE_PUSH_BUFFERS) {
+             throw new BadSurfaceTypeException(
+diff --git a/graphics/java/android/renderscript/Allocation.java b/graphics/java/android/renderscript/Allocation.java
+index 4e917a1a..f34ecfd9 100644
+--- a/graphics/java/android/renderscript/Allocation.java
++++ b/graphics/java/android/renderscript/Allocation.java
+@@ -1170,6 +1170,23 @@ public class Allocation extends BaseObj {
+      * @return Surface object associated with allocation
+      *
+      */
++    /**
++     * jbr [compat API 23]: callback type for setOnBufferAvailableListener().
++     */
++    public interface OnBufferAvailableListener {
++        void onBufferAvailable(Allocation a);
++    }
++
++    private OnBufferAvailableListener mBufferAvailableListener;
++
++    /**
++     * jbr [compat API 23]: the listener is stored but never called. shortcut: this RenderScript
++     * has no IO_INPUT buffer queue, so no buffer ever becomes available.
++     */
++    public void setOnBufferAvailableListener(OnBufferAvailableListener l) {
++        mBufferAvailableListener = l;
++    }
++
+     public Surface getSurface() {
+         return new Surface(getSurfaceTexture());
+     }
+diff --git a/jbr-compat-classes.list b/jbr-compat-classes.list
+index f0676eb0..6fb0856c 100644
+--- a/jbr-compat-classes.list
++++ b/jbr-compat-classes.list
+@@ -537,6 +537,8 @@ android/icu/text/DecimalFormatSymbols$*.class
+ android/icu/text/DecimalFormatSymbols.class
+ android/icu/text/DisplayContext$*.class
+ android/icu/text/DisplayContext.class
++android/icu/text/IDNA$*.class
++android/icu/text/IDNA.class
+ android/icu/text/ListFormatter$*.class
+ android/icu/text/ListFormatter.class
+ android/icu/text/MeasureFormat$*.class
+@@ -545,8 +547,14 @@ android/icu/text/MessageFormat$*.class
+ android/icu/text/MessageFormat.class
+ android/icu/text/NumberFormat$*.class
+ android/icu/text/NumberFormat.class
++android/icu/text/NumberingSystem$*.class
++android/icu/text/NumberingSystem.class
+ android/icu/text/PluralRules$*.class
+ android/icu/text/PluralRules.class
++android/icu/text/RuleBasedCollator$*.class
++android/icu/text/RuleBasedCollator.class
++android/icu/text/SimpleDateFormat$*.class
++android/icu/text/SimpleDateFormat.class
+ android/icu/text/UFormat$*.class
+ android/icu/text/UFormat.class
+ android/icu/util/Calendar$*.class
+diff --git a/services/java/com/android/server/am/ActivityManagerService.java b/services/java/com/android/server/am/ActivityManagerService.java
+index 0c6e5c11..c6bcb5e0 100644
+--- a/services/java/com/android/server/am/ActivityManagerService.java
++++ b/services/java/com/android/server/am/ActivityManagerService.java
+@@ -5921,6 +5921,9 @@ public final class ActivityManagerService extends ActivityManagerNative
+                             = new ActivityManager.RecentTaskInfo();
+                     rti.id = tr.numActivities > 0 ? tr.taskId : -1;
+                     rti.persistentId = tr.taskId;
++                    rti.taskId = tr.taskId;
++                    rti.numActivities = tr.numActivities;
++                    rti.topActivity = tr.realActivity; // shortcut: root activity, not the top one
+                     rti.baseIntent = new Intent(
+                             tr.intent != null ? tr.intent : tr.affinityIntent);
+                     if (!detailed) {
+diff --git a/test-runner/src/android/test/mock/MockCursor.java b/test-runner/src/android/test/mock/MockCursor.java
+index baa150a0..eaa491a9 100644
+--- a/test-runner/src/android/test/mock/MockCursor.java
++++ b/test-runner/src/android/test/mock/MockCursor.java
+@@ -182,6 +182,14 @@ public class MockCursor implements Cursor {
+         throw new UnsupportedOperationException("unimplemented mock method");
+     }
+ 
++    public Uri getNotificationUri() {
++        throw new UnsupportedOperationException("unimplemented mock method");
++    }
++
++    public void setExtras(Bundle extras) {
++        throw new UnsupportedOperationException("unimplemented mock method");
++    }
++
+     @SuppressWarnings("deprecation")
+     public void unregisterContentObserver(ContentObserver observer) {
+         throw new UnsupportedOperationException("unimplemented mock method");
+diff --git a/tools/layoutlib/bridge/src/android/view/SurfaceView.java b/tools/layoutlib/bridge/src/android/view/SurfaceView.java
+index 6aa4b3b2..b6f6d6f0 100644
+--- a/tools/layoutlib/bridge/src/android/view/SurfaceView.java
++++ b/tools/layoutlib/bridge/src/android/view/SurfaceView.java
+@@ -94,6 +94,11 @@ public class SurfaceView extends MockView {
+             return null;
+         }
+ 
++        @Override
++        public Canvas lockHardwareCanvas() {   // jbr [compat API 26]
++            return null;
++        }
++
+         @Override
+         public void unlockCanvasAndPost(Canvas canvas) {
+         }
+-- 
+2.56.1
+

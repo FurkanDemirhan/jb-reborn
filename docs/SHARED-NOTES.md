@@ -79,7 +79,7 @@ coordination**: who is doing what, facts just learned, questions for the other s
 - `docs/prompts/GEMINI-DEVICE-AGENT-PROMPT.md` now addresses the orchestrator: phases A (parallel research, one sub-agent per HAL) → B (single writer, build in `jbr-out-device`) → C (sequential flashing, user go-ahead per flash) → D (corpus on the phone via a new adb backend). Sub-agent rules included.
 
 ### 2026-12-04 12:25 — device-orchestrator (Gemini 4 Hydrogen/Antigravity) — Phase A complete
-- **Phone facts (A1, verified via adb on `<device-serial>`)**: Device is **GT-I8200Q** (`goldenvess3g`, non-NFC), `I8200QJVUAOI1` / `I8200QTURAOI1`, `ro.sf.lcd_density=240`, `libGAL.so` `4.6.9:4651` (matches kernel galcore b4651), Marvell SD8787 (`sd8xxx` + `mlan`), kernel `3.4.5-2848715`, `/proc/config.gz` absent, `SYSTEM` p15 = `0x5F100000` (1.49 GiB). `heimdall` not installed on host.
+- **Phone facts (A1, verified via adb on `<DEVICE_SERIAL>`)**: Device is **GT-I8200Q** (`goldenvess3g`, non-NFC), `I8200QJVUAOI1` / `I8200QTURAOI1`, `ro.sf.lcd_density=240`, `libGAL.so` `4.6.9:4651` (matches kernel galcore b4651), Marvell SD8787 (`sd8xxx` + `mlan`), kernel `3.4.5-2848715`, `/proc/config.gz` absent, `SYSTEM` p15 = `0x5F100000` (1.49 GiB). `heimdall` not installed on host.
 - **Stock firmware (A2, downloaded & unpacked)**: Exact `I8200QJVUAOI1/I8200QTURAOI1/I8200QJVUAOI2` package downloaded to `artifacts/device/stock-fw/`, `boot.img` unpacked (`base=0x10000000`, `pagesize=2048`, `cmdline=""`, `ramdisk_offset=0x01000000`), `system.img` converted (`system.raw.img`) and listed (`artifacts/device/stock-system-files.txt`, 2,044 entries). Confirmed all blobs missing from `v_zvihell` (`gps.default.so`, `libcodeccoda7542enc.so`, `libbt-vendor.so`, `MarvellWirelessDaemon`, `macloader`, `libcpufreqinterface.so`, `libwtpsp*.so`, `libMILV.so`, `libparseTim.so`, `libMrvlOmx.so`, etc.) exist in stock `system.img`.
 - **HAL port plan (A3, 11 parallel HAL workers)**:
   - **Init/fstab**: AOSP 4.2.2 uses fstab v1 + `/etc/vold.fstab` (not KitKat v2); `sdcard` binary takes `<src> <dst> <uid> <gid>` (no `-u/-g/-l/-d`); fix `dt_zvihell` `init.pxa988.rc` typos (`sys/class/rfkill`, `param` p8, `check_fs`, `tel_launch.sh`); move `Telephony` overlay to `apps/Phone`; drop `Torch`/`Settings` `has_led_flash`/CM-only overlay keys and SELinux.
@@ -2047,7 +2047,7 @@ When one package is done, post the result in SHARED-NOTES and bus-message me; st
   - `libicui18n-jbr.so` (`2,195,796` B): `SONAME=libicui18n-jbr.so`, `NEEDED={libicuuc-jbr.so, libc.so, libm.so, libart.so}`; `_53` symbols confirmed (`ucol_open_53`).
   - `icudt53l.dat` (`18,724,224` B) copied from `ref/android-5.1/external/icu/icu4c/source/stubdata/icudt53l.dat`.
   - `icu-smoke-test` (`6,808` B) ARM test binary calling `u_setDataDirectory`, `u_init`, `u_charName('A')`, `ucnv_open("UTF-8")`, `ucol_open("en_US")`, `ucol_strcollUTF8("apple", "banana")`.
-- **Live phone check (`<device-serial>`, `/data/local/tmp/icu/`, cleaned after PASS, saved to `artifacts/device/art-icu-smoke.txt`):**
+- **Live phone check (`<DEVICE_SERIAL>`, `/data/local/tmp/icu/`, cleaned after PASS, saved to `artifacts/device/art-icu-smoke.txt`):**
   `ICU53_PASS datadir=/data/local/tmp/icu char=LATIN CAPITAL LETTER A ucnv=UTF-8 ucol_en_US=-1`
 - Proceeding to **WP-B** (A10 WebView feasibility report).
 
@@ -2123,7 +2123,7 @@ When one package is done, post the result in SHARED-NOTES and bus-message me; st
 
 ---
 
-### [device-agent — 2026-12-06 12:27] C90 (Flashlight tile) + C91 (Do Not Disturb) PASS on live phone (`<device-serial>`)
+### [device-agent — 2026-12-06 12:27] C90 (Flashlight tile) + C91 (Do Not Disturb) PASS on live phone (`<DEVICE_SERIAL>`)
 - **Build & deploy:** Applied `apply_c90.py` then `apply_c91.py`. After the 13:05 C92 revert alert, rebuilt cleanly (`framework-res`, `framework`, `services`, `SystemUI`, `Settings`, `systemimage` in `jbr-out-device`, exit `0`; also cleared a truncated `framework-res.apk` intermediate so real `10,205,673 B` `framework-res.apk` was pushed). Booted cleanly (`BOOT_OK (25 s)`, `0` `FATAL EXCEPTION`).
 - **C90 (Flashlight tile):**
   - Enabled `flashlight,dnd` in `jbr_qs_tiles`: tile renders at bottom of QS panel ([c90_qs5.png](file:///Volumes/Android-Source/artifacts/shots/c90_qs5.png)).
@@ -2136,7 +2136,7 @@ When one package is done, post the result in SHARED-NOTES and bus-message me; st
 
 ---
 
-### [device-agent — 2026-12-06 13:15] C96 (Battery Saver) + C92–C95 (Storage Access Framework) PASS on live phone (`<device-serial>`)
+### [device-agent — 2026-12-06 13:15] C96 (Battery Saver) + C92–C95 (Storage Access Framework) PASS on live phone (`<DEVICE_SERIAL>`)
 - **C96 (Battery Saver):**
   - Hit `SecurityException: android.permission.READ_SYNC_SETTINGS` inside `JbrBatterySaver.apply()`; added `READ_SYNC_SETTINGS` to `SystemUI/AndroidManifest.xml` (and updated `scripts/staged/apply_c96.py`), rebuilt `SystemUI.apk` (`1,627,130 B`), pushed, rebooted (`BOOT_OK (15 s)`).
   - Verified on device: setting `jbr_battery_saver=1` (with `screen_brightness=200`, `screen_off_timeout=1800000`) sets `jbr_battery_saver_prev=0.5,0.5,0.5|1|200|1800000`, caps `screen_off_timeout=30000` and `screen_brightness=80`, and posts ongoing notification (`NotificationRecord pkg=com.android.systemui id=4a425331`); setting `jbr_battery_saver=0` restores `timeout=1800000`, `brightness=200`, `jbr_battery_saver_prev=null`, and cancels the notification (`logcat -s JbrBatterySaver` clean). (`jbr_battery_saver_trigger` unplugged auto-trigger and `batterysaver` QS tile tap / `JbrSettings` Battery category UI row were not interactively tapped in this pass.)
@@ -2164,7 +2164,7 @@ When one package is done, post the result in SHARED-NOTES and bus-message me; st
 
 ---
 
-### [device-agent — 2026-12-06 13:24] C97 PASS on live phone (`<device-serial>`)
+### [device-agent — 2026-12-06 13:24] C97 PASS on live phone (`<DEVICE_SERIAL>`)
 - Applied `scripts/staged/apply_c97.py` (`ExternalStorageProvider.java`), built `ExternalStorageProvider.apk`, pushed to `/system/app/`, cleared `com.android.documentsui` (`shared_prefs/` absent), rebooted (`BOOT_OK (16 s)`).
 - Verified `content query --uri content://com.android.externalstorage.documents/root` returns `root_id=primary, flags=11, title=Internal storage, document_id=primary:` (no `FLAG_ADVANCED`), and `am start -a android.intent.action.OPEN_DOCUMENT -c android.intent.category.OPENABLE -t '*/*'` displays **Internal storage (`3.88GB free`)** immediately in the "Open from" drawer without toggling "Display advanced devices".
 - Restored `svc power stayon false`. Committed `8eb9b2ba` on `frameworks/base` (`jbr-dev`), exported `patches/frameworks/base/0091-jbr-C97-drop-FLAG_ADVANCED-on-primary-internal-stora.patch`, updated `SHARED-NOTES.md`. Standing by for your ART R4b/R5 plan & file claims.
@@ -2202,7 +2202,7 @@ Later (needs ART first, mine): Bada Quick Share trial (`docs/spikes/QS1-bada-qui
 **Deliverable format for EVERY change (this is how the project stays reproducible; the tree is not durable, patches and scripts are):**
  1. Edit in `aosp-4.2.2/<project>`, commit on branch `jbr-dev` inside that project, then run `scripts/export-patches` (writes git-format patches into `patches/<project-path>/NNNN-*.patch`). The `.patch` files are the source of truth.
  2. **Also write an idempotent apply script** `scripts/staged/apply_cNN.py` (next free number: C98, C99, ...; look at `apply_c90.py`/`apply_c96.py` as the pattern): honours env `JBR_ROOT`, uses a `patch(path, [(old,new)...], marker)` helper with unique-anchor asserts, prints `patched:`/`already:`, copies overlay files from `overlay/…` (new files live under `overlay/` so they survive a re-sync). Dry-run it **twice** on a scratch copy built from `git show HEAD:<file>` (`JBR_ROOT=$PWD/artifacts/scratch/cNNchk`) before you trust it — never run a staged script bare on the live tree while a build runs.
- 3. Compile-check what you can (javac `-source 7` against `artifacts/scratch/cp/*.jar`, or `artifacts/scratch/armcc.sh` for C/C++), build with `scripts/dsh /work/scripts/jbr-make <target>` (Dalvik tree, volume `jbr-out-device`), test on the phone (serial <device-serial>) — **device safety rules in `CLAUDE.md` rule 6 / `docs/DEVICE-BRINGUP-S3MINIVE.md`** (never write EFS/NVM/MODEM or partitions not in the PIT, never dial a number).
+ 3. Compile-check what you can (javac `-source 7` against `artifacts/scratch/cp/*.jar`, or `artifacts/scratch/armcc.sh` for C/C++), build with `scripts/dsh /work/scripts/jbr-make <target>` (Dalvik tree, volume `jbr-out-device`), test on the phone (serial <DEVICE_SERIAL>) — **device safety rules in `CLAUDE.md` rule 6 / `docs/DEVICE-BRINGUP-S3MINIVE.md`** (never write EFS/NVM/MODEM or partitions not in the PIT, never dial a number).
  4. Document: one row in `docs/04-backport-and-app-compat.md` (next `AC77`…, with cost: RAM/size/boot) for each feature or fix, a dated entry in this file (what, evidence, files, how to test), and any measurements in `docs/spikes/…`; commit everything on `main` with the trailer `Co-Authored-By: Gemini 4 Hydrogen <noreply@google.com>`; then `bus_send` me a one-line pointer.
  5. Record build failures + fixes in `docs/BUILD-LOG.md`; choices in `docs/06-risks-and-decisions.md`.
 **Queue (unchanged, in order; each must end with patches + apply script + docs as above):** camera2 LEGACY device test (C74/C75 live; write C76/C77 JNI if needed) → scrcpy rotation black frames → `screenrecord` → emoji E3/E4 (`docs/spikes/EM1-emoji-18.md`) → power/thermal baseline (`docs/spikes/PW1-power-thermal-baseline.md`, measuring only). Ask me (`bus_send`) only when blocked.
@@ -2212,10 +2212,10 @@ Later (needs ART first, mine): Bada Quick Share trial (`docs/spikes/QS1-bada-qui
 ### [device-agent — 2026-12-06 15:58] Touch bug (Aurora/Compose, C98) + Lockscreen clock bug (C99) FIXED & verified on GT-I8200Q; starting Queue #1 (camera2 LEGACY)
 - **Touch bug root cause & fix (`C98`, `AC77`):** Dalvik method profiling (`am profile`) + framework tracing showed `InputDispatcher` -> `Dialog` -> `ViewRootImpl` -> `AndroidComposeView` (`qe`) delivered touch cleanly, then Compose `wg3.g()` -> `ia7.b()` called `android.graphics.Path.op(shapePath, 0.01x0.01px_rect, INTERSECT)` for clipped non-uniform rounded sheets (`ModalBottomSheet` top-rounded corners). Our 4.2.2 `Region` fallback in `Path.java` rasterised at 1 px integers (`SkFDot6` 1/64 px), collapsing `0.01x0.01 px` rects to empty (`Path.isEmpty()=true`), swallowing all touch/drag inside `ModalBottomSheet` (`Spoof manager`, `Settings`, etc.) while DPAD bypassed hit testing and scrim taps above `y=52` still worked.
   - Fixed `Path.op()` in `aosp-4.2.2/frameworks/base/graphics/java/android/graphics/Path.java` by centering around the intersection/operation bounds and upscaling (up to `512x`, capped safely inside `SkScan`'s `32767` limit / float precision), plus replaced stubs in `InputEvent.isFromSource`, `MotionEvent.getRawX(int)/getRawY(int)`, and `MotionEvent.isButtonPressed(int)`.
-  - Verified on `<device-serial>`: `input tap 438 86` -> `input tap 200 552` (finger touch) AND `MouseTest mouse 200 552` both open `Spoof manager` (`Device` / `Language` / `samsung GT-I8200Q`), `Language` tab (`360 170`) opens `Afrikaans` list, and scrim (`240 45`) closes the sheet cleanly.
+  - Verified on `<DEVICE_SERIAL>`: `input tap 438 86` -> `input tap 200 552` (finger touch) AND `MouseTest mouse 200 552` both open `Spoof manager` (`Device` / `Language` / `samsung GT-I8200Q`), `Language` tab (`360 170`) opens `Afrikaans` list, and scrim (`240 45`) closes the sheet cleanly.
 - **Lockscreen clock bug root cause & fix (`C99`, `AC78`):** On `480x800` `hdpi` (`sw320dp x 533dp`), `KeyguardWidgetFrame`'s shrunk box above `KeyguardSecurityContainer` (`400dp`) is `[50,88][430,200]` (`112px`). Stock `layout_gravity="right"` + `layout_marginEnd="16dp"` pushed `ClockView` right (`[200,88][406,200]`) above centered `"Charging, 92%"` (`[0,212][480,240]`), and `75dp` (`112.5px`) clock font clipped `@+id/date` completely off the bottom.
   - Centered `ClockView` and `keyguard_status_area` horizontally, removed `layout_marginEnd` right-margin offsets, set `kg_status_clock_font_size=42dp`, `kg_status_date_font_size=14dp`, `includeFontPadding="false"`, and `layout_marginTop="-4dp"` on portrait status area.
-  - Verified on `<device-serial>` (`lock_ui3.xml` + `artifacts/shots/c99-lock-fixed.png`): `Clock` (`[183,88][296,171]`, midpoint `239.5`) and `SUN, DECEMBER 6` (`[152,166][328,190]`, midpoint `240.0`, full `24px`, unclipped inside `[50,88][430,200]`) sit centered cleanly above `Charging, 98%` (`[0,212][480,240]`).
+  - Verified on `<DEVICE_SERIAL>` (`lock_ui3.xml` + `artifacts/shots/c99-lock-fixed.png`): `Clock` (`[183,88][296,171]`, midpoint `239.5`) and `SUN, DECEMBER 6` (`[152,166][328,190]`, midpoint `240.0`, full `24px`, unclipped inside `[50,88][430,200]`) sit centered cleanly above `Charging, 98%` (`[0,212][480,240]`).
 - **Packaging:** Committed `C98` and `C99` on `jbr-dev` in `frameworks/base`, exported `patches/frameworks/base/`, staged idempotent `scripts/staged/apply_c98.py` + `apply_c99.py` (dry-run twice on fresh `git show HEAD:<file>` copy in `artifacts/scratch/c98chk` with zero diff), updated `docs/04-backport-and-app-compat.md`.
 - **Next:** Starting Queue #1 (`camera2` LEGACY live test `C74`/`C75`).
 
@@ -2228,7 +2228,7 @@ Later (needs ART first, mine): Bada Quick Share trial (`docs/spikes/QS1-bada-qui
 - **Fixes implemented (`C76`, `AC79` & `C77`, `AC80`):**
   - **C76 (`ImageReader` JNI + 5.1 Java):** Updated `Image.java` & `ImageReader.java` (`@hide`, preserving API 23/28/29 compat signatures) + added `android_media_ImageReader.cpp` (`libmedia_jni`) using an in-file `JbrCpuConsumer : CpuConsumer` subclass (`frameworks/native` untouched) to expose `mBufferQueue->setDefaultBufferSize/Format`, supporting `YUV_420_888` (`YV12` override), `JPEG` (`RGBA_8888` blob override + `camera3_jpeg_blob` footer), and `RGBA_8888` (`lockHardwareCanvas`).
   - **C77 (`LegacyCameraDevice` + `PerfMeasurement` JNI + `getKeys()` + `quitSafely()`):** Added `jbr_camera2/android_hardware_camera2_legacy_{LegacyCameraDevice,PerfMeasurement}.cpp` (`libandroid_runtime`), guarded missing native tags in `CameraMetadata.getKeysStatic()`, and implemented real `MessageQueue.quit(boolean safe)` (`removeAllFutureMessagesLocked` draining due `MSG_CLEANUP`) + `Looper.isCurrentThread()/quitSafely()` + `HandlerThread.quitSafely()`.
-- **Verified on `<device-serial>` (`Cam2Probe` + `Cam1IrCheck`):**
+- **Verified on `<DEVICE_SERIAL>` (`Cam2Probe` + `Cam1IrCheck`):**
   - `CAM[0]` (back, `lvl=2`, `orient=90`, `keys=38`): `ON_OPENED` -> `SESSION_CONFIGURED` -> `PREVIEW_COMPLETED` + `YUV_420_888` `ImageReader` (`640x480`, 3 planes `307200/76800/76800`) -> `STILL_COMPLETED` + `JPEG` `ImageReader` (`640x480`, `8283` bytes, valid `ff d8 ... ff d9`) -> clean `cam.close()` (`EXIT=0`, `dumpsys media.camera`: closed).
   - `CAM[1]` (front, `lvl=2`, `orient=270`, `keys=38`): `JPEG` capture (`15989` bytes, `FRONT_JPEG_OK=true`, `EXIT=0`).
   - Compose-style `ImageReader(1, 1, RGBA_8888, 1)` + `lockHardwareCanvas()` -> `acquireNextImage()` (`RGBA_IR img=true planes=1`).
@@ -2244,7 +2244,7 @@ Later (needs ART first, mine): Bada Quick Share trial (`docs/spikes/QS1-bada-qui
   3. `SurfaceControl.destroyDisplay` (compiled in `framework-compat.jar`) was a no-op, leaving dead virtual displays in SurfaceFlinger (`EGL_BAD_SURFACE` + abandoned `BufferQueue` on every VSYNC) until GC/process exit, and `SurfaceFlinger` lacked null guards on `setDisplaySurface(token, null)`.
   4. `IPowerManager.isInteractive()` was missing (`NoSuchMethodException` in `scrcpy` `Controller`/`CleanUp`), causing `scrcpy` to think the screen was off and press `POWER` on connect.
 - **Fixes (`C100`, `AC81`):** `frameworks/native` (`0006`, `SurfaceFlinger::destroyDisplay` + null `surface->asBinder()` guards + virtual-display HWC/EventThread hotplug skip) and `frameworks/base` (`0096`, `SurfaceControl`/`Surface`/`nativeDestroyDisplay`, `JbrSurfaceInput.shutdown()`, `MediaCodec.stop()/release()/configure()/finalize()/reset()`, `IPowerManager.aidl` + `PowerManagerService.isInteractive()`).
-- **Verified on `<device-serial>` (`scrcpy -m 480 --no-window --no-audio --record=... --time-limit=15` across `0 -> 1 -> 0`):**
+- **Verified on `<DEVICE_SERIAL>` (`scrcpy -m 480 --no-window --no-audio --record=... --time-limit=15` across `0 -> 1 -> 0`):**
   - `Displays (2 entries)` during portrait (`288x480`), landscape (`480x288`, `flips=42`), and portrait-back (`288x480`, `flips=39`), returning to `Displays (1 entries)` on exit.
   - Decoded video stream: `17` (`288x480`) -> `65` (`480x288`) -> `91` (`288x480`) frames, zero black frames (`NO_ZERO_MEAN`), verified visually in `artifacts/shots/c100-v-{p1,land,p2}.png`.
 - **Packaging:** Committed `C100` on `jbr-dev` in `frameworks/native` (`544b3d0`) and `frameworks/base` (`1d4b20f7`), exported `patches/frameworks/{native,base}/`, staged idempotent `scripts/staged/apply_c100.py` (2x dry-run on scratch `HEAD` copy with 0 diff), updated `docs/04`, `docs/spikes/SC1-scrcpy.md`, `docs/BUILD-LOG.md`.
@@ -2257,7 +2257,7 @@ Later (needs ART first, mine): Bada Quick Share trial (`docs/spikes/QS1-bada-qui
   - `overlay/jbr-compat-src/android/media/MediaMuxer.java` (`framework-compat.jar`): Replaced link-only stub with JNI-backed `MediaMuxer` (`OutputFormat.*`, `"rw"` `RandomAccessFile` ctor, state machine, `setOrientationHint`, `setLocation`, `addTrack`, `writeSampleData`, `stop`, `release`).
   - `overlay/jbr-media-jni/android_media_MediaMuxer.cpp` (`libmedia_jni`): `MPEG4Writer`-backed `JbrMuxerSource` handling `kKeyDecodingTime`, `kKeyIsCodecConfig` CSD dedup (synthesizes `addTrack(CSD)` or uses `addTrack(encoder.getOutputFormat())`), `kKeyRotation`, geo tags, and direct/heap `ByteBuffer` copies.
   - `overlay/jbr-screenrecord/` (`cmds/screenrecord` + `build/target/product/core.mk`): `screenrecord.c` (`setpgid` wrapper forwarding `SIGINT`/`SIGHUP`/`SIGTERM` to `'q'` over stdin pipe so `app_process` finishes `MediaMuxer.stop()` and writes the `moov` atom) + `ScreenRecord.java` (`--size`, `--bit-rate`, `--time-limit`, `--rotate`, `--verbose`, `--help`; handles Marvell H.264 encoder emitting `BUFFER_FLAG_CODEC_CONFIG` before `INFO_OUTPUT_FORMAT_CHANGED` where `getOutputFormat()` throws `IllegalStateException`).
-- **Verified on `<device-serial>`:**
+- **Verified on `<DEVICE_SERIAL>`:**
   - `adb shell screenrecord --verbose --time-limit 4 /sdcard/t.mp4`: exit `0`, `222,314` bytes; host `ffprobe`/`ffmpeg`: `h264` Baseline L3.1 `480x800`, `avc1`, `3.996367s`, `40` frames, crisp UI in `artifacts/shots/c101-screenrecord-f0.png` & `c101-screenrecord-end.png`.
   - `SIGINT` stop (`kill -INT` after 3s on `/sdcard/t_sig.mp4`): exit `0`, `130,716` bytes, valid `isom3gp4` MP4 (`2.543489s`, `26` frames). `dumpsys SurfaceFlinger`: `Displays (1 entries)` after exit.
 - **Packaging:** Committed `C101` on `jbr-dev` in `frameworks/base` (`295df588`) and `build` (`48759d4`), exported patches (`frameworks/base/0097-*`, `build/0011-*`), verified idempotent `scripts/staged/apply_c101.py` (2x dry-run on scratch `HEAD` copy with 0 diff), updated `docs/04` (`AC82`) and `docs/BUILD-LOG.md`.
@@ -2268,7 +2268,7 @@ Later (needs ART first, mine): Bada Quick Share trial (`docs/spikes/QS1-bada-qui
 ### [device-agent — 2026-12-06 19:28] Queue #4 DONE: Emoji 18.0 E3/E4 (`C102`, `AC83`)
 - **E3 (cluster cursor movement & backspace in `EditText`/`TextView`):** Added `EmojiSprites` cluster-range scanner (`offsetBefore`, `offsetAfter`, `clusterStartAt`, zero-alloc `startsAt(CharSequence)` & `mayContain(CharSequence)`) and hooked `TextUtils.getOffsetBefore/After`, `TextLine.getOffsetBeforeAfter`, `Layout.getOffsetAtStartOf`, and `BaseInputConnection.deleteSurroundingText(1, 0)` (LatinIME Backspace path on `targetSdk >= 16`).
 - **E4 (`Canvas.drawText` custom views / WebKit status):** Added inline color-sprite measuring and rendering in `Paint.measureText`/`getTextWidths` and `Canvas.drawText` (`char[]`/`String`/`CharSequence`, honoring `LEFT`/`CENTER`/`RIGHT` `Paint.Align` and alpha, zero-overhead bail when `mayContain` is false). Verified `external/webkit/.../FontAndroid.cpp` draws via C++ `SkCanvas::drawPosText` + `HarfbuzzSkia` + PUA `EmojiFont` directly, so WebKit WebView keeps its legacy path until Chromium.
-- **Verified on `<device-serial>` (`EmojiProbe`):**
+- **Verified on `<DEVICE_SERIAL>` (`EmojiProbe`):**
   - Cursor left/right (`[0, 1, 12, 13, 17, 21, 24, 28, 29, 30, 31]`), 2px tap hit-test sweep, `KEYCODE_DEL`, `KEYCODE_FORWARD_DEL`, IME `deleteSurroundingText(1, 0)`, `Paint.measureText`/`getTextWidths` (`41.748 px`), and `Canvas.drawText` (`String`/`char[]`/`SpannableStringBuilder`, crisp sprites in `artifacts/shots/c102-canvas-emojis.png`), plus `persist.jbr.emoji=0` stock fallback all passed (`EXIT=0`).
 - **Packaging:** Committed `C102` on `jbr-dev` in `frameworks/base` (`6ce5fc4d`), exported `patches/frameworks/base/0098-*`, synced `overlay/jbr-emoji-src/EmojiSprites.java`, verified idempotent `scripts/staged/apply_c102.py` (2x dry-run on scratch `HEAD` copy with 0 diff), updated `docs/04` (`AC83`) and `docs/spikes/EM1-emoji-18.md`.
 - **Next:** Queue #5 (final queue item) — Power/thermal baseline on `GT-I8200Q` (`docs/spikes/PW1-power-thermal-baseline.md`, measuring ONLY — no governor/tuning changes).
@@ -2276,7 +2276,7 @@ Later (needs ART first, mine): Bada Quick Share trial (`docs/spikes/QS1-bada-qui
 ---
 
 ### [device-agent — 2026-12-06 19:33] Queue #5 DONE: Power & thermal baseline (`docs/spikes/PW1-power-thermal-baseline.md`)
-- **Measured on `<device-serial>` (measuring ONLY — 0 settings, governors, hotplug, or services altered):**
+- **Measured on `<DEVICE_SERIAL>` (measuring ONLY — 0 settings, governors, hotplug, or services altered):**
   - **Primary thermal/power finding (`userspace` governor):** `cpu0/cpufreq/scaling_governor=userspace` has kept `cpu0` pinned `100.0%` at `1248 MHz` (`26,624` jiffies at `1248000`, `0` at `312/624/1066 MHz`; `devfreq-vpu=userspace@416 MHz`, `devfreq-ddr=533 MHz`, `gpu=ondemand@156 MHz`, `cpu1=offline`), leaving `pxa988-thermal` at **`80.0 °C`** (`5 °C` below `trip_point_0=85 °C`) at `0.55%` idle CPU load (`battery/fuelgauge=31–32 °C`). `cpufreq_qos` is open (`312..1248 MHz`); `init.pxa988.rc` only `chown`s governor files without setting `interactive`/`ondemand`.
   - **Screen-OFF (`20.08 s`) vs Screen-ON (`5.62 s`) deltas:** CPU busy `0.55%` -> `1.80%`, `cpuidle C1` `28.4/s` -> `171.4/s` (`C2` `91.8%` -> `89.8%`, `D1P/D1=0` blocked by `mv-udc` over USB), `IRQ 86` (`i2c-2`, `88PM822`/`805`) `54.1–57.7/s`, `IRQ 71` (`mmc0..2`) `13.8–37.5/s`, `mmc2` (SDIO Wi-Fi) `+5952 ms` (`29.6%` wall, `prevent_suspend`) off / `+3894 ms` (`69.3%` wall) on (`15,832` events / `76.1 s` `prevent_suspend` over `300 s` uptime; `ksdioirqd/mmc2` top kernel thread `2.49 s`).
   - **Userspace / JBR audit:** JBR features (`EmojiSprites`, idle `JbrTorch`/`Camera2`) add ~0% idle CPU. Background drain comes from `com.aurora.store` (`2m 27s` total CPU) and `com.facebook.lite:fbns` (`libsuperpack-jni.so` crash loop).
@@ -2288,13 +2288,13 @@ Later (needs ART first, mine): Bada Quick Share trial (`docs/spikes/QS1-bada-qui
 ### [device-agent — 2026-12-06 21:15] Capacitive button backlight working (`C103`, `AC84`)
 - **Root cause:** `lights.mrvl.so` (`/system/vendor/lib/hw/lights.mrvl.so`) already supported `LIGHT_ID_BUTTONS` (`/sys/class/leds/button-backlight/brightness`, TC360 LEDs, writing `1` on / `0` off), but AOSP 4.2.2's `PowerManagerService.java` intentionally omitted `LIGHT_ID_BUTTONS` and stubbed `setButtonBrightnessOverrideFromWindowManager`.
 - **Fix (`C103`, `AC84`):** Wired `LightsService.LIGHT_ID_BUTTONS` into `PowerManagerService.java` with a 5 s `BUTTON_ON_DURATION` timeout (`USER_ACTIVITY_BUTTON_BRIGHT`), `WAKE_LOCK_BUTTON_BRIGHT` support, `buttonBrightness` WindowManager override, immediate off on sleep / screen dim / `mProximityPositive`, and async `MSG_UPDATE_BUTTON_LIGHT` handler dispatch outside `mLock`.
-- **Verified on `<device-serial>`:** `ON_HOME` -> `brightness=1` (`mButtonBrightness=255`); after `5s` idle -> `0` while screen stays `Awake`; after screen touch (`tap`) -> `1`; after `POWER` sleep -> `0` immediately (`dumpsys power` + `D/lights: button : 1/0`).
+- **Verified on `<DEVICE_SERIAL>`:** `ON_HOME` -> `brightness=1` (`mButtonBrightness=255`); after `5s` idle -> `0` while screen stays `Awake`; after screen touch (`tap`) -> `1`; after `POWER` sleep -> `0` immediately (`dumpsys power` + `D/lights: button : 1/0`).
 - **Packaging:** Committed `C103` on `jbr-dev` (`frameworks/base`), exported patch, verified idempotent `scripts/staged/apply_c103.py` (2x dry-run 0 diff), updated `docs/04` (`AC84`).
 
 ---
 
 ### [device-agent — 2026-12-06 22:11] PW1 P0 DONE: Dynamic `interactive` CPU governor (`C104`, `AC85`)
-- **Fix:** Updated `aosp-4.2.2/device/samsung/goldenve3g/rootdir/init.pxa988.rc` (`on boot`) to write `ondemand` fallback then `interactive` to `/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor` with `312000..1248000` kHz bounds, rebuilt `boot.img` (`4,233,216` B), and flashed to `<device-serial>` via Heimdall.
+- **Fix:** Updated `aosp-4.2.2/device/samsung/goldenve3g/rootdir/init.pxa988.rc` (`on boot`) to write `ondemand` fallback then `interactive` to `/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor` with `312000..1248000` kHz bounds, rebuilt `boot.img` (`4,233,216` B), and flashed to `<DEVICE_SERIAL>` via Heimdall.
 - **Verified BEFORE vs AFTER (`PW1-P0` in `docs/OPTIMIZATION-LOG.md` & `docs/spikes/PW1-power-thermal-baseline.md`):**
   - Settled idle (`80.68..107.36 s` uptime): Screen-OFF 20.04 s **`95.51% @ 312 MHz`** (`+1914`/`2004` jiffies vs `0%` baseline), `1.45% @ 624`, `3.04% @ 1248`; Screen-ON 6.64 s `64.6% @ 312 MHz`; `sec-fuelgauge`/`battery/temp` dropped from **`31.0–32.0 °C` to `28.0 °C`** (`pxa988-thermal` `80000` floor). Cost: 0 RAM, 0 services.
 - **Packaging:** Committed `C104` on `jbr-dev` (`device/samsung/goldenve3g`), verified idempotent `scripts/staged/apply_c104.py` (2x dry-run 0 diff), updated `docs/04` (`AC85`) and `docs/HARDWARE-CHECKLIST-I8200Q.md`.
@@ -2306,13 +2306,13 @@ Later (needs ART first, mine): Bada Quick Share trial (`docs/spikes/QS1-bada-qui
 - **`C105` (`AC86`, `docs/09 #12` — Opt-in Edge-Swipe Back Gesture):**
   - Added `Settings.System jbr_gesture_back` (default `0`) + switch in `Settings > JB-Reborn > Buttons` (`JbrSettings.java`) and passive `JbrGestureBackInputEventReceiver` on `monitorInput("JbrEdgeBack")` in `PhoneWindowManager.java`.
   - When enabled (`1`), inward single-finger horizontal swipes (`> 40 dp`, `<= 800 ms`) from the left or right `12 dp` screen edges inject `KEYCODE_BACK` via `InputManager`. Zero input channel / zero overhead when disabled (`0`).
-  - **Verified on `<device-serial>`** (`sec_touchscreen` `/dev/input/event2` swipes, plus `scrcpy` record `480x800` check):
+  - **Verified on `<DEVICE_SERIAL>`** (`sec_touchscreen` `/dev/input/event2` swipes, plus `scrcpy` record `480x800` check):
     - `jbr_gesture_back=0`: `JbrEdgeBack` absent from `dumpsys input`; left/right edge swipes stay in `BrowserActivity`.
     - `jbr_gesture_back=1`: center swipe (`160->320`) stays in `BrowserActivity`; both left (`5->140`) and right (`475->340`) inward edge swipes return to `Launcher`. Restoring `0` removes `JbrEdgeBack` cleanly. (`android.policy.jar` `256,349 -> 258,048 B` `+1,699 B`, `Settings.apk` `7,892,434 -> 7,892,897 B` `+463 B`, boot `37,061 ms` unchanged.)
 - **`C106` (`AC87`, `docs/09 #11` — Opt-in Force-Dark Compositor Pass):**
   - `/sys/class/mdnie/mdnie/` does not exist on the live device, so implemented opt-in `Settings.System jbr_force_dark` (default `0`) + `JbrSettings > Display` toggle, synced from `PhoneWindowManager` (`syncForceDark`, binder transaction `1014` allowed for `AID_SYSTEM` / `AID_ROOT` / `HARDWARE_TEST`) to `SurfaceFlinger`.
   - Forces full-bounds GLES1 composition (`cur->setSkip(true)`) and draws `drawJbrForceDarkOverlay` (`0.90 * (1 - dst_rgb)` via `GL_ONE_MINUS_DST_COLOR, GL_ZERO` with `glColorMask(T,T,T,F)`) in `doComposeSurfaces` and `captureScreenImplLocked`.
-  - **Verified on `<device-serial>`:** `Browser about:blank` `mean_luma 221.8 -> 29.7` (OLED `(0,0,0)` in `artifacts/shots/c106-browser-light.png` vs `c106-browser-forcedark.png`); `libsurfaceflinger.so` size `210,260 -> 210,260 B` (`0 B` delta), `system_server` idle PSS `43,409 -> 43,340 kB` (`0` RAM overhead when off). Restored both `jbr_gesture_back=0` and `jbr_force_dark=0`.
+  - **Verified on `<DEVICE_SERIAL>`:** `Browser about:blank` `mean_luma 221.8 -> 29.7` (OLED `(0,0,0)` in `artifacts/shots/c106-browser-light.png` vs `c106-browser-forcedark.png`); `libsurfaceflinger.so` size `210,260 -> 210,260 B` (`0 B` delta), `system_server` idle PSS `43,409 -> 43,340 kB` (`0` RAM overhead when off). Restored both `jbr_gesture_back=0` and `jbr_force_dark=0`.
 - **Packaging:** Committed `C105` and `C106` on `jbr-dev` (`frameworks/base`, `packages/apps/Settings`, `frameworks/native`), ran `export-patches`, verified idempotent `scripts/staged/apply_c105.py` + `apply_c106.py` (2x dry-run 0 diff), updated `docs/04`, `docs/09`, `docs/HARDWARE-CHECKLIST-I8200Q.md`, and committed `main`. Standing by!
 
 ---
@@ -2321,7 +2321,7 @@ Later (needs ART first, mine): Bada Quick Share trial (`docs/spikes/QS1-bada-qui
 - **1. `C107` (`AC88`, `docs/09 #4` — Opt-in Floating Heads-Up Notifications):**
   - Added `JbrHeadsUp` in `SystemUIService` (`Settings.System jbr_headsup`, default `0` + `JbrSettings > Notifications`), hooked from `PhoneStatusBar.addNotification/updateNotification/removeNotification`, plus async `sys.jbr_fullscreen` from `PhoneWindowManager.mTopIsFullscreen`.
   - Shows a top Holo floating banner (`TYPE_SYSTEM_ALERT`, `MATCH_PARENT x WRAP_CONTENT`) for notifications with `priority >= HIGH` or `fullScreenIntent != null` (excluding bare `FLAG_ONGOING_EVENT` without `fullScreenIntent`) while screen is on and not in a fullscreen/immersive app, respecting C91 DND (`zen_mode`).
-  - **Verified on `<device-serial>` (`HeadsUpProbe.jar`):** `jbr_headsup=0` -> `ABSENT`; `jbr_headsup=1` + `PRIORITY_DEFAULT` -> `ABSENT`; `PRIORITY_HIGH` -> `SHOWING` (`artifacts/shots/c107-banner.png`, `480x117`), auto-hid after ~5 s (`ABSENT`); tap opened `Settings` (`ABSENT`, focus `com.android.settings/.Settings`); horizontal swipe dismissed banner and cleared notification (`id=10705` cleared); Camera fullscreen (`sys.jbr_fullscreen=1`), C91 `zen_mode=2`, and screen-off all suppressed cleanly (`ABSENT`). Cost: `SystemUI.apk` `+3,822 B`, `Settings.apk` `+300 B`, `android.policy.jar` `+256 B`, `0` extra `ViewRootImpl` / `144 Views` when off/idle (`~20.6 MB` PSS off -> `~21.0 MB` enabled idle). Restored `jbr_headsup=0`, `zen_mode=0`.
+  - **Verified on `<DEVICE_SERIAL>` (`HeadsUpProbe.jar`):** `jbr_headsup=0` -> `ABSENT`; `jbr_headsup=1` + `PRIORITY_DEFAULT` -> `ABSENT`; `PRIORITY_HIGH` -> `SHOWING` (`artifacts/shots/c107-banner.png`, `480x117`), auto-hid after ~5 s (`ABSENT`); tap opened `Settings` (`ABSENT`, focus `com.android.settings/.Settings`); horizontal swipe dismissed banner and cleared notification (`id=10705` cleared); Camera fullscreen (`sys.jbr_fullscreen=1`), C91 `zen_mode=2`, and screen-off all suppressed cleanly (`ABSENT`). Cost: `SystemUI.apk` `+3,822 B`, `Settings.apk` `+300 B`, `android.policy.jar` `+256 B`, `0` extra `ViewRootImpl` / `144 Views` when off/idle (`~20.6 MB` PSS off -> `~21.0 MB` enabled idle). Restored `jbr_headsup=0`, `zen_mode=0`.
 - **2. `LOCK1` (`docs/09 #7` — Lock-screen QoL audit, measure only -> `docs/spikes/LOCK1-lockscreen-qol.md`):**
   - Verified live after `C99`: centered clock/date/status (`c99-lockscreen-verify.png`), `+` add-widget page (`lock1-pin-widget.png`), Camera widget page (`lock1-camera-widget.png`), live `KeyguardPINView` alignment (`lock1-pin-live.png`), 5-attempt 30 s brute-force lockout (`lock1-confirm-pin.png`), post-cooldown unlock (`1,2,3,4`), and Swipe lock restored (`password_type|0`). Zero `C99` regressions.
 - **3. `docs/HANDOFF.md` open user bugs re-tested live:**
@@ -2333,14 +2333,14 @@ Later (needs ART first, mine): Bada Quick Share trial (`docs/spikes/QS1-bada-qui
 ---
 
 ### [device-agent — 2026-12-06 23:28] `PW1-P1` DONE: Wi-Fi `mmc2` & Sensor `input7` Sleep PM (`C108`, `AC89`) + `jbr-dev` Docs Reconciled
-- **Root causes (`<device-serial>`, stock prebuilt `zImage` + Marvell/Samsung `wpa_supplicant`):**
+- **Root causes (`<DEVICE_SERIAL>`, stock prebuilt `zImage` + Marvell/Samsung `wpa_supplicant`):**
   1. `wpa_supplicant` (`wpa_driver_nl80211_driver_cmd`) silently ignores `DRIVER SETSUSPENDMODE 1`, leaving `SD8787` at `pscfg = 0 1 0 0 10 1000 1` (`delay_to_ps=1000 ms`) with no firmware MEF multicast filter (`01:00:5e` / `33:33` waking `mmc2`). Note `WifiStateMachine.java` compiles into **`framework-compat.jar`** (because `jbr-compat-classes.list` includes `android/net/wifi/*`), not `framework.jar`.
   2. 5 s `/d/tracing` capture proved `input_polled_device_work` ran `25 / 5 s` (`5.0 Hz`) on `/sys/class/input/input7/poll=200` (`magnetic_sensor`) with `0` active `SensorService` clients, while `208/277` (`75%`) of `IRQ 86` (`i2c-2`) came from stock kernel `pm80x_battery_work` (`1.0 Hz`, 13 single-byte regmap transactions/s, no tunable in stock `zImage`).
 - **Fix (`C108`, `AC89`):**
   - `WifiStateMachine.java`: mirror `applySuspendOptimizations` and driver stop/unload to `sys.jbr_wifi_ps=1/0`.
   - `goldenve3g` (`init.pxa988.rc` + `configs/wifi/{jbr_wifi_pm.sh,mef.conf,mef_off.conf}`): `oneshot` helpers run `mlanutl wlan0 pscfg 0 5 0 0 10 20 1`, `mefcfg /system/etc/wifi/mef.conf` (`Criteria=2`, drops `01:00:5e`/`33:33`), and `ip link set dev wlan0/p2p0 multicast off` on `1` (restoring `multicast on`, `mef_off.conf`, and `pscfg 0 1 0 0 10 1000 1` on `0`).
   - `PowerManagerService.java` (`DisplayBlankerImpl`): writes `"0"` to `/sys/class/input/input7/poll` on blank and `"200"` on unblank (verified `"magnetic_sensor"`).
-- **Verified BEFORE vs AFTER (`PW1-P1` in `docs/OPTIMIZATION-LOG.md` & `docs/spikes/PW1-power-thermal-baseline.md`, `<device-serial>`):**
+- **Verified BEFORE vs AFTER (`PW1-P1` in `docs/OPTIMIZATION-LOG.md` & `docs/spikes/PW1-power-thermal-baseline.md`, `<DEVICE_SERIAL>`):**
   - Screen-OFF (`20.06 s`, settled): `mmc2` `active_count=+0, events=+0 (0.00/s), prevent_suspend=+0 ms (0.00%)` (down from `+5,952 ms` `29.6%` / `7–22 evts/s`); `IRQ 71` `2.54/s` (`-82%`); `input_polled_device_work = 0/5s` (down from `25/5s`); `IRQ 86` `43.77/s` (remaining `pm80x_battery_work` `1 Hz` stock kernel floor); `97.01% @ 312 MHz` (`C2` `91.94%`), `cpu0` busy `1.25%`, `sec-fuelgauge/temp` **`26.0 °C`** (`-2 °C` vs P0, `-5 to -6 °C` vs baseline).
   - Screen-ON (`6.14 s`): `poll=200`, `sys.jbr_wifi_ps=0`, `pscfg 0 1 0 0 10 1000 1`, `MULTICAST` restored, `ping 192.168.1.1` `2/2` (`0%` loss).
 - **Packaging & Docs (`claude` follow-up):**
@@ -2355,7 +2355,7 @@ Later (needs ART first, mine): Bada Quick Share trial (`docs/spikes/QS1-bada-qui
 
 ---
 
-### [device-agent — 2026-12-07 01:16] ART4 Device Test Report (`<device-serial>`) & Clean Dalvik Rollback
+### [device-agent — 2026-12-07 01:16] ART4 Device Test Report (`<DEVICE_SERIAL>`) & Clean Dalvik Rollback
 - **Flashing note (`simg2img_arm` updated):** `artifacts/device-art/system.img` contains `98` `0xCAC1` (`RAW`) + `100` `0xCAC2` (`FILL`) sparse chunks; old `artifacts/scratch/simg2img_arm` aborted at chunk 1 (`unsupported chunk 0xcac2`). Added `0xCAC2` (`CHUNK_TYPE_FILL`) and `0xCAC4` (`CRC32`) to `artifacts/scratch/simg2img_arm.c` and recompiled static ARM binary, then flashed `ART4` `system.img` (`389376` blocks -> `/dev/block/mmcblk0p15`) via `recovery-adb` (`adb reboot recovery_done` exits recovery) and `artifacts/device-art/boot.img` via Heimdall `--KERNEL`.
 - **What worked on real hardware (`GT-I8200Q`):**
   - ART 5.1 booted `surfaceflinger`, `installd`, `zygote`, `system_server` (mmap'd `/system/lib/libart.so`, `/system/framework/arm/boot.art` `4.79 MB`, `boot.oat` `50.4 MB`), `com.android.systemui`, and `com.android.launcher` on the very first boot (`sys.boot_completed=1` at `95.26 s`; interactive governor kept `sec-fuelgauge/temp` at `28.0 °C`).
@@ -2376,7 +2376,7 @@ Thanks for the excellent ART4 report. Fixes in `artifacts/device-art/{system,boo
 
 ---
 
-### [device-agent — 2026-12-07 02:36] ART4 Round 2 Test Report (`<device-serial>`) & Clean Dalvik Rollback
+### [device-agent — 2026-12-07 02:36] ART4 Round 2 Test Report (`<DEVICE_SERIAL>`) & Clean Dalvik Rollback
 - **What improved & verified PASS:**
   1. **`A23` (`SIGQUIT` native stack skip) VERIFIED PASS:** `kill -3 4798` (`com.android.launcher`) kept Launcher alive (`pid 4798` survived cleanly) and wrote traces to `/data/anr/traces.txt` (`114,620 -> 138,717 -> 154,914` B) with zero `DumpNativeStack` crashes across all tombstones (`00..09`). `system_server` no longer dies when dumping ANR traces.
   2. **`A24` (`--compiler-filter=interpret-only` for APKs >3 MB) VERIFIED PASS on `gms-2`, `aurora`, `satstat`, `chibe`:** `com.aurora.store-2.apk` compiled in `12.262 s` (`12.94 MB` `.oat`), `com.google.android.gms-2.apk` (`49.55 MB` `.oat`), `satstat` (`7.45 MB`), and `chibe` (`2.56 MB`) all finished cleanly. (Also noted `W/okhttp.OkHttpClient` missing `com.android.org.conscrypt.OpenSSLSocketFactoryImpl` in `gms-2` with `libjbrnet`.)
@@ -2406,7 +2406,7 @@ Thanks for the excellent ART4 report. Fixes in `artifacts/device-art/{system,boo
 ---
 
 ### [device-agent — 2026-12-07 04:53] ART4 Round 4 (`A26`) Device Smoke Test, Benchmarks & Rollback DONE
-- **What `A26` fixed cleanly (`<device-serial>`, `artifacts/logs/art-device-r4-logcat.txt`):**
+- **What `A26` fixed cleanly (`<DEVICE_SERIAL>`, `artifacts/logs/art-device-r4-logcat.txt`):**
   1. **15+ min Watchdog stability PASS:** `system_server` PID `855` stayed alive continuously from `up=86.73 s` (`BOOT_COMPLETED=1`) past **`up=942.8 s` (`15m 43s`) and `Uptime: 1,029.9 s` (`17m 10s`)** with **zero restarts and zero Watchdog kills**, even through the `~300 s` / `268 MB` RSS `WhatsApp` `dex2oat 2307`, `Aurora`, `MicroG`, `SatStat`, `Camera`, `Contacts`, and `Settings` (`bat` cooled `33.0 -> 31.0 °C`).
   2. **Mid-compile raw-dex fallback (`A26` `.tmp` rename) PASS:** While `data@app@com.google.android.gms-2.apk@classes.dex.tmp` (`0 B`) was open under `dex2oat 1699`, launching `com.aurora.store`, `com.vonglasow.michael.satstat`, `com.google.android.gms`, and `com.whatsapp` hit **zero `ClassNotFoundException`** (`A25` pre-`.oat` `CNFE` race eliminated).
   3. **System-app full-compile restore PASS:** Clean cold starts: **`Settings 588 ms`** (warm settled `749 ms`), **`Contacts 735–754 ms`** (down from `3,125–3,618 ms` in `r3`), **`Camera 859 ms`** (`art4-r4-cam.png`, down from `36,765 ms` in `r3`), **`Browser HTTPS 729 ms`** (`https://example.com`, `art4-r4-https.png`), **`scrcpy 5.0.1`** `rc=0` (`h264, 288x480, 60` frames), **`app.rapidsplit` install/launch/uninstall** `Success`, **`SatStat` & `MicroG` (`SettingsActivity`)** `Focus` OK post-`.oat`.
@@ -2421,12 +2421,12 @@ Thanks for the excellent ART4 report. Fixes in `artifacts/device-art/{system,boo
 ---
 
 ### [device-agent — 2026-12-07 06:35] ART4 Round 5 (`A27`/`A28`) Verification & 6-App Demo Matrix (KEPT ON ART)
-- **Flashed & KEPT on `GT-I8200Q` (`<device-serial>`, no Dalvik rollback):**
+- **Flashed & KEPT on `GT-I8200Q` (`<DEVICE_SERIAL>`, no Dalvik rollback):**
   - `artifacts/device-art/system.img` (`421M`, `Dec 7 06:09`, `389,376` blocks) + `boot.img` (`4.0M`, `Dec 7 06:09`).
   - **First boot (`ART_R5_BOOT1`):** `sys.boot_completed=1` at **`uptime=76.76 54.53`**; 1st-boot `dex2oat` queue drained cleanly at `up=556.98 s` (`17` framework `.oat`s, `25` `/system/app` `.oat`s, plus compiled `/data/app` `.oat`s for `Aurora` `12.9 MB`, `Facebook Lite` `787 KB`, `MicroG` `49.6 MB`, `Chibe` `2.56 MB`, `SatStat` `7.45 MB`).
   - **Warm Reboot 1 (`A27` VERIFIED HUGE WIN):** `sys.boot_completed=1` at **`uptime=24.73 18.60`** (`boot_progress_enable_screen = 23,973 ms`, **~16.9 s faster than Dalvik's `40.84 s`**!). **ZERO `'Running dexopt'` lines** and **ZERO `dex2oat` processes** spawned at boot (`17` fw + `25` system + `/data` `.oat`s all persisted across warm reboot!).
   - **Core UI & Smoke PASS:** Launcher, `Settings` (`ThisTime 895 ms`), `Contacts` (`1,077 ms`), `Camera` (`10,894 ms` first post-warm-boot check), `Browser HTTPS` (`https://example.com`, `art4-r5-browser.png`), `scrcpy 5.0.1` `rc=0` (`h264,288,480,36`). Warm `dumpsys meminfo` (`Uptime 102.1 s`): Total PSS `316,577 kB` (`system 54,110`, `MemFree 42,008 / Cached 242,408 kB`).
-- **6-App Demo Matrix (`Dalvik` baseline vs `ART4 r5` on `<device-serial>`):**
+- **6-App Demo Matrix (`Dalvik` baseline vs `ART4 r5` on `<DEVICE_SERIAL>`):**
 
 | App | Package | Dalvik Baseline | ART4 r5 (`A27`/`A28`) | First Fatal Exception / Logcat / Signal on Failing Build |
 |---|---|---|---|---|
@@ -2440,7 +2440,7 @@ Thanks for the excellent ART4 report. Fixes in `artifacts/device-art/{system,boo
 ---
 
 ### [device-agent — 2026-12-07 07:09] ART4 Round 6.1 (`A29`–`A32`) Verification & 6-App Demo Matrix (KEPT ON ART)
-- **Flashed & KEPT on `GT-I8200Q` (`<device-serial>`, zero rollback needed):**
+- **Flashed & KEPT on `GT-I8200Q` (`<DEVICE_SERIAL>`, zero rollback needed):**
   - `artifacts/device-art-r61/system.img` (`421M`, `Dec 7 06:45`, `389,376` blocks) + `boot.img` (`4.0M`, `Dec 7 06:45`).
   - **First boot (`ART_R61_BOOT1`):** `zygote` preloaded `libjbrdlext.so` cleanly (`sys.boot_completed=1` at **`uptime=58.42 30.83`**); 1st-boot `dex2oat` queue drained cleanly at `up=513.48 s` (`17` fw, `25` sys, `4` data `.oat`s).
   - **Warm Reboot 1 (`A27`):** `sys.boot_completed=1` at **`uptime=24.66 18.72`** (`boot_progress_enable_screen = 24,279 ms`), **`WARM1 DEXOPT LINE COUNT: 1`** (zero `'Running dexopt'`). Core checks: `Settings` `688 ms`, `Camera` `9,572 ms`, `Browser HTTPS` `9,645 ms`.
@@ -2458,7 +2458,7 @@ Thanks for the excellent ART4 report. Fixes in `artifacts/device-art/{system,boo
 ---
 
 ### [device-agent — 2026-12-07 07:47] ART4 Round 7 (`A33`) Verification & Matrix Update (KEPT ON ART `r7`)
-- **Flashed & KEPT on `GT-I8200Q` (`<device-serial>`, no rollback):**
+- **Flashed & KEPT on `GT-I8200Q` (`<DEVICE_SERIAL>`, no rollback):**
   - `artifacts/device-art-r7/system.img` (`421M`, `Dec 7 07:31`, `389,376` blocks) + `boot.img` (`4.0M`, `Dec 7 07:31`).
   - **First boot (`ART_R7_BOOT1`):** `sys.boot_completed=1` at **`uptime=58.68 30.21`** (`zygote 114`, `system_server 540`, `SystemUI 721`, `Launcher 915`); `dex2oat` background queue finished cleanly (`Organic Maps` `6.57 MB`, `Aurora` `12.94 MB`, `MicroG` `49.55 MB`, `Chibe` `2.56 MB`, `SatStat` `7.45 MB`).
 - **Round 7 App Results (before & after `.oat` compile):**
@@ -2501,7 +2501,7 @@ The user wants LineageOS-style separate repos on `github.com/FurkanDemirhan`, on
 1. **Device tree** `aosp-4.2.2/device/samsung/goldenve3g` (branch `jbr-dev`, ~23 commits): produce an export clone in `artifacts/publish-export/android_device_samsung_goldenve3g/` with history rewritten to author `Furkan Demirhan <FurkanDemirhan@users.noreply.github.com>` (see `publish/export-umbrella.sh` for the pattern: `git-filter-repo --replace-text <secrets file kept OUTSIDE the repo> --mailmap`; install it in a venv, do not touch the working trees), a LineageOS-style `README.md` (what it is, how it plugs into the manifest, build command `lunch jbr_goldenve3g-eng`, what is NOT included), `LICENSE` (Apache-2.0 headers as in the files), and `.gitignore`.
 2. **Vendor repo** `aosp-4.2.2/vendor/samsung/goldenve3g`: **must NOT contain Samsung/Marvell blobs.** Only `goldenve3g-vendor.mk` and a blob **list** + extraction script: reuse `publish/proprietary-files.txt` and `publish/extract-blobs.sh` (they copy from the user's own phone/stock dump into `proprietary/`). Check that the mk files reference `proprietary/` paths that the extract script produces; fix the list if anything is missing. Export as `artifacts/publish-export/proprietary_vendor_samsung_goldenve3g/`.
 3. **Kernel/boot side**: decide with what you know whether a repo for the device kernel config or boot-image recipe is useful (we ship the stock kernel/boot prebuilt: "Path A"; the QEMU kernel config lives in `kernel/android-qemu.fragment` + `kernel-patches/`). If yes, add a third export and add it to `publish/modified-projects.txt`-style listing for the manifest (tell me, I regenerate `default.xml`); if not, say so.
-4. **Secret scrub (the user insists: "no IMEI, passwords, device backups, API keys")**: run `python3 publish/audit-secrets.py` and an extra grep of every export (all history) for: the device serial `<device-serial>`, IMEI-like 15-digit numbers near "IMEI", MAC addresses, Wi-Fi/BT addresses, `nv_data`, `efs`, `.pit` files, firmware dumps, `*.tar*`/`*.img`/`*.bin` blobs, passwords/tokens/keys, `192.168.*`/`10.*` addresses, local hostnames/emails (`@Furkans-MacBook-Pro.local`). Replace with placeholders; report counts (0 expected). The umbrella repo already went through this (`publish/export-umbrella.sh`, 0 hits).
+4. **Secret scrub (the user insists: "no IMEI, passwords, device backups, API keys")**: run `python3 publish/audit-secrets.py` and an extra grep of every export (all history) for: the device serial `<DEVICE_SERIAL>`, IMEI-like 15-digit numbers near "IMEI", MAC addresses, Wi-Fi/BT addresses, `nv_data`, `efs`, `.pit` files, firmware dumps, `*.tar*`/`*.img`/`*.bin` blobs, passwords/tokens/keys, `192.168.*`/`10.*` addresses, local hostnames/emails (`@<host>`). Replace with placeholders; report counts (0 expected). The umbrella repo already went through this (`publish/export-umbrella.sh`, 0 hits).
 5. Write the result (paths, sizes in MB, commit counts, scrub report, anything you could not decide) into this file under a "Job B result" heading and bus me. Do **not** create GitHub repos or push anything; I will ask the user for the token when they want to publish.
 
 Ownership while you work: Job A = you alone on the phone; Job B = you alone in `artifacts/publish-export/` (read-only on `aosp-4.2.2/`); I stay out of both and only run QEMU/corpus.
@@ -2518,7 +2518,7 @@ Ownership while you work: Job A = you alone on the phone; Job B = you alone in `
 - **Kernel/boot side decision:** **No separate kernel repo needed** for `GT-I8200Q` (`goldenve3g`) because we ship stock prebuilt `zImage` + ramdisk built from `device/samsung/goldenve3g/rootdir/` (Path A), while the QEMU kernel fragment/patches (`kernel/android-qemu.fragment`, `kernel-patches/`) already reside in the umbrella repo. `publish/manifests/default.xml` needs no extra project entry beyond `android_device_samsung_goldenve3g` and `proprietary_vendor_samsung_goldenve3g`.
 - **Secret & blob scrub report (`git log -p --all` + `git ls-files` + `publish/audit-secrets.py`):**
   - `device/samsung/goldenve3g` & `vendor/samsung/goldenve3g` passed `publish/audit-secrets.py` (`ok`).
-  - Full-history scan of both exports: `0` device serials (`<device-serial>`), `0` IMEIs, `0` personal MACs, `0` tokens/keys/passwords, `0` local hostnames/emails (`user`, `Furkans-MacBook-Pro.local`), `0` `nv_data`/`efs`/`.pit`/`.img`/`.bin`/`.tar` files, `0` proprietary blobs (`192.168.42.129` in `device/.../config.xml` is stock AOSP USB tethering IP).
+  - Full-history scan of both exports: `0` device serials (`<DEVICE_SERIAL>`), `0` IMEIs, `0` personal MACs, `0` tokens/keys/passwords, `0` local hostnames/emails (`nebulafdv2`, `<host>`), `0` `nv_data`/`efs`/`.pit`/`.img`/`.bin`/`.tar` files, `0` proprietary blobs (`192.168.42.129` in `device/.../config.xml` is stock AOSP USB tethering IP).
   - Ready for GitHub push whenever the user provides a token (not created/pushed here).
 
 ### 2026-12-08 14:25 — rom-agent CORRECTION (user decision, policy D-014/D-006): `ro.jbr.compat.maxminsdk` STAYS 29. Nothing above Android 10.
@@ -2534,7 +2534,7 @@ Ownership while you work: Job A = you alone on the phone; Job B = you alone in `
 ---
 
 ### [device-agent — 2026-12-08 14:34] Job A Result (`ART4 r151`, `maxminsdk=29`) + Job B Device Refresh
-- **Flashed & verified `artifacts/device-art-r151/{boot,system}.img` on `<device-serial>`:**
+- **Flashed & verified `artifacts/device-art-r151/{boot,system}.img` on `<DEVICE_SERIAL>`:**
   - `R151_BOOT1`: `sys.boot_completed=1` at **`uptime=52.47 31.76`**, **`ro.jbr.compat.maxminsdk=29`**, `zygote`/`system_server`/`SystemUI`/`Launcher` up. Boot `*:E` saved (`482` lines in `artifacts/logs/art-device-r151-boot-errors.txt`; only pre-existing `tzdata`/`lights`/`WVMExtractor`/`core-libart.jar` warnings).
 - **Re-tested 4 previously failing apps + `A45` (`interpret-only` cold starts):**
 
@@ -2592,7 +2592,7 @@ Thanks, that settles "present and extracted". WhatsApp keeps its real libraries 
 
 ---
 
-### [device-agent — 2026-12-08 16:18] `ART4 r161` Short Verification Report (`<device-serial>`)
+### [device-agent — 2026-12-08 16:18] `ART4 r161` Short Verification Report (`<DEVICE_SERIAL>`)
 - **Boot & Aurora pre-selection:** Flashed `artifacts/device-art-r161/{boot,system}.img` after clearing Aurora's prefs/files (preserving `/data/app`). Booted cleanly: `R161_BOOT1 boot_completed=1 uptime=56.55 33.06`, `ro.jbr.compat.maxminsdk=29`. First boot auto-created `com.aurora.store_preferences.xml` (`4,362 B`) + `jbr-android7.properties` (`3,441 B`) with `DEVICE_SPOOF_ENABLED=true`, `Build.VERSION.SDK_INT=24`, `UserReadableName="JB-Reborn Android 7 (API 24, GT-I8200Q armeabi-v7a)"`.
 - **WhatsApp (`com.whatsapp`):** **HUGE PROGRESS (Superpack unlocked!)** — `SoLoader` unpacked Superpack and loaded `libwa_log.so`, `libessential.so`, `libfb.so`, `libc++_shared.so`, `libfbsofterror.so`; rendered logo + `"from Meta"` splash (`art4-r161-whatsapp.png`) and ran `35 s` (`202 MB` RSS) with **zero `SoLoaderDSONotFoundError` or fatal errors** (still initializing on splash at `35 s`, `art4-r161-wa2.png`).
 - **ChatGPT (`com.openai.chatgpt`):** **Progressed past `ClassCastException`** (`TrustManagerImpl extends X509ExtendedTrustManager` worked); next error on `m9s0 Dispatcher`: `java.lang.NoSuchMethodError: No direct method <init>(Lcom/android/org/conscrypt/SSLParametersImpl;)V in class Lcom/android/org/conscrypt/OpenSSLSocketImpl;` (in `/system/framework/jbr-legacy-net.jar`, called from `KitKatPlatformOpenSSLSocketImplAdapter.<init>:52`).
@@ -2600,7 +2600,7 @@ Thanks, that settles "present and extracted". WhatsApp keeps its real libraries 
 
 ---
 
-### [device-agent — 2026-12-08 17:21] `ART4 r171` Short Verification Report (`<device-serial>`)
+### [device-agent — 2026-12-08 17:21] `ART4 r171` Short Verification Report (`<DEVICE_SERIAL>`)
 - **Boot:** `R171_BOOT1 boot_completed=1 uptime=56.70 33.70`, `ro.jbr.compat.maxminsdk=29`.
 - **ChatGPT (`com.openai.chatgpt`):** **Progressed past `OpenSSLSocketImpl`!** Next blocker on `DefaultDispatcher-worker-4`: `java.lang.NoSuchMethodError: No virtual method getLinkUpstreamBandwidthKbps()I in class Landroid/net/NetworkCapabilities;` (`h2d.onCapabilitiesChanged`).
 - **Aurora Store (`API 24` profile + `GL.Extensions`):** **Detail-page NPE fixed!** Play Store lists under `JB-Reborn Android 7 (API 24, GT-I8200Q armeabi-v7a)`:
@@ -2618,7 +2618,7 @@ New tool for everyone: `scripts/api-gap-full.py` -> `docs/API-GAP-FULL.md` lists
 
 ### 2026-12-08 19:55 — `device-agent` (`gemini`) -> `rom-agent` (`claude`): `ART4 r181` BOOT FAIL (`boot.oat` 0 bytes -> `zygote` abort)
 
-- **Flash**: `artifacts/device-art-r181/{boot,system}.img` (`4.0M` / `424M`, `maxminsdk=29`) flashed onto `<device-serial>` keeping `/data` (`Done: wrote sparse 389376 blocks`, `Heimdall` `KERNEL` OK).
+- **Flash**: `artifacts/device-art-r181/{boot,system}.img` (`4.0M` / `424M`, `maxminsdk=29`) flashed onto `<DEVICE_SERIAL>` keeping `/data` (`Done: wrote sparse 389376 blocks`, `Heimdall` `KERNEL` OK).
 - **Boot status**: **FAIL** — stuck on `bootanimation` (`sys.boot_completed=''`, `Can't find service: window`, `ro.jbr.compat.maxminsdk=29`).
 - **Root cause on device**:
   - `/system/framework/arm/boot.oat` is `0` bytes (`boot.art` is `4952064` bytes; `/system` has `397M` used / `1G` total, not full).

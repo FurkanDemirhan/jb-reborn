@@ -1,0 +1,348 @@
+From e06118af8bcb2cb9c08539a1f497853dd28391b2 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <FurkanDemirhan@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 03:20:11 +0300
+Subject: [PATCH] jbr [C84]: API gap batch 3 (PointerIcon.create, GNSS
+ callbacks, RemoteControlClient editable keys, PropertyMapper,
+ Cursor.get/setNotificationUris, mbms/slice/autofill compat classes,
+ SNIHostName/SNIMatcher, Locale.LanguageRange, ...)
+
+Change-Id: Id580e3fd793f090e4033dd245916b378b180fc8b
+---
+ .../src/main/java/java/security/Identity.java |   8 ++
+ .../main/java/java/security/Principal.java    |   1 +
+ .../java/security/cert/CertPathValidator.java |  10 ++
+ .../cert/CertPathValidatorException.java      |  19 +++
+ luni/src/main/java/java/util/Locale.java      | 108 ++++++++++++++++++
+ .../main/java/javax/net/ssl/SNIHostName.java  |  37 ++++++
+ .../main/java/javax/net/ssl/SNIMatcher.java   |  26 +++++
+ .../java/javax/net/ssl/SSLParameters.java     |  20 ++++
+ .../security/auth/x500/X500Principal.java     |   8 ++
+ 9 files changed, 237 insertions(+)
+ create mode 100644 luni/src/main/java/javax/net/ssl/SNIHostName.java
+ create mode 100644 luni/src/main/java/javax/net/ssl/SNIMatcher.java
+
+diff --git a/luni/src/main/java/java/security/Identity.java b/luni/src/main/java/java/security/Identity.java
+index 6e5b8a3..8a99b88 100644
+--- a/luni/src/main/java/java/security/Identity.java
++++ b/luni/src/main/java/java/security/Identity.java
+@@ -337,6 +337,14 @@ public abstract class Identity implements Principal, Serializable {
+         return hash;
+     }
+ 
++    /** jbr [compat API 24]: Principal.implies(Subject) for subclasses of this class. */
++    public boolean implies(javax.security.auth.Subject subject) {
++        if (subject == null) {
++            return false;
++        }
++        return subject.getPrincipals().contains(this);
++    }
++
+     /**
+      * Returns a string containing a concise, human-readable description of the
+      * this {@code Identity} including its name and its scope.
+diff --git a/luni/src/main/java/java/security/Principal.java b/luni/src/main/java/java/security/Principal.java
+index f86bc87..d8bb2b4 100644
+--- a/luni/src/main/java/java/security/Principal.java
++++ b/luni/src/main/java/java/security/Principal.java
+@@ -18,6 +18,7 @@
+ package java.security;
+ 
+ 
++
+ /**
+  * {@code Principal}s are objects which have identities. These can be
+  * individuals, groups, corporations, unique program executions, etc.
+diff --git a/luni/src/main/java/java/security/cert/CertPathValidator.java b/luni/src/main/java/java/security/cert/CertPathValidator.java
+index ddf78bf..fa1f6a9 100644
+--- a/luni/src/main/java/java/security/cert/CertPathValidator.java
++++ b/luni/src/main/java/java/security/cert/CertPathValidator.java
+@@ -190,6 +190,16 @@ public class CertPathValidator {
+         return spiImpl.engineValidate(certPath, params);
+     }
+ 
++    /**
++     * jbr [compat API 24]: this platform has no revocation checker. Throws rather than return a checker that
++     * skips revocation, so that an app which asked for revocation checks does not silently lose them.
++     *
++     * @throws UnsupportedOperationException always.
++     */
++    public PKIXRevocationChecker getRevocationChecker() {
++        throw new UnsupportedOperationException("no PKIX revocation checker on this platform");
++    }
++
+     /**
+      * Returns the default {@code CertPathValidator} type from the <i>Security
+      * Properties</i>.
+diff --git a/luni/src/main/java/java/security/cert/CertPathValidatorException.java b/luni/src/main/java/java/security/cert/CertPathValidatorException.java
+index 4d2b2db..02a842c 100644
+--- a/luni/src/main/java/java/security/cert/CertPathValidatorException.java
++++ b/luni/src/main/java/java/security/cert/CertPathValidatorException.java
+@@ -31,6 +31,25 @@ public class CertPathValidatorException extends GeneralSecurityException {
+ 
+     private static final long serialVersionUID = -3083180014971893139L;
+ 
++    /**
++     * jbr [compat API 24]: marker for the reason of a validation failure (platform API 24).
++     */
++    public interface Reason {
++    }
++
++    /**
++     * jbr [compat API 24]: the standard failure reasons (platform API 24).
++     */
++    public enum BasicReason implements Reason {
++        UNSPECIFIED,
++        EXPIRED,
++        NOT_YET_VALID,
++        REVOKED,
++        INVALID_SIGNATURE,
++        ALGORITHM_CONSTRAINED,
++        UNDETERMINED_REVOCATION_STATUS
++    }
++
+     /**
+      * the certification path.
+      */
+diff --git a/luni/src/main/java/java/util/Locale.java b/luni/src/main/java/java/util/Locale.java
+index aacd6f5..4b846be 100644
+--- a/luni/src/main/java/java/util/Locale.java
++++ b/luni/src/main/java/java/util/Locale.java
+@@ -823,4 +823,112 @@ public final class Locale implements Cloneable, Serializable {
+      */
+     public java.util.Locale stripExtensions() { return this; }
+     // jbr-stubgen end
++
++    /**
++     * jbr [compat API 24]: a language priority range (RFC 4647) with a weight in [0, 1]. Written out here
++     * because the platform class is absent from this libcore; used by lookup() for language negotiation.
++     */
++    public static final class LanguageRange {
++        public static final double MAX_WEIGHT = 1.0;
++        public static final double MIN_WEIGHT = 0.0;
++
++        private final String range;
++        private final double weight;
++
++        public LanguageRange(String range) {
++            this(range, MAX_WEIGHT);
++        }
++
++        public LanguageRange(String range, double weight) {
++            if (range == null) {
++                throw new NullPointerException("range == null");
++            }
++            if (weight < MIN_WEIGHT || weight > MAX_WEIGHT) {
++                throw new IllegalArgumentException("weight out of range: " + weight);
++            }
++            this.range = range.toLowerCase(Locale.ENGLISH);
++            this.weight = weight;
++        }
++
++        public String getRange() {
++            return range;
++        }
++
++        public double getWeight() {
++            return weight;
++        }
++
++        /**
++         * Parses a priority list such as "en-US;q=0.8, fr;q=0.5, *". Ranges come back highest weight first.
++         */
++        public static java.util.List<LanguageRange> parse(String ranges) {
++            if (ranges == null) {
++                throw new NullPointerException("ranges == null");
++            }
++            java.util.List<LanguageRange> list = new java.util.ArrayList<LanguageRange>();
++            for (String item : ranges.split(",")) {
++                String part = item.trim();
++                if (part.length() == 0) {
++                    continue;
++                }
++                String name = part;
++                double w = MAX_WEIGHT;
++                int semi = part.indexOf(';');
++                if (semi >= 0) {
++                    name = part.substring(0, semi).trim();
++                    String q = part.substring(semi + 1).trim();
++                    if (!q.startsWith("q=")) {
++                        throw new IllegalArgumentException("Invalid range: " + part);
++                    }
++                    try {
++                        w = Double.parseDouble(q.substring(2).trim());
++                    } catch (NumberFormatException e) {
++                        throw new IllegalArgumentException("Invalid weight: " + part);
++                    }
++                }
++                if (name.length() == 0) {
++                    throw new IllegalArgumentException("Invalid range: " + part);
++                }
++                list.add(new LanguageRange(name, w));
++            }
++            java.util.Collections.sort(list, new java.util.Comparator<LanguageRange>() {
++                @Override
++                public int compare(LanguageRange a, LanguageRange b) {
++                    return Double.compare(b.weight, a.weight);
++                }
++            });
++            return list;
++        }
++    }
++
++    /**
++     * jbr [compat API 24]: returns the first tag, in priority-list order, that matches a language range
++     * (case-insensitive). A range that does not match is truncated at its last '-' and tried again
++     * (RFC 4647 lookup). "*" is skipped. Returns null when nothing matches.
++     */
++    public static String lookup(java.util.List<LanguageRange> priorityList,
++            java.util.Collection<String> tags) {
++        if (priorityList == null || tags == null) {
++            throw new NullPointerException("priorityList == null || tags == null");
++        }
++        for (LanguageRange languageRange : priorityList) {
++            String range = languageRange.getRange();
++            if (range.equals("*")) {
++                continue;
++            }
++            while (range.length() > 0) {
++                for (String tag : tags) {
++                    if (tag != null && tag.equalsIgnoreCase(range)) {
++                        return tag;
++                    }
++                }
++                int dash = range.lastIndexOf('-');
++                if (dash < 0) {
++                    break;
++                }
++                range = range.substring(0, dash);
++            }
++        }
++        return null;
++    }
+ }
+diff --git a/luni/src/main/java/javax/net/ssl/SNIHostName.java b/luni/src/main/java/javax/net/ssl/SNIHostName.java
+new file mode 100644
+index 0000000..8a6aecc
+--- /dev/null
++++ b/luni/src/main/java/javax/net/ssl/SNIHostName.java
+@@ -0,0 +1,37 @@
++/*
++ * jbr [compat API 24]: hand-written (Java 7 subset of the JDK class). Licensed under the Apache License, Version 2.0.
++ */
++
++package javax.net.ssl;
++
++import java.net.IDN;
++import java.nio.charset.Charset;
++
++/**
++ * jbr [compat API 24]: an SNI host_name entry (RFC 6066, name type 0). The name is stored in IDN
++ * ASCII form. Only the constructor from a String is provided, as in the platform API.
++ */
++public final class SNIHostName extends SNIServerName {
++    // StandardConstants.SNI_HOST_NAME
++    private static final int NAME_TYPE_HOST_NAME = 0;
++    private static final Charset US_ASCII = Charset.forName("US-ASCII");
++
++    public SNIHostName(String hostname) {
++        super(NAME_TYPE_HOST_NAME, encode(hostname));
++    }
++
++    /** Returns the host name in IDN ASCII form. */
++    public String getAsciiName() {
++        return new String(getEncoded(), US_ASCII);
++    }
++
++    private static byte[] encode(String hostname) {
++        if (hostname == null) {
++            throw new NullPointerException("Server name value of host_name cannot be null");
++        }
++        if (hostname.length() == 0) {
++            throw new IllegalArgumentException("Server name value of host_name cannot be empty");
++        }
++        return IDN.toASCII(hostname).getBytes(US_ASCII);
++    }
++}
+diff --git a/luni/src/main/java/javax/net/ssl/SNIMatcher.java b/luni/src/main/java/javax/net/ssl/SNIMatcher.java
+new file mode 100644
+index 0000000..0973a71
+--- /dev/null
++++ b/luni/src/main/java/javax/net/ssl/SNIMatcher.java
+@@ -0,0 +1,26 @@
++/*
++ * jbr [compat API 24]: hand-written (Java 7 subset of the JDK class). Licensed under the Apache License, Version 2.0.
++ */
++
++package javax.net.ssl;
++
++/**
++ * jbr [compat API 24]: an SNI server name matcher (RFC 6066). Matchers are stored by SSLParameters;
++ * the handshake on this ROM does not apply them.
++ */
++public abstract class SNIMatcher {
++    private final int type;
++
++    protected SNIMatcher(int type) {
++        if (type < 0) {
++            throw new IllegalArgumentException("The server name type cannot be negative");
++        }
++        this.type = type;
++    }
++
++    public final int getType() {
++        return type;
++    }
++
++    public abstract boolean matches(SNIServerName serverName);
++}
+diff --git a/luni/src/main/java/javax/net/ssl/SSLParameters.java b/luni/src/main/java/javax/net/ssl/SSLParameters.java
+index 03bf11e..ea0703e 100644
+--- a/luni/src/main/java/javax/net/ssl/SSLParameters.java
++++ b/luni/src/main/java/javax/net/ssl/SSLParameters.java
+@@ -222,4 +222,24 @@ public class SSLParameters {
+      */
+     public void setUseCipherSuitesOrder(boolean p0) {  }
+     // jbr-stubgen end
++
++    /** jbr [compat API 24]: server names and SNI matchers are stored only; the handshake does not send them. */
++    private java.util.List<SNIServerName> jbrServerNames;
++    private java.util.Collection<SNIMatcher> jbrSniMatchers;
++
++    public java.util.List<SNIServerName> getServerNames() {
++        return jbrServerNames == null ? null : new java.util.ArrayList<SNIServerName>(jbrServerNames);
++    }
++
++    public void setServerNames(java.util.List<SNIServerName> serverNames) {
++        jbrServerNames = serverNames == null ? null : new java.util.ArrayList<SNIServerName>(serverNames);
++    }
++
++    public java.util.Collection<SNIMatcher> getSNIMatchers() {
++        return jbrSniMatchers == null ? null : new java.util.ArrayList<SNIMatcher>(jbrSniMatchers);
++    }
++
++    public void setSNIMatchers(java.util.Collection<SNIMatcher> matchers) {
++        jbrSniMatchers = matchers == null ? null : new java.util.ArrayList<SNIMatcher>(matchers);
++    }
+ }
+diff --git a/luni/src/main/java/javax/security/auth/x500/X500Principal.java b/luni/src/main/java/javax/security/auth/x500/X500Principal.java
+index cedebe0..a97fd39 100644
+--- a/luni/src/main/java/javax/security/auth/x500/X500Principal.java
++++ b/luni/src/main/java/javax/security/auth/x500/X500Principal.java
+@@ -192,6 +192,14 @@ public final class X500Principal implements Serializable, Principal {
+         return dn.getName(RFC2253);
+     }
+ 
++    /** jbr [compat API 24]: Principal.implies(Subject): true if the subject contains this principal. */
++    public boolean implies(javax.security.auth.Subject subject) {
++        if (subject == null) {
++            return false;
++        }
++        return subject.getPrincipals().contains(this);
++    }
++
+     /**
+      * Returns a string representation of the distinguished name contained in
+      * this X.500 principal. The format of the representation can be chosen.
+-- 
+2.56.1
+

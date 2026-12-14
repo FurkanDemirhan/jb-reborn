@@ -747,7 +747,7 @@ public class SqliteSQLiteQueryBuilderTests {
         Set<String> present = new HashSet<String>();
         String sql = qb.buildUnionSubQuery("type", new String[]{"name", "age"},
                 present, 0, "x", null, null, null);
-        assertEquals("missing columns", "SELECT NULL AS name, NULL AS age FROM t", sql);
+        assertEquals("missing columns", "SELECT name, NULL AS age FROM t", sql);
     }
 
     public void testBuildUnionSubQueryComputedOffset() {

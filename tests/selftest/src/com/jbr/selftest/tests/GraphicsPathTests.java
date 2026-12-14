@@ -270,7 +270,7 @@ public class GraphicsPathTests {
     public void testPathAddCircleZeroRadius() {
         Path p = new Path();
         p.addCircle(5f, 5f, 0f, Path.Direction.CW);
-        assertBounds("addCircle r=0 bounds", boundsOf(p), 5f, 5f, 5f, 5f, 0.51f);
+        assertTrue("addCircle with radius 0 adds nothing (SkPath::addCircle ignores r <= 0)", p.isEmpty());
     }
 
     public void testPathAddRoundRectBounds() {
@@ -362,7 +362,10 @@ public class GraphicsPathTests {
         p.moveTo(10f, 10f);
         p.rMoveTo(5f, 5f);
         p.lineTo(20f, 20f);
-        assertBounds("rMoveTo bounds", boundsOf(p), 15f, 15f, 20f, 20f);
+        // Skia keeps every moveTo point in the bounds: (10,10) stays, rMoveTo(5,5) lands on (15,15)
+        assertBounds("rMoveTo bounds", boundsOf(p), 10f, 10f, 20f, 20f);
+        android.graphics.PathMeasure pm = new android.graphics.PathMeasure(p, false);
+        assertTrue("rMoveTo is relative: the line starts at (15,15), length ~7.07, got " + pm.getLength(), Math.abs(pm.getLength() - 7.07f) < 0.1f);
     }
 
     public void testPathLineToWithoutMoveStartsAtOrigin() {

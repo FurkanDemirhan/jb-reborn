@@ -208,7 +208,7 @@ public class StringTextTests {
     }
 
     public void testSimpleDateFormatRoundTrip() throws Exception {
-        SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+        SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US);
         sdf.setTimeZone(TimeZone.getTimeZone("UTC"));
         Date date = new Date(1234567890123L);
         assertEquals("date round trip", date.getTime(), sdf.parse(sdf.format(date)).getTime());

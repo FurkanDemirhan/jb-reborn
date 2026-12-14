@@ -219,8 +219,8 @@ public class GraphicsInsetsTests {
 
     public void testMinWithNoneReturnsOther() {
         Insets a = Insets.of(1, 2, 3, 4);
-        assertEquals("min(a, NONE)", a, Insets.min(a, Insets.NONE));
-        assertEquals("min(NONE, a)", a, Insets.min(Insets.NONE, a));
+        assertEquals("min(a, NONE)", Insets.NONE, Insets.min(a, Insets.NONE));
+        assertEquals("min(NONE, a)", Insets.NONE, Insets.min(Insets.NONE, a));
     }
 
     public void testMinIsCommutative() {

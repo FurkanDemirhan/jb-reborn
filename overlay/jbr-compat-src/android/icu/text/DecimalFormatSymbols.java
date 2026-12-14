@@ -29,6 +29,8 @@ public class DecimalFormatSymbols implements Cloneable, java.io.Serializable {
     public char getDecimalSeparator() { return mSyms.getDecimalSeparator(); }
     public char getGroupingSeparator() { return mSyms.getGroupingSeparator(); }
     public char getMinusSign() { return mSyms.getMinusSign(); }
+    /** jbr [compat API 24]: java.text has no plus-sign symbol; '+' is what ICU returns for the locales this ROM ships. */
+    public char getPlusSign() { return '+'; }
     public char getPercent() { return mSyms.getPercent(); }
     public String getInfinity() { return mSyms.getInfinity(); }
     public String getNaN() { return mSyms.getNaN(); }

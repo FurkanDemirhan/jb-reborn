@@ -252,10 +252,14 @@ public class ScannerRegexTests {
     }
 
     public void testMatcherReset() {
-        Matcher m = Pattern.compile("a").matcher("aba");
+        final Matcher m = Pattern.compile("a").matcher("aba");
         assertTrue("reset find first", m.find());
         m.reset();
-        assertEquals("reset start", 0, m.start());
+        assertThrows("start after reset", IllegalStateException.class, new Block() {
+            public void run() throws Throwable {
+                m.start();
+            }
+        });
     }
 
     public void testMatcherAppendReplacement() {

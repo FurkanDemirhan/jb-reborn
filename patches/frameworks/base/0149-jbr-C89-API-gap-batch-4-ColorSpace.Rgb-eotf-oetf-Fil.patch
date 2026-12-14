@@ -1,0 +1,160 @@
+From d621f61af66243cbff5ed4d83cffc7d8512cafc0 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <FurkanDemirhan@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 09:11:32 +0300
+Subject: [PATCH] jbr [C89]: API gap batch 4 (ColorSpace.Rgb eotf/oetf,
+ FileChannel.open, stub bodies, java8 compile stubs)
+
+Change-Id: Iff973a6ad1136f567bef77bdc4228c2de7f3a332
+---
+ .../appwidget/AppWidgetProviderInfo.java      |  9 ++++-
+ core/java/android/graphics/ColorSpace.java    | 39 +++++++++++++++----
+ core/java/android/text/style/LocaleSpan.java  |  2 +-
+ .../view/accessibility/CaptioningManager.java |  8 +++-
+ .../android/webkit/TracingController.java     |  9 ++++-
+ 5 files changed, 55 insertions(+), 12 deletions(-)
+
+diff --git a/core/java/android/appwidget/AppWidgetProviderInfo.java b/core/java/android/appwidget/AppWidgetProviderInfo.java
+index 22dc2b59..ebf9d3b2 100644
+--- a/core/java/android/appwidget/AppWidgetProviderInfo.java
++++ b/core/java/android/appwidget/AppWidgetProviderInfo.java
+@@ -356,7 +356,14 @@ public class AppWidgetProviderInfo implements Parcelable {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.graphics.drawable.Drawable loadIcon(android.content.Context p0, int p1) { return null; }
++    public android.graphics.drawable.Drawable loadIcon(android.content.Context p0, int p1) {
++        // jbr: density (p1) is not applied; falls back to the application icon, as the platform does
++        android.content.pm.PackageManager pm = p0.getPackageManager();
++        android.graphics.drawable.Drawable d = icon == 0 ? null : pm.getDrawable(provider.getPackageName(), icon, null);
++        if (d != null) return d;
++        try { return pm.getApplicationIcon(provider.getPackageName()); }
++        catch (android.content.pm.PackageManager.NameNotFoundException e) { return pm.getDefaultActivityIcon(); }
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/graphics/ColorSpace.java b/core/java/android/graphics/ColorSpace.java
+index d818dc1e..e5a6b579 100644
+--- a/core/java/android/graphics/ColorSpace.java
++++ b/core/java/android/graphics/ColorSpace.java
+@@ -31,7 +31,7 @@ public abstract class ColorSpace {
+     public int getId() { return 0; }
+     public abstract float getMaxValue(int p0);
+     public abstract float getMinValue(int p0);
+-    public android.graphics.ColorSpace.Model getModel() { return null; }
++    public android.graphics.ColorSpace.Model getModel() { return android.graphics.ColorSpace.Model.RGB; }   // jbr: Rgb is the only ColorSpace this ROM builds
+     public String getName() { return ""; }
+     public boolean isSrgb() { return false; }
+     public abstract boolean isWideGamut();
+@@ -76,10 +76,33 @@ public abstract class ColorSpace {
+      * jbr [compat stub]. @hide
+      */
+     public static class Rgb extends android.graphics.ColorSpace {
+-        public Rgb(String p0, float[] p1, android.graphics.ColorSpace.Rgb.TransferParameters p2) { }
+-        public Rgb(String p0, float[] p1, float[] p2, android.graphics.ColorSpace.Rgb.TransferParameters p3) { }
+-        public Rgb(String p0, float[] p1, double p2) { }
+-        public Rgb(String p0, float[] p1, float[] p2, double p3) { }
++        // jbr: transfer function of this space (set by the constructors; primaries and white point are not kept)
++        private android.graphics.ColorSpace.Rgb.TransferParameters mTransfer;
++        public Rgb(String p0, float[] p1, android.graphics.ColorSpace.Rgb.TransferParameters p2) { mTransfer = p2; }
++        public Rgb(String p0, float[] p1, float[] p2, android.graphics.ColorSpace.Rgb.TransferParameters p3) { mTransfer = p3; }
++        public Rgb(String p0, float[] p1, double p2) { mTransfer = new android.graphics.ColorSpace.Rgb.TransferParameters(1.0, 0.0, 0.0, 0.0, p2); }
++        public Rgb(String p0, float[] p1, float[] p2, double p3) { mTransfer = new android.graphics.ColorSpace.Rgb.TransferParameters(1.0, 0.0, 0.0, 0.0, p3); }
++        // jbr: Android 10 parametric curves (response / rcpResponse). Java 7: anonymous classes, no lambdas.
++        private static double jbrClamp(double x) { return x < 0.0 ? 0.0 : x > 1.0 ? 1.0 : x; }
++        private static double jbrEotf(double x, android.graphics.ColorSpace.Rgb.TransferParameters t) {
++            x = jbrClamp(x);
++            return x >= t.d ? Math.pow(t.a * x + t.b, t.g) + t.e : t.c * x + t.f;
++        }
++        private static double jbrOetf(double x, android.graphics.ColorSpace.Rgb.TransferParameters t) {
++            return jbrClamp(x >= t.d * t.c ? (Math.pow(x - t.e, 1.0 / t.g) - t.b) / t.a : (x - t.f) / t.c);
++        }
++        public java.util.function.DoubleUnaryOperator getEotf() {
++            final android.graphics.ColorSpace.Rgb.TransferParameters t = mTransfer;
++            return new java.util.function.DoubleUnaryOperator() {
++                public double applyAsDouble(double x) { return jbrEotf(x, t); }
++            };
++        }
++        public java.util.function.DoubleUnaryOperator getOetf() {
++            final android.graphics.ColorSpace.Rgb.TransferParameters t = mTransfer;
++            return new java.util.function.DoubleUnaryOperator() {
++                public double applyAsDouble(double x) { return jbrOetf(x, t); }
++            };
++        }
+         public float[] fromLinear(float p0, float p1, float p2) { return new float[0]; }
+         public float[] fromLinear(float[] p0) { return new float[0]; }
+         public float[] fromXyz(float[] p0) { return new float[0]; }
+@@ -89,7 +112,7 @@ public abstract class ColorSpace {
+         public float getMinValue(int p0) { return 0; }
+         public float[] getPrimaries(float[] p0) { return new float[0]; }
+         public float[] getPrimaries() { return new float[0]; }
+-        public android.graphics.ColorSpace.Rgb.TransferParameters getTransferParameters() { return null; }
++        public android.graphics.ColorSpace.Rgb.TransferParameters getTransferParameters() { return mTransfer; }
+         public float[] getTransform(float[] p0) { return new float[0]; }
+         public float[] getTransform() { return new float[0]; }
+         public float[] getWhitePoint(float[] p0) { return new float[0]; }
+@@ -109,8 +132,8 @@ public abstract class ColorSpace {
+             public double e;
+             public double f;
+             public double g;
+-            public TransferParameters(double p0, double p1, double p2, double p3, double p4) { }
+-            public TransferParameters(double p0, double p1, double p2, double p3, double p4, double p5, double p6) { }
++            public TransferParameters(double p0, double p1, double p2, double p3, double p4) { this(p0, p1, p2, p3, 0.0, 0.0, p4); }
++            public TransferParameters(double p0, double p1, double p2, double p3, double p4, double p5, double p6) { a = p0; b = p1; c = p2; d = p3; e = p4; f = p5; g = p6; }
+         }
+     }
+ }
+diff --git a/core/java/android/text/style/LocaleSpan.java b/core/java/android/text/style/LocaleSpan.java
+index 6b995341..1c9a830f 100644
+--- a/core/java/android/text/style/LocaleSpan.java
++++ b/core/java/android/text/style/LocaleSpan.java
+@@ -132,6 +132,6 @@ public class LocaleSpan extends MetricAffectingSpan implements ParcelableSpan {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.os.LocaleList getLocales() { return null; }
++    public android.os.LocaleList getLocales() { return mLocale == null ? android.os.LocaleList.getEmptyLocaleList() : new android.os.LocaleList(mLocale); }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/view/accessibility/CaptioningManager.java b/core/java/android/view/accessibility/CaptioningManager.java
+index f96a90eb..358236ce 100644
+--- a/core/java/android/view/accessibility/CaptioningManager.java
++++ b/core/java/android/view/accessibility/CaptioningManager.java
+@@ -10,7 +10,13 @@ public class CaptioningManager {
+     public void addCaptioningChangeListener(android.view.accessibility.CaptioningManager.CaptioningChangeListener p0) {  }
+     public float getFontScale() { return 0; }
+     public java.util.Locale getLocale() { return null; }
+-    public android.view.accessibility.CaptioningManager.CaptionStyle getUserStyle() { return null; }
++    public android.view.accessibility.CaptioningManager.CaptionStyle getUserStyle() {
++        // jbr: the platform default preset (white on black), as on a device with no caption settings
++        CaptionStyle s = new CaptionStyle();
++        s.foregroundColor = 0xFFFFFFFF; s.backgroundColor = 0xFF000000; s.edgeType = CaptionStyle.EDGE_TYPE_NONE;
++        s.edgeColor = 0xFF000000; s.windowColor = 0x000000FF;
++        return s;
++    }
+     public boolean isEnabled() { return false; }
+     public void removeCaptioningChangeListener(android.view.accessibility.CaptioningManager.CaptioningChangeListener p0) {  }
+     /**
+diff --git a/core/java/android/webkit/TracingController.java b/core/java/android/webkit/TracingController.java
+index 12e831b4..a6f7259a 100644
+--- a/core/java/android/webkit/TracingController.java
++++ b/core/java/android/webkit/TracingController.java
+@@ -8,7 +8,14 @@ package android.webkit;
+  */
+ public abstract class TracingController {
+     public TracingController() { }
+-    public static android.webkit.TracingController getInstance() { return null; }
++    public static android.webkit.TracingController getInstance() {
++        // jbr: no WebView on this ROM, so tracing never starts and no data is written
++        return new android.webkit.TracingController() {
++            public boolean isTracing() { return false; }
++            public void start(android.webkit.TracingConfig p0) { }
++            public boolean stop(java.io.OutputStream p0, java.util.concurrent.Executor p1) { return false; }
++        };
++    }
+     public abstract boolean isTracing();
+     public abstract void start(android.webkit.TracingConfig p0);
+     public abstract boolean stop(java.io.OutputStream p0, java.util.concurrent.Executor p1);
+-- 
+2.56.1
+

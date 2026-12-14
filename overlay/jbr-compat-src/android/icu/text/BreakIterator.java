@@ -9,6 +9,8 @@ import java.text.StringCharacterIterator;
 import java.util.Locale;
 
 public class BreakIterator implements Cloneable {
+    /** jbr [compat API 24]: java.text's locales (ICU's are java.util.Locale in Android 10 too). */
+    public static Locale[] getAvailableLocales() { return java.text.BreakIterator.getAvailableLocales(); }
     public static final int DONE = java.text.BreakIterator.DONE;
     public static final int KIND_CHARACTER = 0, KIND_WORD = 1, KIND_LINE = 2, KIND_SENTENCE = 3, KIND_TITLE = 4;
 

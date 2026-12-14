@@ -1,0 +1,34 @@
+--- a/compiler/dex/local_value_numbering.cc
++++ b/compiler/dex/local_value_numbering.cc
+@@ -1149,6 +1149,7 @@
+     // Volatile fields always get a new memory version; field id is irrelevant.
+     // Unresolved fields may be volatile, so handle them as such to be safe.
+     // Use result s_reg - will be unique.
++    HandleInvokeOrClInit(mir);  // Volatile GETs have acquire semantics.
+     res = gvn_->LookupValue(kNoValue, mir->ssa_rep->defs[0], kNoValue, kNoValue);
+   } else {
+     uint16_t type = opcode - Instruction::IGET;
+@@ -1246,8 +1247,10 @@
+ 
+ uint16_t LocalValueNumbering::HandleSGet(MIR* mir, uint16_t opcode) {
+   const MirSFieldLoweringInfo& field_info = gvn_->GetMirGraph()->GetSFieldLoweringInfo(mir);
+-  if (!field_info.IsInitialized() && (mir->optimization_flags & MIR_IGNORE_CLINIT_CHECK) == 0) {
+-    // Class initialization can call arbitrary functions, we need to wipe aliasing values.
++  if (!field_info.IsResolved() || field_info.IsVolatile() ||
++      (!field_info.IsInitialized() && (mir->optimization_flags & MIR_IGNORE_CLINIT_CHECK) == 0)) {
++    // Volatile SGETs (and unresolved fields are potentially volatile) have acquire semantics
++    // and class initialization can call arbitrary functions, we need to wipe aliasing values.
+     HandleInvokeOrClInit(mir);
+   }
+   uint16_t res;
+@@ -1381,9 +1384,7 @@
+ 
+     case Instruction::MONITOR_ENTER:
+       HandleNullCheck(mir, GetOperandValue(mir->ssa_rep->uses[0]));
+-      // NOTE: Keeping all aliasing values intact. Programs that rely on loads/stores of the
+-      // same non-volatile locations outside and inside a synchronized block being different
+-      // contain races that we cannot fix.
++      HandleInvokeOrClInit(mir);  // Acquire operation.
+       break;
+ 
+     case Instruction::MONITOR_EXIT:

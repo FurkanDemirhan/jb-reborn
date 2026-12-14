@@ -103,7 +103,7 @@ public class UriBuilderTests {
     }
 
     public void testBuilderFullUri() {
-        Uri u = builder().scheme("http").authority("example.com:8080")
+        Uri u = builder().scheme("http").encodedAuthority("example.com:8080")
                 .appendPath("a").appendPath("b")
                 .appendQueryParameter("x", "1")
                 .fragment("f").build();

@@ -1448,7 +1448,7 @@ public class UtilAndroidTests {
         // 0.5 dip with density 1 -> 0.5 -> truncated to 0
         DisplayMetrics m = new DisplayMetrics();
         m.density = 1.0f;
-        int data = TypedValue.COMPLEX_UNIT_DIP | (0x80 << TypedValue.COMPLEX_MANTISSA_SHIFT);
+        int data = TypedValue.COMPLEX_UNIT_DIP | (TypedValue.COMPLEX_RADIX_0p23 << TypedValue.COMPLEX_RADIX_SHIFT) | (0x400000 << TypedValue.COMPLEX_MANTISSA_SHIFT);
         int px = TypedValue.complexToDimensionPixelOffset(data, m);
         assertEquals("complexToDimensionPixelOffset truncates", 0, px);
     }
@@ -1457,7 +1457,7 @@ public class UtilAndroidTests {
         // 0.5 dip with density 1 -> rounds to 1
         DisplayMetrics m = new DisplayMetrics();
         m.density = 1.0f;
-        int data = TypedValue.COMPLEX_UNIT_DIP | (0x80 << TypedValue.COMPLEX_MANTISSA_SHIFT);
+        int data = TypedValue.COMPLEX_UNIT_DIP | (TypedValue.COMPLEX_RADIX_0p23 << TypedValue.COMPLEX_RADIX_SHIFT) | (0x400000 << TypedValue.COMPLEX_MANTISSA_SHIFT);
         int px = TypedValue.complexToDimensionPixelSize(data, m);
         assertEquals("complexToDimensionPixelSize rounds", 1, px);
     }
@@ -1807,7 +1807,7 @@ public class UtilAndroidTests {
 
     public void testBase64DecodeInvalidThrows() {
         try {
-            Base64.decode("!!!!", Base64.DEFAULT);
+            Base64.decode("=AAA", Base64.DEFAULT);
             fail("Base64.decode invalid must throw IllegalArgumentException");
         } catch (IllegalArgumentException expected) {
             // expected

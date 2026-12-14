@@ -328,10 +328,11 @@ public class GraphicsTests {
         Path move = new Path();
         move.moveTo(100, 100);
         move.arcTo(oval, 0f, 90f, true);
-        RectF bc = bounds(connect);
-        RectF bm = bounds(move);
-        assertTrue("connect keeps the previous point, right=" + bc.right, bc.right >= 99f);
-        assertTrue("forceMoveTo drops the previous point, right=" + bm.right, bm.right <= 11f);
+        // bounds keep both moveTo points either way; the difference is the connecting line segment
+        float lc = new android.graphics.PathMeasure(connect, false).getLength();
+        float lm = new android.graphics.PathMeasure(move, false).getLength();
+        assertTrue("connect adds a line from (100,100) to the arc start, length=" + lc, lc > 100f);
+        assertTrue("forceMoveTo starts a new contour, length=" + lm, lm < 20f);
     }
 
     public void testPathArcToRectFOverload() {

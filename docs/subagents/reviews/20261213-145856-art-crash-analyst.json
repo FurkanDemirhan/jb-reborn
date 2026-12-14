@@ -1,0 +1,111 @@
+{
+ "role": "art-crash-analyst",
+ "status": "ok",
+ "summary": "The fault address 0xfffffff0 is consistent with GetQuickFrameInfo dereferencing an OatQuickMethodHeader immediately before a NULL code pointer: GetQuickCodeFor returned NULL for a walked ArtMethod with a NULL quick entry point. The most plausible source of such a method is a miranda clone installed by LinkInterfaceMethods (including the A56 'better' clone) without ever passing through LinkCode; the Clone root cause is not fully provable without ArtMethod::Clone.",
+ "coverage": {
+  "files_read": 7,
+  "lines_read": 10391,
+  "not_covered": [
+   "mirror::ArtMethod::Clone implementation",
+   "OatQuickMethodHeader definition and size",
+   "ArtMethod::GetFrameSizeInBytes/GetReturnPcOffsetInBytes",
+   "full debuggerd backtrace with method names",
+   "stack.h"
+  ]
+ },
+ "needs-user": [],
+ "findings": [
+  {
+   "id": "F1",
+   "severity": "blocker",
+   "category": "runtime",
+   "trap": null,
+   "file": "ref/android-5.1/art/runtime/mirror/art_method-inl.h",
+   "line": 409,
+   "snippet": "return reinterpret_cast<const OatQuickMethodHeader*>(code_pointer)[-1].frame_info_;",
+   "fact": "GetQuickFrameInfo(entry_point) converts entry_point to code_pointer at line 402 and line 409 reads the OatQuickMethodHeader immediately before it. With code_pointer == nullptr this reads 16 bytes below address 0 if OatQuickMethodHeader is 16 bytes, i.e. 0xfffffff0.",
+   "inference": "The reported SIGSEGV at 0xfffffff0 in StackVisitor::WalkStack is this read: WalkStack calls method->GetFrameSizeInBytes() at stack.cc:549, and the disassembly shows the frame-size load from [code-16] after GetQuickCodeFor returned 0.",
+   "guess": "The walked method is a miranda clone whose entry_point_from_quick_compiled_code_ is NULL.",
+   "why": "The fault address matches the [-1] header read exactly. The disassembly places it after GetQuickCodeFor(method) returned r0=0. No other supplied path reads at a fixed negative offset from a NULL code pointer.",
+   "impact": "Any stack walk over a method with a NULL quick entry point crashes the whole process; here it happens during DefineClass/ObjectLock teardown.",
+   "confidence": 0.85,
+   "fix_sketch": null,
+   "verify": "In StackVisitor::WalkStack before GetFrameSizeInBytes, log PrettyMethod(method), method->IsMiranda(), and method->GetEntryPointFromQuickCompiledCode(); rerun the selftest.",
+   "unverified": false
+  },
+  {
+   "id": "F2",
+   "severity": "blocker",
+   "category": "runtime",
+   "trap": null,
+   "file": "ref/android-5.1/art/runtime/instrumentation.cc",
+   "line": 930,
+   "snippet": "if (LIKELY(code != class_linker->GetQuickResolutionTrampoline()) &&\n        LIKELY(code != class_linker->GetQuickToInterpreterBridgeTrampoline()) &&\n        LIKELY(code != GetQuickToInterpreterBridge())) {",
+   "fact": "When code is NULL, all three comparisons are true, so the next line (930) returns code, i.e. NULL, instead of falling through to ClassLinker::GetQuickOatCodeFor(method). The DCHECK(code != nullptr) at line 925 has no effect in a release build.",
+   "inference": "GetQuickCodeFor can return NULL even though GetQuickOatCodeFor would have returned a bridge or oat code for the method.",
+   "guess": "This is the immediate reason r0 was 0 in the disassembly.",
+   "why": "The source path is fully visible: NULL is not equal to any of the three trampolines. The only guard is a release-disabled DCHECK.",
+   "impact": "Any caller of GetQuickCodeFor that assumes a non-NULL code pointer can crash; GetQuickFrameInfo does exactly that.",
+   "confidence": 0.9,
+   "fix_sketch": "sketch (instrumentation.cc):\n-    if (LIKELY(code != class_linker->GetQuickResolutionTrampoline()) &&\n+    if (LIKELY(code != nullptr) &&\n+        LIKELY(code != class_linker->GetQuickResolutionTrampoline()) &&",
+   "verify": "Rebuild libart with the added code != nullptr condition and rerun JavaTimeInstantTests#testOffsetDateTimeIsEqual.",
+   "unverified": false
+  },
+  {
+   "id": "F3",
+   "severity": "important",
+   "category": "runtime",
+   "trap": null,
+   "file": "ref/android-5.1/art/runtime/class_linker.cc",
+   "line": 5291,
+   "snippet": "miranda_method = down_cast<mirror::ArtMethod*>(interface_method->Clone(self));\n            if (UNLIKELY(miranda_method == nullptr)) {",
+   "fact": "LinkInterfaceMethods creates miranda methods by cloning interface_method. Later it installs them with SetAccessFlags(kAccMiranda), SetMethodIndex, SetVirtualMethod and vtable->SetWithoutChecks (lines 5329-5332); that block contains no LinkCode, SetEntryPointFromQuickCompiledCode, or UpdateMethodsCode call. A56 adds a second Clone at scripts/art/patch-art.sh:150 for the more-specific-interface replacement and likewise does not initialise its entry point.",
+   "inference": "The clone keeps whatever entry point interface_method had at clone time. If that is NULL, the installed miranda is reachable through the vtable with a NULL quick entry point, and LinkCode/FixupStaticTrampolines never repair it because it is not a method declared by the class.",
+   "guess": "The crashing frame is such a miranda, e.g. the ChronoLocalDateTime.toInstant(ZoneOffset) default method inherited by LocalDateTime.",
+   "why": "Mirandas are appended after the class's declared methods have already been linked. Nothing in the supplied miranda installation block assigns an entry point. The Clone field-copy behaviour is the one missing piece.",
+   "impact": "Any class implementing an interface whose method entry point is NULL at link time gets a callable vtable slot with NULL code. The selftest hits it through java.time; j$ desugared types can hit it broadly.",
+   "confidence": 0.65,
+   "fix_sketch": "sketch (patch-art.sh):\npython3 - \"$A\" <<'PY'\nimport sys\np = sys.argv[1] + \"/runtime/class_linker.cc\"\ns = open(p).read()\nold = \"  if (!miranda_list.empty()) {\\n    int old_method_count = klass->NumVirtualMethods();\"\nnew = \"\"\"  if (!miranda_list.empty()) {\n    for (mirror::ArtMethod* mir : miranda_list) {   // jbr [A65]\n      mirror::ArtMethod* src = mir->GetInterfaceMethodIfProxy();\n      const void* code = src->GetEntryPointFromQuickCompiledCode();\n      if (code == nullptr) {\n        code = src->IsAbstract() ? GetQuickToInterpreterBridge()\n                                 : GetQuickResolutionTrampoline();\n      }\n      mir->SetEntryPointFromQuickCompiledCode(code);\n    }\n    int old_method_count = klass->NumVirtualMethods();\"\"\"\nassert old in s\nopen(p, \"w\").write(s.replace(old, new, 1))\nPY",
+   "verify": "Log each miranda's name and entry point just before line 5329, then rerun the selftest; the crashing method's entry point should be NULL before the fix.",
+   "unverified": false
+  },
+  {
+   "id": "F4",
+   "severity": "important",
+   "category": "runtime",
+   "trap": null,
+   "file": "ref/android-5.1/art/runtime/class_linker.cc",
+   "line": 2434,
+   "snippet": "const void* ClassLinker::GetQuickOatCodeFor(mirror::ArtMethod* method) {\n  CHECK(!method->IsAbstract()) << PrettyMethod(method);",
+   "fact": "GetQuickOatCodeFor aborts on an abstract method. FindOatMethodFor then treats a virtual method by searching the declaring class's virtual methods for the same dex method index (lines 2404-2416). For a miranda clone the declaring class is the interface (line 5328 comment: 'Leave the declaring class alone as type indices are relative to it'), so the interface's oat method can be found, but an abstract miranda has no code.",
+   "inference": "If F2 is fixed only by adding code != nullptr, a NULL-entry abstract miranda would fall into GetQuickOatCodeFor and hit this CHECK. A non-abstract miranda should be looked up via its interface method; an abstract one should get the interpreter bridge instead.",
+   "guess": "The suggested F2 fix needs this guard to be safe.",
+   "why": "The CHECK is unconditional. Miranda clones can be abstract because they are clones of abstract interface methods.",
+   "impact": "A release build would abort in CHECK instead of SIGSEGV; debug builds abort earlier.",
+   "confidence": 0.7,
+   "fix_sketch": "sketch (class_linker.cc):\nconst void* ClassLinker::GetQuickOatCodeFor(mirror::ArtMethod* method) {\n  if (method->IsMiranda() && method->GetDeclaringClass()->IsInterface()) {   // jbr [A65]\n    mirror::ArtMethod* src = method->GetInterfaceMethodIfProxy();\n    if (src->IsAbstract()) {\n      return GetQuickToInterpreterBridge();\n    }\n    method = src;\n  }\n  CHECK(!method->IsAbstract()) << PrettyMethod(method);",
+   "verify": "After the F3 fix, force a miranda of an abstract interface method and call GetQuickOatCodeFor on it; it must return a bridge, not abort.",
+   "unverified": false
+  }
+ ],
+ "observations": [
+  "The fault address alone does not prove the method is a miranda; the method name from the backtrace is still needed.",
+  "A56's 'better' clone is covered by the same miranda-list loop in F3 if the loop runs after A56 replacement.",
+  "OatQuickMethodHeader size is not in the supplied files; 0xfffffff0 implies a 16-byte header for the [-1] read."
+ ],
+ "questions": [
+  "Which ArtMethod is at the crashing frame? Add the F1 log or provide the debuggerd symbolised backtrace.",
+  "Does ArtMethod::Clone copy entry_point_from_quick_compiled_code_ verbatim, or reset it?"
+ ],
+ "needs": [
+  "ref/android-5.1/art/runtime/mirror/art_method.cc: ArtMethod::Clone",
+  "ref/android-5.1/art/runtime/oat.h: OatQuickMethodHeader",
+  "ref/android-5.1/art/runtime/mirror/art_method-inl.h: GetFrameSizeInBytes and GetReturnPcOffsetInBytes",
+  "the symbolised debuggerd backtrace showing the walked method names"
+ ],
+ "_meta": {
+  "parts": 1,
+  "seconds": 202,
+  "unverified": 0
+ }
+}

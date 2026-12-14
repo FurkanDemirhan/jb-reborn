@@ -8,6 +8,7 @@
 
 package android.icu.text;
 
+import android.icu.util.Calendar;
 import android.icu.util.TimeZone;
 import android.icu.util.ULocale;
 import java.text.FieldPosition;
@@ -32,6 +33,11 @@ public class DateFormat extends java.text.Format {
     public static DateFormat getDateTimeInstance(int d, int t, Locale l) { return new DateFormat(java.text.DateFormat.getDateTimeInstance(d, t, l)); }
     public static DateFormat getDateTimeInstance(int d, int t) { return new DateFormat(java.text.DateFormat.getDateTimeInstance(d, t)); }
     public static DateFormat getDateTimeInstance() { return new DateFormat(java.text.DateFormat.getDateTimeInstance()); }
+
+    /** jbr [compat API 24]: java.text's locales. */
+    public static Locale[] getAvailableLocales() { return java.text.DateFormat.getAvailableLocales(); }
+    /** jbr [compat API 24]: a view of the underlying java.util.Calendar (anonymous subclass: the ctor is protected). */
+    public Calendar getCalendar() { return new Calendar(mFmt.getCalendar()) { }; }
 
     public final String format(Date d) { return mFmt.format(d); }
     @Override public StringBuffer format(Object o, StringBuffer to, FieldPosition pos) { return mFmt.format(o, to, pos); }

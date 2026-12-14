@@ -1,6 +1,6 @@
 # Spike LOCK1 — Lock-Screen Widgets, PIN Pad & Timeouts Post-C99 (Measure Only)
 
-> **Scope:** Verification-only audit of Android 4.2.2 Keyguard behavior on `GT-I8200Q` (`<device-serial>`, `480×800`, `hdpi` `1.5x`) after `C99` centered the clock/date view (`AC78`). Zero code modifications made.
+> **Scope:** Verification-only audit of Android 4.2.2 Keyguard behavior on `GT-I8200Q` (`<DEVICE_SERIAL>`, `480×800`, `hdpi` `1.5x`) after `C99` centered the clock/date view (`AC78`). Zero code modifications made.
 
 ---
 

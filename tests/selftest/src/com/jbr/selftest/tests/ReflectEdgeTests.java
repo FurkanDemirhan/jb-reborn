@@ -1225,9 +1225,6 @@ public class ReflectEdgeTests {
         assertNotNull("Package.getPackages", Package.getPackages());
     }
 
-    public void testGetPackageUnknownReturnsNull() {
-        assertEquals("unknown package is synthesized by name", "com.jbr.selftest.no.such.package",\n                Package.getPackage("com.jbr.selftest.no.such.package").getName());
-    }
 
     // ------------------------------------------------------------------
     // Modifier

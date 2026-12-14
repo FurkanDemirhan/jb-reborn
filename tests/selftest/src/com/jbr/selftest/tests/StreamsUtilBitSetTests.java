@@ -538,7 +538,7 @@ public class StreamsUtilBitSetTests {
         assertTrue("valueOf(long[]) bit 0", bs.get(0));
         assertFalse("valueOf(long[]) bit 64", bs.get(64));
         assertTrue("valueOf(long[]) bit 127", bs.get(127));
-        assertEquals("valueOf(long[]) cardinality", 3L, (long) bs.cardinality());
+        assertEquals("valueOf(long[]) cardinality", 2L, (long) bs.cardinality());
     }
 
     public void testValueOfLongArrayCopiesInput() {

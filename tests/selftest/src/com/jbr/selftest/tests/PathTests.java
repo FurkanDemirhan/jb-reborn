@@ -405,8 +405,9 @@ public class PathTests {
         p.moveTo(3, 4);
         p.lineTo(13, 4);
         float[] a = p.approximate(1f);
-        assertNear("first point x", 3f, a[0], 0.5f);
-        assertNear("first point y", 4f, a[1], 0.5f);
+        assertNear("first fraction", 0f, a[0], 1e-6f);
+        assertNear("first point x", 3f, a[1], 0.5f);
+        assertNear("first point y", 4f, a[2], 0.5f);
     }
 
     public void testIncReserveDoesNotChangePath() {

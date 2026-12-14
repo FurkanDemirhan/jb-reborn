@@ -48,8 +48,8 @@ public class UriMatcherTests {
 
     public void testExactBeatsWildcard() {
         UriMatcher matcher = new UriMatcher(UriMatcher.NO_MATCH);
-        matcher.addURI(AUTHORITY, "things/*", 3);
         matcher.addURI(AUTHORITY, "things/42", 4);
+        matcher.addURI(AUTHORITY, "things/*", 3);
         assertEquals("exact wins", 4, matcher.match(Uri.parse("content://com.example/things/42")));
     }
 

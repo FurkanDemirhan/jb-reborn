@@ -402,7 +402,7 @@ public class SqliteEdgeTests {
                 assertEquals("empty count", 0L, (long) c.getCount());
                 assertTrue("before first", c.isBeforeFirst());
                 assertFalse("move to first fails", c.moveToFirst());
-                assertEquals("position stays -1", -1L, (long) c.getPosition());
+                assertEquals("position after failed moveToFirst == count", 0L, (long) c.getPosition());
             } finally {
                 c.close();
             }
@@ -2038,7 +2038,7 @@ public class SqliteEdgeTests {
         SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
         qb.setTables("t");
         Set<String> present = new HashSet<String>(Arrays.asList("name"));
-        String q = qb.buildUnionSubQuery("kind", new String[] { "_id", "name", "extra" },
+        String q = qb.buildUnionSubQuery("kind", new String[] { "_id", "kind", "name", "extra" },
                 present, 0, "person", null, null, null);
         assertTrue("type discriminator", q.contains("'person' AS kind"));
         assertTrue("computed column", q.contains("_id"));

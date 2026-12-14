@@ -1087,35 +1087,35 @@ public class UtilAndroidEdgeTests {
         assertEquals("TypedValue.complexToFloat zero", 0.0,
                 (double) TypedValue.complexToFloat(0), 0.0001);
         assertEquals("TypedValue.complexToFloat one", 1.0,
-                (double) TypedValue.complexToFloat(complex(0x100, 0, 0)), 0.0001);
+                (double) TypedValue.complexToFloat(complex(1, 0, 0)), 0.0001);
         assertEquals("TypedValue.complexToFloat half", 0.5,
-                (double) TypedValue.complexToFloat(complex(0x80, 0, 0)), 0.0001);
+                (double) TypedValue.complexToFloat(complex(0x400000, TypedValue.COMPLEX_RADIX_0p23, 0)), 0.0001);
     }
 
     public void testTypedValueComplexToFloatRadix() {
         assertEquals("TypedValue.complexToFloat radix 16p7", 1.0 / 128.0,
-                (double) TypedValue.complexToFloat(complex(0x100, 1, 0)), 1e-9);
+                (double) TypedValue.complexToFloat(complex(1, TypedValue.COMPLEX_RADIX_16p7, 0)), 1e-9);
         assertEquals("TypedValue.complexToFloat radix 0p23", 1.0 / 8388608.0,
-                (double) TypedValue.complexToFloat(complex(0x100, 3, 0)), 1e-12);
+                (double) TypedValue.complexToFloat(complex(1, TypedValue.COMPLEX_RADIX_0p23, 0)), 1e-12);
     }
 
     public void testTypedValueComplexToDimensionDip() {
         DisplayMetrics m = metrics(2f, 3f, 160f);
-        int data = complex(0x100, 0, TypedValue.COMPLEX_UNIT_DIP);
+        int data = complex(1, 0, TypedValue.COMPLEX_UNIT_DIP);
         assertEquals("TypedValue.complexToDimension dip", 2.0,
                 (double) TypedValue.complexToDimension(data, m), 0.0001);
     }
 
     public void testTypedValueComplexToDimensionPixelOffsetTruncates() {
         DisplayMetrics m = metrics(2.5f, 3f, 160f);
-        int data = complex(0x100, 0, TypedValue.COMPLEX_UNIT_DIP);
+        int data = complex(1, 0, TypedValue.COMPLEX_UNIT_DIP);
         assertEquals("TypedValue.complexToDimensionPixelOffset truncates", 2,
                 TypedValue.complexToDimensionPixelOffset(data, m));
     }
 
     public void testTypedValueComplexToDimensionPixelSizeRounds() {
         DisplayMetrics m = metrics(2.5f, 3f, 160f);
-        int data = complex(0x100, 0, TypedValue.COMPLEX_UNIT_DIP);
+        int data = complex(1, 0, TypedValue.COMPLEX_UNIT_DIP);
         assertEquals("TypedValue.complexToDimensionPixelSize rounds", 3,
                 TypedValue.complexToDimensionPixelSize(data, m));
     }
@@ -1141,13 +1141,13 @@ public class UtilAndroidEdgeTests {
     }
 
     public void testTypedValueComplexToFractionBase() {
-        int data = complex(0x80, 0, TypedValue.COMPLEX_UNIT_FRACTION);
+        int data = complex(0x400000, TypedValue.COMPLEX_RADIX_0p23, TypedValue.COMPLEX_UNIT_FRACTION);
         assertEquals("TypedValue.complexToFraction base", 5.0,
                 (double) TypedValue.complexToFraction(data, 10f, 100f), 0.0001);
     }
 
     public void testTypedValueComplexToFractionParent() {
-        int data = complex(0x80, 0, TypedValue.COMPLEX_UNIT_FRACTION_PARENT);
+        int data = complex(0x400000, TypedValue.COMPLEX_RADIX_0p23, TypedValue.COMPLEX_UNIT_FRACTION_PARENT);
         assertEquals("TypedValue.complexToFraction parent", 50.0,
                 (double) TypedValue.complexToFraction(data, 10f, 100f), 0.0001);
     }
@@ -1167,13 +1167,13 @@ public class UtilAndroidEdgeTests {
     public void testTypedValueGetDimension() {
         DisplayMetrics m = metrics(2f, 3f, 160f);
         TypedValue value = new TypedValue();
-        value.data = complex(0x100, 0, TypedValue.COMPLEX_UNIT_DIP);
+        value.data = complex(1, 0, TypedValue.COMPLEX_UNIT_DIP);
         assertEquals("TypedValue.getDimension", 2.0, (double) value.getDimension(m), 0.0001);
     }
 
     public void testTypedValueGetFraction() {
         TypedValue value = new TypedValue();
-        value.data = complex(0x80, 0, TypedValue.COMPLEX_UNIT_FRACTION);
+        value.data = complex(0x400000, TypedValue.COMPLEX_RADIX_0p23, TypedValue.COMPLEX_UNIT_FRACTION);
         assertEquals("TypedValue.getFraction", 5.0, (double) value.getFraction(10f, 100f),
                 0.0001);
     }
@@ -1192,13 +1192,13 @@ public class UtilAndroidEdgeTests {
     }
 
     public void testTypedValueCoerceToStringDimension() {
-        int data = complex(0x100, 0, TypedValue.COMPLEX_UNIT_PX);
+        int data = complex(1, 0, TypedValue.COMPLEX_UNIT_PX);
         assertEquals("TypedValue.coerceToString dimension", "1.0px",
                 TypedValue.coerceToString(TypedValue.TYPE_DIMENSION, data));
     }
 
     public void testTypedValueCoerceToStringFraction() {
-        int data = complex(0x80, 0, TypedValue.COMPLEX_UNIT_FRACTION);
+        int data = complex(0x400000, TypedValue.COMPLEX_RADIX_0p23, TypedValue.COMPLEX_UNIT_FRACTION);
         assertEquals("TypedValue.coerceToString fraction", "50.0%",
                 TypedValue.coerceToString(TypedValue.TYPE_FRACTION, data));
     }

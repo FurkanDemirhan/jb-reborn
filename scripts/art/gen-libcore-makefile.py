@@ -34,7 +34,7 @@ for base, files in ((NAT, luni), (W + "/libcore/dalvik/src/main/native", dal)):
 fd = sorted(f for f in os.listdir(R + "/aosp-4.2.2/external/fdlibm") if f.endswith(".c"))
 for f in fd:
     o = "$(OUT)/fd_%s.o" % f
-    mk.append("%s: %s/external/fdlibm/%s\n\t@mkdir -p $(dir $@) && $(CC) -std=gnu99 -w -O2 -fno-strict-aliasing -fPIC -fvisibility=hidden -DANDROID %s -I%s/external/fdlibm -c $< -o $@ 2> $@.log || (head -c 1000 $@.log; false)" % (o, P, f, SYS, P))
+    mk.append("%s: %s/external/fdlibm/%s\n\t@mkdir -p $(dir $@) && $(CC) -std=gnu99 -w -O2 -fno-strict-aliasing -D__LITTLE_ENDIAN -fPIC -fvisibility=hidden -DANDROID %s -I%s/external/fdlibm -c $< -o $@ 2> $@.log || (head -c 1000 $@.log; false)" % (o, P, f, SYS, P))
     objs.append(o)
 dv = "$(OUT)/dalvikvm.o"
 mk.append("%s: %s/art/dalvikvm/dalvikvm.cc\n\t@mkdir -p $(dir $@) && $(CXX) $(CXXFLAGS) -c $< -o $@ 2> $@.log || (head -c 1500 $@.log; false)" % (dv, W))

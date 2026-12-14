@@ -115,6 +115,10 @@ public class AnimatedVectorDrawable extends Drawable implements Animatable {
         return false;
     }
 
+    // jbr [compat API 23]: nothing is animated, so there is no animation state to rewind
+    public void reset() {
+    }
+
     // jbr [compat API 23]: animation callbacks never fire because nothing is animated (Animatable2 is not implemented on purpose:
     // an interface from framework-compat.jar cannot be a superinterface of a framework.jar class)
     public void registerAnimationCallback(Animatable2.AnimationCallback callback) {

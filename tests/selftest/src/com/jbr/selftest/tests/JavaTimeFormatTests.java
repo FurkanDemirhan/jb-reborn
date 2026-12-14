@@ -200,7 +200,7 @@ public class JavaTimeFormatTests {
     }
 
     public void testChronoUnitIsDurationEstimated() {
-        assertFalse("days", ChronoUnit.DAYS.isDurationEstimated());
+        assertTrue("days", ChronoUnit.DAYS.isDurationEstimated());
         assertTrue("months", ChronoUnit.MONTHS.isDurationEstimated());
         assertFalse("hours", ChronoUnit.HOURS.isDurationEstimated());
     }

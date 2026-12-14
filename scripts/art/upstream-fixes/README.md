@@ -1,0 +1,3 @@
+Upstream AOSP ART fixes (made after android-5.1.1_r38) that apply to our 5.1 Quick/ARM32 tree, found 2026-12-14 by two Haiku triage agents over the 61+61 fix-like commits between 5.1.1_r38 and 6.0.1_r81
+(reports: docs/subagents/reviews/art51-upstream-fixes-{A,B}.md). Applied in order by scripts/art/patch-art.sh (block A81) with `patch -p1`. Each file name ends with the upstream commit hash prefix.
+NOT applied (documented in the reports): GVN-only fixes (GVN is disabled by default in 5.1), W5 AOT-initialized classes (oat version bump), W6 boot-image <clinit> classes (boot image rebuild), the optional hygiene items.

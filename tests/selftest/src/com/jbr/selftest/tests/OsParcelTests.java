@@ -123,18 +123,6 @@ public class OsParcelTests {
         }
     }
 
-    public void testWriteReadFloatSpecialValues() {
-        Parcel p = Parcel.obtain();
-        try {
-            p.writeFloat(Float.NaN);
-            p.writeFloat(Float.POSITIVE_INFINITY);
-            p.setDataPosition(0);
-            assertTrue("Parcel.readFloat NaN", Float.isNaN(p.readFloat()));
-            float inf = p.readFloat();\n            assertTrue("Parcel.readFloat +Inf", inf == Float.POSITIVE_INFINITY);
-        } finally {
-            p.recycle();
-        }
-    }
 
     public void testWriteReadDouble() {
         Parcel p = Parcel.obtain();

@@ -1,0 +1,525 @@
+From 0d89e2d40fc9da9eaba20b3bc7ecf4fbd5f9abe8 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <FurkanDemirhan@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 16:50:58 +0300
+Subject: [PATCH] C112: fingerprint/biometric compat classes
+ (FingerprintManager inner classes, BiometricPrompt)
+
+The built image had android.hardware.fingerprint.FingerprintManager with
+isHardwareDetected/hasEnrolledFingerprints only and no BiometricPrompt at
+all: 74 corpus apps reference FingerprintManager.AuthenticationCallback/
+AuthenticationResult/CryptoObject and ~15 reference BiometricPrompt and its
+inner classes (API 28), so every biometric-unlock path died with
+NoClassDefFoundError.
+
+- FingerprintManager: full Android 10 public surface - all
+  FINGERPRINT_ERROR_*/FINGERPRINT_ACQUIRED_* constants, CryptoObject over
+  Signature/Cipher/Mac, AuthenticationResult.getCryptoObject(), abstract
+  AuthenticationCallback, authenticate() that posts
+  FINGERPRINT_ERROR_HW_UNAVAILABLE on the caller's Handler (inline when
+  null) and never throws; no fingerprint hardware on this platform.
+- BiometricPrompt (new): the API 28 public surface - Builder
+  (setTitle/Subtitle/Description/NegativeButton/ConfirmationRequired/
+  DeviceCredentialAllowed/build), CryptoObject, AuthenticationResult,
+  abstract AuthenticationCallback, both authenticate() overloads answer
+  BIOMETRIC_ERROR_HW_NOT_PRESENT on the given executor.
+- jbr-compat-classes.list: BiometricPrompt classes are dexed into
+  framework-compat.jar (dex split), not framework.jar.
+
+Both classes are @hide compat stubs: no SDK API change. Built with
+JBR_LUNCH=jbr_goldenve3g-eng jbr-make framework framework-compat (PASS);
+verified in framework-compat.jar's dex, absent from framework.jar's.
+
+Change-Id: Ifa4e19cde939a2cc6a6793156a7f52fa7383b189
+---
+ .../hardware/biometrics/BiometricPrompt.java  | 278 ++++++++++++++++++
+ .../fingerprint/FingerprintManager.java       | 171 ++++++++++-
+ jbr-compat-classes.list                       |   2 +
+ 3 files changed, 449 insertions(+), 2 deletions(-)
+ create mode 100644 core/java/android/hardware/biometrics/BiometricPrompt.java
+
+diff --git a/core/java/android/hardware/biometrics/BiometricPrompt.java b/core/java/android/hardware/biometrics/BiometricPrompt.java
+new file mode 100644
+index 00000000..19d86140
+--- /dev/null
++++ b/core/java/android/hardware/biometrics/BiometricPrompt.java
+@@ -0,0 +1,278 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++
++package android.hardware.biometrics;
++
++import android.content.Context;
++import android.content.DialogInterface;
++import android.os.CancellationSignal;
++
++import java.security.Signature;
++import java.util.concurrent.Executor;
++
++import javax.crypto.Cipher;
++import javax.crypto.Mac;
++
++/**
++ * jbr [compat API 28], hand-written: manages a system-provided biometric dialog. This platform
++ * has no biometric hardware, so authentication always ends with
++ * {@link #BIOMETRIC_ERROR_HW_NOT_PRESENT} delivered to the callback - it never throws.
++ */
++public class BiometricPrompt {
++    /* Error codes from android.hardware.biometrics.BiometricConstants. */
++    public static final int BIOMETRIC_ERROR_HW_UNAVAILABLE = 1;
++    public static final int BIOMETRIC_ERROR_UNABLE_TO_PROCESS = 2;
++    public static final int BIOMETRIC_ERROR_TIMEOUT = 3;
++    public static final int BIOMETRIC_ERROR_NO_SPACE = 4;
++    public static final int BIOMETRIC_ERROR_CANCELED = 5;
++    public static final int BIOMETRIC_ERROR_LOCKOUT = 7;
++    public static final int BIOMETRIC_ERROR_VENDOR = 8;
++    public static final int BIOMETRIC_ERROR_LOCKOUT_PERMANENT = 9;
++    public static final int BIOMETRIC_ERROR_USER_CANCELED = 10;
++    public static final int BIOMETRIC_ERROR_NO_BIOMETRICS = 11;
++    public static final int BIOMETRIC_ERROR_HW_NOT_PRESENT = 12;
++    public static final int BIOMETRIC_ERROR_NO_DEVICE_CREDENTIAL = 14;
++
++    /* Acquisition codes. */
++    public static final int BIOMETRIC_ACQUIRED_GOOD = 0;
++    public static final int BIOMETRIC_ACQUIRED_PARTIAL = 1;
++    public static final int BIOMETRIC_ACQUIRED_INSUFFICIENT = 2;
++    public static final int BIOMETRIC_ACQUIRED_IMAGER_DIRTY = 3;
++    public static final int BIOMETRIC_ACQUIRED_TOO_SLOW = 4;
++    public static final int BIOMETRIC_ACQUIRED_TOO_FAST = 5;
++
++    private final Context mContext;
++    private final CharSequence mTitle;
++    private final CharSequence mSubtitle;
++    private final CharSequence mDescription;
++    private final CharSequence mNegativeText;
++    private final Executor mNegativeExecutor;
++    private final DialogInterface.OnClickListener mNegativeListener;
++    private final boolean mConfirmationRequired;
++    private final boolean mDeviceCredentialAllowed;
++
++    /** @hide */
++    public BiometricPrompt(Context context, CharSequence title, CharSequence subtitle,
++            CharSequence description, CharSequence negativeText, Executor negativeExecutor,
++            DialogInterface.OnClickListener negativeListener, boolean confirmationRequired,
++            boolean deviceCredentialAllowed) {
++        mContext = context;
++        mTitle = title;
++        mSubtitle = subtitle;
++        mDescription = description;
++        mNegativeText = negativeText;
++        mNegativeExecutor = negativeExecutor;
++        mNegativeListener = negativeListener;
++        mConfirmationRequired = confirmationRequired;
++        mDeviceCredentialAllowed = deviceCredentialAllowed;
++    }
++
++    /**
++     * A builder that collects arguments to be shown on the system-provided biometric dialog.
++     */
++    public static class Builder {
++        private final Context mContext;
++        private CharSequence mTitle;
++        private CharSequence mSubtitle;
++        private CharSequence mDescription;
++        private CharSequence mNegativeText;
++        private Executor mNegativeExecutor;
++        private DialogInterface.OnClickListener mNegativeListener;
++        private boolean mConfirmationRequired = true;
++        private boolean mDeviceCredentialAllowed = false;
++
++        /** Creates a builder for a biometric dialog. */
++        public Builder(Context context) {
++            mContext = context;
++        }
++
++        /** Required: set the title to display. */
++        public Builder setTitle(CharSequence title) {
++            mTitle = title;
++            return this;
++        }
++
++        /** Optional: set the subtitle to display. */
++        public Builder setSubtitle(CharSequence subtitle) {
++            mSubtitle = subtitle;
++            return this;
++        }
++
++        /** Optional: set the description to display. */
++        public Builder setDescription(CharSequence description) {
++            mDescription = description;
++            return this;
++        }
++
++        /** Required (unless device credential is allowed): set the negative button. */
++        public Builder setNegativeButton(CharSequence text, Executor executor,
++                DialogInterface.OnClickListener listener) {
++            mNegativeText = text;
++            mNegativeExecutor = executor;
++            mNegativeListener = listener;
++            return this;
++        }
++
++        /** Optional: hint whether user confirmation is required after authentication. */
++        public Builder setConfirmationRequired(boolean requireConfirmation) {
++            mConfirmationRequired = requireConfirmation;
++            return this;
++        }
++
++        /** Optional: fall back to the device PIN/pattern/password. Defaults to false. */
++        public Builder setDeviceCredentialAllowed(boolean allowed) {
++            mDeviceCredentialAllowed = allowed;
++            return this;
++        }
++
++        /** Creates a {@link BiometricPrompt}. */
++        public BiometricPrompt build() {
++            return new BiometricPrompt(mContext, mTitle, mSubtitle, mDescription, mNegativeText,
++                    mNegativeExecutor, mNegativeListener, mConfirmationRequired,
++                    mDeviceCredentialAllowed);
++        }
++    }
++
++    /**
++     * A wrapper class for the crypto objects supported by BiometricPrompt.
++     */
++    public static final class CryptoObject {
++        private final Object mCrypto;
++
++        public CryptoObject(Signature signature) {
++            mCrypto = signature;
++        }
++
++        public CryptoObject(Cipher cipher) {
++            mCrypto = cipher;
++        }
++
++        public CryptoObject(Mac mac) {
++            mCrypto = mac;
++        }
++
++        /** @return the Signature object or null if this doesn't contain one. */
++        public Signature getSignature() {
++            return mCrypto instanceof Signature ? (Signature) mCrypto : null;
++        }
++
++        /** @return the Cipher object or null if this doesn't contain one. */
++        public Cipher getCipher() {
++            return mCrypto instanceof Cipher ? (Cipher) mCrypto : null;
++        }
++
++        /** @return the Mac object or null if this doesn't contain one. */
++        public Mac getMac() {
++            return mCrypto instanceof Mac ? (Mac) mCrypto : null;
++        }
++    }
++
++    /**
++     * Container for callback data from {@link #authenticate}.
++     */
++    public static class AuthenticationResult {
++        private final CryptoObject mCryptoObject;
++
++        /** @hide */
++        public AuthenticationResult(CryptoObject crypto) {
++            mCryptoObject = crypto;
++        }
++
++        /** @return the crypto object provided to authenticate(). */
++        public CryptoObject getCryptoObject() {
++            return mCryptoObject;
++        }
++    }
++
++    /**
++     * Callback structure provided to {@link #authenticate}. Users must provide an
++     * implementation of this for listening to authentication events.
++     */
++    public abstract static class AuthenticationCallback {
++        /** Called when an unrecoverable error has been encountered. */
++        public void onAuthenticationError(int errorCode, CharSequence errString) { }
++
++        /** Called when a recoverable error has been encountered. */
++        public void onAuthenticationHelp(int helpCode, CharSequence helpString) { }
++
++        /** Called when a biometric is recognized. */
++        public void onAuthenticationSucceeded(AuthenticationResult result) { }
++
++        /** Called when a biometric is valid but not recognized. */
++        public void onAuthenticationFailed() { }
++
++        /** @hide Called when a biometric has been acquired, but not processed yet. */
++        public void onAuthenticationAcquired(int acquireInfo) { }
++    }
++
++    /**
++     * Authenticate without a crypto object. No biometric hardware exists here, so the callback
++     * receives {@link #BIOMETRIC_ERROR_HW_NOT_PRESENT}.
++     */
++    public void authenticate(CancellationSignal cancel, Executor executor,
++            AuthenticationCallback callback) {
++        authenticateInternal(null, cancel, executor, callback);
++    }
++
++    /**
++     * Authenticate with a crypto object. No biometric hardware exists here, so the callback
++     * receives {@link #BIOMETRIC_ERROR_HW_NOT_PRESENT}.
++     */
++    public void authenticate(CryptoObject crypto, CancellationSignal cancel, Executor executor,
++            AuthenticationCallback callback) {
++        authenticateInternal(crypto, cancel, executor, callback);
++    }
++
++    private void authenticateInternal(CryptoObject crypto, CancellationSignal cancel,
++            Executor executor, AuthenticationCallback callback) {
++        if (callback == null) {
++            return;
++        }
++        final int error;
++        final CharSequence message;
++        if (cancel != null && cancel.isCanceled()) {
++            error = BIOMETRIC_ERROR_CANCELED;
++            message = "Authentication canceled";
++        } else {
++            error = BIOMETRIC_ERROR_HW_NOT_PRESENT;
++            message = "Biometric hardware not available";
++        }
++        final AuthenticationCallback cb = callback;
++        final int code = error;
++        Runnable deliver = new Runnable() {
++            public void run() {
++                cb.onAuthenticationError(code, message);
++            }
++        };
++        if (executor != null) {
++            executor.execute(deliver);
++        } else {
++            deliver.run();
++        }
++    }
++
++    /**
++     * The negative button listener, invoked when the dialog would be dismissed with the
++     * negative button (kept for API parity; this dialog never shows).
++     * @hide
++     */
++    public void onNegativeButtonPressed() {
++        if (mNegativeListener != null) {
++            Runnable r = new Runnable() {
++                public void run() {
++                    mNegativeListener.onClick(null, DialogInterface.BUTTON_NEGATIVE);
++                }
++            };
++            if (mNegativeExecutor != null) {
++                mNegativeExecutor.execute(r);
++            } else {
++                r.run();
++            }
++        }
++    }
++}
+diff --git a/core/java/android/hardware/fingerprint/FingerprintManager.java b/core/java/android/hardware/fingerprint/FingerprintManager.java
+index 3171b55a..56eef480 100644
+--- a/core/java/android/hardware/fingerprint/FingerprintManager.java
++++ b/core/java/android/hardware/fingerprint/FingerprintManager.java
+@@ -8,12 +8,179 @@
+ 
+ package android.hardware.fingerprint;
+ 
+-/** jbr [compat API 23], hand-written: no fingerprint hardware on this platform (getSystemService returns null). */
++import android.os.CancellationSignal;
++import android.os.Handler;
++
++import java.security.Signature;
++
++import javax.crypto.Cipher;
++import javax.crypto.Mac;
++
++/**
++ * jbr [compat API 23], hand-written: no fingerprint hardware on this platform
++ * (getSystemService returns null). The public API surface of Android 10 is provided so that
++ * apps which reference FingerprintManager and its inner classes link and then fail
++ * gracefully instead of dying with NoClassDefFoundError.
++ *
++ * @deprecated See {@link android.hardware.biometrics.BiometricPrompt}.
++ */
+ public class FingerprintManager {
++    /* Error codes from android.hardware.biometrics.BiometricFingerprintConstants. */
+     public static final int FINGERPRINT_ERROR_HW_UNAVAILABLE = 1;
++    public static final int FINGERPRINT_ERROR_UNABLE_TO_PROCESS = 2;
++    public static final int FINGERPRINT_ERROR_TIMEOUT = 3;
++    public static final int FINGERPRINT_ERROR_NO_SPACE = 4;
++    public static final int FINGERPRINT_ERROR_CANCELED = 5;
++    public static final int FINGERPRINT_ERROR_UNABLE_TO_REMOVE = 6;
++    public static final int FINGERPRINT_ERROR_LOCKOUT = 7;
++    public static final int FINGERPRINT_ERROR_VENDOR = 8;
++    public static final int FINGERPRINT_ERROR_LOCKOUT_PERMANENT = 9;
++    public static final int FINGERPRINT_ERROR_USER_CANCELED = 10;
++    public static final int FINGERPRINT_ERROR_NO_FINGERPRINTS = 11;
+     public static final int FINGERPRINT_ERROR_HW_NOT_PRESENT = 12;
++    public static final int FINGERPRINT_ERROR_NEGATIVE_BUTTON = 13;
++    public static final int FINGERPRINT_ERROR_VENDOR_BASE = 1000;
++
++    /* Acquisition codes. */
++    public static final int FINGERPRINT_ACQUIRED_GOOD = 0;
++    public static final int FINGERPRINT_ACQUIRED_PARTIAL = 1;
++    public static final int FINGERPRINT_ACQUIRED_INSUFFICIENT = 2;
++    public static final int FINGERPRINT_ACQUIRED_IMAGER_DIRTY = 3;
++    public static final int FINGERPRINT_ACQUIRED_TOO_SLOW = 4;
++    public static final int FINGERPRINT_ACQUIRED_TOO_FAST = 5;
++    public static final int FINGERPRINT_ACQUIRED_VENDOR = 6;
++    public static final int FINGERPRINT_ACQUIRED_VENDOR_BASE = 1000;
++
+     /** @hide */
+     public FingerprintManager() { }
+-    public boolean isHardwareDetected() { return false; }
++
++    /**
++     * Wrapper for the crypto objects supported by FingerprintManager.
++     * @deprecated See {@link android.hardware.biometrics.BiometricPrompt.CryptoObject}
++     */
++    public static final class CryptoObject {
++        private final Signature mSignature;
++        private final Cipher mCipher;
++        private final Mac mMac;
++
++        public CryptoObject(Signature signature) {
++            mSignature = signature;
++            mCipher = null;
++            mMac = null;
++        }
++
++        public CryptoObject(Cipher cipher) {
++            mSignature = null;
++            mCipher = cipher;
++            mMac = null;
++        }
++
++        public CryptoObject(Mac mac) {
++            mSignature = null;
++            mCipher = null;
++            mMac = mac;
++        }
++
++        /** @return the Signature object or null if this doesn't contain one. */
++        public Signature getSignature() { return mSignature; }
++
++        /** @return the Cipher object or null if this doesn't contain one. */
++        public Cipher getCipher() { return mCipher; }
++
++        /** @return the Mac object or null if this doesn't contain one. */
++        public Mac getMac() { return mMac; }
++    }
++
++    /**
++     * Container for callback data from
++     * {@link #authenticate(CryptoObject, CancellationSignal, int, AuthenticationCallback, Handler)}.
++     * @deprecated See {@link android.hardware.biometrics.BiometricPrompt.AuthenticationResult}
++     */
++    public static class AuthenticationResult {
++        private final CryptoObject mCryptoObject;
++
++        /** @hide */
++        public AuthenticationResult(CryptoObject crypto) {
++            mCryptoObject = crypto;
++        }
++
++        /** @return the crypto object provided to authenticate(). */
++        public CryptoObject getCryptoObject() { return mCryptoObject; }
++    }
++
++    /**
++     * Callback structure provided to
++     * {@link #authenticate(CryptoObject, CancellationSignal, int, AuthenticationCallback, Handler)}.
++     * @deprecated See {@link android.hardware.biometrics.BiometricPrompt.AuthenticationCallback}
++     */
++    public static abstract class AuthenticationCallback {
++        /** Called when an unrecoverable error has been encountered and the operation is complete. */
++        public void onAuthenticationError(int errorCode, CharSequence errString) { }
++
++        /** Called when a recoverable error has been encountered. */
++        public void onAuthenticationHelp(int helpCode, CharSequence helpString) { }
++
++        /** Called when a fingerprint is recognized. */
++        public void onAuthenticationSucceeded(AuthenticationResult result) { }
++
++        /** Called when a fingerprint is valid but not recognized. */
++        public void onAuthenticationFailed() { }
++
++        /** @hide Called when a fingerprint image has been acquired. */
++        public void onAuthenticationAcquired(int acquireInfo) { }
++    }
++
++    /**
++     * Determine if there is at least one fingerprint enrolled.
++     * @return always false: this platform has no fingerprint hardware.
++     */
+     public boolean hasEnrolledFingerprints() { return false; }
++
++    /**
++     * Determine if fingerprint hardware is present and functional.
++     * @return always false: this platform has no fingerprint hardware.
++     */
++    public boolean isHardwareDetected() { return false; }
++
++    /**
++     * Request authentication of a crypto object. There is no fingerprint hardware on this
++     * platform, so the callback is always notified with
++     * {@link #FINGERPRINT_ERROR_HW_UNAVAILABLE} (or {@link #FINGERPRINT_ERROR_CANCELED} if the
++     * cancellation signal was already canceled). Never throws for the missing hardware.
++     *
++     * @param crypto object associated with the call, or null
++     * @param cancel an object that can be used to cancel authentication, or null
++     * @param flags optional flags; should be 0
++     * @param callback an object to receive authentication events
++     * @param handler an optional handler to handle callback events (inline when null)
++     * @deprecated See {@link android.hardware.biometrics.BiometricPrompt}
++     */
++    public void authenticate(CryptoObject crypto, CancellationSignal cancel, int flags,
++            AuthenticationCallback callback, Handler handler) {
++        if (callback == null) {
++            return;
++        }
++        final int error;
++        final String message;
++        if (cancel != null && cancel.isCanceled()) {
++            error = FINGERPRINT_ERROR_CANCELED;
++            message = "Authentication canceled";
++        } else {
++            error = FINGERPRINT_ERROR_HW_UNAVAILABLE;
++            message = "Fingerprint hardware not available";
++        }
++        final AuthenticationCallback cb = callback;
++        final int code = error;
++        final CharSequence text = message;
++        Runnable deliver = new Runnable() {
++            public void run() {
++                cb.onAuthenticationError(code, text);
++            }
++        };
++        if (handler != null) {
++            handler.post(deliver);
++        } else {
++            deliver.run();
++        }
++    }
+ }
+diff --git a/jbr-compat-classes.list b/jbr-compat-classes.list
+index e2a9e9d3..f0676eb0 100644
+--- a/jbr-compat-classes.list
++++ b/jbr-compat-classes.list
+@@ -305,6 +305,8 @@ android/hardware/TriggerEventListener$*.class
+ android/hardware/TriggerEventListener.class
+ android/hardware/biometrics/BiometricManager$*.class
+ android/hardware/biometrics/BiometricManager.class
++android/hardware/biometrics/BiometricPrompt$*.class
++android/hardware/biometrics/BiometricPrompt.class
+ android/hardware/camera2/*
+ android/hardware/camera2/CameraAccessException$*.class
+ android/hardware/camera2/CameraAccessException.class
+-- 
+2.56.1
+

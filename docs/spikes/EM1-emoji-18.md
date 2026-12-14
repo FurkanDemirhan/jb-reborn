@@ -38,7 +38,7 @@ Rungs: E1 generator + asset + `emoji-test` coverage report (offline, no device) 
 - **E4 (`Canvas.drawText` in custom views / WebKit status):**
   - Wired `Paint.measureText` + `Paint.getTextWidths` (exact `EmojiSprites.width(ascent())` on first UTF-16 char, `0` on trailing chars of cluster) and `Canvas.drawText(char[]/String/CharSequence)` (draws sprites at `y - 0.80*side .. y + 0.20*side`, preserving `LEFT`/`CENTER`/`RIGHT` `Paint.Align` and paint alpha, fast-path bailout when `mayContain` is false).
   - **WebKit WebView check (`external/webkit/Source/WebCore/platform/graphics/android/fonts/FontAndroid.cpp`):** verified that WebKit draws via C++ `SkCanvas::drawPosText` + `HarfbuzzSkia` + PUA `EmojiFont`, bypassing Java `Canvas.drawText`/`TextLine` entirely — so WebKit WebView continues to use its own C++ Skia path until a Chromium-backed WebView is ported.
-- **Verified on `<device-serial>` (`EmojiProbe`):**
+- **Verified on `<DEVICE_SERIAL>` (`EmojiProbe`):**
   - `Selection.moveRight` / `moveLeft` across `"a👨‍👩‍👧‍👦b🇹🇷🇺🇸1️⃣👍🏽99z"` hit exact cluster boundaries `[0, 1, 12, 13, 17, 21, 24, 28, 29, 30, 31]` (plain digits `99` step normally); 2px horizontal hit-test sweep returned 0 mid-cluster offsets.
   - `KEYCODE_DEL` (4 presses), `KEYCODE_FORWARD_DEL`, and `EditableInputConnection.deleteSurroundingText(1, 0)` (3 presses) each deleted full `👍🏽`, `🇹🇷`, `1️⃣`, `👨‍👩‍👧‍👦` clusters atomically.
   - `Paint.measureText` (`41.748` per sprite), `getTextWidths` (`[41.748, 0, ...]`), and `Canvas.drawText` (`String`/`char[] Center`/`SpannableStringBuilder`) rendered sharp color sprites (`artifacts/shots/c102-canvas-emojis.png`).

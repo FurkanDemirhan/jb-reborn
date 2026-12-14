@@ -28,3 +28,6 @@ PRODUCT_PROPERTY_OVERRIDES += \
     dalvik.vm.heapminfree=2m \
     dalvik.vm.heapmaxfree=8m \
     dalvik.vm.heaptargetutilization=0.75
+
+# jbr [A79]: app compilation inside QEMU (TCG) is far too slow: keep /data apps interpret-only on the emulator (the corpus baseline run-art36 was interpret-only too)
+PRODUCT_PROPERTY_OVERRIDES += persist.jbr.aot.maxkb=0

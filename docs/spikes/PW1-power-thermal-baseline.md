@@ -1,6 +1,6 @@
 # Spike PW1 — Power & Thermal Baseline on GT-I8200Q (2026-12-06)
 
-> **Scope:** Pure measurement baseline on live device (`<device-serial>`, `aosp-4.2.2`, `jbr_goldenve3g` Dalvik). **Zero configuration, governor, hotplug, or service changes were made.**
+> **Scope:** Pure measurement baseline on live device (`<DEVICE_SERIAL>`, `aosp-4.2.2`, `jbr_goldenve3g` Dalvik). **Zero configuration, governor, hotplug, or service changes were made.**
 
 ---
 
@@ -94,7 +94,7 @@
 ## 6. P0 Verified Result (`C104`, `AC85`)
 
 - **Change:** `device/samsung/goldenve3g/rootdir/init.pxa988.rc` (`on boot`) writes `ondemand` then `interactive` to `cpu0/cpufreq/scaling_governor` plus `312000..1248000` kHz bounds; rebuilt `boot.img` (`4,233,216` B) and flashed via Heimdall.
-- **Measured on `<device-serial>` (settled uptime `80.68 s` -> `107.36 s`):**
+- **Measured on `<DEVICE_SERIAL>` (settled uptime `80.68 s` -> `107.36 s`):**
   - **Screen-OFF (`dt = 20.04 s`):** `312 MHz` **`95.51%`** (`+1914`/`2004` jiffies vs `0%` baseline), `624 MHz` `1.45%` (`+29`), `1248 MHz` `3.04%` (`+61`); `cpuidle C1` `1.54 s` (`7.7%`), `C2` `18.04 s` (`90.0%`).
   - **Screen-ON (`dt = 6.64 s`):** `312 MHz` `64.6%` (`+429`), `624 MHz` `6.3%` (`+42`), `1066 MHz` `2.1%` (`+14`), `1248 MHz` `27.0%` (`+179`).
   - **Thermals:** `sec-fuelgauge/temp` and `battery/temp` dropped from **`310–320` (`31.0–32.0 °C`)** to **`280` (`28.0 °C`)**. (`pxa988-thermal` `thermal_zone0/temp` reads `80000` as a comparator floor below `trip_point_0=85000`.)
@@ -104,14 +104,14 @@
 
 ## 7. P1 Verified Result (`C108`, `AC89`)
 
-- **Root causes identified (`<device-serial>`, stock prebuilt `zImage` + Marvell/Samsung `wpa_supplicant`):**
+- **Root causes identified (`<DEVICE_SERIAL>`, stock prebuilt `zImage` + Marvell/Samsung `wpa_supplicant`):**
   1. **`mmc2` / `IRQ 71` (`~30%` `prevent_suspend_time`, `ksdioirqd/mmc2`):** Pulled `/system/bin/wpa_supplicant`'s `wpa_driver_nl80211_driver_cmd` ignores `SETSUSPENDMODE 1`, leaving `SD8787` at `pscfg = 0 1 0 0 10 1000 1` (`delay_to_ps=1000 ms`) with no firmware MEF multicast filter (`01:00:5e` / `33:33` frames waking `mmc2`).
   2. **Idle `input_polled_device_work` (`5.0 Hz`) + `i2c-2` (`IRQ 86`):** 5 s `/d/tracing` workqueue capture showed `input7` (`magnetic_sensor`, `poll=200`) polling `25 / 5 s` even with `0` active `SensorService` clients (`sensors.mrvl.so` keeps the evdev fd open and never writes `poll`), while `208 / 277` (`75%`) of `IRQ 86` IRQs came from stock kernel `pm80x_battery_work` (`1.0 Hz`, 13 single-byte regmap transactions/s with no userspace tunable).
 - **Changes (`C108`, `AC89`):**
   - `frameworks/base/wifi/java/android/net/wifi/WifiStateMachine.java` (built into **`framework-compat.jar`**): mirror `applySuspendOptimizations(true/false)` and driver stop/unload to `SystemProperties.set("sys.jbr_wifi_ps", "1"/"0")`.
   - `device/samsung/goldenve3g/rootdir/init.pxa988.rc` + `configs/wifi/{jbr_wifi_pm.sh,mef.conf,mef_off.conf}`: on `sys.jbr_wifi_ps=1`, `oneshot` service applies `mlanutl wlan0 pscfg 0 5 0 0 10 20 1`, `mefcfg /system/etc/wifi/mef.conf` (`Criteria=2`, drops `01:00:5e` & `33:33` multicast), and `ip link set dev wlan0/p2p0 multicast off`; on `0`, restores `multicast on`, `mef_off.conf`, and `pscfg 0 1 0 0 10 1000 1`.
   - `frameworks/base/services/java/com/android/server/power/PowerManagerService.java` (`DisplayBlankerImpl`): writes `"0"` to `/sys/class/input/input7/poll` when blanking display and `"200"` when unblanking (only if `input7/name` is `magnetic_sensor`).
-- **Measured on `<device-serial>` (settled idle, `boot.img` `4,235,264` B):**
+- **Measured on `<DEVICE_SERIAL>` (settled idle, `boot.img` `4,235,264` B):**
   - **Screen-OFF (`dt = 20.06 s`, `mWakefulness=Asleep`, `poll=0`, `sys.jbr_wifi_ps=1`):**
     - `mmc2`: **`active_count=+0`**, **`event_count=+0` (`0.00/s`)**, **`prevent_suspend_time=+0 ms` (`0.00%`)** (down from `+5,952 ms` `29.6%` / `7–22 evts/s`).
     - `IRQ 71` (`mmc0..2`): `+51` (**`2.54/s`**, down `-82%` from `13.84/s` / `-93%` from `34.1/s`).

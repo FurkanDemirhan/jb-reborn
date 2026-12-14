@@ -120,14 +120,14 @@ public class LangNumbersMathTests {
         assertEquals("getExponent(1)", 0, Math.getExponent(1.0));
         assertEquals("getExponent(2)", 1, Math.getExponent(2.0));
         assertEquals("getExponent(0.5)", -1, Math.getExponent(0.5));
-        assertEquals("getExponent(0)", Double.MIN_EXPONENT, Math.getExponent(0.0));
+        assertEquals("getExponent(0)", Double.MIN_EXPONENT - 1, Math.getExponent(0.0));
     }
 
     public void testGetExponentFloat() {
         assertEquals("getExponent(1f)", 0, Math.getExponent(1.0f));
         assertEquals("getExponent(2f)", 1, Math.getExponent(2.0f));
         assertEquals("getExponent(0.5f)", -1, Math.getExponent(0.5f));
-        assertEquals("getExponent(0f)", Float.MIN_EXPONENT, Math.getExponent(0.0f));
+        assertEquals("getExponent(0f)", Float.MIN_EXPONENT - 1, Math.getExponent(0.0f));
     }
 
     public void testNextUpDouble() {
@@ -400,7 +400,7 @@ public class LangNumbersMathTests {
         assertEquals("floorDiv(7,3)", 2, Math.floorDiv(7, 3));
         assertEquals("floorDiv(-7,3)", -3, Math.floorDiv(-7, 3));
         assertEquals("floorDiv(7,-3)", -3, Math.floorDiv(7, -3));
-        assertEquals("floorDiv(-7,-3)", 3, Math.floorDiv(-7, -3));
+        assertEquals("floorDiv(-7,-3)", 2, Math.floorDiv(-7, -3));
     }
 
     public void testFloorModInt() {

@@ -183,6 +183,10 @@ public class JobInfo implements Parcelable {
         public Builder setExtras(PersistableBundle extras) { mExtras = extras; return this; }
         public Builder setTransientExtras(Bundle extras) { mTransientExtras = extras; return this; }
         public Builder setRequiredNetworkType(int networkType) { mNetworkType = networkType; return this; }
+        /** jbr [compat API 24]: null requires no network; any other NetworkRequest maps to NETWORK_TYPE_ANY (shortcut: no transport matching). */
+        public Builder setRequiredNetwork(android.net.NetworkRequest networkRequest) {
+            mNetworkType = networkRequest == null ? NETWORK_TYPE_NONE : NETWORK_TYPE_ANY; return this;
+        }
         public Builder setRequiresCharging(boolean b) { mRequiresCharging = b; return this; }
         public Builder setRequiresDeviceIdle(boolean b) { mRequiresDeviceIdle = b; return this; }
         public Builder setRequiresBatteryNotLow(boolean b) { mRequiresBatteryNotLow = b; return this; }

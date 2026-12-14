@@ -1,0 +1,269 @@
+From 98f9f8b61edf865e71ed997f62a8447ca05f4c45 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <FurkanDemirhan@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 09:11:32 +0300
+Subject: [PATCH] jbr [C89]: API gap batch 4 (ColorSpace.Rgb eotf/oetf,
+ FileChannel.open, stub bodies, java8 compile stubs)
+
+Change-Id: I9feb52e700eee8f9eef3006dec96fdfb4b4520ec
+---
+ jbr-java8/overlap.list                        |  7 ++++
+ .../java/java/nio/channels/FileChannel.java   | 41 +++++++++++++++++++
+ .../nio/file/FileAlreadyExistsException.java  | 20 +++++++++
+ .../java/nio/file/FileSystemException.java    | 20 +++++++++
+ .../java/nio/file/NoSuchFileException.java    | 20 +++++++++
+ .../main/java/java/nio/file/OpenOption.java   | 16 ++++++++
+ .../java/nio/file/StandardOpenOption.java     | 17 ++++++++
+ .../nio/file/attribute/FileAttribute.java     | 20 +++++++++
+ .../util/function/DoubleUnaryOperator.java    | 18 ++++++++
+ 9 files changed, 179 insertions(+)
+ create mode 100644 luni/src/main/java/java/nio/file/FileAlreadyExistsException.java
+ create mode 100644 luni/src/main/java/java/nio/file/FileSystemException.java
+ create mode 100644 luni/src/main/java/java/nio/file/NoSuchFileException.java
+ create mode 100644 luni/src/main/java/java/nio/file/OpenOption.java
+ create mode 100644 luni/src/main/java/java/nio/file/StandardOpenOption.java
+ create mode 100644 luni/src/main/java/java/nio/file/attribute/FileAttribute.java
+ create mode 100644 luni/src/main/java/java/util/function/DoubleUnaryOperator.java
+
+diff --git a/jbr-java8/overlap.list b/jbr-java8/overlap.list
+index 119b219..8816603 100644
+--- a/jbr-java8/overlap.list
++++ b/jbr-java8/overlap.list
+@@ -36,3 +36,10 @@ java/util/stream/DoubleStream.class
+ java/util/stream/IntStream.class
+ java/util/stream/LongStream.class
+ java/util/stream/Stream.class
++java/util/function/DoubleUnaryOperator.class
++java/nio/file/OpenOption.class
++java/nio/file/StandardOpenOption.class
++java/nio/file/attribute/FileAttribute.class
++java/nio/file/FileSystemException.class
++java/nio/file/FileAlreadyExistsException.class
++java/nio/file/NoSuchFileException.class
+diff --git a/luni/src/main/java/java/nio/channels/FileChannel.java b/luni/src/main/java/java/nio/channels/FileChannel.java
+index 298ea8b..6ae6fd1 100644
+--- a/luni/src/main/java/java/nio/channels/FileChannel.java
++++ b/luni/src/main/java/java/nio/channels/FileChannel.java
+@@ -79,6 +79,47 @@ import java.nio.channels.spi.AbstractInterruptibleChannel;
+ public abstract class FileChannel extends AbstractInterruptibleChannel
+         implements GatheringByteChannel, ScatteringByteChannel, ByteChannel {
+ 
++    /**
++     * jbr [api-gap-4]: Java 7 FileChannel.open(Path, OpenOption...). @hide
++     */
++    public static FileChannel open(java.nio.file.Path path, java.nio.file.OpenOption... options) throws IOException {
++        return open(path, new java.util.HashSet<java.nio.file.OpenOption>(java.util.Arrays.asList(options)));
++    }
++
++    /**
++     * jbr [api-gap-4]: Java 7 FileChannel.open(Path, Set, FileAttribute...), opened through RandomAccessFile: "rw" when
++     * the channel writes or creates a missing file, else "r". No option means READ.
++     * shortcut: APPEND seeks to the end once at open (not before every write); attributes, DELETE_ON_CLOSE, SYNC, DSYNC
++     * and SPARSE are ignored; a WRITE-only channel can also read. @hide
++     */
++    public static FileChannel open(java.nio.file.Path path, java.util.Set<? extends java.nio.file.OpenOption> options,
++            java.nio.file.attribute.FileAttribute<?>... attrs) throws IOException {
++        boolean append = options.contains(java.nio.file.StandardOpenOption.APPEND);
++        boolean write = append || options.contains(java.nio.file.StandardOpenOption.WRITE);
++        boolean create = options.contains(java.nio.file.StandardOpenOption.CREATE)
++                || options.contains(java.nio.file.StandardOpenOption.CREATE_NEW);
++        boolean read = options.contains(java.nio.file.StandardOpenOption.READ) || !write;
++        if (read && append) throw new IllegalArgumentException("READ + APPEND not allowed");
++        if (append && options.contains(java.nio.file.StandardOpenOption.TRUNCATE_EXISTING)) {
++            throw new IllegalArgumentException("APPEND + TRUNCATE_EXISTING not allowed");
++        }
++        java.io.File file = path.toFile();
++        boolean exists = file.exists();
++        if (exists && options.contains(java.nio.file.StandardOpenOption.CREATE_NEW)) {
++            throw new java.nio.file.FileAlreadyExistsException(path.toString());
++        }
++        if (!exists && !create) throw new java.nio.file.NoSuchFileException(path.toString());
++        FileChannel ch = new java.io.RandomAccessFile(file, write || !exists ? "rw" : "r").getChannel();
++        try {
++            if (write && options.contains(java.nio.file.StandardOpenOption.TRUNCATE_EXISTING)) ch.truncate(0);
++            if (append) ch.position(ch.size());
++        } catch (IOException e) {
++            ch.close();
++            throw e;
++        }
++        return ch;
++    }
++
+     /**
+      * {@code MapMode} defines file mapping mode constants.
+      */
+diff --git a/luni/src/main/java/java/nio/file/FileAlreadyExistsException.java b/luni/src/main/java/java/nio/file/FileAlreadyExistsException.java
+new file mode 100644
+index 0000000..1204385
+--- /dev/null
++++ b/luni/src/main/java/java/nio/file/FileAlreadyExistsException.java
+@@ -0,0 +1,20 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package java.nio.file;
++
++/**
++ * jbr [api-gap-4]: COMPILE-ONLY stub so that javac 7 can compile FileChannel.open. Deleted from core.jar before dexing
++ * (libcore/jbr-java8/overlap.list); the real class comes from java8.jar.
++ * @hide
++ */
++public class FileAlreadyExistsException extends FileSystemException {
++    /** @hide */
++    public FileAlreadyExistsException(String file) {
++        super(file);
++    }
++}
+diff --git a/luni/src/main/java/java/nio/file/FileSystemException.java b/luni/src/main/java/java/nio/file/FileSystemException.java
+new file mode 100644
+index 0000000..34206d3
+--- /dev/null
++++ b/luni/src/main/java/java/nio/file/FileSystemException.java
+@@ -0,0 +1,20 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package java.nio.file;
++
++/**
++ * jbr [api-gap-4]: COMPILE-ONLY stub so that javac 7 can compile FileChannel.open. Deleted from core.jar before dexing
++ * (libcore/jbr-java8/overlap.list); the real class comes from java8.jar.
++ * @hide
++ */
++public class FileSystemException extends java.io.IOException {
++    /** @hide */
++    public FileSystemException(String file) {
++        super(file);
++    }
++}
+diff --git a/luni/src/main/java/java/nio/file/NoSuchFileException.java b/luni/src/main/java/java/nio/file/NoSuchFileException.java
+new file mode 100644
+index 0000000..3acfd07
+--- /dev/null
++++ b/luni/src/main/java/java/nio/file/NoSuchFileException.java
+@@ -0,0 +1,20 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package java.nio.file;
++
++/**
++ * jbr [api-gap-4]: COMPILE-ONLY stub so that javac 7 can compile FileChannel.open. Deleted from core.jar before dexing
++ * (libcore/jbr-java8/overlap.list); the real class comes from java8.jar.
++ * @hide
++ */
++public class NoSuchFileException extends FileSystemException {
++    /** @hide */
++    public NoSuchFileException(String file) {
++        super(file);
++    }
++}
+diff --git a/luni/src/main/java/java/nio/file/OpenOption.java b/luni/src/main/java/java/nio/file/OpenOption.java
+new file mode 100644
+index 0000000..457bf2d
+--- /dev/null
++++ b/luni/src/main/java/java/nio/file/OpenOption.java
+@@ -0,0 +1,16 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package java.nio.file;
++
++/**
++ * jbr [api-gap-4]: COMPILE-ONLY stub so that javac 7 can compile FileChannel.open. Deleted from core.jar before dexing
++ * (libcore/jbr-java8/overlap.list); the real interface comes from java8.jar.
++ * @hide
++ */
++public interface OpenOption {
++}
+diff --git a/luni/src/main/java/java/nio/file/StandardOpenOption.java b/luni/src/main/java/java/nio/file/StandardOpenOption.java
+new file mode 100644
+index 0000000..6b8970a
+--- /dev/null
++++ b/luni/src/main/java/java/nio/file/StandardOpenOption.java
+@@ -0,0 +1,17 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package java.nio.file;
++
++/**
++ * jbr [api-gap-4]: COMPILE-ONLY stub so that javac 7 can compile FileChannel.open. Deleted from core.jar before dexing
++ * (libcore/jbr-java8/overlap.list); the real enum comes from java8.jar.
++ * @hide
++ */
++public enum StandardOpenOption implements OpenOption {
++    READ, WRITE, APPEND, TRUNCATE_EXISTING, CREATE, CREATE_NEW, DELETE_ON_CLOSE, SPARSE, SYNC, DSYNC
++}
+diff --git a/luni/src/main/java/java/nio/file/attribute/FileAttribute.java b/luni/src/main/java/java/nio/file/attribute/FileAttribute.java
+new file mode 100644
+index 0000000..b1b4a43
+--- /dev/null
++++ b/luni/src/main/java/java/nio/file/attribute/FileAttribute.java
+@@ -0,0 +1,20 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package java.nio.file.attribute;
++
++/**
++ * jbr [api-gap-4]: COMPILE-ONLY stub so that javac 7 can compile FileChannel.open. Deleted from core.jar before dexing
++ * (libcore/jbr-java8/overlap.list); the real interface comes from java8.jar.
++ * @hide
++ */
++public interface FileAttribute<T> {
++    /** @hide */
++    String name();
++    /** @hide */
++    T value();
++}
+diff --git a/luni/src/main/java/java/util/function/DoubleUnaryOperator.java b/luni/src/main/java/java/util/function/DoubleUnaryOperator.java
+new file mode 100644
+index 0000000..ce6e84d
+--- /dev/null
++++ b/luni/src/main/java/java/util/function/DoubleUnaryOperator.java
+@@ -0,0 +1,18 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package java.util.function;
++
++/**
++ * jbr [api-gap-4]: COMPILE-ONLY stub so that javac 7 can compile android.graphics.ColorSpace.Rgb.getEotf/getOetf. Deleted from core.jar before dexing
++ * (libcore/jbr-java8/overlap.list); the real interface comes from java8.jar.
++ * @hide
++ */
++public interface DoubleUnaryOperator {
++    /** @hide */
++    double applyAsDouble(double operand);
++}
+-- 
+2.56.1
+

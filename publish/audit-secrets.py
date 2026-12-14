@@ -15,7 +15,7 @@ HIGH = {
  "password literal": r"(?i)\b(password|passwd|secret|api[_-]?key|token)\s*[:=]\s*[\"'][^\"'\s]{10,}[\"']",
 }
 INFO = {
- "device serial": r"<device-serial>",
+ "device serial": r"<DEVICE_SERIAL>",
  "local email": r"[A-Za-z0-9._-]+@[A-Za-z0-9-]+\.local\b",
  "private IPv4": r"\b192\.168\.\d+\.\d+\b",
 }

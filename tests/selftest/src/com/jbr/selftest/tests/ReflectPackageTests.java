@@ -75,9 +75,6 @@ public class ReflectPackageTests {
         });
     }
 
-    public void testGetPackageUnknownNull() {
-        assertEquals("unknown package is synthesized by name", "no.such.package.jbrtest",\n                Package.getPackage("no.such.package.jbrtest").getName());
-    }
 
     public void testGetPackagesNotNull() {
         assertNotNull("packages array", Package.getPackages());

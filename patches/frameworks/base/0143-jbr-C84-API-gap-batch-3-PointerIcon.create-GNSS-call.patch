@@ -1,0 +1,1349 @@
+From 6dbefa41a235e90726a709d0e1a641a2a573df2c Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <FurkanDemirhan@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 03:20:11 +0300
+Subject: [PATCH] jbr [C84]: API gap batch 3 (PointerIcon.create, GNSS
+ callbacks, RemoteControlClient editable keys, PropertyMapper,
+ Cursor.get/setNotificationUris, mbms/slice/autofill compat classes,
+ SNIHostName/SNIMatcher, Locale.LanguageRange, ...)
+
+Change-Id: Ib30719d5dc9f11828cd89b366044e416fbb651f5
+---
+ core/java/android/app/Notification.java       |  11 ++
+ core/java/android/app/slice/Slice.java        | 118 ++++++++++++
+ core/java/android/app/slice/SliceItem.java    |  34 ++++
+ core/java/android/app/slice/SliceSpec.java    |  90 +++++++++
+ .../android/bluetooth/BluetoothManager.java   |   7 +
+ .../java/android/database/AbstractCursor.java |  35 ++++
+ core/java/android/database/Cursor.java        |  12 ++
+ core/java/android/database/CursorWrapper.java |  11 ++
+ .../media/audiofx/LoudnessEnhancer.java       |  58 ++++++
+ .../service/autofill/AutofillService.java     |  37 ++++
+ .../android/service/autofill/Dataset.java     |  44 +++++
+ .../service/autofill/FillCallback.java        |  22 +++
+ .../android/service/autofill/FillContext.java |  37 ++++
+ .../android/service/autofill/FillRequest.java |  50 +++++
+ .../service/autofill/FillResponse.java        |  63 +++++++
+ .../service/autofill/SaveCallback.java        |  27 +++
+ .../android/service/autofill/SaveInfo.java    |  80 ++++++++
+ .../android/service/autofill/SaveRequest.java |  34 ++++
+ .../android/telephony/mbms/ServiceInfo.java   | 172 ++++++++++++++++++
+ core/java/android/view/PointerIcon.java       |  12 ++
+ .../view/inspector/PropertyMapper.java        |  17 +-
+ jbr-compat-classes.list                       |  20 ++
+ .../android/location/LocationManager.java     |  17 ++
+ .../android/media/RemoteControlClient.java    |  16 ++
+ .../src/android/test/mock/MockCursor.java     |   8 +
+ 25 files changed, 1030 insertions(+), 2 deletions(-)
+ create mode 100644 core/java/android/app/slice/Slice.java
+ create mode 100644 core/java/android/app/slice/SliceItem.java
+ create mode 100644 core/java/android/app/slice/SliceSpec.java
+ create mode 100644 core/java/android/media/audiofx/LoudnessEnhancer.java
+ create mode 100644 core/java/android/service/autofill/AutofillService.java
+ create mode 100644 core/java/android/service/autofill/Dataset.java
+ create mode 100644 core/java/android/service/autofill/FillCallback.java
+ create mode 100644 core/java/android/service/autofill/FillContext.java
+ create mode 100644 core/java/android/service/autofill/FillRequest.java
+ create mode 100644 core/java/android/service/autofill/FillResponse.java
+ create mode 100644 core/java/android/service/autofill/SaveCallback.java
+ create mode 100644 core/java/android/service/autofill/SaveInfo.java
+ create mode 100644 core/java/android/service/autofill/SaveRequest.java
+ create mode 100644 core/java/android/telephony/mbms/ServiceInfo.java
+
+diff --git a/core/java/android/app/Notification.java b/core/java/android/app/Notification.java
+index 983e7c0d..de5a1d4a 100644
+--- a/core/java/android/app/Notification.java
++++ b/core/java/android/app/Notification.java
+@@ -1512,6 +1512,17 @@ public class Notification implements Parcelable
+             return this;
+         }
+ 
++        /** jbr [compat API 20]: replaces the action buttons; null entries are skipped. @hide */
++        public Builder setActions(Action... actions) {
++            mActions.clear();
++            if (actions != null) {
++                for (Action action : actions) {
++                    if (action != null) mActions.add(action);
++                }
++            }
++            return this;
++        }
++
+         /**
+          * Add a rich notification style to be applied at build time.
+          *
+diff --git a/core/java/android/app/slice/Slice.java b/core/java/android/app/slice/Slice.java
+new file mode 100644
+index 00000000..3b69a85e
+--- /dev/null
++++ b/core/java/android/app/slice/Slice.java
+@@ -0,0 +1,118 @@
++/*
++ * jbr [compat API 28]: hand-written overlay (overlay wins over scripts/api-stubgen-classes.py output).
++ * Licensed under the Apache License, Version 2.0.
++ */
++
++package android.app.slice;
++
++import android.graphics.drawable.Icon;
++import android.net.Uri;
++
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.List;
++
++/**
++ * jbr [compat API 28]: API shape only. This ROM has no slice host and no slice provider, so the
++ * Builder keeps the uri, spec and hints but drops sub-items, text, icons and integers. getItems()
++ * is always empty.
++ * @hide
++ */
++public final class Slice {
++    private final Uri mUri;
++    private final SliceSpec mSpec;
++    private final List<String> mHints;
++
++    private Slice(Uri uri, SliceSpec spec, List<String> hints) {
++        mUri = uri;
++        mSpec = spec;
++        mHints = Collections.unmodifiableList(hints);
++    }
++
++    public SliceSpec getSpec() {
++        return mSpec;
++    }
++
++    public Uri getUri() {
++        return mUri;
++    }
++
++    /** Always empty on this ROM (see class comment). */
++    public List<SliceItem> getItems() {
++        return Collections.emptyList();
++    }
++
++    public List<String> getHints() {
++        return mHints;
++    }
++
++    public boolean hasHint(String hint) {
++        return mHints.contains(hint);
++    }
++
++    /** Always false on this ROM (no slice host asks for callers). */
++    public boolean isCallerNeeded() {
++        return false;
++    }
++
++    /**
++     * Builds a {@link Slice}.
++     * @hide jbr [compat API 28]: stub, see the class comment.
++     */
++    public static class Builder {
++        private final Uri mUri;
++        private SliceSpec mSpec;
++        private final List<String> mHints = new ArrayList<String>();
++
++        public Builder(Uri uri) {
++            mUri = uri;
++        }
++
++        public Builder(Uri uri, SliceSpec spec) {
++            mUri = uri;
++            mSpec = spec;
++        }
++
++        public Builder(Slice.Builder parent) {
++            mUri = parent.mUri;
++            mSpec = parent.mSpec;
++            mHints.addAll(parent.mHints);
++        }
++
++        public Builder setCallerNeeded(boolean callerNeeded) {
++            return this;
++        }
++
++        public Builder addHints(List<String> hints) {
++            if (hints != null) {
++                mHints.addAll(hints);
++            }
++            return this;
++        }
++
++        public Builder setSpec(SliceSpec spec) {
++            mSpec = spec;
++            return this;
++        }
++
++        public Builder addSubSlice(Slice slice, String subType) {
++            return this;
++        }
++
++        public Builder addText(CharSequence text, String subType, List<String> hints) {
++            return this;
++        }
++
++        public Builder addIcon(Icon icon, String subType, List<String> hints) {
++            return this;
++        }
++
++        public Builder addInt(int value, String subType, List<String> hints) {
++            return this;
++        }
++
++        public Slice build() {
++            return new Slice(mUri, mSpec, new ArrayList<String>(mHints));
++        }
++    }
++}
+diff --git a/core/java/android/app/slice/SliceItem.java b/core/java/android/app/slice/SliceItem.java
+new file mode 100644
+index 00000000..39c39d22
+--- /dev/null
++++ b/core/java/android/app/slice/SliceItem.java
+@@ -0,0 +1,34 @@
++/*
++ * jbr [compat API 28]: hand-written overlay (overlay wins over scripts/api-stubgen-classes.py output).
++ * Licensed under the Apache License, Version 2.0.
++ */
++
++package android.app.slice;
++
++import java.util.Collections;
++import java.util.List;
++
++/**
++ * jbr [compat API 28]: API shape only. Slices never reach an app on this ROM, so no SliceItem is
++ * ever created; the getters report nothing.
++ * @hide
++ */
++public final class SliceItem {
++    private SliceItem() {
++    }
++
++    /** Always null on this ROM. */
++    public String getFormat() {
++        return null;
++    }
++
++    /** Always null on this ROM. */
++    public String getSubType() {
++        return null;
++    }
++
++    /** Always empty on this ROM. */
++    public List<String> getHints() {
++        return Collections.emptyList();
++    }
++}
+diff --git a/core/java/android/app/slice/SliceSpec.java b/core/java/android/app/slice/SliceSpec.java
+new file mode 100644
+index 00000000..193ee1d5
+--- /dev/null
++++ b/core/java/android/app/slice/SliceSpec.java
+@@ -0,0 +1,90 @@
++/*
++ * jbr [compat API 28]: hand-written overlay (overlay wins over scripts/api-stubgen-classes.py output).
++ * Licensed under the Apache License, Version 2.0.
++ */
++
++package android.app.slice;
++
++import android.os.Parcel;
++import android.os.Parcelable;
++
++/**
++ * jbr [compat API 28]: real value type (type name and revision) of a slice. This ROM has no slice
++ * host, so slices are never rendered.
++ * @hide
++ */
++public final class SliceSpec implements Parcelable {
++    private final String mType;
++    private final int mRevision;
++
++    public SliceSpec(String type, int revision) {
++        if (type == null) {
++            throw new NullPointerException("type must not be null");
++        }
++        mType = type;
++        mRevision = revision;
++    }
++
++    private SliceSpec(Parcel source) {
++        mType = source.readString();
++        mRevision = source.readInt();
++    }
++
++    @Override
++    public int describeContents() {
++        return 0;
++    }
++
++    @Override
++    public void writeToParcel(Parcel dest, int flags) {
++        dest.writeString(mType);
++        dest.writeInt(mRevision);
++    }
++
++    public static final Parcelable.Creator<SliceSpec> CREATOR = new Parcelable.Creator<SliceSpec>() {
++        @Override
++        public SliceSpec createFromParcel(Parcel source) {
++            return new SliceSpec(source);
++        }
++
++        @Override
++        public SliceSpec[] newArray(int size) {
++            return new SliceSpec[size];
++        }
++    };
++
++    public String getType() {
++        return mType;
++    }
++
++    public int getRevision() {
++        return mRevision;
++    }
++
++    /** Returns true if a renderer for this spec can render the candidate spec. */
++    public boolean canRender(SliceSpec candidate) {
++        if (!mType.equals(candidate.mType)) {
++            return false;
++        }
++        return mRevision >= candidate.mRevision;
++    }
++
++    @Override
++    public boolean equals(Object obj) {
++        if (!(obj instanceof SliceSpec)) {
++            return false;
++        }
++        SliceSpec other = (SliceSpec) obj;
++        return mType.equals(other.mType) && mRevision == other.mRevision;
++    }
++
++    @Override
++    public int hashCode() {
++        return mType.hashCode() * 31 + mRevision;
++    }
++
++    @Override
++    public String toString() {
++        return "SliceSpec{type=" + mType + ", revision=" + mRevision + "}";
++    }
++}
+diff --git a/core/java/android/bluetooth/BluetoothManager.java b/core/java/android/bluetooth/BluetoothManager.java
+index 1876297e..e0d91271 100644
+--- a/core/java/android/bluetooth/BluetoothManager.java
++++ b/core/java/android/bluetooth/BluetoothManager.java
+@@ -30,6 +30,13 @@ public final class BluetoothManager {
+         return mAdapter;
+     }
+ 
++    /**
++     * jbr [compat API 18]: GATT (BLE) servers are not supported on this platform, so this returns null.
++     */
++    public BluetoothGattServer openGattServer(Context context, BluetoothGattServerCallback callback) {
++        return null;
++    }
++
+     public int getConnectionState(BluetoothDevice device, int profile) {
+         return BluetoothProfile.STATE_DISCONNECTED;
+     }
+diff --git a/core/java/android/database/AbstractCursor.java b/core/java/android/database/AbstractCursor.java
+index 300b4d19..a9d00d4d 100644
+--- a/core/java/android/database/AbstractCursor.java
++++ b/core/java/android/database/AbstractCursor.java
+@@ -23,7 +23,9 @@ import android.os.UserHandle;
+ import android.util.Log;
+ 
+ import java.lang.ref.WeakReference;
++import java.util.ArrayList;
+ import java.util.HashMap;
++import java.util.List;
+ import java.util.Map;
+ 
+ 
+@@ -64,6 +66,7 @@ public abstract class AbstractCursor implements CrossProcessCursor {
+     protected boolean mClosed;
+     protected ContentResolver mContentResolver;
+     private Uri mNotifyUri;
++    private List<Uri> mNotifyUris; // jbr [compat API 29]: set by setNotificationUris(), null otherwise
+ 
+     private final Object mSelfObserverLock = new Object();
+     private ContentObserver mSelfObserver;
+@@ -358,6 +361,7 @@ public abstract class AbstractCursor implements CrossProcessCursor {
+     public void setNotificationUri(ContentResolver cr, Uri notifyUri, int userHandle) {
+         synchronized (mSelfObserverLock) {
+             mNotifyUri = notifyUri;
++            mNotifyUris = null;
+             mContentResolver = cr;
+             if (mSelfObserver != null) {
+                 mContentResolver.unregisterContentObserver(mSelfObserver);
+@@ -372,6 +376,37 @@ public abstract class AbstractCursor implements CrossProcessCursor {
+         return mNotifyUri;
+     }
+ 
++    /** jbr [compat API 29]: the URIs given to setNotificationUris(), else the single URI, else null. */
++    public List<Uri> getNotificationUris() {
++        if (mNotifyUris != null) {
++            return mNotifyUris;
++        }
++        if (mNotifyUri == null) {
++            return null;
++        }
++        List<Uri> single = new ArrayList<Uri>(1);
++        single.add(mNotifyUri);
++        return single;
++    }
++
++    /**
++     * jbr [compat API 29]: observes every URI in the list with one self observer.
++     * getNotificationUri() reports the first URI.
++     */
++    public void setNotificationUris(ContentResolver cr, List<Uri> uris) {
++        if (uris == null || uris.isEmpty()) {
++            throw new IllegalArgumentException("uris must not be empty");
++        }
++        setNotificationUri(cr, uris.get(0));
++        synchronized (mSelfObserverLock) {
++            for (int i = 1; i < uris.size(); i++) {
++                mContentResolver.registerContentObserver(uris.get(i), true, mSelfObserver,
++                        UserHandle.myUserId());
++            }
++        }
++        mNotifyUris = new ArrayList<Uri>(uris);
++    }
++
+     public boolean getWantsAllOnMoveCalls() {
+         return false;
+     }
+diff --git a/core/java/android/database/Cursor.java b/core/java/android/database/Cursor.java
+index eb4c9f04..cfb0c21d 100644
+--- a/core/java/android/database/Cursor.java
++++ b/core/java/android/database/Cursor.java
+@@ -21,6 +21,7 @@ import android.net.Uri;
+ import android.os.Bundle;
+ 
+ import java.io.Closeable;
++import java.util.List;
+ 
+ /**
+  * This interface provides random read-write access to the result set returned
+@@ -430,6 +431,17 @@ public interface Cursor extends Closeable {
+      */
+     Uri getNotificationUri();
+ 
++    /**
++     * jbr [compat API 29]: the URIs given to setNotificationUris(), or null. Abstract (Java 7 interface);
++     * AbstractCursor implements it and CursorWrapper delegates.
++     */
++    List<Uri> getNotificationUris();
++
++    /**
++     * jbr [compat API 29]: watches every URI in the list for changes. Abstract (Java 7 interface).
++     */
++    void setNotificationUris(ContentResolver cr, List<Uri> uris);
++
+     /**
+      * jbr [compat API 29]: sets the Bundle that getExtras() returns. Null means Bundle.EMPTY.
+      */
+diff --git a/core/java/android/database/CursorWrapper.java b/core/java/android/database/CursorWrapper.java
+index 9f5dca05..be99fb3e 100644
+--- a/core/java/android/database/CursorWrapper.java
++++ b/core/java/android/database/CursorWrapper.java
+@@ -259,6 +259,17 @@ public class CursorWrapper implements Cursor {
+     public android.net.Uri getNotificationUri() {
+         return mCursor.getNotificationUri();
+     }
++
++    /** jbr [compat API 29]: delegates to the wrapped cursor. @hide */
++    public java.util.List<android.net.Uri> getNotificationUris() {
++        return mCursor.getNotificationUris();
++    }
++
++    /** jbr [compat API 29]: delegates to the wrapped cursor. @hide */
++    public void setNotificationUris(android.content.ContentResolver cr,
++            java.util.List<android.net.Uri> uris) {
++        mCursor.setNotificationUris(cr, uris);
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/media/audiofx/LoudnessEnhancer.java b/core/java/android/media/audiofx/LoudnessEnhancer.java
+new file mode 100644
+index 00000000..094b1b75
+--- /dev/null
++++ b/core/java/android/media/audiofx/LoudnessEnhancer.java
+@@ -0,0 +1,58 @@
++/*
++ * jbr [compat API 19]: hand-written overlay (overlay wins over scripts/api-stubgen-classes.py output).
++ * Licensed under the Apache License, Version 2.0.
++ */
++
++package android.media.audiofx;
++
++import java.util.UUID;
++
++/**
++ * jbr [compat API 19]: loudness enhancer effect. The effect type UUID is held here because
++ * AudioEffect.EFFECT_TYPE_LOUDNESS_ENHANCER is a null placeholder in this tree. Whether the
++ * constructor succeeds depends on the effect library, exactly as on a device without it.
++ * @hide
++ */
++public class LoudnessEnhancer extends AudioEffect {
++    private static final UUID EFFECT_TYPE_LOUDNESS = UUID.fromString("fe3199be-aed0-413f-87bb-11260eb63cf1");
++
++    /** Parameter ID for getParameter() / setParameter(): target gain in millibels. */
++    public static final int PARAM_TARGET_GAIN_MB = 0;
++
++    /**
++     * Creates a LoudnessEnhancer and attaches it to the given audio session.
++     *
++     * @param audioSession system wide unique audio session identifier.
++     */
++    public LoudnessEnhancer(int audioSession) {
++        this(0, audioSession);
++    }
++
++    /**
++     * Creates a LoudnessEnhancer with the given priority and attaches it to the audio session.
++     *
++     * @param priority the priority level requested by the application.
++     * @param audioSession system wide unique audio session identifier.
++     */
++    public LoudnessEnhancer(int priority, int audioSession) {
++        super(EFFECT_TYPE_LOUDNESS, EFFECT_TYPE_NULL, priority, audioSession);
++    }
++
++    /**
++     * Sets the target gain of the enhancer.
++     *
++     * @param gainmB the target gain in millibels.
++     */
++    public void setTargetGain(int gainmB) throws IllegalStateException {
++        checkStatus(setParameter(PARAM_TARGET_GAIN_MB, gainmB));
++    }
++
++    /**
++     * Returns the target gain of the enhancer in millibels.
++     */
++    public float getTargetGain() throws IllegalStateException {
++        int[] value = new int[1];
++        checkStatus(getParameter(PARAM_TARGET_GAIN_MB, value));
++        return value[0];
++    }
++}
+diff --git a/core/java/android/service/autofill/AutofillService.java b/core/java/android/service/autofill/AutofillService.java
+new file mode 100644
+index 00000000..ff37bdfb
+--- /dev/null
++++ b/core/java/android/service/autofill/AutofillService.java
+@@ -0,0 +1,37 @@
++/*
++ * jbr [compat API 26]: hand-written overlay (overlay wins over scripts/api-stubgen-classes.py output).
++ * Licensed under the Apache License, Version 2.0.
++ */
++
++package android.service.autofill;
++
++import android.app.Service;
++import android.content.Intent;
++import android.os.CancellationSignal;
++import android.os.IBinder;
++
++/**
++ * jbr [compat API 26]: API shape only. This ROM has no autofill framework, so no client binds this
++ * service and no request is delivered; onBind() returns null.
++ * @hide
++ */
++public abstract class AutofillService extends Service {
++    public static final String SERVICE_INTERFACE = "android.service.autofill.AutofillService";
++    public static final String SERVICE_META_DATA = "android.autofill";
++
++    public void onConnected() {
++    }
++
++    public void onDisconnected() {
++    }
++
++    public abstract void onFillRequest(FillRequest request, CancellationSignal cancellationSignal,
++            FillCallback callback);
++
++    public abstract void onSaveRequest(SaveRequest request, SaveCallback callback);
++
++    @Override
++    public final IBinder onBind(Intent intent) {
++        return null;
++    }
++}
+diff --git a/core/java/android/service/autofill/Dataset.java b/core/java/android/service/autofill/Dataset.java
+new file mode 100644
+index 00000000..afd821ae
+--- /dev/null
++++ b/core/java/android/service/autofill/Dataset.java
+@@ -0,0 +1,44 @@
++/*
++ * jbr [compat API 26]: hand-written overlay (overlay wins over scripts/api-stubgen-classes.py output).
++ * Licensed under the Apache License, Version 2.0.
++ */
++
++package android.service.autofill;
++
++import android.view.autofill.AutofillId;
++import android.view.autofill.AutofillValue;
++import android.widget.RemoteViews;
++
++/**
++ * jbr [compat API 26]: API shape only. Datasets are only sent to an autofill client, which this ROM
++ * does not have, so the Builder keeps nothing.
++ * @hide
++ */
++public final class Dataset {
++    private Dataset() {
++    }
++
++    /**
++     * Builder for {@link Dataset} objects. Every setter is accepted and ignored.
++     * @hide jbr [compat API 26]: stub.
++     */
++    public static final class Builder {
++        public Builder() {
++        }
++
++        public Builder(RemoteViews presentation) {
++        }
++
++        public Builder setValue(AutofillId id, AutofillValue value) {
++            return this;
++        }
++
++        public Builder setValue(AutofillId id, AutofillValue value, RemoteViews presentation) {
++            return this;
++        }
++
++        public Dataset build() {
++            return new Dataset();
++        }
++    }
++}
+diff --git a/core/java/android/service/autofill/FillCallback.java b/core/java/android/service/autofill/FillCallback.java
+new file mode 100644
+index 00000000..82c987b9
+--- /dev/null
++++ b/core/java/android/service/autofill/FillCallback.java
+@@ -0,0 +1,22 @@
++/*
++ * jbr [compat API 26]: hand-written overlay (overlay wins over scripts/api-stubgen-classes.py output).
++ * Licensed under the Apache License, Version 2.0.
++ */
++
++package android.service.autofill;
++
++/**
++ * jbr [compat API 26]: API shape only. No fill request is delivered on this ROM, so the callback
++ * is never handed to an app and both methods do nothing.
++ * @hide
++ */
++public final class FillCallback {
++    private FillCallback() {
++    }
++
++    public void onSuccess(FillResponse response) {
++    }
++
++    public void onFailure(CharSequence message) {
++    }
++}
+diff --git a/core/java/android/service/autofill/FillContext.java b/core/java/android/service/autofill/FillContext.java
+new file mode 100644
+index 00000000..65a403e7
+--- /dev/null
++++ b/core/java/android/service/autofill/FillContext.java
+@@ -0,0 +1,37 @@
++/*
++ * jbr [compat API 26]: hand-written overlay (overlay wins over scripts/api-stubgen-classes.py output).
++ * Licensed under the Apache License, Version 2.0.
++ */
++
++package android.service.autofill;
++
++import android.app.assist.AssistStructure;
++import android.view.autofill.AutofillId;
++
++/**
++ * jbr [compat API 26]: value holder of one request context. Never created on this ROM.
++ * @hide
++ */
++public final class FillContext {
++    private final int mRequestId;
++    private final AssistStructure mStructure;
++    private final AutofillId mFocusedId;
++
++    public FillContext(int requestId, AssistStructure structure, AutofillId focusedId) {
++        mRequestId = requestId;
++        mStructure = structure;
++        mFocusedId = focusedId;
++    }
++
++    public int getRequestId() {
++        return mRequestId;
++    }
++
++    public AssistStructure getStructure() {
++        return mStructure;
++    }
++
++    public AutofillId getFocusedId() {
++        return mFocusedId;
++    }
++}
+diff --git a/core/java/android/service/autofill/FillRequest.java b/core/java/android/service/autofill/FillRequest.java
+new file mode 100644
+index 00000000..adef32a4
+--- /dev/null
++++ b/core/java/android/service/autofill/FillRequest.java
+@@ -0,0 +1,50 @@
++/*
++ * jbr [compat API 26]: hand-written overlay (overlay wins over scripts/api-stubgen-classes.py output).
++ * Licensed under the Apache License, Version 2.0.
++ */
++
++package android.service.autofill;
++
++import android.os.Bundle;
++
++import java.util.Collections;
++import java.util.List;
++
++/**
++ * jbr [compat API 26]: value holder of a fill request. No request is ever delivered on this ROM.
++ * @hide
++ */
++public final class FillRequest {
++    public static final int FLAG_MANUAL_REQUEST = 0x1;
++    public static final int FLAG_COMPATIBILITY_MODE_REQUEST = 0x2;
++    public static final int INVALID_REQUEST_ID = Integer.MIN_VALUE;
++
++    private final int mId;
++    private final List<FillContext> mContexts;
++    private final Bundle mClientState;
++    private final int mFlags;
++
++    public FillRequest(int id, List<FillContext> contexts, Bundle clientState, int flags) {
++        mId = id;
++        mContexts = contexts == null ? Collections.<FillContext>emptyList()
++                : Collections.unmodifiableList(contexts);
++        mClientState = clientState;
++        mFlags = flags;
++    }
++
++    public int getId() {
++        return mId;
++    }
++
++    public List<FillContext> getFillContexts() {
++        return mContexts;
++    }
++
++    public Bundle getClientState() {
++        return mClientState;
++    }
++
++    public int getFlags() {
++        return mFlags;
++    }
++}
+diff --git a/core/java/android/service/autofill/FillResponse.java b/core/java/android/service/autofill/FillResponse.java
+new file mode 100644
+index 00000000..d99a5027
+--- /dev/null
++++ b/core/java/android/service/autofill/FillResponse.java
+@@ -0,0 +1,63 @@
++/*
++ * jbr [compat API 26]: hand-written overlay (overlay wins over scripts/api-stubgen-classes.py output).
++ * Licensed under the Apache License, Version 2.0.
++ */
++
++package android.service.autofill;
++
++import android.os.Bundle;
++import android.view.autofill.AutofillId;
++
++/**
++ * jbr [compat API 26]: API shape only. Responses are only sent to an autofill client, which this ROM
++ * does not have, so the Builder keeps nothing and the getters report defaults.
++ * @hide
++ */
++public final class FillResponse {
++    public static final int FLAG_TRACK_CONTEXT_COMMITED = 0x1;
++    public static final int FLAG_DISABLE_ACTIVITY_ONLY = 0x2;
++
++    private FillResponse() {
++    }
++
++    public int getFlags() {
++        return 0;
++    }
++
++    public int getRequestId() {
++        return 0;
++    }
++
++    /**
++     * Builder for {@link FillResponse} objects. Every setter is accepted and ignored.
++     * @hide jbr [compat API 26]: stub.
++     */
++    public static final class Builder {
++        public Builder() {
++        }
++
++        public Builder addDataset(Dataset dataset) {
++            return this;
++        }
++
++        public Builder setSaveInfo(SaveInfo saveInfo) {
++            return this;
++        }
++
++        public Builder setClientState(Bundle clientState) {
++            return this;
++        }
++
++        public Builder setIgnoredIds(AutofillId... ids) {
++            return this;
++        }
++
++        public Builder setFlags(int flags) {
++            return this;
++        }
++
++        public FillResponse build() {
++            return new FillResponse();
++        }
++    }
++}
+diff --git a/core/java/android/service/autofill/SaveCallback.java b/core/java/android/service/autofill/SaveCallback.java
+new file mode 100644
+index 00000000..d478f58e
+--- /dev/null
++++ b/core/java/android/service/autofill/SaveCallback.java
+@@ -0,0 +1,27 @@
++/*
++ * jbr [compat API 26]: hand-written overlay (overlay wins over scripts/api-stubgen-classes.py output).
++ * Licensed under the Apache License, Version 2.0.
++ */
++
++package android.service.autofill;
++
++import android.content.IntentSender;
++
++/**
++ * jbr [compat API 26]: API shape only. No save request is delivered on this ROM, so the callback
++ * is never handed to an app and all methods do nothing.
++ * @hide
++ */
++public final class SaveCallback {
++    private SaveCallback() {
++    }
++
++    public void onSuccess() {
++    }
++
++    public void onSuccess(IntentSender intentSender) {
++    }
++
++    public void onFailure(CharSequence message) {
++    }
++}
+diff --git a/core/java/android/service/autofill/SaveInfo.java b/core/java/android/service/autofill/SaveInfo.java
+new file mode 100644
+index 00000000..5300ed5f
+--- /dev/null
++++ b/core/java/android/service/autofill/SaveInfo.java
+@@ -0,0 +1,80 @@
++/*
++ * jbr [compat API 26]: hand-written overlay (overlay wins over scripts/api-stubgen-classes.py output).
++ * Licensed under the Apache License, Version 2.0.
++ */
++
++package android.service.autofill;
++
++import android.content.IntentSender;
++import android.view.autofill.AutofillId;
++
++/**
++ * jbr [compat API 26]: API shape only. Save information is only read by an autofill client, which this
++ * ROM does not have, so the Builder keeps nothing except the type and flags it is given.
++ * @hide
++ */
++public final class SaveInfo {
++    public static final int SAVE_DATA_TYPE_GENERIC = 0x0;
++    public static final int SAVE_DATA_TYPE_PASSWORD = 0x01;
++    public static final int SAVE_DATA_TYPE_ADDRESS = 0x02;
++    public static final int SAVE_DATA_TYPE_CREDIT_CARD = 0x04;
++    public static final int SAVE_DATA_TYPE_USERNAME = 0x08;
++    public static final int SAVE_DATA_TYPE_EMAIL_ADDRESS = 0x10;
++
++    public static final int NEGATIVE_BUTTON_STYLE_CANCEL = 0;
++    public static final int NEGATIVE_BUTTON_STYLE_REJECT = 1;
++
++    public static final int FLAG_SAVE_ON_ALL_VIEWS_INVISIBLE = 0x1;
++    public static final int FLAG_DONT_SAVE_ON_FINISH = 0x2;
++    public static final int FLAG_DELAY_SAVE = 0x4;
++
++    private final int mType;
++    private final int mFlags;
++
++    private SaveInfo(int type, int flags) {
++        mType = type;
++        mFlags = flags;
++    }
++
++    public int getType() {
++        return mType;
++    }
++
++    public int getFlags() {
++        return mFlags;
++    }
++
++    /**
++     * Builder for {@link SaveInfo} objects. Only the type and flags are kept.
++     * @hide jbr [compat API 26]: stub.
++     */
++    public static final class Builder {
++        private final int mType;
++        private int mFlags;
++
++        public Builder(int type, AutofillId[] requiredIds) {
++            mType = type;
++        }
++
++        public Builder setOptionalIds(AutofillId[] ids) {
++            return this;
++        }
++
++        public Builder setNegativeAction(int style, IntentSender listener) {
++            return this;
++        }
++
++        public Builder setFlags(int flags) {
++            mFlags = flags;
++            return this;
++        }
++
++        public Builder setTriggerId(AutofillId id) {
++            return this;
++        }
++
++        public SaveInfo build() {
++            return new SaveInfo(mType, mFlags);
++        }
++    }
++}
+diff --git a/core/java/android/service/autofill/SaveRequest.java b/core/java/android/service/autofill/SaveRequest.java
+new file mode 100644
+index 00000000..3f231257
+--- /dev/null
++++ b/core/java/android/service/autofill/SaveRequest.java
+@@ -0,0 +1,34 @@
++/*
++ * jbr [compat API 26]: hand-written overlay (overlay wins over scripts/api-stubgen-classes.py output).
++ * Licensed under the Apache License, Version 2.0.
++ */
++
++package android.service.autofill;
++
++import android.os.Bundle;
++
++import java.util.Collections;
++import java.util.List;
++
++/**
++ * jbr [compat API 26]: value holder of a save request. No request is ever delivered on this ROM.
++ * @hide
++ */
++public final class SaveRequest {
++    private final List<FillContext> mContexts;
++    private final Bundle mClientState;
++
++    public SaveRequest(List<FillContext> fillContexts, Bundle clientState) {
++        mContexts = fillContexts == null ? Collections.<FillContext>emptyList()
++                : Collections.unmodifiableList(fillContexts);
++        mClientState = clientState;
++    }
++
++    public List<FillContext> getFillContexts() {
++        return mContexts;
++    }
++
++    public Bundle getClientState() {
++        return mClientState;
++    }
++}
+diff --git a/core/java/android/telephony/mbms/ServiceInfo.java b/core/java/android/telephony/mbms/ServiceInfo.java
+new file mode 100644
+index 00000000..13b2a277
+--- /dev/null
++++ b/core/java/android/telephony/mbms/ServiceInfo.java
+@@ -0,0 +1,172 @@
++/*
++ * jbr [compat API 28]: hand-written overlay (overlay wins over scripts/api-stubgen-classes.py output).
++ * Licensed under the Apache License, Version 2.0.
++ */
++
++package android.telephony.mbms;
++
++import android.os.Parcel;
++import android.os.Parcelable;
++
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.Date;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import java.util.NoSuchElementException;
++import java.util.Set;
++
++/**
++ * jbr [compat API 28]: describes one service of an MBMS session. Real value type. This ROM has no MBMS
++ * middleware, so an app never receives one from the platform; apps can still construct and parcel it.
++ * @hide
++ */
++public class ServiceInfo implements Parcelable {
++    // arbitrary limit on the number of locale -> name pairs (same as the platform)
++    private static final int MAP_LIMIT = 1000;
++
++    private final Map<Locale, String> names;
++    private final String className;
++    private final List<Locale> locales;
++    private final String serviceId;
++    private final Date sessionStartTime;
++    private final Date sessionEndTime;
++
++    public ServiceInfo(Map<Locale, String> newNames, String newClassName, List<Locale> newLocales,
++            String newServiceId, Date start, Date end) {
++        if (newNames == null || newClassName == null || newLocales == null || newServiceId == null
++                || start == null || end == null) {
++            throw new IllegalArgumentException("Bad ServiceInfo construction");
++        }
++        if (newNames.size() > MAP_LIMIT) {
++            throw new RuntimeException("bad map length " + newNames.size());
++        }
++        if (newLocales.size() > MAP_LIMIT) {
++            throw new RuntimeException("bad list length " + newLocales.size());
++        }
++        names = new HashMap<Locale, String>(newNames);
++        className = newClassName;
++        locales = new ArrayList<Locale>(newLocales);
++        serviceId = newServiceId;
++        sessionStartTime = new Date(start.getTime());
++        sessionEndTime = new Date(end.getTime());
++    }
++
++    private ServiceInfo(Parcel in) {
++        int nameCount = in.readInt();
++        if (nameCount < 0 || nameCount > MAP_LIMIT) {
++            throw new RuntimeException("bad map length " + nameCount);
++        }
++        Map<Locale, String> map = new HashMap<Locale, String>();
++        for (int i = 0; i < nameCount; i++) {
++            Locale locale = (Locale) in.readSerializable();
++            map.put(locale, in.readString());
++        }
++        names = map;
++        className = in.readString();
++        int localeCount = in.readInt();
++        if (localeCount < 0 || localeCount > MAP_LIMIT) {
++            throw new RuntimeException("bad list length " + localeCount);
++        }
++        List<Locale> list = new ArrayList<Locale>();
++        for (int i = 0; i < localeCount; i++) {
++            list.add((Locale) in.readSerializable());
++        }
++        locales = list;
++        serviceId = in.readString();
++        sessionStartTime = new Date(in.readLong());
++        sessionEndTime = new Date(in.readLong());
++    }
++
++    @Override
++    public int describeContents() {
++        return 0;
++    }
++
++    @Override
++    public void writeToParcel(Parcel dest, int flags) {
++        dest.writeInt(names.size());
++        for (Map.Entry<Locale, String> entry : names.entrySet()) {
++            dest.writeSerializable(entry.getKey());
++            dest.writeString(entry.getValue());
++        }
++        dest.writeString(className);
++        dest.writeInt(locales.size());
++        for (Locale locale : locales) {
++            dest.writeSerializable(locale);
++        }
++        dest.writeString(serviceId);
++        dest.writeLong(sessionStartTime.getTime());
++        dest.writeLong(sessionEndTime.getTime());
++    }
++
++    public static final Parcelable.Creator<ServiceInfo> CREATOR = new Parcelable.Creator<ServiceInfo>() {
++        @Override
++        public ServiceInfo createFromParcel(Parcel in) {
++            return new ServiceInfo(in);
++        }
++
++        @Override
++        public ServiceInfo[] newArray(int size) {
++            return new ServiceInfo[size];
++        }
++    };
++
++    /** Returns the name of the service in the given locale; throws if there is none. */
++    public CharSequence getNameForLocale(Locale locale) {
++        String name = names.get(locale);
++        if (name == null) {
++            throw new NoSuchElementException("No name for locale " + locale);
++        }
++        return name;
++    }
++
++    public Set<Locale> getNamedContentLocales() {
++        return Collections.unmodifiableSet(new HashSet<Locale>(names.keySet()));
++    }
++
++    public String getServiceClassName() {
++        return className;
++    }
++
++    public List<Locale> getLocales() {
++        return Collections.unmodifiableList(locales);
++    }
++
++    public String getServiceId() {
++        return serviceId;
++    }
++
++    public Date getSessionStartTime() {
++        return new Date(sessionStartTime.getTime());
++    }
++
++    public Date getSessionEndTime() {
++        return new Date(sessionEndTime.getTime());
++    }
++
++    @Override
++    public boolean equals(Object o) {
++        if (this == o) {
++            return true;
++        }
++        if (!(o instanceof ServiceInfo)) {
++            return false;
++        }
++        ServiceInfo other = (ServiceInfo) o;
++        return names.equals(other.names)
++                && className.equals(other.className)
++                && locales.equals(other.locales)
++                && serviceId.equals(other.serviceId)
++                && sessionStartTime.equals(other.sessionStartTime)
++                && sessionEndTime.equals(other.sessionEndTime);
++    }
++
++    @Override
++    public int hashCode() {
++        return serviceId.hashCode() * 31 + className.hashCode();
++    }
++}
+diff --git a/core/java/android/view/PointerIcon.java b/core/java/android/view/PointerIcon.java
+index bb7ed41a..2f784dc1 100644
+--- a/core/java/android/view/PointerIcon.java
++++ b/core/java/android/view/PointerIcon.java
+@@ -171,6 +171,18 @@ public final class PointerIcon implements Parcelable {
+         return icon;
+     }
+ 
++    /**
++     * jbr [compat API 24]: the platform name of createCustomIcon().
++     *
++     * @param bitmap The bitmap of the icon.
++     * @param hotSpotX The X offset of the pointer hot spot within the bitmap.
++     * @param hotSpotY The Y offset of the pointer hot spot within the bitmap.
++     * @return A pointer icon for this bitmap.
++     */
++    public static PointerIcon create(Bitmap bitmap, float hotSpotX, float hotSpotY) {
++        return createCustomIcon(bitmap, hotSpotX, hotSpotY);
++    }
++
+     /**
+      * Loads a custom pointer icon from an XML resource.
+      * <p>
+diff --git a/core/java/android/view/inspector/PropertyMapper.java b/core/java/android/view/inspector/PropertyMapper.java
+index 5cdad790..3630555f 100644
+--- a/core/java/android/view/inspector/PropertyMapper.java
++++ b/core/java/android/view/inspector/PropertyMapper.java
+@@ -1,9 +1,15 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/* Licensed under the Apache License, Version 2.0. */
+ 
+ package android.view.inspector;
+ 
++import java.util.Set;
++import java.util.function.IntFunction;
++
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [compat API 29]: hand-written overlay of the generated stub (overlay wins over
++ * scripts/api-stubgen-classes.py output). Default behaviour only: nothing in this ROM
++ * maps inspector properties, and no implementor of this interface exists in the tree.
++ * The two enum/flag mappers were added here; the generated methods are unchanged.
+  * @hide
+  */
+ public interface PropertyMapper {
+@@ -19,6 +25,13 @@ public interface PropertyMapper {
+     int mapObject(String p0, int p1);
+     int mapResourceId(String p0, int p1);
+     int mapShort(String p0, int p1);
++
++    /** jbr [compat API 29]: maps an int attribute whose values are names from a mapping. */
++    int mapIntEnum(String name, int attributeId, IntFunction<String> mapping);
++
++    /** jbr [compat API 29]: maps an int attribute whose bits are named by a mapping. */
++    int mapIntFlag(String name, int attributeId, IntFunction<Set<String>> mapping);
++
+     /**
+      * jbr [compat stub]. @hide
+      */
+diff --git a/jbr-compat-classes.list b/jbr-compat-classes.list
+index 6fb0856c..a8ce4831 100644
+--- a/jbr-compat-classes.list
++++ b/jbr-compat-classes.list
+@@ -118,6 +118,11 @@ android/app/job/JobServiceEngine.class
+ android/app/job/JobWorkItem$*.class
+ android/app/job/JobWorkItem.class
+ android/app/role/RoleManager.class
++android/app/slice/Slice$*.class
++android/app/slice/Slice.class
++android/app/slice/SliceItem.class
++android/app/slice/SliceSpec$*.class
++android/app/slice/SliceSpec.class
+ android/app/usage/ConfigurationStats$*.class
+ android/app/usage/ConfigurationStats.class
+ android/app/usage/EventStats$*.class
+@@ -732,6 +737,7 @@ android/media/VolumeShaper$Configuration$Builder.class
+ android/media/VolumeShaper$Configuration.class
+ android/media/VolumeShaper$Operation.class
+ android/media/VolumeShaper.class
++android/media/audiofx/LoudnessEnhancer.class
+ android/media/browse/MediaBrowser$ConnectionCallback.class
+ android/media/browse/MediaBrowser$ItemCallback.class
+ android/media/browse/MediaBrowser$MediaItem.class
+@@ -1037,6 +1043,18 @@ android/security/keystore/Utils$*.class
+ android/security/keystore/Utils.class
+ android/security/keystore/WrappedKeyEntry$*.class
+ android/security/keystore/WrappedKeyEntry.class
++android/service/autofill/AutofillService.class
++android/service/autofill/Dataset$*.class
++android/service/autofill/Dataset.class
++android/service/autofill/FillCallback.class
++android/service/autofill/FillContext.class
++android/service/autofill/FillRequest.class
++android/service/autofill/FillResponse$*.class
++android/service/autofill/FillResponse.class
++android/service/autofill/SaveCallback.class
++android/service/autofill/SaveInfo$*.class
++android/service/autofill/SaveInfo.class
++android/service/autofill/SaveRequest.class
+ android/service/chooser/ChooserTarget$*.class
+ android/service/chooser/ChooserTarget.class
+ android/service/chooser/ChooserTargetService.class
+@@ -1169,6 +1187,8 @@ android/telephony/data/ApnSetting.class
+ android/telephony/emergency/EmergencyNumber.class
+ android/telephony/euicc/EuiccManager$*.class
+ android/telephony/euicc/EuiccManager.class
++android/telephony/mbms/ServiceInfo$*.class
++android/telephony/mbms/ServiceInfo.class
+ android/text/BidiFormatter$Builder.class
+ android/text/BidiFormatter.class
+ android/text/DynamicLayout$Builder.class
+diff --git a/location/java/android/location/LocationManager.java b/location/java/android/location/LocationManager.java
+index b125db99..3eaa0766 100644
+--- a/location/java/android/location/LocationManager.java
++++ b/location/java/android/location/LocationManager.java
+@@ -1553,6 +1553,23 @@ public class LocationManager {
+         if (l != null) removeGpsStatusListener(l);
+     }
+ 
++    /**
++     * jbr compat API 24: GNSS measurements are not delivered on this platform. Registration is refused.
++     *
++     * @hide
++     */
++    public boolean registerGnssMeasurementsCallback(GnssMeasurementsEvent.Callback callback) {
++        return false;
++    }
++
++    /**
++     * jbr compat API 24: nothing can be registered (see registerGnssMeasurementsCallback), so this is a no-op.
++     *
++     * @hide
++     */
++    public void unregisterGnssMeasurementsCallback(GnssMeasurementsEvent.Callback callback) {
++    }
++
+     /**
+      * Removes a GPS status listener.
+      *
+diff --git a/media/java/android/media/RemoteControlClient.java b/media/java/android/media/RemoteControlClient.java
+index fae9a265..27ef5a84 100644
+--- a/media/java/android/media/RemoteControlClient.java
++++ b/media/java/android/media/RemoteControlClient.java
+@@ -398,6 +398,22 @@ public class RemoteControlClient
+ 
+         // only use RemoteControlClient.editMetadata() to get a MetadataEditor instance
+         private MetadataEditor() { }
++
++        // jbr [compat API 19]: keys flagged by addEditableKey(); recorded only, no user-rating path on this ROM
++        private final java.util.HashSet<Integer> mEditableKeys = new java.util.HashSet<Integer>();
++
++        /**
++         * jbr [compat API 19]: flags a metadata key as editable. The key is recorded; no update for it is
++         * delivered on this platform.
++         *
++         * @param key a metadata key, as in MediaMetadataRetriever.METADATA_KEY_*
++         */
++        public synchronized void addEditableKey(int key) {
++            if (mApplied) {
++                return;
++            }
++            mEditableKeys.add(key);
++        }
+         /**
+          * @hide
+          */
+diff --git a/test-runner/src/android/test/mock/MockCursor.java b/test-runner/src/android/test/mock/MockCursor.java
+index eaa491a9..678c0f2b 100644
+--- a/test-runner/src/android/test/mock/MockCursor.java
++++ b/test-runner/src/android/test/mock/MockCursor.java
+@@ -186,6 +186,14 @@ public class MockCursor implements Cursor {
+         throw new UnsupportedOperationException("unimplemented mock method");
+     }
+ 
++    public java.util.List<Uri> getNotificationUris() {
++        throw new UnsupportedOperationException("unimplemented mock method");
++    }
++
++    public void setNotificationUris(ContentResolver cr, java.util.List<Uri> uris) {
++        throw new UnsupportedOperationException("unimplemented mock method");
++    }
++
+     public void setExtras(Bundle extras) {
+         throw new UnsupportedOperationException("unimplemented mock method");
+     }
+-- 
+2.56.1
+

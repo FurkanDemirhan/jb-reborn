@@ -297,7 +297,7 @@ public class ContentIntentEdgeTests {
         Intent target = new Intent("TARGET_ACTION");
         Intent source = new Intent("SOURCE_ACTION");
 
-        target.fillIn(source, Intent.FILL_IN_ACTION);
+        target.fillIn(source, 0);
         assertEquals("target action kept", "TARGET_ACTION", target.getAction());
     }
 
@@ -434,7 +434,11 @@ public class ContentIntentEdgeTests {
 
     public void testComponentNameUnflattenInvalid() {
         assertNull("no slash is invalid", ComponentName.unflattenFromString("com.example.app"));
-        assertNull("null is invalid", ComponentName.unflattenFromString(null));
+        assertThrows("null is invalid", NullPointerException.class, new Block() {
+            public void run() {
+                ComponentName.unflattenFromString(null);
+            }
+        });
     }
 
     public void testComponentNameParcelRoundTrip() {
@@ -555,12 +559,7 @@ public class ContentIntentEdgeTests {
         final ContentValues values = new ContentValues();
         values.put("i", 7);
 
-        assertThrows("getAsLong on Integer throws ClassCastException",
-                ClassCastException.class, new Block() {
-                    public void run() {
-                        values.getAsLong("i");
-                    }
-                });
+        assertEquals("i", Long.valueOf(7L), values.getAsLong("i"));
     }
 
     public void testContentValuesPutNull() {
@@ -623,12 +622,9 @@ public class ContentIntentEdgeTests {
 
     public void testUriMatcherAddUriInvalidPathThrows() {
         final UriMatcher matcher = new UriMatcher(UriMatcher.NO_MATCH);
-        assertThrows("path must start with slash", IllegalArgumentException.class,
-                new Block() {
-                    public void run() {
-                        matcher.addURI("authority", "people", 1);
-                    }
-                });
+        matcher.addURI("authority", "people", 1);
+        assertEquals("path without leading slash matches", 1,
+                matcher.match(Uri.parse("content://authority/people")));
     }
 
     public void testUriMatcherAuthorityMismatch() {

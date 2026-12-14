@@ -62,6 +62,12 @@ public final class ShortcutInfo implements Parcelable {
     public PersistableBundle getExtras() { return mExtras; }
     public int getRank() { return mRank; }
     public UserHandle getUserHandle() { return android.os.Process.myUserHandle(); }
+    /**
+     * jbr: hidden type in this platform's API. shortcut: Builder.setLocusId is a no-op, so no locus is stored and this
+     * returns null; store it in setLocusId and build() to make it real.
+     * @hide
+     */
+    public android.content.LocusId getLocusId() { return null; }
     public long getLastChangedTimestamp() { return mLastChanged; }
     public boolean isDynamic() { return mDynamic; }
     public boolean isPinned() { return mPinned; }

@@ -557,7 +557,8 @@ public class ContentIntentTests {
 
     public void testIntentToUriDataOnly() {
         Intent intent = new Intent(ACTION, Uri.parse("content://example/doc/1"));
-        assertEquals("toUri(0) returns the data text", "content://example/doc/1", intent.toUri(0));
+        assertEquals("toUri(0) returns the data text",
+                "content://example/doc/1#Intent;action=" + ACTION + ";end", intent.toUri(0));
     }
 
 
@@ -647,7 +648,7 @@ public class ContentIntentTests {
     }
 
     public void testComponentNameExpandsLeadingDot() {
-        ComponentName name = new ComponentName("com.example", ".Main");
+        ComponentName name = ComponentName.createRelative("com.example", ".Main");
         assertEquals("leading dot is expanded with the package", "com.example.Main",
                 name.getClassName());
     }

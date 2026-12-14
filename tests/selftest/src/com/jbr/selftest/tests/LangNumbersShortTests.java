@@ -331,9 +331,11 @@ public class LangNumbersShortTests {
         assertSame("valueOf(127) cached", Short.valueOf((short) 127), Short.valueOf((short) 127));
     }
 
-    public void testValueOfShortNotCached() {
-        assertFalse("valueOf(128) not cached", Short.valueOf((short) 128) == Short.valueOf((short) 128));
-        assertFalse("valueOf(-129) not cached", Short.valueOf((short) -129) == Short.valueOf((short) -129));
+    public void testValueOfShortNotCached() throws Exception {
+        // reflection: D8 folds direct Short.valueOf(constant) calls of this test jar into one shared instance
+        java.lang.reflect.Method vo = Short.class.getMethod("valueOf", short.class);
+        assertFalse("valueOf(128) not cached", vo.invoke(null, (short) 128) == vo.invoke(null, (short) 128));
+        assertFalse("valueOf(-129) not cached", vo.invoke(null, (short) -129) == vo.invoke(null, (short) -129));
         assertEquals("valueOf(128) equal value", new Short((short) 128), Short.valueOf((short) 128));
     }
 

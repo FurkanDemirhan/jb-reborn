@@ -1,0 +1,209 @@
+From 2db847cbae7c5242f6a537164ddddd71a259fa46 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <FurkanDemirhan@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 01:00:20 +0300
+Subject: [PATCH] jbr [C82]: Telegram API gaps (AnimatedVectorDrawable.reset,
+ ShortcutInfo.getLocusId, icu NumberFormat.setCurrency /
+ ULocale.getDisplayName, AudioTrack routing + stream callbacks,
+ GLSurfaceView.surfaceRedrawNeededAsync, WindowInsets.inset, TEXT_AUTOSIZING)
+
+Change-Id: Ib2a217f3bdc875b2fcca64f65ff5d06fd393ac5f
+---
+ .../java/android/content/pm/ShortcutInfo.java |  6 +++
+ .../drawable/AnimatedVectorDrawable.java      |  4 ++
+ core/java/android/icu/text/NumberFormat.java  |  3 ++
+ core/java/android/icu/util/ULocale.java       |  2 +
+ core/java/android/view/WindowInsets.java      | 17 +++++++
+ core/java/android/webkit/WebSettings.java     |  6 ++-
+ media/java/android/media/AudioTrack.java      | 48 +++++++++++++++++++
+ opengl/java/android/opengl/GLSurfaceView.java | 11 +++++
+ 8 files changed, 96 insertions(+), 1 deletion(-)
+
+diff --git a/core/java/android/content/pm/ShortcutInfo.java b/core/java/android/content/pm/ShortcutInfo.java
+index 3447edd1..caa603b4 100644
+--- a/core/java/android/content/pm/ShortcutInfo.java
++++ b/core/java/android/content/pm/ShortcutInfo.java
+@@ -62,6 +62,12 @@ public final class ShortcutInfo implements Parcelable {
+     public PersistableBundle getExtras() { return mExtras; }
+     public int getRank() { return mRank; }
+     public UserHandle getUserHandle() { return android.os.Process.myUserHandle(); }
++    /**
++     * jbr: hidden type in this platform's API. shortcut: Builder.setLocusId is a no-op, so no locus is stored and this
++     * returns null; store it in setLocusId and build() to make it real.
++     * @hide
++     */
++    public android.content.LocusId getLocusId() { return null; }
+     public long getLastChangedTimestamp() { return mLastChanged; }
+     public boolean isDynamic() { return mDynamic; }
+     public boolean isPinned() { return mPinned; }
+diff --git a/core/java/android/graphics/drawable/AnimatedVectorDrawable.java b/core/java/android/graphics/drawable/AnimatedVectorDrawable.java
+index 52cc7031..900ff6e6 100644
+--- a/core/java/android/graphics/drawable/AnimatedVectorDrawable.java
++++ b/core/java/android/graphics/drawable/AnimatedVectorDrawable.java
+@@ -115,6 +115,10 @@ public class AnimatedVectorDrawable extends Drawable implements Animatable {
+         return false;
+     }
+ 
++    // jbr [compat API 23]: nothing is animated, so there is no animation state to rewind
++    public void reset() {
++    }
++
+     // jbr [compat API 23]: animation callbacks never fire because nothing is animated (Animatable2 is not implemented on purpose:
+     // an interface from framework-compat.jar cannot be a superinterface of a framework.jar class)
+     public void registerAnimationCallback(Animatable2.AnimationCallback callback) {
+diff --git a/core/java/android/icu/text/NumberFormat.java b/core/java/android/icu/text/NumberFormat.java
+index 35cc5c5c..c1fef60f 100644
+--- a/core/java/android/icu/text/NumberFormat.java
++++ b/core/java/android/icu/text/NumberFormat.java
+@@ -8,6 +8,7 @@
+ 
+ package android.icu.text;
+ 
++import android.icu.util.Currency;
+ import android.icu.util.ULocale;
+ import java.text.FieldPosition;
+ import java.text.ParsePosition;
+@@ -47,4 +48,6 @@ public class NumberFormat extends java.text.Format {
+     public boolean isGroupingUsed() { return mFmt.isGroupingUsed(); }
+     public void setParseIntegerOnly(boolean b) { mFmt.setParseIntegerOnly(b); }
+     public void setRoundingMode(int mode) { mFmt.setRoundingMode(java.math.RoundingMode.valueOf(mode)); }
++    /** jbr [compat API 24]: the delegate takes the java.util.Currency with the same ISO code. */
++    public void setCurrency(Currency theCurrency) { mFmt.setCurrency(java.util.Currency.getInstance(theCurrency.getCurrencyCode())); }
+ }
+diff --git a/core/java/android/icu/util/ULocale.java b/core/java/android/icu/util/ULocale.java
+index 76542aa8..bd257212 100644
+--- a/core/java/android/icu/util/ULocale.java
++++ b/core/java/android/icu/util/ULocale.java
+@@ -37,6 +37,8 @@ public final class ULocale implements java.io.Serializable, Comparable<ULocale>
+     public String getName() { return toString(); }
+     public String getBaseName() { return toString(); }
+     public String toLanguageTag() { return mLocale.toString().replace('_', '-'); }
++    /** jbr [compat API 24]: this locale's name written in displayLocale (java.util.Locale naming). */
++    public String getDisplayName(ULocale displayLocale) { return mLocale.getDisplayName(displayLocale.toLocale()); }
+ 
+     /** Adds the most likely script for the few languages whose script is not Latin; enough for ICUCompat/RTL checks. */
+     public static ULocale addLikelySubtags(ULocale loc) {
+diff --git a/core/java/android/view/WindowInsets.java b/core/java/android/view/WindowInsets.java
+index b38e091f..78d0c34c 100644
+--- a/core/java/android/view/WindowInsets.java
++++ b/core/java/android/view/WindowInsets.java
+@@ -109,6 +109,23 @@ public final class WindowInsets {
+         return new WindowInsets(mSystemWindowInsets, new Rect(), mIsRound, mSystemWindowInsetsConsumed, true);
+     }
+ 
++    /**
++     * jbr [compat API 29]: a copy with the system and stable insets each reduced by the given amounts, clamped at 0.
++     */
++    public WindowInsets inset(int left, int top, int right, int bottom) {
++        if (left < 0 || top < 0 || right < 0 || bottom < 0) {
++            throw new IllegalArgumentException("insets must be non-negative");
++        }
++        return new WindowInsets(insetRect(mSystemWindowInsets, left, top, right, bottom),
++                insetRect(mStableInsets, left, top, right, bottom), mIsRound,
++                mSystemWindowInsetsConsumed, mStableInsetsConsumed);
++    }
++
++    private static Rect insetRect(Rect r, int left, int top, int right, int bottom) {
++        return new Rect(Math.max(r.left - left, 0), Math.max(r.top - top, 0),
++                Math.max(r.right - right, 0), Math.max(r.bottom - bottom, 0));
++    }
++
+     public boolean isConsumed() {
+         return mSystemWindowInsetsConsumed && mStableInsetsConsumed;
+     }
+diff --git a/core/java/android/webkit/WebSettings.java b/core/java/android/webkit/WebSettings.java
+index 2277b370..671fd63f 100644
+--- a/core/java/android/webkit/WebSettings.java
++++ b/core/java/android/webkit/WebSettings.java
+@@ -47,7 +47,11 @@ public abstract class WebSettings {
+          */
+         @Deprecated
+         SINGLE_COLUMN,
+-        NARROW_COLUMNS
++        NARROW_COLUMNS,
++        /**
++         * jbr [compat API 19]: stored and returned; this WebView applies no text autosizing.
++         */
++        TEXT_AUTOSIZING
+     }
+ 
+     /**
+diff --git a/media/java/android/media/AudioTrack.java b/media/java/android/media/AudioTrack.java
+index b7827dc3..b498fe94 100644
+--- a/media/java/android/media/AudioTrack.java
++++ b/media/java/android/media/AudioTrack.java
+@@ -1474,4 +1474,52 @@ public class AudioTrack
+      */
+     public int write(java.nio.ByteBuffer p0, int p1, int p2, long p3) { return write(p0, p1, p2); }
+     // jbr-stubgen end
++
++    /**
++     * jbr [compat API 24]: the routing of this device never changes, so the listener is accepted and never called.
++     * @hide
++     */
++    public void addOnRoutingChangedListener(android.media.AudioRouting.OnRoutingChangedListener listener,
++            android.os.Handler handler) {
++    }
++
++    /**
++     * jbr [compat API 24]: see addOnRoutingChangedListener.
++     * @hide
++     */
++    public void removeOnRoutingChangedListener(android.media.AudioRouting.OnRoutingChangedListener listener) {
++    }
++
++    /**
++     * jbr [compat API 26]: abstract class for stream events of offloaded tracks. This platform never offloads,
++     * so no callback is called.
++     */
++    public abstract static class StreamEventCallback {
++        public void onTearDown(AudioTrack track) { }
++        public void onPresentationEnded(AudioTrack track) { }
++        public void onDataRequest(AudioTrack track, int sizeInFrames) { }
++    }
++
++    /**
++     * jbr [compat API 26]: accepted and never fires (no offloaded playback here). Null arguments are rejected,
++     * as on the platform.
++     */
++    public void registerStreamEventCallback(java.util.concurrent.Executor executor,
++            StreamEventCallback eventCallback) {
++        if (eventCallback == null) {
++            throw new IllegalArgumentException("Illegal null StreamEventCallback");
++        }
++        if (executor == null) {
++            throw new IllegalArgumentException("Illegal null Executor for the StreamEventCallback");
++        }
++    }
++
++    /**
++     * jbr [compat API 26]: see registerStreamEventCallback.
++     */
++    public void unregisterStreamEventCallback(StreamEventCallback eventCallback) {
++        if (eventCallback == null) {
++            throw new IllegalArgumentException("Illegal null StreamEventCallback");
++        }
++    }
+ }
+diff --git a/opengl/java/android/opengl/GLSurfaceView.java b/opengl/java/android/opengl/GLSurfaceView.java
+index 0d397ddc..d1e82d1a 100644
+--- a/opengl/java/android/opengl/GLSurfaceView.java
++++ b/opengl/java/android/opengl/GLSurfaceView.java
+@@ -1983,4 +1983,15 @@ public class GLSurfaceView extends SurfaceView implements SurfaceHolder.Callback
+      */
+     public void surfaceRedrawNeeded(android.view.SurfaceHolder p0) {  }
+     // jbr-stubgen end
++
++    /**
++     * jbr [compat API 26]: the redraw is not awaited (surfaceRedrawNeeded is a no-op here), so finishDrawing
++     * runs at once, before any frame is drawn.
++     */
++    public void surfaceRedrawNeededAsync(SurfaceHolder holder, Runnable finishDrawing) {
++        surfaceRedrawNeeded(holder);
++        if (finishDrawing != null) {
++            finishDrawing.run();
++        }
++    }
+ }
+-- 
+2.56.1
+

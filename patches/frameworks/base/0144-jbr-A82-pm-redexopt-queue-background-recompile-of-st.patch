@@ -1,0 +1,69 @@
+From bb2911870ac6bdb56c171073d1b669065c057510 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <FurkanDemirhan@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 03:58:04 +0300
+Subject: [PATCH] jbr [A82]: pm redexopt (queue background recompile of stale
+ apps)
+
+Change-Id: Ie10e49a44485121dbc2f42c875a1c40eaa56f604
+---
+ cmds/pm/src/com/android/commands/pm/Pm.java | 37 +++++++++++++++++++++
+ 1 file changed, 37 insertions(+)
+
+diff --git a/cmds/pm/src/com/android/commands/pm/Pm.java b/cmds/pm/src/com/android/commands/pm/Pm.java
+index 42c9d34f..f8b9a4ce 100644
+--- a/cmds/pm/src/com/android/commands/pm/Pm.java
++++ b/cmds/pm/src/com/android/commands/pm/Pm.java
+@@ -105,6 +105,11 @@ public final class Pm {
+             return;
+         }
+ 
++        if ("redexopt".equals(op)) {   // jbr [A82]
++            runRedexopt();
++            return;
++        }
++
+         if ("install".equals(op)) {
+             runInstall();
+             return;
+@@ -215,6 +220,38 @@ public final class Pm {
+      * pm list libraries
+      * pm list instrumentation
+      */
++    /**
++     * jbr [A82]: queue a (re)compile of every installed non-system app whose oat is missing or stale (smallest apk first).
++     * The package manager runs them one at a time in the background (A25); apps that are up to date are skipped by performDexOpt.
++     * Run as root/system: `pm redexopt` (init service jbr_redexopt does it after boot when persist.jbr.redexopt=1).
++     */
++    private void runRedexopt() {
++        try {
++            java.util.List<PackageInfo> pkgs = mPm.getInstalledPackages(0, UserHandle.USER_OWNER).getList();
++            final java.util.ArrayList<PackageInfo> todo = new java.util.ArrayList<PackageInfo>();
++            for (PackageInfo pi : pkgs) {
++                if (pi.applicationInfo != null && pi.applicationInfo.sourceDir != null
++                        && pi.applicationInfo.sourceDir.startsWith("/data/app/")) {
++                    todo.add(pi);
++                }
++            }
++            java.util.Collections.sort(todo, new java.util.Comparator<PackageInfo>() {
++                public int compare(PackageInfo a, PackageInfo b) {
++                    long la = new java.io.File(a.applicationInfo.sourceDir).length();
++                    long lb = new java.io.File(b.applicationInfo.sourceDir).length();
++                    return la < lb ? -1 : (la > lb ? 1 : 0);
++                }
++            });
++            for (PackageInfo pi : todo) {
++                mPm.performDexOpt(pi.packageName);
++                System.out.println("queued dexopt: " + pi.packageName);
++            }
++        } catch (RemoteException e) {
++            System.err.println(e.toString());
++            System.err.println(PM_NOT_RUNNING_ERR);
++        }
++    }
++
+     private void runList() {
+         String type = nextArg();
+         if (type == null) {
+-- 
+2.56.1
+

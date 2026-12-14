@@ -187,3 +187,290 @@ new = "  CurrentMethodVisitor visitor(this, context, false);   // jbr [A64]: do 
 assert old in s
 open(p, "w").write(s.replace(old, new, 1))
 PY
+# jbr [A66]: methods with a NULL quick entry point crashed every stack walk (phone, debuggerd: SIGSEGV fault addr 0xfffffff0 in StackVisitor::WalkStack, JavaTimeInstantTests; subagent 1213-145856-90c37):
+#  (a) Instrumentation::GetQuickCodeFor returned the NULL entry point as if it were code (the DCHECK is compiled out) -> GetQuickFrameInfo read the OatQuickMethodHeader before address 0;
+#  (b) ClassLinker::GetQuickOatCodeFor CHECK-aborted on abstract (miranda) methods;
+#  (c) miranda clones made in LinkInterfaceMethods copy the interface method's entry point at link time, which is NULL for interface methods not linked yet: give every miranda a valid entry point
+#      (resolution trampoline for non-abstract default methods, interpreter bridge for abstract ones) before it is installed.
+python3 - "$A" <<'PY'
+import sys
+r = sys.argv[1] + "/runtime/"
+def sub(path, old, new):
+    s = open(r + path).read()
+    assert old in s, (path, old[:60])
+    open(r + path, "w").write(s.replace(old, new, 1))
+sub("instrumentation.cc", "    if (LIKELY(code != class_linker->GetQuickResolutionTrampoline()) &&\n        LIKELY(code != class_linker->GetQuickToInterpreterBridgeTrampoline()) &&",
+    "    if (LIKELY(code != nullptr) &&   // jbr [A66a]\n        LIKELY(code != class_linker->GetQuickResolutionTrampoline()) &&\n        LIKELY(code != class_linker->GetQuickToInterpreterBridgeTrampoline()) &&")
+sub("class_linker.cc", "const void* ClassLinker::GetQuickOatCodeFor(mirror::ArtMethod* method) {\n  CHECK(!method->IsAbstract()) << PrettyMethod(method);",
+    "const void* ClassLinker::GetQuickOatCodeFor(mirror::ArtMethod* method) {\n  if (method->IsAbstract()) {   // jbr [A66b]: abstract (miranda) methods have no code: interpreter bridge instead of a CHECK abort\n    return GetQuickToInterpreterBridge();\n  }")
+sub("class_linker.cc", "  if (!miranda_list.empty()) {\n    int old_method_count = klass->NumVirtualMethods();",
+    "  if (!miranda_list.empty()) {\n    for (size_t mi = 0; mi < miranda_list.size(); ++mi) {   // jbr [A66c]\n      mirror::ArtMethod* mir = miranda_list[mi];\n      if (mir->GetEntryPointFromQuickCompiledCode() == nullptr) {\n        mir->SetEntryPointFromQuickCompiledCode(mir->IsAbstract() ? GetQuickToInterpreterBridgeTrampoline() : GetQuickResolutionTrampoline());\n      }\n    }\n    int old_method_count = klass->NumVirtualMethods();")
+PY
+# jbr [A67]: ClassLinker::FindOatMethodFor CHECK-aborted when a virtual method (a miranda clone) is not in its declaring class's virtual methods, and the abort message's PrettyMethod()
+#  crashed itself (phone, r332 tombstone, subagent 1213-151148-9ca02). Return "no oat method" instead (callers fall back to the interpreter bridge) and log raw pointers only.
+python3 - "$A" <<'PY'
+import sys
+p = sys.argv[1] + "/runtime/class_linker.cc"
+s = open(p).read()
+old = "    CHECK(found) << \"Didn't find oat method index for virtual method: \" << PrettyMethod(method);\n  }\n  DCHECK_EQ(oat_method_index,"
+new = "    if (!found) {   // jbr [A67]\n      LOG(WARNING) << \"FindOatMethodFor: method \" << method << \" class \" << declaring_class << \" dex_idx \" << method->GetDexMethodIndex() << \" miranda \" << method->IsMiranda();\n      return false;\n    }\n  }\n  DCHECK_EQ(oat_method_index,"
+assert old in s
+open(p, "w").write(s.replace(old, new, 1))
+PY
+# jbr [A72]: default methods of a SUB-interface did not override the abstract miranda of the super-interface method that the superclass had already inherited (IntStream.builder()/concat() ->
+#  AbstractMethodError Spliterator.tryAdvance(Consumer)). Post-pass in LinkInterfaceMethods, see the C++ comment.
+python3 - "$A" <<'PY'
+import sys
+p = sys.argv[1] + "/runtime/class_linker.cc"
+s = open(p).read()
+anchor = "  if (!miranda_list.empty()) {\n    for (size_t mi = 0; mi < miranda_list.size(); ++mi) {   // jbr [A66c]"
+assert anchor in s
+code = r'''
+  {   // jbr [A72]: a DEFAULT method of a sub-interface must replace the ABSTRACT miranda of its super-interface method in every interface method array and vtable slot
+      // (Streams.IntStreamBuilderImpl extends AbstractStreamBuilderImpl implements Spliterator [abstract tryAdvance(Consumer) miranda inherited from the superclass] and gets the NEW
+      // interface Spliterator.OfInt whose default tryAdvance(Consumer) must win: AbstractMethodError in IntStream.builder()/concat()).
+    bool jbr_vtable_changed = false;
+    for (size_t i = 0; i < ifcount; ++i) {
+      mirror::Class* jbr_if_i = iftable->GetInterface(i);
+      mirror::ObjectArray<mirror::ArtMethod>* jbr_arr_i = iftable->GetMethodArray(i);
+      if (jbr_arr_i == nullptr) {
+        continue;
+      }
+      for (int32_t j = 0; j < jbr_arr_i->GetLength(); ++j) {
+        mirror::ArtMethod* cur = jbr_arr_i->GetWithoutChecks(j);
+        if (cur == nullptr || !cur->GetDeclaringClass()->IsInterface()) {   // abstract OR default miranda of a super-interface
+          continue;
+        }
+        MethodNameAndSignatureComparator jbr_cmp(jbr_if_i->GetVirtualMethod(j)->GetInterfaceMethodIfProxy());
+        mirror::ArtMethod* better = nullptr;
+        for (size_t k = 0; k < ifcount && better == nullptr; ++k) {
+          mirror::Class* jbr_if_k = iftable->GetInterface(k);
+          mirror::ObjectArray<mirror::ArtMethod>* jbr_arr_k = iftable->GetMethodArray(k);
+          if (jbr_arr_k == nullptr || !jbr_if_i->IsAssignableFrom(jbr_if_k)) {   // k == i is allowed: the interface's own default replaces an inherited abstract miranda
+            continue;
+          }
+          for (size_t t = 0; t < jbr_if_k->NumVirtualMethods(); ++t) {
+            mirror::ArtMethod* km = jbr_if_k->GetVirtualMethod(t);
+            if (!km->IsAbstract() && jbr_cmp.HasSameNameAndSignature(km->GetInterfaceMethodIfProxy())) {
+              mirror::ArtMethod* cand = jbr_arr_k->GetWithoutChecks(t);
+              if (cand != nullptr && !cand->IsAbstract() && cand != cur) {
+                better = cand;
+              } else if (cand != nullptr && cand->IsAbstract() && cur->GetDeclaringClass() != jbr_if_k &&
+                         cur->GetDeclaringClass()->IsAssignableFrom(jbr_if_k)) {
+                // the vtable search of LinkInterfaceMethods matched the abstract miranda inherited from the superclass for the sub-interface method as well (IntStreamBuilderImpl):
+                // there is no default miranda yet, make one from the sub-interface default method
+                for (mirror::ArtMethod* mir : miranda_list) {
+                  if (mir != cur && !mir->IsAbstract() && jbr_cmp.HasSameNameAndSignature(mir->GetInterfaceMethodIfProxy())) {
+                    better = mir;
+                    break;
+                  }
+                }
+                if (better == nullptr) {
+                  better = down_cast<mirror::ArtMethod*>(km->Clone(self));
+                  if (UNLIKELY(better == nullptr)) {
+                    CHECK(self->IsExceptionPending());  // OOME.
+                    return false;
+                  }
+                  miranda_list.push_back(better);
+                }
+              }
+              break;
+            }
+          }
+        }
+        if (better == nullptr) {
+          continue;
+        }
+        for (size_t a = 0; a < ifcount; ++a) {
+          mirror::ObjectArray<mirror::ArtMethod>* jbr_arr = iftable->GetMethodArray(a);
+          if (jbr_arr == nullptr) {
+            continue;
+          }
+          for (int32_t y = 0; y < jbr_arr->GetLength(); ++y) {
+            if (jbr_arr->GetWithoutChecks(y) == cur) {
+              jbr_arr->SetWithoutChecks<false>(y, better);
+            }
+          }
+        }
+        for (size_t ii = 0; ii < mirror::Class::kImtSize; ++ii) {   // the IMT may point at the replaced miranda (FindMethodFromCode trusts it unless it is the conflict method)
+          if (out_imt->GetReference(ii) == cur) {
+            out_imt->SetReference(ii, runtime->GetImtConflictMethod());
+          }
+        }
+        for (int32_t v = 0; v < vtable->GetLength(); ++v) {
+          if (vtable->GetWithoutChecks(v) == cur) {
+            if (!jbr_vtable_changed && klass->GetSuperClass() != nullptr && vtable.Get() == klass->GetSuperClass()->GetVTable()) {
+              vtable.Assign(vtable->CopyOf(self, vtable->GetLength()));   // never modify the superclass' vtable
+              if (UNLIKELY(vtable.Get() == nullptr)) {
+                CHECK(self->IsExceptionPending());  // OOME.
+                return false;
+              }
+            }
+            jbr_vtable_changed = true;
+            vtable->SetWithoutChecks<false>(v, better);
+          }
+        }
+        for (size_t mi = 0; mi < miranda_list.size(); ++mi) {
+          if (miranda_list[mi] == cur) {
+            bool dup = false;
+            for (size_t m2 = 0; m2 < miranda_list.size(); ++m2) {
+              dup = dup || miranda_list[m2] == better;
+            }
+            if (dup) {
+              miranda_list.erase(miranda_list.begin() + mi);
+              --mi;
+            } else {
+              miranda_list[mi] = better;
+            }
+          }
+        }
+      }
+    }
+    if (jbr_vtable_changed) {
+      klass->SetVTable(vtable.Get());
+    }
+  }
+'''
+open(p, "w").write(s.replace(anchor, code + "\n" + anchor, 1))
+PY
+# jbr [A68] (REMOVED 2026-12-13): not compiling interface default methods was a workaround for the java.time crash; A69 is the real fix, so default methods are compiled again.
+# jbr [A69] ROOT CAUSE of the java.time crash (phone log 2026-12-13: "Class 'java.time.LocalDateTime' does not implement interface 'ChronoLocalDateTime' in call to ChronoLocalDateTime.toEpochSecond",
+#  thrown with an unexpected pending exception, abort in the throw-location stack walk): Class::FindVirtualMethodForInterface indexes the iftable method array with method->GetMethodIndex().
+#  A dex-cache entry can hold a MIRANDA clone (declaring class = the interface, but method_index_ = the vtable index of the implementing class, set in LinkInterfaceMethods) instead of the
+#  interface's own method; the index is then out of range for the interface's method array: ObjectArray::Get throws ArrayIndexOutOfBounds (pending) and returns NULL -> ICCE thrown on top -> abort.
+#  Map a miranda back to the interface's own method (same dex method index in the declaring interface) before indexing.
+python3 - "$A" <<'PY'
+import sys
+p = sys.argv[1] + "/runtime/mirror/class-inl.h"
+s = open(p).read()
+old = "  // TODO cache to improve lookup speed\n  int32_t iftable_count = GetIfTableCount();\n  IfTable* iftable = GetIfTable();\n  for (int32_t i = 0; i < iftable_count; i++) {\n    if (iftable->GetInterface(i) == declaring_class) {\n      return iftable->GetMethodArray(i)->Get(method->GetMethodIndex());"
+new = "  if (method->IsMiranda()) {   // jbr [A69]: see patch-art.sh\n    for (size_t vi = 0, vn = declaring_class->NumVirtualMethods(); vi < vn; ++vi) {\n      ArtMethod* decl = declaring_class->GetVirtualMethod(vi);\n      if (decl->GetDexMethodIndex() == method->GetDexMethodIndex()) {\n        method = decl;\n        break;\n      }\n    }\n  }\n  // TODO cache to improve lookup speed\n  int32_t iftable_count = GetIfTableCount();\n  IfTable* iftable = GetIfTable();\n  for (int32_t i = 0; i < iftable_count; i++) {\n    if (iftable->GetInterface(i) == declaring_class) {\n      return iftable->GetMethodArray(i)->Get(method->GetMethodIndex());"
+assert old in s
+open(p, "w").write(s.replace(old, new, 1))
+PY
+# jbr [A77]: per-method AOT selection for dex2oat (custom "selective AOT": full 'speed' oat of a 60 MB app is 300 MB and the compiled app code breaks (A45)).
+#   JBR_COMPILE_INCLUDE=<file>: only methods whose "pkg.Class.method" starts with one of the lines are compiled (others stay in the interpreter);
+#   JBR_COMPILE_EXCLUDE=<file>: methods starting with one of the lines are never compiled (bisecting compiled-code bugs).  '#' lines are comments.
+python3 - "$A" <<'PY'
+import sys
+p = sys.argv[1] + "/compiler/driver/compiler_driver.cc"
+s = open(p).read()
+anchor = "void CompilerDriver::CompileMethod(const DexFile::CodeItem* code_item, uint32_t access_flags,"
+assert s.count(anchor) == 1
+helper = r'''// jbr [A77]: method selection lists (see patch-art.sh)
+static std::vector<std::string>* JbrLoadList(const char* env) {
+  const char* path = getenv(env);
+  if (path == nullptr || path[0] == 0) {
+    return nullptr;
+  }
+  std::vector<std::string>* list = new std::vector<std::string>();
+  FILE* f = fopen(path, "r");
+  if (f == nullptr) {
+    LOG(FATAL) << "cannot open " << env << "=" << path;
+  }
+  char line[1024];
+  while (fgets(line, sizeof(line), f) != nullptr) {
+    size_t n = strlen(line);
+    while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r' || line[n - 1] == ' ')) {
+      line[--n] = 0;
+    }
+    if (n > 0 && line[0] != '#') {
+      list->push_back(line);
+    }
+  }
+  fclose(f);
+  LOG(INFO) << "jbr " << env << ": " << list->size() << " entries from " << path;
+  return list;
+}
+
+static bool JbrMethodWanted(uint32_t method_idx, const DexFile& dex_file) {
+  static std::vector<std::string>* include = JbrLoadList("JBR_COMPILE_INCLUDE");
+  static std::vector<std::string>* exclude = JbrLoadList("JBR_COMPILE_EXCLUDE");
+  if (include == nullptr && exclude == nullptr) {
+    return true;
+  }
+  std::string name = PrettyMethod(method_idx, dex_file, false);
+  if (exclude != nullptr) {
+    for (const std::string& e : *exclude) {
+      if (name.compare(0, e.size(), e) == 0) {
+        return false;
+      }
+    }
+  }
+  if (include != nullptr) {
+    for (const std::string& i : *include) {
+      if (name.compare(0, i.size(), i) == 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return true;
+}
+
+'''
+s = s.replace(anchor, helper + anchor, 1)
+old = "    bool compile = compilation_enabled &&\n"
+assert s.count(old) == 1
+s = s.replace(old, "    bool compile = compilation_enabled && JbrMethodWanted(method_idx, dex_file) &&   // jbr [A77]\n", 1)
+open(p, "w").write(s)
+PY
+# jbr [A78]: ROOT CAUSE of "compiled app code breaks" (A45, found 2026-12-13 by bisecting ChatGPT with A77 lists: class jtm0.put = `invoke-super AbstractMap.put` inside a LinkedHashMap subclass; R8 names a higher ancestor in
+#  invoke-super, the real super class (HashMap) overrides it): ART 5.1 IsFastInvoke sharpened such a call to the RESOLVED method (AbstractMap.put) instead of the super class's vtable entry. Only sharpen when the
+#  direct super class' vtable entry at that index IS the resolved method.
+python3 - "$A" <<'PY'
+import sys
+p = sys.argv[1] + "/compiler/driver/compiler_driver-inl.h"
+s = open(p).read()
+old = "      (methods_class->GetVTableEntry(resolved_method->GetMethodIndex()) == resolved_method) &&\n      !resolved_method->IsAbstract();"
+new = ("      (methods_class->GetVTableEntry(resolved_method->GetMethodIndex()) == resolved_method) &&\n      !resolved_method->IsAbstract() &&\n"
+       "      referrer_class->GetSuperClass() != nullptr &&   // jbr [A78]\n"
+       "      resolved_method->GetMethodIndex() < referrer_class->GetSuperClass()->GetVTableLength() &&\n"
+       "      referrer_class->GetSuperClass()->GetVTableEntry(resolved_method->GetMethodIndex()) == resolved_method;")
+assert s.count(old) == 1
+open(p, "w").write(s.replace(old, new, 1))
+PY
+# the Makefile has no header dependencies: make every translation unit that includes the patched header rebuild
+grep -rl 'compiler_driver-inl.h' $A/compiler $A/dex2oat $A/runtime 2>/dev/null | xargs touch
+# jbr [A81]: upstream ART fixes after 5.1.1_r38 (scripts/art/upstream-fixes/README.md)
+for f in "$(cd "$(dirname "$0")" && pwd)"/upstream-fixes/*.patch; do
+  patch -p1 -s -d "$A" < "$f" || { echo "A81: $f failed"; exit 1; }
+done
+# jbr [A83]: JLS 12.4.2 (Java 8): initializing a CLASS first initializes the superinterfaces that declare default methods. ART 5.1 predates default methods and only initialized the super CLASS, so a default method
+#  of an interface ran with the interface still uninitialized and read its static fields as null (Kotlin/Compose: MonotonicFrameClock.getKey() default returns the interface constant INSTANCE -> null key ->
+#  "Parameter specified as non-null is null: ContinuationInterceptor$DefaultImpls.minusKey, parameter key" in 15 corpus apps incl. F-Droid; since the baseline art36).
+python3 - "$A" <<'PY'
+import sys
+p = sys.argv[1] + "/runtime/class_linker.cc"
+s = open(p).read()
+anchor = "  const size_t num_static_fields = klass->NumStaticFields();\n  if (num_static_fields > 0) {\n    const DexFile::ClassDef* dex_class_def = klass->GetClassDef();\n    CHECK(dex_class_def != nullptr);"
+assert s.count(anchor) == 1
+code = r'''  if (!klass->IsInterface() && can_init_parents) {   // jbr [A83]: superinterfaces with default methods are initialized before the class (JLS 12.4.2 step 7, Java 8)
+    for (int32_t jbr_i = 0; jbr_i < klass->GetIfTableCount(); ++jbr_i) {
+      mirror::Class* jbr_if = klass->GetIfTable()->GetInterface(jbr_i);
+      if (jbr_if->IsInitialized()) {
+        continue;
+      }
+      bool jbr_has_default = false;
+      for (size_t jbr_m = 0, jbr_n = jbr_if->NumVirtualMethods(); jbr_m < jbr_n; ++jbr_m) {
+        if (!jbr_if->GetVirtualMethod(jbr_m)->IsAbstract()) {
+          jbr_has_default = true;
+          break;
+        }
+      }
+      if (!jbr_has_default) {
+        continue;
+      }
+      StackHandleScope<1> jbr_hs(self);
+      Handle<mirror::Class> jbr_handle_if(jbr_hs.NewHandle(jbr_if));
+      if (!InitializeClass(jbr_handle_if, can_init_statics, true)) {
+        ObjectLock<mirror::Class> jbr_lock(self, klass);
+        klass->SetStatus(mirror::Class::kStatusError, self);
+        return false;
+      }
+    }
+  }
+
+'''
+open(p, "w").write(s.replace(anchor, code + anchor, 1))
+PY

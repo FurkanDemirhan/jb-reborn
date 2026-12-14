@@ -15,13 +15,30 @@ args = ("-v " if a.v else "") + " ".join(c for c in a.classes.split(",") if c)
 out = ""
 if a.phone:
     subprocess.run(["adb", "push", JAR, "/data/local/tmp/jbrselftest.jar"], check=True, capture_output=True)
-    p = subprocess.run(["adb", "shell", "CLASSPATH=/data/local/tmp/jbrselftest.jar app_process %s /system/bin com.jbr.selftest.Main %s" % (a.rt, args)], capture_output=True, text=True, timeout=a.timeout)
-    out = p.stdout + p.stderr
+    # same chunking + crash-resume as the QEMU path
+    names = [c for c in a.classes.split(",") if c] or sorted(f[:-5] for f in os.listdir(os.path.join(R, "tests/selftest/src/com/jbr/selftest/tests")) if f.endswith("Tests.java"))
+    skips = []
+    for c0 in range(0, len(names), 20):
+        todo = names[c0:c0 + 20]
+        for rnd in range(40):
+            cmd = "CLASSPATH=/data/local/tmp/jbrselftest.jar app_process %s /system/bin com.jbr.selftest.Main -v %s %s; echo SELFTEST_EXIT=$?" % (a.rt, " ".join("-skip=" + x for x in skips), " ".join(todo))
+            out_i = subprocess.run(["adb", "shell", cmd], capture_output=True, text=True, timeout=a.timeout).stdout.replace("\r", "")
+            out += out_i + "\n"
+            if re.search(r"SELFTEST_EXIT=0\b", out_i) or not todo: break
+            done = set(re.findall(r"JBRTEST CLASS (\w+) pass=", out_i))
+            runs = re.findall(r"JBRTEST RUN (\w+)\.(\w+)", out_i); res = set(re.findall(r"JBRTEST (?:PASS|FAIL|ERROR|SKIP) (\w+\.\w+)", out_i))
+            last = [r for r in runs if "%s.%s" % r not in res]
+            if not last: break
+            skips.append("%s#%s" % last[-1]); out += "JBRTEST CRASH %s.%s: native crash, test skipped\n" % last[-1]
+            todo = [c for c in todo if c not in done]
+    if not a.v: out = "\n".join(l for l in out.split("\n") if not l.startswith("JBRTEST PASS") and not l.startswith("JBRTEST RUN"))
 else:
     disk = os.path.join(R, "artifacts/selftest/disk.img")
+    import shutil   # SELFTEST_EXTRA=path1,path2: extra files (apks) put on the test disk next to the jar (/mnt/corpus/<basename>)
+    for i, x in enumerate(filter(None, os.environ.get("SELFTEST_EXTRA", "").split(","))): shutil.copy(x, os.path.join(R, "artifacts/selftest/extra_%d" % i))
     subprocess.run(["docker", "run", "--rm", "--platform", "linux/amd64", "-v", R + "/artifacts/selftest:/o", "alpine", "sh", "-c",
                     "apk add -q dosfstools mtools sfdisk >/dev/null; rm -f /o/disk.img; truncate -s 40M /o/disk.img; echo 'start=2048, type=c' | sfdisk -q /o/disk.img; "
-                    "mkfs.vfat -F 32 -n SELFTEST --offset 2048 /o/disk.img >/dev/null; mcopy -i /o/disk.img@@1M /o/jbrselftest.jar ::/"], check=True, capture_output=True)
+                    "mkfs.vfat -F 32 -n SELFTEST --offset 2048 /o/disk.img >/dev/null; mcopy -i /o/disk.img@@1M /o/jbrselftest.jar ::/" + "".join("; mcopy -i /o/disk.img@@1M /o/extra_%d ::/%s" % (i, os.path.basename(x)) for i, x in enumerate(filter(None, os.environ.get("SELFTEST_EXTRA", "").split(","))))], check=True, capture_output=True)
     os.environ["QEMU_IMAGES"] = os.path.join(R, "artifacts/qemu_art")
     os.environ["QEMU_DRIVES"] = "-drive file=%s,format=raw,if=none,id=corp,readonly=on -device virtio-blk-device,drive=corp" % disk
     sys.path.insert(0, os.path.join(R, "scripts")); import qemu_lib

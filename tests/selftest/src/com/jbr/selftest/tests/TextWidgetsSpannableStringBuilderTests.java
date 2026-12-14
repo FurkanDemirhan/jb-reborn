@@ -343,8 +343,8 @@ public class TextWidgetsSpannableStringBuilderTests {
         SpannableStringBuilder b = new SpannableStringBuilder("hello");
         Object low = new Object();
         Object high = new Object();
-        b.setSpan(low, 0, 5, Spanned.SPAN_INCLUSIVE_INCLUSIVE | 0x01000000);
-        b.setSpan(high, 0, 5, Spanned.SPAN_INCLUSIVE_INCLUSIVE | 0x02000000);
+        b.setSpan(low, 0, 5, Spanned.SPAN_INCLUSIVE_INCLUSIVE | (1 << Spanned.SPAN_PRIORITY_SHIFT));
+        b.setSpan(high, 0, 5, Spanned.SPAN_INCLUSIVE_INCLUSIVE | (2 << Spanned.SPAN_PRIORITY_SHIFT));
         Object[] found = b.getSpans(0, 5, Object.class);
         assertEquals("two spans", 2, found.length);
         assertSame("highest priority first", high, found[0]);

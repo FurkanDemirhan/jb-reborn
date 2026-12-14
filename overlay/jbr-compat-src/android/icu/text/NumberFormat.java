@@ -8,6 +8,7 @@
 
 package android.icu.text;
 
+import android.icu.util.Currency;
 import android.icu.util.ULocale;
 import java.text.FieldPosition;
 import java.text.ParsePosition;
@@ -47,4 +48,6 @@ public class NumberFormat extends java.text.Format {
     public boolean isGroupingUsed() { return mFmt.isGroupingUsed(); }
     public void setParseIntegerOnly(boolean b) { mFmt.setParseIntegerOnly(b); }
     public void setRoundingMode(int mode) { mFmt.setRoundingMode(java.math.RoundingMode.valueOf(mode)); }
+    /** jbr [compat API 24]: the delegate takes the java.util.Currency with the same ISO code. */
+    public void setCurrency(Currency theCurrency) { mFmt.setCurrency(java.util.Currency.getInstance(theCurrency.getCurrencyCode())); }
 }

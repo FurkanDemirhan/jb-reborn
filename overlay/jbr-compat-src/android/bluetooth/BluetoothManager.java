@@ -30,6 +30,13 @@ public final class BluetoothManager {
         return mAdapter;
     }
 
+    /**
+     * jbr [compat API 18]: GATT (BLE) servers are not supported on this platform, so this returns null.
+     */
+    public BluetoothGattServer openGattServer(Context context, BluetoothGattServerCallback callback) {
+        return null;
+    }
+
     public int getConnectionState(BluetoothDevice device, int profile) {
         return BluetoothProfile.STATE_DISCONNECTED;
     }

@@ -64,6 +64,13 @@ public class Calendar implements java.io.Serializable, Cloneable, Comparable<Cal
     public boolean after(Object when) { return when instanceof Calendar && getTimeInMillis() > ((Calendar) when).getTimeInMillis(); }
     public int compareTo(Calendar o) { long a = getTimeInMillis(), b = o.getTimeInMillis(); return a < b ? -1 : a == b ? 0 : 1; }
     public int getDayOfWeekType(int dayOfWeek) { return dayOfWeek == SATURDAY || dayOfWeek == SUNDAY ? WEEKEND : WEEKDAY; }
+    /** jbr [compat API 24]: only the gregorian calendar exists on this ROM. */
+    public static String[] getKeywordValuesForLocale(String key, ULocale locale, boolean commonlyUsed) {
+        return "calendar".equals(key) ? new String[] { "gregorian" } : new String[0];
+    }
+    /** jbr [compat API 24]: weekend = Saturday/Sunday (ICU's per-locale weekend table is not shipped). */
+    public boolean isWeekend() { return getDayOfWeekType(get(DAY_OF_WEEK)) == WEEKEND; }
+    public boolean isWeekend(Date date) { Calendar c = (Calendar) clone(); c.setTime(date); return c.isWeekend(); }
     public int fieldDifference(Date when, int field) {
         int n = 0; long t = when.getTime();
         java.util.Calendar c = (java.util.Calendar) mCal.clone();

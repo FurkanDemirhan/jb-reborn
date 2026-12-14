@@ -441,7 +441,7 @@ public class NetUriEdgeTests {
     }
 
     public void testUriBuilderAuthorityWithPort() {
-        assertEquals("built", "http://c:80/b", Uri.parse("http://a/b").buildUpon().authority("c:80").build().toString());
+        assertEquals("built", "http://c%3A80/b", Uri.parse("http://a/b").buildUpon().authority("c:80").build().toString());
     }
 
     public void testUriBuilderEncodedAuthority() {
@@ -460,7 +460,7 @@ public class NetUriEdgeTests {
     public void testUriBuilderOpaquePart() {
         Uri u = new Uri.Builder().scheme("mailto").opaquePart("a@b").build();
         assertTrue("opaque", u.isOpaque());
-        assertEquals("toString", "mailto:a@b", u.toString());
+        assertEquals("toString", "mailto:a%40b", u.toString());
     }
 
     public void testUriBuilderOpaquePartWithFragment() {
@@ -508,7 +508,7 @@ public class NetUriEdgeTests {
 
     public void testUriFromPartsNoFragment() {
         Uri u = Uri.fromParts("mailto", "a@b", null);
-        assertEquals("toString", "mailto:a@b", u.toString());
+        assertEquals("toString", "mailto:a%40b", u.toString());
         assertNull("fragment", u.getFragment());
     }
 

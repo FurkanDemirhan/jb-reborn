@@ -37,6 +37,8 @@ public final class ULocale implements java.io.Serializable, Comparable<ULocale> 
     public String getName() { return toString(); }
     public String getBaseName() { return toString(); }
     public String toLanguageTag() { return mLocale.toString().replace('_', '-'); }
+    /** jbr [compat API 24]: this locale's name written in displayLocale (java.util.Locale naming). */
+    public String getDisplayName(ULocale displayLocale) { return mLocale.getDisplayName(displayLocale.toLocale()); }
 
     /** Adds the most likely script for the few languages whose script is not Latin; enough for ICUCompat/RTL checks. */
     public static ULocale addLikelySubtags(ULocale loc) {

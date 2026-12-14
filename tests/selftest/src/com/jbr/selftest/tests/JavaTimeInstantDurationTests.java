@@ -1,5 +1,6 @@
 package com.jbr.selftest.tests;
 
+import java.time.DateTimeException;
 import java.time.DayOfWeek;
 import java.time.Duration;
 import java.time.Instant;
@@ -127,7 +128,7 @@ public class JavaTimeInstantDurationTests {
     }
 
     public void testInstantMaxPlusSecondsOverflows() {
-        assertThrows("Instant.MAX.plusSeconds(1)", ArithmeticException.class, new Block() {
+        assertThrows("Instant.MAX.plusSeconds(1)", DateTimeException.class, new Block() {
             public void run() throws Throwable {
                 Instant.MAX.plusSeconds(1);
             }
@@ -135,7 +136,7 @@ public class JavaTimeInstantDurationTests {
     }
 
     public void testInstantMinMinusSecondsOverflows() {
-        assertThrows("Instant.MIN.minusSeconds(1)", ArithmeticException.class, new Block() {
+        assertThrows("Instant.MIN.minusSeconds(1)", DateTimeException.class, new Block() {
             public void run() throws Throwable {
                 Instant.MIN.minusSeconds(1);
             }
@@ -143,7 +144,7 @@ public class JavaTimeInstantDurationTests {
     }
 
     public void testInstantPlusDurationOverflows() {
-        assertThrows("Instant.MAX.plus(1s)", ArithmeticException.class, new Block() {
+        assertThrows("Instant.MAX.plus(1s)", DateTimeException.class, new Block() {
             public void run() throws Throwable {
                 Instant.MAX.plus(Duration.ofSeconds(1));
             }
@@ -294,7 +295,7 @@ public class JavaTimeInstantDurationTests {
 
     public void testDurationBetweenInstants() {
         assertEquals("between 1.000000500 and 3.000000200",
-                Duration.ofSeconds(1, 700000000),
+                Duration.ofSeconds(1, 999999700),
                 Duration.between(Instant.ofEpochSecond(1, 500), Instant.ofEpochSecond(3, 200)));
     }
 
@@ -448,7 +449,7 @@ public class JavaTimeInstantDurationTests {
     }
 
     public void testChronoUnitMillisBetween() {
-        assertEquals("MILLIS between EPOCH and 1.0005s", 1500L,
+        assertEquals("MILLIS between EPOCH and 1.0005s", 1000L,
                 ChronoUnit.MILLIS.between(Instant.EPOCH, Instant.ofEpochSecond(1, 500000)));
     }
 

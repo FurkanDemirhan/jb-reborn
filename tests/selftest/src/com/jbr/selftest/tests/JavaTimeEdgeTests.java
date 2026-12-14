@@ -200,8 +200,11 @@ public class JavaTimeEdgeTests {
     }
 
     public void testLocalDateTimeOfEpochSecondNormalizesNano() {
-        assertEquals("nano overflow is normalized", LocalDateTime.of(1970, 1, 1, 0, 0, 1, 500000000),
-                LocalDateTime.ofEpochSecond(0, 1500000000, ZoneOffset.UTC));
+        assertThrows("nano out of range is rejected", DateTimeException.class, new Block() {
+            public void run() {
+                LocalDateTime.ofEpochSecond(0, 1500000000, ZoneOffset.UTC);
+            }
+        });
     }
 
     public void testLocalDateTimeAtZoneKeepsLocalFields() {
