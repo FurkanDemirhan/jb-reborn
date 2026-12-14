@@ -24,9 +24,17 @@ run build-fingerprint  $A getprop ro.build.fingerprint
 run ls-system          $A 'ls -l / /system /system/lib /system/lib/hw /system/vendor /system/vendor/lib 2>/dev/null'
 run sensors            $A 'dumpsys sensorservice | head -60'
 run wifi-bt            $A 'ls /sys/class/net; getprop | grep -iE "wifi|wlan|bt\."; lsmod | grep -iE "wlan|8188|8723|bcm|mlan|rtl|ath"'
+run dmesg              $A 'dmesg 2>/dev/null | head -400'
+run iomem              $A 'cat /proc/iomem 2>/dev/null | head -80'
+run hal-libs           $A 'ls -l /system/lib/hw /vendor/lib/hw /system/vendor/lib/hw 2>/dev/null'
 run root-state         $A 'id; which su; getprop ro.secure; getprop ro.debuggable; getprop ro.boot.verifiedbootstate; getprop ro.boot.flash.locked'
 adb pull /proc/config.gz "$OUT/config.gz" >/dev/null 2>&1 && echo "== kernel config.gz pulled"
+# PRIVACY: this folder is meant to be shared with the people/agents who port the device -> drop serials, IMEI, MACs, accounts, fingerprints of the owner
+for f in "$OUT"/*.txt; do
+  sed -E -e 's/(serialno|serial|imei|meid|esn|android_id|bt\.addr|wifi\.addr|macaddr)([^]]*\]: \[)[^]]+/\1\2<redacted>/I' \
+         -e 's/([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/<mac>/g' -e 's/[0-9]{15}/<imei?>/g' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+done
 echo; echo "Done: $OUT"; echo "Chip:    $(grep -m1 -iE 'hardware|model name' $OUT/cpuinfo.txt)"
 echo "Android: $(grep -m1 ro.build.version.release $OUT/getprop.txt)  SDK: $(grep -m1 ro.build.version.sdk $OUT/getprop.txt)"
-echo "Device:  $(grep -m1 ro.product.model $OUT/getprop.txt)  board: $(grep -m1 ro.board.platform $OUT/getprop.txt)"
-echo "Boot lock: $(grep -E 'flash.locked|verifiedbootstate' $OUT/root-state.txt | tr '\n' ' ')"
+echo "ABI:     $(grep -m1 ro.product.cpu.abi\] $OUT/getprop.txt)   Platform: $(grep -m1 'ro.board.platform' $OUT/getprop.txt)"
+echo "Next: sh scripts/port/dump-partitions.sh   (back up boot/recovery/system first), then python3 scripts/port/gen-device-tree.py $OUT --boot <dump>/boot.img"

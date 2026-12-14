@@ -47,6 +47,12 @@ This repo is the **umbrella**: it does not contain the AOSP source. Our changes 
 Not hosted: AOSP sources, reference trees, **Samsung proprietary blobs and flashable images** (extract the blobs from your own phone with `publish/extract-blobs.sh`), app APKs.
 Related repo: device tree [`android_device_samsung_goldenve3g`](https://github.com/FurkanDemirhan/android_device_samsung_goldenve3g). Release assets (patch bundle, manifests, ART tree diff): see the *Releases* page.
 
+## Port it to your own device
+JB-Reborn is meant to travel: only a small device layer is per-device. **[docs/PORTING.md](docs/PORTING.md)** is the step-by-step guide (is the device a candidate, backup, finding or *creating* sources for obscure devices, build, flash, bring-up, tuning), and
+**[docs/PORTING-QUICKSTART-PROMPT.md](docs/PORTING-QUICKSTART-PROMPT.md)** is a prompt you can paste into an AI coding agent (Claude Code, Gemini CLI, ...) to run the whole process with you.
+Helper scripts (read-only unless stated): `scripts/port/setup.sh` (checks your PC), `collect-device-info.sh` (fact sheet over adb, redacts serials/IMEI), `dump-partitions.sh` (backup, needs root/recovery),
+`bootimg.py` (inspect/unpack boot.img, prints BoardConfig lines), `gen-device-tree.py` (draft device tree from the fact sheet).
+
 ## Build it yourself
 1. Read **[docs/BUILD-ART-IMAGE.md](docs/BUILD-ART-IMAGE.md)** (step by step: `repo sync` → `scripts/apply-patches` → `scripts/setup-aosp-art.sh` → ART runtime build → system image → flash).
 2. Requirements: Docker (on macOS via Colima + Rosetta; see [docs/01-build-environment.md](docs/01-build-environment.md)), ~200 GB disk (case-sensitive filesystem), 32+ GB RAM recommended, an x86_64 container (the 4.2.2 host tools are 32-bit-era; we ported them to x86_64).
