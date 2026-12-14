@@ -6,10 +6,27 @@ a Java 8 library (java.time, streams, `java.nio.file`, …), Android 5–10 fram
 
 `Build.VERSION.SDK_INT` stays **17** by design. Nothing newer than Android 10 is targeted.
 
-## Status (2026-12-09)
-* Latest image: **r27** (r26 + refreshed CA certificates). It boots on the phone and in QEMU.
-* App corpus (375 open-source apps, run in QEMU): **~315 launch cleanly** (install + start + no crash + window in front); most of the rest need a real GPU (the emulator only has GLES 1), Bluetooth LE, or API 30+.
-* Self-test suite (`tests/selftest`, ~80K lines, runs on the ROM itself): ~7,700 checks pass; known failures are tracked in `docs/HANDOFF.md`.
+## Why this project exists
+Phones like the Galaxy S3 Mini VE (2013, dual-core Cortex-A9, 1 GB RAM) still work: the screen, radio, battery and sensors are fine. What killed them is **software**: the vendor stopped at Android 4.2.2, and today most apps need Android 5+ (many need 8+), a newer TLS stack, current root certificates and a runtime that can execute modern code. Newer community ROMs rarely exist for such hardware (no kernel/GPU support, not enough RAM for a stock modern Android), so the phone ends up in a drawer.
+
+JB-Reborn takes the opposite route to a "port": keep the **original, known-good base** (AOSP 4.2.2, the vendor kernel and GPU stack, the Holo UI, a ~100 MB-class footprint) and **bring the modern world to it** — the ART 5.1 runtime with its optimizing compiler, a Java 8 library, Android 5-10 framework APIs, native-library shims and refreshed certificates/time zones.
+
+**Why it matters**
+* **Less e-waste, longer hardware life.** A usable second life for a device that would otherwise be thrown away; the same recipe applies to other old devices (the memory tuner, ART fixes and compat layer are device agnostic; only a small device tree is per-device).
+* **Modern open-source apps on old phones.** F-Droid-style apps, messengers, a browser and even large apps run (the corpus has 375 apps, ~317 launch cleanly in the emulator), instead of "this app requires Android 5.0".
+* **Security basics for old devices.** Current CA roots, TLS 1.2, time-zone data, and recent kernel fixes can be shipped without waiting for a vendor that no longer exists.
+* **Access and affordability.** Cheap or hand-me-down hardware stays useful for students, schools and low-income users; no Google account or services are needed.
+* **Privacy and independence.** The whole system is open source and inspectable, with no vendor telemetry, and it does not depend on a company's support window.
+* **Compatibility as a method, not a hack.** Every change is a small patch with a reason, a cost (RAM/size/boot time) and a test; there is an on-device self-test suite (~10,000 checks) and an app corpus, and everything can be reproduced **in QEMU without a phone**. That makes the work reviewable and reusable.
+* **Upstream-quality findings.** Along the way we found and fixed real ART 5.1 bugs (default-method dispatch, interface initialization, a wrongly sharpened `invoke-super`, ...) that affect modern R8-compiled apps and are documented so others can reuse them.
+* **Preservation and learning.** It shows how far an old Android can be modernized with a small team, documents the pitfalls (build logs, decisions, performance numbers), and keeps a piece of mobile history running.
+
+**What it is not:** it is not a modern Android (`SDK_INT` stays 17, apps that need a real GPU, Bluetooth LE or API 30+ features do not all work), and it is experimental — see the status below.
+
+## Status (2026-12-14)
+* Latest image: **r61** (ART fixes A72-A86, Android 5-10 API gap batches, memory tuner, AOT compile policy). It boots on the phone and in QEMU.
+* App corpus (375 open-source apps, run in QEMU): **~317 launch cleanly** (install + start + no crash + window in front); most of the rest need a real GPU (the emulator only has GLES 1), Bluetooth LE, or API 30+.
+* Self-test suite (`tests/selftest`, ~80K lines, runs on the ROM itself): ~10,100 checks pass; known failures are tracked in `docs/HANDOFF.md`.
 * **Known open bugs:** `StrictMath.*` natives return wrong values (`Math.*` is fine); a native crash in `OffsetDateTime`/`LocalDateTime.toInstant` after other java.time code ran; BLE stack missing; `android.icu` is only partly implemented.
 * **Experimental. Flashing can brick your phone. You do it at your own risk.** Back up EFS/NVM/modem first.
 
@@ -20,7 +37,7 @@ This repo is the **umbrella**: it does not contain the AOSP source. Our changes 
 |---|---|
 | `patches/<project>/*.patch` | our commits for each AOSP project (git-am format) — the source of truth |
 | `overlay/` | files that belong to no AOSP git project |
-| `kernel-patches/` | device-independent kernel patch library (kernel itself: upstream `zvihell/android_kernel_samsung_goldenve3g`) |
+| `kernel-patches/` | device-independent kernel patch library (kernel itself: our fork [`FurkanDemirhan/android_kernel_samsung_goldenve3g`](https://github.com/FurkanDemirhan/android_kernel_samsung_goldenve3g), upstream source + `jbr_goldenve3g_defconfig`) |
 | `publish/` | manifests (`local_manifests/jbr.xml`, `manifests/default.xml`), `art/aosp-art.diff.xz` (the ART 5.1 tree as a diff), blob-extraction helper, secrets audit |
 | `scripts/` | build/test tooling: `dsh` (container shell), `apply-patches`, `setup-aosp-art.sh`, `art/*` (ART build + image), `corpus-*`, `compat-selftest.py`, `subagent` (AI reviewer tooling) |
 | `tests/selftest/` | on-device self-test suite |
