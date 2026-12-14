@@ -9,12 +9,12 @@ a Java 8 library (java.time, streams, `java.nio.file`, …), Android 5–10 fram
 ## Why this project exists
 Phones like the Galaxy S3 Mini VE (2013, dual-core Cortex-A9, 1 GB RAM) still work: the screen, radio, battery and sensors are fine. What killed them is **software**: the vendor stopped at Android 4.2.2, and today most apps need Android 5+ (many need 8+), a newer TLS stack, current root certificates and a runtime that can execute modern code. Newer community ROMs rarely exist for such hardware (no kernel/GPU support, not enough RAM for a stock modern Android), so the phone ends up in a drawer.
 
-JB-Reborn takes the opposite route to a "port": keep the **original, known-good base** (AOSP 4.2.2, the vendor kernel and GPU stack, the Holo UI, a ~100 MB-class footprint) and **bring the modern world to it** — the ART 5.1 runtime with its optimizing compiler, a Java 8 library, Android 5-10 framework APIs, native-library shims and refreshed certificates/time zones.
+JB-Reborn takes the opposite route to a "port": keep the **original, known-good base** (AOSP 4.2.2, the vendor kernel and GPU stack, the Holo UI, a small footprint) and **bring the modern world to it** — the ART 5.1 runtime with its optimizing compiler, a Java 8 library, Android 5-10 framework APIs, native-library shims and refreshed certificates/time zones.
 
 **Why it matters**
 * **Less e-waste, longer hardware life.** A usable second life for a device that would otherwise be thrown away; the same recipe applies to other old devices (the memory tuner, ART fixes and compat layer are device agnostic; only a small device tree is per-device).
 * **Modern open-source apps on old phones.** F-Droid-style apps, messengers, a browser and even large apps run (the corpus has 375 apps, ~317 launch cleanly in the emulator), instead of "this app requires Android 5.0".
-* **Security basics for old devices.** Current CA roots, TLS 1.2, time-zone data, and recent kernel fixes can be shipped without waiting for a vendor that no longer exists.
+* **Security basics for old devices.** Current CA roots, TLS 1.2, time-zone data, and kernel security fixes can be backported without waiting for a vendor that no longer exists.
 * **Access and affordability.** Cheap or hand-me-down hardware stays useful for students, schools and low-income users; no Google account or services are needed.
 * **Privacy and independence.** The whole system is open source and inspectable, with no vendor telemetry, and it does not depend on a company's support window.
 * **Compatibility as a method, not a hack.** Every change is a small patch with a reason, a cost (RAM/size/boot time) and a test; there is an on-device self-test suite (~10,000 checks) and an app corpus, and everything can be reproduced **in QEMU without a phone**. That makes the work reviewable and reusable.
