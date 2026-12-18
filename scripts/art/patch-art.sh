@@ -474,3 +474,40 @@ code = r'''  if (!klass->IsInterface() && can_init_parents) {   // jbr [A83]: su
 '''
 open(p, "w").write(s.replace(anchor, code + anchor, 1))
 PY
+
+# jbr [A91]: ProfileFile::LoadFile kept `prevData = &curData` where curData is a loop-scoped local (dangling pointer, undefined behaviour in the top-K bucket logic; dex2oat --profile-file segfaulted at startup on a real 160 KB profile).
+python3 - "$A" <<'PY'
+import sys
+p = sys.argv[1] + "/runtime/profiler.cc"
+s = open(p).read()
+a = "  const ProfileData* prevData = nullptr;\n"
+b = "    double topKPercentage = (prevData != nullptr) && (prevData->GetCount() == count)\n      ? prevData->GetTopKUsedPercentage()\n"
+c = "    prevData = &curData;\n"
+assert s.count(a) == 1 and s.count(b) == 1 and s.count(c) == 1
+s = s.replace(a, "  ProfileData prevData;   // jbr [A91]: a copy (the old pointer dangled)\n  bool havePrev = false;\n", 1)
+s = s.replace(b, "    double topKPercentage = havePrev && (prevData.GetCount() == count)\n      ? prevData.GetTopKUsedPercentage()\n", 1)
+s = s.replace(c, "    prevData = curData;\n    havePrev = true;\n", 1)
+open(p, "w").write(s)
+PY
+
+# jbr [A92]: the 5.1 sampler opens its profile with O_RDWR only (the file had to be created by installd, which we do not do): create it (0664, owner = app uid; system_server and installd must read it, it holds method names only) so a usable profile appears by itself;
+# /data/dalvik-cache/profiles is mode 1773 (sticky) in init.rc, so apps can create their own file but not touch others'.
+python3 - "$A" <<'PY'
+import sys
+p = sys.argv[1] + "/runtime/profiler.cc"
+s = open(p).read()
+a = "  int fd = open(full_name.c_str(), O_RDWR);\n"
+assert s.count(a) == 1
+open(p, "w").write(s.replace(a, "  int fd = open(full_name.c_str(), O_RDWR | O_CREAT, 0664);   // jbr [A92]\n  if (fd >= 0) {\n    fchmod(fd, 0664);   // jbr [A92]: the app umask (077) would make it unreadable for system_server\n  }\n", 1))
+PY
+# jbr [A89]: invoke-super on an interface default that the named interface only inherits (Temporal.super.range -> TemporalAccessor.range) threw
+#  NoSuchMethodError: LocalTime/LocalDateTime.range() of a time field crashed. ResolveMethod searched the interface's own methods only.
+python3 - "$A" <<'PY'
+import sys
+p = sys.argv[1] + "/runtime/class_linker.cc"
+s = open(p).read()
+old = "      case kSuper:  // Fall-through.\n      case kVirtual:\n        resolved = klass->FindVirtualMethod(name, signature);\n        break;\n    }\n  }\n"
+new = old + "  if (resolved == nullptr && type == kSuper && klass->IsInterface()) {   // jbr [A89]\n    resolved = klass->FindInterfaceMethod(dex_file.StringDataByIdx(method_id.name_idx_), dex_file.GetMethodSignature(method_id));\n  }\n"
+assert s.count(old) == 1
+open(p, "w").write(s.replace(old, new, 1))
+PY

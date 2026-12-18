@@ -31,12 +31,12 @@ public class GraphicsOutlineTests {
 
     public void testNewOutlineHasZeroRadius() {
         Outline outline = new Outline();
-        assertEquals("new Outline radius", 0.0f, outline.getRadius(), 0.0f);
+        assertEquals("new Outline radius", Float.NEGATIVE_INFINITY, outline.getRadius(), 0.0f);   // Android 10 RADIUS_UNDEFINED
     }
 
     public void testNewOutlineCannotClip() {
         Outline outline = new Outline();
-        assertFalse("new Outline canClip", outline.canClip());
+        assertTrue("new Outline canClip", outline.canClip());   // Android 10: only a convex path cannot clip
     }
 
     public void testNewOutlineGetRectReturnsFalse() {
@@ -77,7 +77,7 @@ public class GraphicsOutlineTests {
         source.setEmpty();
         Outline copy = new Outline(source);
         assertTrue("copy of empty is empty", copy.isEmpty());
-        assertFalse("copy of empty cannot clip", copy.canClip());
+        assertTrue("copy of empty cannot clip", copy.canClip());   // Android 10: only a convex path cannot clip
     }
 
     public void testCopyConstructorDeepCopiesRect() {
@@ -127,7 +127,7 @@ public class GraphicsOutlineTests {
         target.setRect(0, 0, 10, 10);
         target.set(new Outline());
         assertTrue("target becomes empty", target.isEmpty());
-        assertFalse("target cannot clip", target.canClip());
+        assertTrue("target cannot clip", target.canClip());   // Android 10: only a convex path cannot clip
         assertFalse("target getRect", target.getRect(new Rect()));
     }
 
@@ -240,7 +240,7 @@ public class GraphicsOutlineTests {
         outline.setRoundRect(0, 0, 10, 10, 4.0f);
         outline.setRect(0, 0, 0, 10);
         assertTrue("invalid rect is empty", outline.isEmpty());
-        assertEquals("invalid rect clears radius", 0.0f, outline.getRadius(), 0.0f);
+        assertEquals("invalid rect clears radius", Float.NEGATIVE_INFINITY, outline.getRadius(), 0.0f);   // Android 10 RADIUS_UNDEFINED
     }
 
     // --- getRect ---
@@ -374,7 +374,7 @@ public class GraphicsOutlineTests {
         Outline outline = new Outline();
         outline.setRoundRect(0, 0, 10, 10, 2.0f);
         outline.setRoundRect(0, 0, 0, 10, 2.0f);
-        assertEquals("invalid round rect radius", 0.0f, outline.getRadius(), 0.0f);
+        assertEquals("invalid round rect radius", Float.NEGATIVE_INFINITY, outline.getRadius(), 0.0f);   // Android 10 RADIUS_UNDEFINED
     }
 
     public void testSetRoundRectCanClip() {
@@ -441,7 +441,7 @@ public class GraphicsOutlineTests {
         outline.setOval(0, 0, 10, 10);
         outline.setOval(10, 0, 0, 10);
         assertTrue("invalid oval is empty", outline.isEmpty());
-        assertEquals("invalid oval clears radius", 0.0f, outline.getRadius(), 0.0f);
+        assertEquals("invalid oval clears radius", Float.NEGATIVE_INFINITY, outline.getRadius(), 0.0f);   // Android 10 RADIUS_UNDEFINED
     }
 
     public void testSetOvalCanClip() {
@@ -463,7 +463,7 @@ public class GraphicsOutlineTests {
         Outline outline = new Outline();
         outline.setRoundRect(0, 0, 10, 10, 4.0f);
         outline.setEmpty();
-        assertEquals("setEmpty clears radius", 0.0f, outline.getRadius(), 0.0f);
+        assertEquals("setEmpty clears radius", Float.NEGATIVE_INFINITY, outline.getRadius(), 0.0f);   // Android 10 RADIUS_UNDEFINED
     }
 
     public void testSetEmptyMakesGetRectFalse() {
@@ -477,7 +477,7 @@ public class GraphicsOutlineTests {
         Outline outline = new Outline();
         outline.setRect(0, 0, 10, 10);
         outline.setEmpty();
-        assertFalse("setEmpty canClip", outline.canClip());
+        assertTrue("setEmpty canClip", outline.canClip());   // Android 10: only a convex path cannot clip
     }
 
     // --- setConvexPath ---

@@ -1,0 +1,1494 @@
+From 14032939b3c580c62158761a0028c6dff08678a7 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 16 Dec 2026 15:42:11 +0300
+Subject: [PATCH] compat(gemini): r90-next staged packages (display mode, codec
+ info, zen policy, bubbles, activity, thumbnails, nested scroll, RenderNode,
+ instant apps)
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Change-Id: I4b291f31cbc644b92fb051feaf68f740924d6fee
+---
+ core/java/android/app/Activity.java           |  24 +-
+ core/java/android/app/ActivityManager.java    |  45 +++-
+ core/java/android/app/Notification.java       | 227 +++++++++++++-----
+ .../java/android/app/NotificationManager.java |  64 +++--
+ .../java/android/content/ContentResolver.java |  35 ++-
+ .../android/content/pm/PackageManager.java    |  14 +-
+ core/java/android/graphics/RenderNode.java    | 158 +++++++-----
+ core/java/android/view/Display.java           | 102 ++++++--
+ core/java/android/view/View.java              | 162 +++++++++++--
+ media/java/android/media/AudioTrack.java      |  17 ++
+ media/java/android/media/MediaCodecInfo.java  | 127 ++++++----
+ 11 files changed, 736 insertions(+), 239 deletions(-)
+
+diff --git a/core/java/android/app/Activity.java b/core/java/android/app/Activity.java
+index 4fa852f8..f557d79c 100644
+--- a/core/java/android/app/Activity.java
++++ b/core/java/android/app/Activity.java
+@@ -5441,13 +5441,17 @@ public class Activity extends ContextThemeWrapper
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.transition.TransitionManager getContentTransitionManager() { return null; }
++    public android.transition.TransitionManager getContentTransitionManager() { return mJbrContentTransitionManager; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+     public int getMaxNumPictureInPictureActions() { return 0; }
+     private android.media.session.MediaController mJbrMediaController;
++    private android.transition.TransitionManager mJbrContentTransitionManager;
++    private android.app.SharedElementCallback mJbrEnterSharedElementCallback;
++    private android.app.SharedElementCallback mJbrExitSharedElementCallback;
++    private android.app.ActivityManager.TaskDescription mJbrTaskDescription;
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -5567,7 +5571,7 @@ public class Activity extends ContextThemeWrapper
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.view.ActionMode onWindowStartingActionMode(android.view.ActionMode.Callback p0, int p1) { return null; }
++    public android.view.ActionMode onWindowStartingActionMode(android.view.ActionMode.Callback p0, int p1) { return onWindowStartingActionMode(p0); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -5617,17 +5621,17 @@ public class Activity extends ContextThemeWrapper
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setContentTransitionManager(android.transition.TransitionManager p0) {  }
++    public void setContentTransitionManager(android.transition.TransitionManager p0) { mJbrContentTransitionManager = p0; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setEnterSharedElementCallback(android.app.SharedElementCallback p0) {  }
++    public void setEnterSharedElementCallback(android.app.SharedElementCallback p0) { mJbrEnterSharedElementCallback = p0; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setExitSharedElementCallback(android.app.SharedElementCallback p0) {  }
++    public void setExitSharedElementCallback(android.app.SharedElementCallback p0) { mJbrExitSharedElementCallback = p0; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -5658,12 +5662,18 @@ public class Activity extends ContextThemeWrapper
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setTaskDescription(android.app.ActivityManager.TaskDescription p0) {  }
++    public void setTaskDescription(android.app.ActivityManager.TaskDescription p0) { mJbrTaskDescription = p0; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setTurnScreenOn(boolean p0) {  }
++    public void setTurnScreenOn(boolean p0) {
++        Window w = getWindow();
++        if (w != null) {
++            if (p0) w.addFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
++            else w.clearFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
++        }
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/app/ActivityManager.java b/core/java/android/app/ActivityManager.java
+index 91788d9b..0b98ad07 100644
+--- a/core/java/android/app/ActivityManager.java
++++ b/core/java/android/app/ActivityManager.java
+@@ -2143,23 +2143,44 @@ public class ActivityManager {
+      */
+     public static class TaskDescription implements android.os.Parcelable {
+         private static final class JbrCreator implements android.os.Parcelable.Creator<android.app.ActivityManager.TaskDescription> {
+-            public android.app.ActivityManager.TaskDescription createFromParcel(android.os.Parcel in) { return new TaskDescription(); }
++            public android.app.ActivityManager.TaskDescription createFromParcel(android.os.Parcel in) {
++                TaskDescription td = new TaskDescription();
++                td.readFromParcel(in);
++                return td;
++            }
+             public android.app.ActivityManager.TaskDescription[] newArray(int size) { return new android.app.ActivityManager.TaskDescription[size]; }
+         }
+         public static final android.os.Parcelable.Creator<android.app.ActivityManager.TaskDescription> CREATOR = new JbrCreator();
+-        public TaskDescription(String p0, android.graphics.Bitmap p1, int p2) { }
+-        public TaskDescription(String p0, int p1, int p2) { }
+-        public TaskDescription(String p0, android.graphics.Bitmap p1) { }
+-        public TaskDescription(String p0, int p1) { }
+-        public TaskDescription(String p0) { }
++        private String mLabel;
++        private android.graphics.Bitmap mIcon;
++        private int mColorPrimary;
++        public TaskDescription(String p0, android.graphics.Bitmap p1, int p2) { mLabel = p0; mIcon = p1; mColorPrimary = p2; }
++        public TaskDescription(String p0, int p1, int p2) { mLabel = p0; mColorPrimary = p2; }
++        public TaskDescription(String p0, android.graphics.Bitmap p1) { mLabel = p0; mIcon = p1; }
++        public TaskDescription(String p0, int p1) { mLabel = p0; }
++        public TaskDescription(String p0) { mLabel = p0; }
+         public TaskDescription() { }
+-        public TaskDescription(android.app.ActivityManager.TaskDescription p0) { }
++        public TaskDescription(android.app.ActivityManager.TaskDescription p0) {
++            if (p0 != null) {
++                mLabel = p0.mLabel;
++                mIcon = p0.mIcon;
++                mColorPrimary = p0.mColorPrimary;
++            }
++        }
+         public int describeContents() { return 0; }
+-        public android.graphics.Bitmap getIcon() { return null; }
+-        public String getLabel() { return null; }
+-        public int getPrimaryColor() { return 0; }
+-        public void readFromParcel(android.os.Parcel p0) {  }
+-        public void writeToParcel(android.os.Parcel p0, int p1) {  }
++        public android.graphics.Bitmap getIcon() { return mIcon; }
++        public String getLabel() { return mLabel; }
++        public int getPrimaryColor() { return mColorPrimary; }
++        public void readFromParcel(android.os.Parcel p0) {
++            mLabel = p0.readInt() > 0 ? p0.readString() : null;
++            mIcon = p0.readInt() > 0 ? android.graphics.Bitmap.CREATOR.createFromParcel(p0) : null;
++            mColorPrimary = p0.readInt();
++        }
++        public void writeToParcel(android.os.Parcel p0, int p1) {
++            if (mLabel != null) { p0.writeInt(1); p0.writeString(mLabel); } else { p0.writeInt(0); }
++            if (mIcon != null) { p0.writeInt(1); mIcon.writeToParcel(p0, p1); } else { p0.writeInt(0); }
++            p0.writeInt(mColorPrimary);
++        }
+     }
+     // jbr-stubgen-classes end
+ 
+diff --git a/core/java/android/app/Notification.java b/core/java/android/app/Notification.java
+index 0bbf5224..e5fa619b 100644
+--- a/core/java/android/app/Notification.java
++++ b/core/java/android/app/Notification.java
+@@ -2851,69 +2851,136 @@ public class Notification implements Parcelable
+      */
+     public static final class BubbleMetadata implements android.os.Parcelable {
+         private static final class JbrCreator implements android.os.Parcelable.Creator<android.app.Notification.BubbleMetadata> {
+-            public android.app.Notification.BubbleMetadata createFromParcel(android.os.Parcel in) { return new BubbleMetadata(); }
++            public android.app.Notification.BubbleMetadata createFromParcel(android.os.Parcel in) { return new BubbleMetadata(in); }
+             public android.app.Notification.BubbleMetadata[] newArray(int size) { return new android.app.Notification.BubbleMetadata[size]; }
+         }
+         public static final android.os.Parcelable.Creator<android.app.Notification.BubbleMetadata> CREATOR = new JbrCreator();
++        private android.app.PendingIntent mIntent;
++        private android.app.PendingIntent mDeleteIntent;
++        private android.graphics.drawable.Icon mIcon;
++        private int mDesiredHeight;
++        private int mDesiredHeightResId;
++        private boolean mAutoExpandBubble;
++        private boolean mSuppressNotification;
++        private BubbleMetadata() { }
++        private BubbleMetadata(android.os.Parcel in) {
++            mIntent = (android.app.PendingIntent) in.readParcelable(android.app.PendingIntent.class.getClassLoader());
++            mDeleteIntent = (android.app.PendingIntent) in.readParcelable(android.app.PendingIntent.class.getClassLoader());
++            mIcon = (android.graphics.drawable.Icon) in.readParcelable(android.graphics.drawable.Icon.class.getClassLoader());
++            mDesiredHeight = in.readInt();
++            mDesiredHeightResId = in.readInt();
++            mAutoExpandBubble = in.readInt() != 0;
++            mSuppressNotification = in.readInt() != 0;
++        }
+         public int describeContents() { return 0; }
+-        public boolean getAutoExpandBubble() { return false; }
+-        public android.app.PendingIntent getDeleteIntent() { return null; }
+-        public int getDesiredHeight() { return 0; }
+-        public int getDesiredHeightResId() { return 0; }
+-        public android.graphics.drawable.Icon getIcon() { return null; }
+-        public android.app.PendingIntent getIntent() { return null; }
+-        public boolean isNotificationSuppressed() { return false; }
+-        public void writeToParcel(android.os.Parcel p0, int p1) {  }
++        public boolean getAutoExpandBubble() { return mAutoExpandBubble; }
++        public android.app.PendingIntent getDeleteIntent() { return mDeleteIntent; }
++        public int getDesiredHeight() { return mDesiredHeight; }
++        public int getDesiredHeightResId() { return mDesiredHeightResId; }
++        public android.graphics.drawable.Icon getIcon() { return mIcon; }
++        public android.app.PendingIntent getIntent() { return mIntent; }
++        public boolean isNotificationSuppressed() { return mSuppressNotification; }
++        public void writeToParcel(android.os.Parcel p0, int p1) {
++            p0.writeParcelable(mIntent, p1);
++            p0.writeParcelable(mDeleteIntent, p1);
++            p0.writeParcelable(mIcon, p1);
++            p0.writeInt(mDesiredHeight);
++            p0.writeInt(mDesiredHeightResId);
++            p0.writeInt(mAutoExpandBubble ? 1 : 0);
++            p0.writeInt(mSuppressNotification ? 1 : 0);
++        }
+         /**
+          * jbr [compat stub]. @hide
+          */
+         public static final class Builder {
++            private final BubbleMetadata mMeta = new BubbleMetadata();
+             public Builder() { }
+-            public android.app.Notification.BubbleMetadata build() { return null; }
+-            public android.app.Notification.BubbleMetadata.Builder setAutoExpandBubble(boolean p0) { return this; }
+-            public android.app.Notification.BubbleMetadata.Builder setDeleteIntent(android.app.PendingIntent p0) { return this; }
+-            public android.app.Notification.BubbleMetadata.Builder setDesiredHeight(int p0) { return this; }
+-            public android.app.Notification.BubbleMetadata.Builder setDesiredHeightResId(int p0) { return this; }
+-            public android.app.Notification.BubbleMetadata.Builder setIcon(android.graphics.drawable.Icon p0) { return this; }
+-            public android.app.Notification.BubbleMetadata.Builder setIntent(android.app.PendingIntent p0) { return this; }
+-            public android.app.Notification.BubbleMetadata.Builder setSuppressNotification(boolean p0) { return this; }
++            public android.app.Notification.BubbleMetadata build() {
++                BubbleMetadata out = new BubbleMetadata();
++                out.mIntent = mMeta.mIntent;
++                out.mDeleteIntent = mMeta.mDeleteIntent;
++                out.mIcon = mMeta.mIcon;
++                out.mDesiredHeight = mMeta.mDesiredHeight;
++                out.mDesiredHeightResId = mMeta.mDesiredHeightResId;
++                out.mAutoExpandBubble = mMeta.mAutoExpandBubble;
++                out.mSuppressNotification = mMeta.mSuppressNotification;
++                return out;
++            }
++            public android.app.Notification.BubbleMetadata.Builder setAutoExpandBubble(boolean p0) { mMeta.mAutoExpandBubble = p0; return this; }
++            public android.app.Notification.BubbleMetadata.Builder setDeleteIntent(android.app.PendingIntent p0) { mMeta.mDeleteIntent = p0; return this; }
++            public android.app.Notification.BubbleMetadata.Builder setDesiredHeight(int p0) { mMeta.mDesiredHeight = p0; return this; }
++            public android.app.Notification.BubbleMetadata.Builder setDesiredHeightResId(int p0) { mMeta.mDesiredHeightResId = p0; return this; }
++            public android.app.Notification.BubbleMetadata.Builder setIcon(android.graphics.drawable.Icon p0) { mMeta.mIcon = p0; return this; }
++            public android.app.Notification.BubbleMetadata.Builder setIntent(android.app.PendingIntent p0) { mMeta.mIntent = p0; return this; }
++            public android.app.Notification.BubbleMetadata.Builder setSuppressNotification(boolean p0) { mMeta.mSuppressNotification = p0; return this; }
+         }
+     }
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static final class CarExtender implements android.app.Notification.Extender {
++        private int mColor = COLOR_DEFAULT;
++        private android.graphics.Bitmap mLargeIcon;
++        private UnreadConversation mUnreadConversation;
+         public CarExtender() { }
+-        public CarExtender(android.app.Notification p0) { }
++        public CarExtender(android.app.Notification p0) {
++            if (p0 != null) mLargeIcon = p0.largeIcon;
++        }
+         public android.app.Notification.Builder extend(android.app.Notification.Builder p0) { return p0; }
+-        public int getColor() { return 0; }
+-        public android.graphics.Bitmap getLargeIcon() { return null; }
+-        public android.app.Notification.CarExtender.UnreadConversation getUnreadConversation() { return null; }
+-        public android.app.Notification.CarExtender setColor(int p0) { return this; }
+-        public android.app.Notification.CarExtender setLargeIcon(android.graphics.Bitmap p0) { return this; }
+-        public android.app.Notification.CarExtender setUnreadConversation(android.app.Notification.CarExtender.UnreadConversation p0) { return this; }
++        public int getColor() { return mColor; }
++        public android.graphics.Bitmap getLargeIcon() { return mLargeIcon; }
++        public android.app.Notification.CarExtender.UnreadConversation getUnreadConversation() { return mUnreadConversation; }
++        public android.app.Notification.CarExtender setColor(int p0) { mColor = p0; return this; }
++        public android.app.Notification.CarExtender setLargeIcon(android.graphics.Bitmap p0) { mLargeIcon = p0; return this; }
++        public android.app.Notification.CarExtender setUnreadConversation(android.app.Notification.CarExtender.UnreadConversation p0) { mUnreadConversation = p0; return this; }
+         /**
+          * jbr [compat stub]. @hide
+          */
+         public static class Builder {
+-            public Builder(String p0) { }
+-            public android.app.Notification.CarExtender.Builder addMessage(String p0) { return this; }
+-            public android.app.Notification.CarExtender.UnreadConversation build() { return null; }
+-            public android.app.Notification.CarExtender.Builder setLatestTimestamp(long p0) { return this; }
+-            public android.app.Notification.CarExtender.Builder setReadPendingIntent(android.app.PendingIntent p0) { return this; }
+-            public android.app.Notification.CarExtender.Builder setReplyAction(android.app.PendingIntent p0, android.app.RemoteInput p1) { return this; }
++            private final java.util.ArrayList<String> mMessages = new java.util.ArrayList<String>();
++            private final String mParticipant;
++            private android.app.RemoteInput mRemoteInput;
++            private android.app.PendingIntent mReplyPendingIntent;
++            private android.app.PendingIntent mReadPendingIntent;
++            private long mLatestTimestamp;
++            public Builder(String p0) { mParticipant = p0; }
++            public android.app.Notification.CarExtender.Builder addMessage(String p0) { if (p0 != null) mMessages.add(p0); return this; }
++            public android.app.Notification.CarExtender.UnreadConversation build() {
++                String[] msgs = mMessages.toArray(new String[mMessages.size()]);
++                String[] parts = mParticipant != null ? new String[] { mParticipant } : new String[0];
++                return new UnreadConversation(msgs, mRemoteInput, mReplyPendingIntent, mReadPendingIntent, parts, mLatestTimestamp);
++            }
++            public android.app.Notification.CarExtender.Builder setLatestTimestamp(long p0) { mLatestTimestamp = p0; return this; }
++            public android.app.Notification.CarExtender.Builder setReadPendingIntent(android.app.PendingIntent p0) { mReadPendingIntent = p0; return this; }
++            public android.app.Notification.CarExtender.Builder setReplyAction(android.app.PendingIntent p0, android.app.RemoteInput p1) { mReplyPendingIntent = p0; mRemoteInput = p1; return this; }
+         }
+         /**
+          * jbr [compat stub]. @hide
+          */
+         public static class UnreadConversation {
+-            public long getLatestTimestamp() { return 0; }
+-            public String[] getMessages() { return new String[0]; }
+-            public String getParticipant() { return null; }
+-            public String[] getParticipants() { return new String[0]; }
+-            public android.app.PendingIntent getReadPendingIntent() { return null; }
+-            public android.app.RemoteInput getRemoteInput() { return null; }
+-            public android.app.PendingIntent getReplyPendingIntent() { return null; }
++            private final String[] mMessages;
++            private final android.app.RemoteInput mRemoteInput;
++            private final android.app.PendingIntent mReplyPendingIntent;
++            private final android.app.PendingIntent mReadPendingIntent;
++            private final String[] mParticipants;
++            private final long mLatestTimestamp;
++            UnreadConversation(String[] messages, android.app.RemoteInput remoteInput,
++                    android.app.PendingIntent replyPendingIntent, android.app.PendingIntent readPendingIntent,
++                    String[] participants, long latestTimestamp) {
++                mMessages = messages != null ? messages : new String[0];
++                mRemoteInput = remoteInput;
++                mReplyPendingIntent = replyPendingIntent;
++                mReadPendingIntent = readPendingIntent;
++                mParticipants = participants != null ? participants : new String[0];
++                mLatestTimestamp = latestTimestamp;
++            }
++            public long getLatestTimestamp() { return mLatestTimestamp; }
++            public String[] getMessages() { return mMessages; }
++            public String getParticipant() { return mParticipants.length > 0 ? mParticipants[0] : null; }
++            public String[] getParticipants() { return mParticipants; }
++            public android.app.PendingIntent getReadPendingIntent() { return mReadPendingIntent; }
++            public android.app.RemoteInput getRemoteInput() { return mRemoteInput; }
++            public android.app.PendingIntent getReplyPendingIntent() { return mReplyPendingIntent; }
+         }
+     }
+     /**
+@@ -2952,36 +3019,74 @@ public class Notification implements Parcelable
+      */
+     public static class MessagingStyle extends android.app.Notification.Style {
+         public static final int MAXIMUM_RETAINED_MESSAGES = 25;
++        private android.app.Person mUser;
++        private CharSequence mConversationTitle;
++        private boolean mIsGroupConversation;
++        private final java.util.ArrayList<Message> mMessages = new java.util.ArrayList<Message>();
++        private final java.util.ArrayList<Message> mHistoricMessages = new java.util.ArrayList<Message>();
+         /** jbr [C64]: plain 4.2 notification (no style-specific layout). */
+         public Notification build() { checkBuilder(); return mBuilder.buildUnstyled(); }
+-        public MessagingStyle(CharSequence p0) { }
+-        public MessagingStyle(android.app.Person p0) { }
+-        public android.app.Notification.MessagingStyle addHistoricMessage(android.app.Notification.MessagingStyle.Message p0) { return this; }
+-        public android.app.Notification.MessagingStyle addMessage(CharSequence p0, long p1, CharSequence p2) { return this; }
+-        public android.app.Notification.MessagingStyle addMessage(CharSequence p0, long p1, android.app.Person p2) { return this; }
+-        public android.app.Notification.MessagingStyle addMessage(android.app.Notification.MessagingStyle.Message p0) { return this; }
+-        public CharSequence getConversationTitle() { return null; }
+-        public java.util.List<android.app.Notification.MessagingStyle.Message> getHistoricMessages() { return java.util.Collections.emptyList(); }
+-        public java.util.List<android.app.Notification.MessagingStyle.Message> getMessages() { return java.util.Collections.emptyList(); }
+-        public android.app.Person getUser() { return null; }
+-        public CharSequence getUserDisplayName() { return null; }
+-        public boolean isGroupConversation() { return false; }
+-        public android.app.Notification.MessagingStyle setConversationTitle(CharSequence p0) { return this; }
+-        public android.app.Notification.MessagingStyle setGroupConversation(boolean p0) { return this; }
++        public MessagingStyle(CharSequence p0) {
++            mUser = new android.app.Person.Builder().setName(p0).build();
++        }
++        public MessagingStyle(android.app.Person p0) { mUser = p0; }
++        public android.app.Notification.MessagingStyle addHistoricMessage(android.app.Notification.MessagingStyle.Message p0) {
++            if (p0 != null) mHistoricMessages.add(p0);
++            return this;
++        }
++        public android.app.Notification.MessagingStyle addMessage(CharSequence p0, long p1, CharSequence p2) {
++            return addMessage(new Message(p0, p1, p2));
++        }
++        public android.app.Notification.MessagingStyle addMessage(CharSequence p0, long p1, android.app.Person p2) {
++            return addMessage(new Message(p0, p1, p2));
++        }
++        public android.app.Notification.MessagingStyle addMessage(android.app.Notification.MessagingStyle.Message p0) {
++            if (p0 != null) {
++                mMessages.add(p0);
++                if (mMessages.size() > MAXIMUM_RETAINED_MESSAGES) mMessages.remove(0);
++            }
++            return this;
++        }
++        public CharSequence getConversationTitle() { return mConversationTitle; }
++        public java.util.List<android.app.Notification.MessagingStyle.Message> getHistoricMessages() { return mHistoricMessages; }
++        public java.util.List<android.app.Notification.MessagingStyle.Message> getMessages() { return mMessages; }
++        public android.app.Person getUser() { return mUser; }
++        public CharSequence getUserDisplayName() { return mUser != null ? mUser.getName() : null; }
++        public boolean isGroupConversation() { return mIsGroupConversation; }
++        public android.app.Notification.MessagingStyle setConversationTitle(CharSequence p0) { mConversationTitle = p0; return this; }
++        public android.app.Notification.MessagingStyle setGroupConversation(boolean p0) { mIsGroupConversation = p0; return this; }
+         /**
+          * jbr [compat stub]. @hide
+          */
+         public static final class Message {
+-            public Message(CharSequence p0, long p1, CharSequence p2) { }
+-            public Message(CharSequence p0, long p1, android.app.Person p2) { }
+-            public String getDataMimeType() { return null; }
+-            public android.net.Uri getDataUri() { return null; }
+-            public android.os.Bundle getExtras() { return null; }
+-            public CharSequence getSender() { return null; }
+-            public android.app.Person getSenderPerson() { return null; }
+-            public CharSequence getText() { return null; }
+-            public long getTimestamp() { return 0; }
+-            public android.app.Notification.MessagingStyle.Message setData(String p0, android.net.Uri p1) { return this; }
++            private final CharSequence mText;
++            private final long mTimestamp;
++            private final android.app.Person mSenderPerson;
++            private String mDataMimeType;
++            private android.net.Uri mDataUri;
++            private final Bundle mExtras = new Bundle();
++            public Message(CharSequence p0, long p1, CharSequence p2) {
++                mText = p0;
++                mTimestamp = p1;
++                mSenderPerson = p2 != null ? new android.app.Person.Builder().setName(p2).build() : null;
++            }
++            public Message(CharSequence p0, long p1, android.app.Person p2) {
++                mText = p0;
++                mTimestamp = p1;
++                mSenderPerson = p2;
++            }
++            public String getDataMimeType() { return mDataMimeType; }
++            public android.net.Uri getDataUri() { return mDataUri; }
++            public android.os.Bundle getExtras() { return mExtras; }
++            public CharSequence getSender() { return mSenderPerson != null ? mSenderPerson.getName() : null; }
++            public android.app.Person getSenderPerson() { return mSenderPerson; }
++            public CharSequence getText() { return mText; }
++            public long getTimestamp() { return mTimestamp; }
++            public android.app.Notification.MessagingStyle.Message setData(String p0, android.net.Uri p1) {
++                mDataMimeType = p0;
++                mDataUri = p1;
++                return this;
++            }
+         }
+     }
+     /**
+diff --git a/core/java/android/app/NotificationManager.java b/core/java/android/app/NotificationManager.java
+index 85645559..7c4850b0 100644
+--- a/core/java/android/app/NotificationManager.java
++++ b/core/java/android/app/NotificationManager.java
+@@ -320,7 +320,9 @@ public class NotificationManager
+      */
+     public static class Policy implements android.os.Parcelable {
+         private static final class JbrCreator implements android.os.Parcelable.Creator<android.app.NotificationManager.Policy> {
+-            public android.app.NotificationManager.Policy createFromParcel(android.os.Parcel in) { return new Policy(0, 0, 0); }
++            public android.app.NotificationManager.Policy createFromParcel(android.os.Parcel in) {
++                return new Policy(in.readInt(), in.readInt(), in.readInt(), in.readInt());
++            }
+             public android.app.NotificationManager.Policy[] newArray(int size) { return new android.app.NotificationManager.Policy[size]; }
+         }
+         public static final android.os.Parcelable.Creator<android.app.NotificationManager.Policy> CREATOR = new JbrCreator();
+@@ -348,13 +350,23 @@ public class NotificationManager
+         public int priorityCategories;
+         public int priorityMessageSenders;
+         public int suppressedVisualEffects;
+-        public Policy(int p0, int p1, int p2) { }
+-        public Policy(int p0, int p1, int p2, int p3) { }
++        public Policy(int p0, int p1, int p2) { this(p0, p1, p2, 0); }
++        public Policy(int p0, int p1, int p2, int p3) {
++            priorityCategories = p0;
++            priorityCallSenders = p1;
++            priorityMessageSenders = p2;
++            suppressedVisualEffects = p3;
++        }
+         public int describeContents() { return 0; }
+-        public static String priorityCategoriesToString(int p0) { return null; }
+-        public static String prioritySendersToString(int p0) { return null; }
+-        public static String suppressedEffectsToString(int p0) { return null; }
+-        public void writeToParcel(android.os.Parcel p0, int p1) {  }
++        public static String priorityCategoriesToString(int p0) { return "priorityCategories=0x" + Integer.toHexString(p0); }
++        public static String prioritySendersToString(int p0) { return "prioritySenders=" + p0; }
++        public static String suppressedEffectsToString(int p0) { return "suppressedEffects=0x" + Integer.toHexString(p0); }
++        public void writeToParcel(android.os.Parcel p0, int p1) {
++            p0.writeInt(priorityCategories);
++            p0.writeInt(priorityCallSenders);
++            p0.writeInt(priorityMessageSenders);
++            p0.writeInt(suppressedVisualEffects);
++        }
+     }
+     // jbr-stubgen-classes end
+ 
+@@ -363,12 +375,19 @@ public class NotificationManager
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public String addAutomaticZenRule(android.app.AutomaticZenRule p0) { return null; }
++    public String addAutomaticZenRule(android.app.AutomaticZenRule p0) {
++        if (p0 == null) return null;
++        String id = java.util.UUID.randomUUID().toString();
++        synchronized (sJbrChannelLock) {
++            sJbrZenRules.put(id, p0);
++        }
++        return id;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean areBubblesAllowed() { return false; }
++    public boolean areBubblesAllowed() { return true; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -531,12 +550,12 @@ public class NotificationManager
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.app.AutomaticZenRule getAutomaticZenRule(String p0) { return null; }
++    public android.app.AutomaticZenRule getAutomaticZenRule(String p0) { if (p0 == null) return null; synchronized (sJbrChannelLock) { return sJbrZenRules.get(p0); } }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public java.util.Map<java.lang.String,android.app.AutomaticZenRule> getAutomaticZenRules() { return java.util.Collections.emptyMap(); }
++    public java.util.Map<java.lang.String,android.app.AutomaticZenRule> getAutomaticZenRules() { synchronized (sJbrChannelLock) { return new HashMap<String, AutomaticZenRule>(sJbrZenRules); } }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -568,6 +587,10 @@ public class NotificationManager
+             new HashMap<String, LinkedHashMap<String, NotificationChannel>>();
+     private static final HashMap<String, LinkedHashMap<String, NotificationChannelGroup>> sJbrChannelGroups =
+             new HashMap<String, LinkedHashMap<String, NotificationChannelGroup>>();
++    private static final LinkedHashMap<String, AutomaticZenRule> sJbrZenRules =
++            new LinkedHashMap<String, AutomaticZenRule>();
++    private static Policy sJbrPolicy = new Policy(0, 0, 0, 0);
++    private static String sJbrNotificationDelegate;
+ 
+     private String getJbrPkgKey() {
+         String pkg = mContext != null ? mContext.getPackageName() : null;
+@@ -654,12 +677,12 @@ public class NotificationManager
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public String getNotificationDelegate() { return null; }
++    public String getNotificationDelegate() { synchronized (sJbrChannelLock) { return sJbrNotificationDelegate; } }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.app.NotificationManager.Policy getNotificationPolicy() { return null; }
++    public android.app.NotificationManager.Policy getNotificationPolicy() { synchronized (sJbrChannelLock) { return sJbrPolicy; } }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -679,7 +702,7 @@ public class NotificationManager
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean removeAutomaticZenRule(String p0) { return false; }
++    public boolean removeAutomaticZenRule(String p0) { if (p0 == null) return false; synchronized (sJbrChannelLock) { return sJbrZenRules.remove(p0) != null; } }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -701,12 +724,12 @@ public class NotificationManager
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setNotificationDelegate(String p0) {  }
++    public void setNotificationDelegate(String p0) { synchronized (sJbrChannelLock) { sJbrNotificationDelegate = p0; } }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setNotificationPolicy(android.app.NotificationManager.Policy p0) {  }
++    public void setNotificationPolicy(android.app.NotificationManager.Policy p0) { if (p0 != null) synchronized (sJbrChannelLock) { sJbrPolicy = p0; } }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -716,6 +739,13 @@ public class NotificationManager
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean updateAutomaticZenRule(String p0, android.app.AutomaticZenRule p1) { return false; }
++    public boolean updateAutomaticZenRule(String p0, android.app.AutomaticZenRule p1) {
++        if (p0 == null || p1 == null) return false;
++        synchronized (sJbrChannelLock) {
++            if (!sJbrZenRules.containsKey(p0)) return false;
++            sJbrZenRules.put(p0, p1);
++            return true;
++        }
++    }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/content/ContentResolver.java b/core/java/android/content/ContentResolver.java
+index a79f6a00..792a73ca 100644
+--- a/core/java/android/content/ContentResolver.java
++++ b/core/java/android/content/ContentResolver.java
+@@ -2034,7 +2034,7 @@ public abstract class ContentResolver {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.net.Uri canonicalize(android.net.Uri p0) { return null; }
++    public android.net.Uri canonicalize(android.net.Uri p0) { return p0; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -2066,7 +2066,36 @@ public abstract class ContentResolver {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.graphics.Bitmap loadThumbnail(android.net.Uri p0, android.util.Size p1, android.os.CancellationSignal p2) throws java.io.IOException { return null; }
++    public android.graphics.Bitmap loadThumbnail(android.net.Uri p0, android.util.Size p1, android.os.CancellationSignal p2) throws java.io.IOException {
++        if (p0 == null || p1 == null) throw new NullPointerException("uri/size must not be null");
++        if (p2 != null) p2.throwIfCanceled();
++        int sample = 1;
++        AssetFileDescriptor afd = openAssetFileDescriptor(p0, "r", p2);
++        if (afd == null) return null;
++        try {
++            android.graphics.BitmapFactory.Options opts = new android.graphics.BitmapFactory.Options();
++            opts.inJustDecodeBounds = true;
++            android.graphics.BitmapFactory.decodeStream(afd.createInputStream(), null, opts);
++            if (opts.outWidth > 0 && opts.outHeight > 0) {
++                int reqW = Math.max(1, p1.getWidth());
++                int reqH = Math.max(1, p1.getHeight());
++                while (opts.outWidth / (sample * 2) >= reqW && opts.outHeight / (sample * 2) >= reqH) {
++                    sample *= 2;
++                }
++            }
++        } finally {
++            try { afd.close(); } catch (IOException ignored) { }
++        }
++        afd = openAssetFileDescriptor(p0, "r", p2);
++        if (afd == null) return null;
++        try {
++            android.graphics.BitmapFactory.Options decOpts = new android.graphics.BitmapFactory.Options();
++            decOpts.inSampleSize = sample;
++            return android.graphics.BitmapFactory.decodeStream(afd.createInputStream(), null, decOpts);
++        } finally {
++            try { afd.close(); } catch (IOException ignored) { }
++        }
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -2111,7 +2140,7 @@ public abstract class ContentResolver {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean refresh(android.net.Uri p0, android.os.Bundle p1, android.os.CancellationSignal p2) { return false; }
++    public boolean refresh(android.net.Uri p0, android.os.Bundle p1, android.os.CancellationSignal p2) { if (p0 == null) return false; notifyChange(p0, null, false); return true; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/content/pm/PackageManager.java b/core/java/android/content/pm/PackageManager.java
+index fa489f92..e8bc76aa 100644
+--- a/core/java/android/content/pm/PackageManager.java
++++ b/core/java/android/content/pm/PackageManager.java
+@@ -3027,7 +3027,7 @@ public abstract class PackageManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void clearInstantAppCookie() {  }
++    public void clearInstantAppCookie() { updateInstantAppCookie(null); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -3062,12 +3062,12 @@ public abstract class PackageManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public byte[] getInstantAppCookie() { return new byte[0]; }
++    public byte[] getInstantAppCookie() { byte[] c = sJbrInstantAppCookie; return c != null ? c.clone() : new byte[0]; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int getInstantAppCookieMaxBytes() { return 0; }
++    public int getInstantAppCookieMaxBytes() { return 16384; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -3237,6 +3237,12 @@ public abstract class PackageManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void updateInstantAppCookie(byte[] p0) {  }
++    private static volatile byte[] sJbrInstantAppCookie = new byte[0];
++    /** @hide */
++    public void updateInstantAppCookie(byte[] p0) {
++        if (p0 == null) { sJbrInstantAppCookie = new byte[0]; return; }
++        if (p0.length > 16384) throw new IllegalArgumentException("Instant app cookie exceeds 16384 bytes");
++        sJbrInstantAppCookie = p0.clone();
++    }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/graphics/RenderNode.java b/core/java/android/graphics/RenderNode.java
+index 7193d553..206f2ced 100644
+--- a/core/java/android/graphics/RenderNode.java
++++ b/core/java/android/graphics/RenderNode.java
+@@ -7,72 +7,112 @@ package android.graphics;
+  * @hide
+  */
+ public final class RenderNode {
+-    public RenderNode(String p0) { }
++    private static final java.util.concurrent.atomic.AtomicLong sNextId = new java.util.concurrent.atomic.AtomicLong(1L);
++    private final long mUniqueId = sNextId.getAndIncrement();
++    private final String mName;
++    private float mAlpha = 1.0f;
++    private int mAmbientShadowColor = 0xFF000000;
++    private int mSpotShadowColor = 0xFF000000;
++    private float mCameraDistance = 8.0f;
++    private boolean mClipToBounds = true;
++    private boolean mClipToOutline = false;
++    private float mElevation = 0.0f;
++    private int mLeft, mTop, mRight, mBottom;
++    private float mPivotX, mPivotY;
++    private boolean mPivotExplicitlySet = false;
++    private float mRotationX, mRotationY, mRotationZ;
++    private float mScaleX = 1.0f, mScaleY = 1.0f;
++    private float mTranslationX, mTranslationY, mTranslationZ;
++    private boolean mHasOverlappingRendering = true;
++    private boolean mForceDarkAllowed = true;
++    private boolean mUseCompositingLayer = false;
++    public RenderNode(String p0) { mName = p0; }
+     public android.graphics.RecordingCanvas beginRecording(int p0, int p1) { return null; }
+     public android.graphics.RecordingCanvas beginRecording() { return null; }
+-    public long computeApproximateMemoryUsage() { return 0; }
++    public long computeApproximateMemoryUsage() { return 256L; }
+     public void discardDisplayList() {  }
+     public void endRecording() {  }
+-    public float getAlpha() { return 0; }
+-    public int getAmbientShadowColor() { return 0; }
+-    public int getBottom() { return 0; }
+-    public float getCameraDistance() { return 0; }
+-    public boolean getClipToBounds() { return false; }
+-    public boolean getClipToOutline() { return false; }
+-    public float getElevation() { return 0; }
+-    public int getHeight() { return 0; }
+-    public void getInverseMatrix(android.graphics.Matrix p0) {  }
+-    public int getLeft() { return 0; }
+-    public void getMatrix(android.graphics.Matrix p0) {  }
+-    public float getPivotX() { return 0; }
+-    public float getPivotY() { return 0; }
+-    public int getRight() { return 0; }
+-    public float getRotationX() { return 0; }
+-    public float getRotationY() { return 0; }
+-    public float getRotationZ() { return 0; }
+-    public float getScaleX() { return 0; }
+-    public float getScaleY() { return 0; }
+-    public int getSpotShadowColor() { return 0; }
+-    public int getTop() { return 0; }
+-    public float getTranslationX() { return 0; }
+-    public float getTranslationY() { return 0; }
+-    public float getTranslationZ() { return 0; }
+-    public long getUniqueId() { return 0; }
+-    public boolean getUseCompositingLayer() { return false; }
+-    public int getWidth() { return 0; }
++    public float getAlpha() { return mAlpha; }
++    public int getAmbientShadowColor() { return mAmbientShadowColor; }
++    public int getBottom() { return mBottom; }
++    public float getCameraDistance() { return mCameraDistance; }
++    public boolean getClipToBounds() { return mClipToBounds; }
++    public boolean getClipToOutline() { return mClipToOutline; }
++    public float getElevation() { return mElevation; }
++    public int getHeight() { return mBottom - mTop; }
++    public void getInverseMatrix(android.graphics.Matrix p0) {
++        if (p0 == null) return;
++        Matrix m = new Matrix();
++        getMatrix(m);
++        if (!m.invert(p0)) p0.reset();
++    }
++    public int getLeft() { return mLeft; }
++    public void getMatrix(android.graphics.Matrix p0) {
++        if (p0 == null) return;
++        p0.reset();
++        float px = getPivotX();
++        float py = getPivotY();
++        p0.setTranslate(mTranslationX, mTranslationY);
++        if (mRotationZ != 0.0f) p0.preRotate(mRotationZ, px, py);
++        if (mScaleX != 1.0f || mScaleY != 1.0f) p0.preScale(mScaleX, mScaleY, px, py);
++    }
++    public float getPivotX() { return mPivotExplicitlySet ? mPivotX : (mRight - mLeft) / 2.0f; }
++    public float getPivotY() { return mPivotExplicitlySet ? mPivotY : (mBottom - mTop) / 2.0f; }
++    public int getRight() { return mRight; }
++    public float getRotationX() { return mRotationX; }
++    public float getRotationY() { return mRotationY; }
++    public float getRotationZ() { return mRotationZ; }
++    public float getScaleX() { return mScaleX; }
++    public float getScaleY() { return mScaleY; }
++    public int getSpotShadowColor() { return mSpotShadowColor; }
++    public int getTop() { return mTop; }
++    public float getTranslationX() { return mTranslationX; }
++    public float getTranslationY() { return mTranslationY; }
++    public float getTranslationZ() { return mTranslationZ; }
++    public long getUniqueId() { return mUniqueId; }
++    public boolean getUseCompositingLayer() { return mUseCompositingLayer; }
++    public int getWidth() { return mRight - mLeft; }
+     public boolean hasDisplayList() { return false; }
+-    public boolean hasIdentityMatrix() { return false; }
+-    public boolean hasOverlappingRendering() { return false; }
+-    public boolean hasShadow() { return false; }
+-    public boolean isForceDarkAllowed() { return false; }
+-    public boolean isPivotExplicitlySet() { return false; }
+-    public boolean offsetLeftAndRight(int p0) { return false; }
+-    public boolean offsetTopAndBottom(int p0) { return false; }
+-    public boolean resetPivot() { return false; }
+-    public boolean setAlpha(float p0) { return false; }
+-    public boolean setAmbientShadowColor(int p0) { return false; }
+-    public boolean setCameraDistance(float p0) { return false; }
++    public boolean hasIdentityMatrix() {
++        return mTranslationX == 0.0f && mTranslationY == 0.0f
++                && mRotationX == 0.0f && mRotationY == 0.0f && mRotationZ == 0.0f
++                && mScaleX == 1.0f && mScaleY == 1.0f;
++    }
++    public boolean hasOverlappingRendering() { return mHasOverlappingRendering; }
++    public boolean hasShadow() { return (mElevation + mTranslationZ) > 0.0f; }
++    public boolean isForceDarkAllowed() { return mForceDarkAllowed; }
++    public boolean isPivotExplicitlySet() { return mPivotExplicitlySet; }
++    public boolean offsetLeftAndRight(int p0) { if (p0 == 0) return false; mLeft += p0; mRight += p0; return true; }
++    public boolean offsetTopAndBottom(int p0) { if (p0 == 0) return false; mTop += p0; mBottom += p0; return true; }
++    public boolean resetPivot() { if (!mPivotExplicitlySet) return false; mPivotExplicitlySet = false; return true; }
++    public boolean setAlpha(float p0) { if (mAlpha == p0) return false; mAlpha = p0; return true; }
++    public boolean setAmbientShadowColor(int p0) { if (mAmbientShadowColor == p0) return false; mAmbientShadowColor = p0; return true; }
++    public boolean setCameraDistance(float p0) { if (mCameraDistance == p0) return false; mCameraDistance = p0; return true; }
+     public boolean setClipRect(android.graphics.Rect p0) { return false; }
+-    public boolean setClipToBounds(boolean p0) { return false; }
+-    public boolean setClipToOutline(boolean p0) { return false; }
+-    public boolean setElevation(float p0) { return false; }
+-    public boolean setForceDarkAllowed(boolean p0) { return false; }
+-    public boolean setHasOverlappingRendering(boolean p0) { return false; }
++    public boolean setClipToBounds(boolean p0) { if (mClipToBounds == p0) return false; mClipToBounds = p0; return true; }
++    public boolean setClipToOutline(boolean p0) { if (mClipToOutline == p0) return false; mClipToOutline = p0; return true; }
++    public boolean setElevation(float p0) { if (mElevation == p0) return false; mElevation = p0; return true; }
++    public boolean setForceDarkAllowed(boolean p0) { if (mForceDarkAllowed == p0) return false; mForceDarkAllowed = p0; return true; }
++    public boolean setHasOverlappingRendering(boolean p0) { if (mHasOverlappingRendering == p0) return false; mHasOverlappingRendering = p0; return true; }
+     public boolean setOutline(android.graphics.Outline p0) { return false; }
+-    public boolean setPivotX(float p0) { return false; }
+-    public boolean setPivotY(float p0) { return false; }
+-    public boolean setPosition(int p0, int p1, int p2, int p3) { return false; }
+-    public boolean setPosition(android.graphics.Rect p0) { return false; }
++    public boolean setPivotX(float p0) { boolean changed = !mPivotExplicitlySet || mPivotX != p0; mPivotX = p0; mPivotExplicitlySet = true; return changed; }
++    public boolean setPivotY(float p0) { boolean changed = !mPivotExplicitlySet || mPivotY != p0; mPivotY = p0; mPivotExplicitlySet = true; return changed; }
++    public boolean setPosition(int p0, int p1, int p2, int p3) {
++        if (mLeft == p0 && mTop == p1 && mRight == p2 && mBottom == p3) return false;
++        mLeft = p0; mTop = p1; mRight = p2; mBottom = p3;
++        return true;
++    }
++    public boolean setPosition(android.graphics.Rect p0) { return p0 != null && setPosition(p0.left, p0.top, p0.right, p0.bottom); }
+     public boolean setProjectBackwards(boolean p0) { return false; }
+     public boolean setProjectionReceiver(boolean p0) { return false; }
+-    public boolean setRotationX(float p0) { return false; }
+-    public boolean setRotationY(float p0) { return false; }
+-    public boolean setRotationZ(float p0) { return false; }
+-    public boolean setScaleX(float p0) { return false; }
+-    public boolean setScaleY(float p0) { return false; }
+-    public boolean setSpotShadowColor(int p0) { return false; }
+-    public boolean setTranslationX(float p0) { return false; }
+-    public boolean setTranslationY(float p0) { return false; }
+-    public boolean setTranslationZ(float p0) { return false; }
+-    public boolean setUseCompositingLayer(boolean p0, android.graphics.Paint p1) { return false; }
++    public boolean setRotationX(float p0) { if (mRotationX == p0) return false; mRotationX = p0; return true; }
++    public boolean setRotationY(float p0) { if (mRotationY == p0) return false; mRotationY = p0; return true; }
++    public boolean setRotationZ(float p0) { if (mRotationZ == p0) return false; mRotationZ = p0; return true; }
++    public boolean setScaleX(float p0) { if (mScaleX == p0) return false; mScaleX = p0; return true; }
++    public boolean setScaleY(float p0) { if (mScaleY == p0) return false; mScaleY = p0; return true; }
++    public boolean setSpotShadowColor(int p0) { if (mSpotShadowColor == p0) return false; mSpotShadowColor = p0; return true; }
++    public boolean setTranslationX(float p0) { if (mTranslationX == p0) return false; mTranslationX = p0; return true; }
++    public boolean setTranslationY(float p0) { if (mTranslationY == p0) return false; mTranslationY = p0; return true; }
++    public boolean setTranslationZ(float p0) { if (mTranslationZ == p0) return false; mTranslationZ = p0; return true; }
++    public boolean setUseCompositingLayer(boolean p0, android.graphics.Paint p1) { if (mUseCompositingLayer == p0) return false; mUseCompositingLayer = p0; return true; }
+ }
+diff --git a/core/java/android/view/Display.java b/core/java/android/view/Display.java
+index 49d72664..f1cbdc9d 100644
+--- a/core/java/android/view/Display.java
++++ b/core/java/android/view/Display.java
+@@ -146,6 +146,14 @@ public final class Display {
+      * Display type: Unknown display type.
+      * @hide
+      */
++    /** @hide */ public static final int STATE_UNKNOWN = 0;
++    /** @hide */ public static final int STATE_OFF = 1;
++    /** @hide */ public static final int STATE_ON = 2;
++    /** @hide */ public static final int STATE_DOZE = 3;
++    /** @hide */ public static final int STATE_DOZE_SUSPEND = 4;
++    /** @hide */ public static final int STATE_VR = 5;
++    /** @hide */ public static final int STATE_ON_SUSPEND = 6;
++
+     public static final int TYPE_UNKNOWN = 0;
+ 
+     /**
+@@ -706,7 +714,7 @@ public final class Display {
+      */
+     public static final class HdrCapabilities implements android.os.Parcelable {
+         private static final class JbrCreator implements android.os.Parcelable.Creator<android.view.Display.HdrCapabilities> {
+-            public android.view.Display.HdrCapabilities createFromParcel(android.os.Parcel in) { return new HdrCapabilities(); }
++            public android.view.Display.HdrCapabilities createFromParcel(android.os.Parcel in) { return new HdrCapabilities(in); }
+             public android.view.Display.HdrCapabilities[] newArray(int size) { return new android.view.Display.HdrCapabilities[size]; }
+         }
+         public static final android.os.Parcelable.Creator<android.view.Display.HdrCapabilities> CREATOR = new JbrCreator();
+@@ -715,28 +723,74 @@ public final class Display {
+         public static final int HDR_TYPE_HDR10_PLUS = 4;
+         public static final int HDR_TYPE_HLG = 3;
+         public static final float INVALID_LUMINANCE = -1.0f;
++        private final int[] mSupportedHdrTypes;
++        private final float mMaxLuminance;
++        private final float mMaxAverageLuminance;
++        private final float mMinLuminance;
++        private HdrCapabilities() {
++            this(new int[0], INVALID_LUMINANCE, INVALID_LUMINANCE, INVALID_LUMINANCE);
++        }
++        private HdrCapabilities(int[] types, float maxLum, float maxAvgLum, float minLum) {
++            mSupportedHdrTypes = types != null ? types : new int[0];
++            mMaxLuminance = maxLum;
++            mMaxAverageLuminance = maxAvgLum;
++            mMinLuminance = minLum;
++        }
++        private HdrCapabilities(android.os.Parcel in) {
++            mSupportedHdrTypes = in.createIntArray();
++            mMaxLuminance = in.readFloat();
++            mMaxAverageLuminance = in.readFloat();
++            mMinLuminance = in.readFloat();
++        }
+         public int describeContents() { return 0; }
+-        public float getDesiredMaxAverageLuminance() { return 0; }
+-        public float getDesiredMaxLuminance() { return 0; }
+-        public float getDesiredMinLuminance() { return 0; }
+-        public int[] getSupportedHdrTypes() { return new int[0]; }
+-        public void writeToParcel(android.os.Parcel p0, int p1) {  }
++        public float getDesiredMaxAverageLuminance() { return mMaxAverageLuminance; }
++        public float getDesiredMaxLuminance() { return mMaxLuminance; }
++        public float getDesiredMinLuminance() { return mMinLuminance; }
++        public int[] getSupportedHdrTypes() { return mSupportedHdrTypes; }
++        public void writeToParcel(android.os.Parcel p0, int p1) {
++            p0.writeIntArray(mSupportedHdrTypes);
++            p0.writeFloat(mMaxLuminance);
++            p0.writeFloat(mMaxAverageLuminance);
++            p0.writeFloat(mMinLuminance);
++        }
+     }
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static final class Mode implements android.os.Parcelable {
+         private static final class JbrCreator implements android.os.Parcelable.Creator<android.view.Display.Mode> {
+-            public android.view.Display.Mode createFromParcel(android.os.Parcel in) { return new Mode(); }
++            public android.view.Display.Mode createFromParcel(android.os.Parcel in) { return new Mode(in); }
+             public android.view.Display.Mode[] newArray(int size) { return new android.view.Display.Mode[size]; }
+         }
+         public static final android.os.Parcelable.Creator<android.view.Display.Mode> CREATOR = new JbrCreator();
++        private final int mModeId;
++        private final int mWidth;
++        private final int mHeight;
++        private final float mRefreshRate;
++        private Mode() { this(0, 0, 0, 60.0f); }
++        private Mode(int modeId, int width, int height, float refreshRate) {
++            mModeId = modeId;
++            mWidth = width;
++            mHeight = height;
++            mRefreshRate = refreshRate;
++        }
++        private Mode(android.os.Parcel in) {
++            mModeId = in.readInt();
++            mWidth = in.readInt();
++            mHeight = in.readInt();
++            mRefreshRate = in.readFloat();
++        }
+         public int describeContents() { return 0; }
+-        public int getModeId() { return 0; }
+-        public int getPhysicalHeight() { return 0; }
+-        public int getPhysicalWidth() { return 0; }
+-        public float getRefreshRate() { return 0; }
+-        public void writeToParcel(android.os.Parcel p0, int p1) {  }
++        public int getModeId() { return mModeId; }
++        public int getPhysicalHeight() { return mHeight; }
++        public int getPhysicalWidth() { return mWidth; }
++        public float getRefreshRate() { return mRefreshRate; }
++        public void writeToParcel(android.os.Parcel p0, int p1) {
++            p0.writeInt(mModeId);
++            p0.writeInt(mWidth);
++            p0.writeInt(mHeight);
++            p0.writeFloat(mRefreshRate);
++        }
+     }
+     // jbr-stubgen-classes end
+ 
+@@ -745,7 +799,7 @@ public final class Display {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public long getAppVsyncOffsetNanos() { return 0; }
++    public long getAppVsyncOffsetNanos() { return 1000000L; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -755,12 +809,18 @@ public final class Display {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.view.Display.HdrCapabilities getHdrCapabilities() { return null; }
++    public android.view.Display.HdrCapabilities getHdrCapabilities() { return new HdrCapabilities(); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.view.Display.Mode getMode() { return null; }
++    public android.view.Display.Mode getMode() {
++        synchronized (this) {
++            updateDisplayInfoLocked();
++            float rr = mDisplayInfo.refreshRate > 0.0f ? mDisplayInfo.refreshRate : 60.0f;
++            return new Mode(0, mDisplayInfo.logicalWidth, mDisplayInfo.logicalHeight, rr);
++        }
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -770,22 +830,26 @@ public final class Display {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public long getPresentationDeadlineNanos() { return 0; }
++    public long getPresentationDeadlineNanos() {
++        float rr = getRefreshRate();
++        if (rr <= 0.0f) rr = 60.0f;
++        return (long) (1000000000.0f / rr) + 1000000L;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int getState() { return 0; }
++    public int getState() { return isValid() ? STATE_ON : STATE_OFF; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.view.Display.Mode[] getSupportedModes() { return new android.view.Display.Mode[0]; }
++    public android.view.Display.Mode[] getSupportedModes() { return new android.view.Display.Mode[] { getMode() }; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public float[] getSupportedRefreshRates() { return new float[0]; }
++    public float[] getSupportedRefreshRates() { float rr = getRefreshRate(); return new float[] { rr > 0.0f ? rr : 60.0f }; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/view/View.java b/core/java/android/view/View.java
+index cc283df0..f04695d3 100644
+--- a/core/java/android/view/View.java
++++ b/core/java/android/view/View.java
+@@ -18812,6 +18812,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+         android.graphics.drawable.Drawable mVertTrack;
+         boolean mKeyboardNavigationCluster;
+         boolean mNestedScrollingEnabled;
++        ViewParent mNestedScrollingParent;
+         int mNextClusterForwardId = NO_ID;
+         OnScrollChangeListener mOnScrollChangeListener;
+         int mOutlineAmbientShadowColor = 0xFF000000;
+@@ -18879,27 +18880,98 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean dispatchNestedFling(float p0, float p1, boolean p2) { return false; }
++    public boolean dispatchNestedFling(float p0, float p1, boolean p2) {
++        if (!isNestedScrollingEnabled() || mJbrExtras == null || mJbrExtras.mNestedScrollingParent == null) return false;
++        try {
++            return mJbrExtras.mNestedScrollingParent.onNestedFling(this, p0, p1, p2);
++        } catch (AbstractMethodError e) {
++            return false;
++        }
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean dispatchNestedPreFling(float p0, float p1) { return false; }
++    public boolean dispatchNestedPreFling(float p0, float p1) {
++        if (!isNestedScrollingEnabled() || mJbrExtras == null || mJbrExtras.mNestedScrollingParent == null) return false;
++        try {
++            return mJbrExtras.mNestedScrollingParent.onNestedPreFling(this, p0, p1);
++        } catch (AbstractMethodError e) {
++            return false;
++        }
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean dispatchNestedPrePerformAccessibilityAction(int p0, android.os.Bundle p1) { return false; }
++    public boolean dispatchNestedPrePerformAccessibilityAction(int p0, android.os.Bundle p1) {
++        ViewParent p = getParent();
++        if (p == null) return false;
++        try {
++            return p.onNestedPrePerformAccessibilityAction(this, p0, p1);
++        } catch (AbstractMethodError e) {
++            return false;
++        }
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean dispatchNestedPreScroll(int p0, int p1, int[] p2, int[] p3) { return false; }
++    public boolean dispatchNestedPreScroll(int p0, int p1, int[] p2, int[] p3) {
++        if (!isNestedScrollingEnabled() || mJbrExtras == null || mJbrExtras.mNestedScrollingParent == null) return false;
++        if (p0 == 0 && p1 == 0) {
++            if (p3 != null && p3.length >= 2) { p3[0] = 0; p3[1] = 0; }
++            return false;
++        }
++        int startX = 0, startY = 0;
++        if (p3 != null && p3.length >= 2) {
++            getLocationInWindow(p3);
++            startX = p3[0];
++            startY = p3[1];
++        }
++        if (p2 == null) p2 = new int[2];
++        p2[0] = 0;
++        p2[1] = 0;
++        try {
++            mJbrExtras.mNestedScrollingParent.onNestedPreScroll(this, p0, p1, p2);
++        } catch (AbstractMethodError e) {
++            return false;
++        }
++        if (p3 != null && p3.length >= 2) {
++            getLocationInWindow(p3);
++            p3[0] -= startX;
++            p3[1] -= startY;
++        }
++        return p2[0] != 0 || p2[1] != 0;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean dispatchNestedScroll(int p0, int p1, int p2, int p3, int[] p4) { return false; }
++    public boolean dispatchNestedScroll(int p0, int p1, int p2, int p3, int[] p4) {
++        if (!isNestedScrollingEnabled() || mJbrExtras == null || mJbrExtras.mNestedScrollingParent == null) return false;
++        if (p0 == 0 && p1 == 0 && p2 == 0 && p3 == 0) {
++            if (p4 != null && p4.length >= 2) { p4[0] = 0; p4[1] = 0; }
++            return false;
++        }
++        int startX = 0, startY = 0;
++        if (p4 != null && p4.length >= 2) {
++            getLocationInWindow(p4);
++            startX = p4[0];
++            startY = p4[1];
++        }
++        try {
++            mJbrExtras.mNestedScrollingParent.onNestedScroll(this, p0, p1, p2, p3);
++        } catch (AbstractMethodError e) {
++            return false;
++        }
++        if (p4 != null && p4.length >= 2) {
++            getLocationInWindow(p4);
++            p4[0] -= startX;
++            p4[1] -= startY;
++        }
++        return true;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -19069,7 +19141,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void getLocationInSurface(int[] p0) {  }
++    public void getLocationInSurface(int[] p0) { getLocationInWindow(p0); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -19129,7 +19201,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public long getUniqueDrawingId() { return 0; }
++    public long getUniqueDrawingId() { return System.identityHashCode(this) & 0xFFFFFFFFL; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -19154,7 +19226,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean hasNestedScrollingParent() { return false; }
++    public boolean hasNestedScrollingParent() { return mJbrExtras != null && mJbrExtras.mNestedScrollingParent != null; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -19204,7 +19276,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean isPivotSet() { return false; }
++    public boolean isPivotSet() { return (mPrivateFlags & PFLAG_PIVOT_EXPLICITLY_SET) != 0; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -19322,7 +19394,18 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void resetPivot() {  }
++    public void resetPivot() {
++        if ((mPrivateFlags & PFLAG_PIVOT_EXPLICITLY_SET) != 0) {
++            invalidateViewProperty(true, false);
++            mPrivateFlags &= ~PFLAG_PIVOT_EXPLICITLY_SET;
++            if (mTransformationInfo != null) {
++                mTransformationInfo.mPrevWidth = -1;
++                mTransformationInfo.mPrevHeight = -1;
++                mTransformationInfo.mMatrixDirty = true;
++            }
++            invalidateViewProperty(false, true);
++        }
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -19569,22 +19652,73 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean startNestedScroll(int p0) { return false; }
++    public boolean startNestedScroll(int p0) {
++        if (hasNestedScrollingParent()) return true;
++        if (isNestedScrollingEnabled()) {
++            ViewParent p = getParent();
++            View child = this;
++            while (p != null) {
++                try {
++                    if (p.onStartNestedScroll(child, this, p0)) {
++                        jbrExtras().mNestedScrollingParent = p;
++                        p.onNestedScrollAccepted(child, this, p0);
++                        return true;
++                    }
++                } catch (AbstractMethodError ignored) { }
++                if (p instanceof View) child = (View) p;
++                p = p.getParent();
++            }
++        }
++        return false;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void stopNestedScroll() {  }
++    public void stopNestedScroll() {
++        if (mJbrExtras != null && mJbrExtras.mNestedScrollingParent != null) {
++            ViewParent p = mJbrExtras.mNestedScrollingParent;
++            mJbrExtras.mNestedScrollingParent = null;
++            try {
++                p.onStopNestedScroll(this);
++            } catch (AbstractMethodError ignored) { }
++        }
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void transformMatrixToGlobal(android.graphics.Matrix p0) {  }
++    public void transformMatrixToGlobal(android.graphics.Matrix p0) {
++        if (p0 == null) return;
++        final ViewParent parent = mParent;
++        if (parent instanceof View) {
++            final View vp = (View) parent;
++            vp.transformMatrixToGlobal(p0);
++            p0.preTranslate(-vp.mScrollX, -vp.mScrollY);
++        }
++        p0.preTranslate(mLeft, mTop);
++        if (!hasIdentityMatrix()) {
++            p0.preConcat(getMatrix());
++        }
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void transformMatrixToLocal(android.graphics.Matrix p0) {  }
++    public void transformMatrixToLocal(android.graphics.Matrix p0) {
++        if (p0 == null) return;
++        final ViewParent parent = mParent;
++        if (parent instanceof View) {
++            final View vp = (View) parent;
++            vp.transformMatrixToLocal(p0);
++            p0.postTranslate(vp.mScrollX, vp.mScrollY);
++        }
++        p0.postTranslate(-mLeft, -mTop);
++        if (!hasIdentityMatrix()) {
++            android.graphics.Matrix inv = new android.graphics.Matrix();
++            if (getMatrix().invert(inv)) p0.postConcat(inv);
++        }
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/media/java/android/media/AudioTrack.java b/media/java/android/media/AudioTrack.java
+index 1124bac1..3f0d8638 100644
+--- a/media/java/android/media/AudioTrack.java
++++ b/media/java/android/media/AudioTrack.java
+@@ -1554,4 +1554,21 @@ public class AudioTrack
+             throw new IllegalArgumentException("Illegal null StreamEventCallback");
+         }
+     }
++
++    /** jbr [compat API 28]: AudioTrack metrics keys. @hide */
++    public static final class MetricsConstants {
++        private MetricsConstants() {}
++        private static final String MM_PREFIX = "android.media.audiotrack.";
++        public static final String STREAMTYPE = MM_PREFIX + "streamtype";
++        public static final String CONTENTTYPE = MM_PREFIX + "type";
++        public static final String USAGE = MM_PREFIX + "usage";
++        @Deprecated public static final String SAMPLERATE = "android.media.audiorecord.samplerate";
++        @Deprecated public static final String CHANNELMASK = "android.media.audiorecord.channelmask";
++        public static final String SAMPLE_RATE = MM_PREFIX + "sampleRate";
++        public static final String CHANNEL_MASK = MM_PREFIX + "channelMask";
++        public static final String ENCODING = MM_PREFIX + "encoding";
++        public static final String PORT_ID = MM_PREFIX + "portId";
++        public static final String FRAME_COUNT = MM_PREFIX + "frameCount";
++        public static final String ATTRIBUTES = MM_PREFIX + "attributes";
++    }
+ }
+diff --git a/media/java/android/media/MediaCodecInfo.java b/media/java/android/media/MediaCodecInfo.java
+index 1bca6fd9..1335eaf6 100644
+--- a/media/java/android/media/MediaCodecInfo.java
++++ b/media/java/android/media/MediaCodecInfo.java
+@@ -155,7 +155,16 @@ public final class MediaCodecInfo {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static android.media.MediaCodecInfo.CodecCapabilities createFromProfileLevel(String p0, int p1, int p2) { return null; }
++    public static android.media.MediaCodecInfo.CodecCapabilities createFromProfileLevel(String p0, int p1, int p2) {
++        if (p0 == null) return null;
++        CodecCapabilities caps = new CodecCapabilities();
++        caps.mJbrMime = p0;
++        CodecProfileLevel pl = new CodecProfileLevel();
++        pl.profile = p1;
++        pl.level = p2;
++        caps.profileLevels = new CodecProfileLevel[] { pl };
++        return caps;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -200,7 +209,19 @@ public final class MediaCodecInfo {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean isFormatSupported(android.media.MediaFormat p0) { return false; }
++    public boolean isFormatSupported(android.media.MediaFormat p0) {
++        if (p0 == null) return false;
++        String mime = p0.getString(MediaFormat.KEY_MIME);
++        if (mime != null && mJbrMime != null && !mime.equalsIgnoreCase(mJbrMime)) return false;
++        if (mJbrMime != null && mJbrMime.startsWith("video/")
++                && p0.containsKey(MediaFormat.KEY_WIDTH) && p0.containsKey(MediaFormat.KEY_HEIGHT)) {
++            int w = p0.getInteger(MediaFormat.KEY_WIDTH);
++            int h = p0.getInteger(MediaFormat.KEY_HEIGHT);
++            VideoCapabilities vc = getVideoCapabilities();
++            if (vc != null && !vc.isSizeSupported(w, h)) return false;
++        }
++        return true;
++    }
+     // jbr-stubgen end
+ };
+ 
+@@ -435,7 +456,11 @@ public final class MediaCodecInfo {
+         public android.util.Range<java.lang.Double> getSupportedFrameRatesFor(int p0, int p1) { return new android.util.Range<Double>(1.0, 60.0); }
+         public android.util.Range<java.lang.Integer> getSupportedHeights() { return new android.util.Range<Integer>(2, 1280); }
+         public android.util.Range<java.lang.Integer> getSupportedHeightsFor(int p0) { return new android.util.Range<Integer>(2, p0 > 720 ? 720 : 1280); }
+-        public java.util.List<android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint> getSupportedPerformancePoints() { return java.util.Collections.emptyList(); }
++        public java.util.List<android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint> getSupportedPerformancePoints() {
++            return java.util.Arrays.asList(
++                    PerformancePoint.SD_24, PerformancePoint.SD_30, PerformancePoint.SD_60,
++                    PerformancePoint.HD_24, PerformancePoint.HD_30, PerformancePoint.HD_60);
++        }
+         public android.util.Range<java.lang.Integer> getSupportedWidths() { return new android.util.Range<Integer>(2, 1280); }
+         public android.util.Range<java.lang.Integer> getSupportedWidthsFor(int p0) { return new android.util.Range<Integer>(2, p0 > 720 ? 720 : 1280); }
+         public int getWidthAlignment() { return 2; }
+@@ -446,42 +471,58 @@ public final class MediaCodecInfo {
+          * jbr [compat stub]. @hide
+          */
+         public static final class PerformancePoint {
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint FHD_100 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint FHD_120 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint FHD_200 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint FHD_24 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint FHD_240 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint FHD_25 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint FHD_30 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint FHD_50 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint FHD_60 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint HD_100 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint HD_120 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint HD_200 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint HD_24 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint HD_240 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint HD_25 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint HD_30 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint HD_50 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint HD_60 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint SD_24 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint SD_25 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint SD_30 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint SD_48 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint SD_50 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint SD_60 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint UHD_100 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint UHD_120 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint UHD_200 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint UHD_24 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint UHD_240 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint UHD_25 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint UHD_30 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint UHD_50 = null;
+-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint UHD_60 = null;
+-            public PerformancePoint(int p0, int p1, int p2) { }
+-            public boolean covers(android.media.MediaFormat p0) { return false; }
+-            public boolean covers(android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint p0) { return false; }
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint SD_24 = new PerformancePoint(720, 480, 24);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint SD_25 = new PerformancePoint(720, 576, 25);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint SD_30 = new PerformancePoint(720, 480, 30);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint SD_48 = new PerformancePoint(720, 480, 48);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint SD_50 = new PerformancePoint(720, 576, 50);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint SD_60 = new PerformancePoint(720, 480, 60);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint HD_24 = new PerformancePoint(1280, 720, 24);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint HD_25 = new PerformancePoint(1280, 720, 25);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint HD_30 = new PerformancePoint(1280, 720, 30);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint HD_50 = new PerformancePoint(1280, 720, 50);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint HD_60 = new PerformancePoint(1280, 720, 60);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint HD_100 = new PerformancePoint(1280, 720, 100);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint HD_120 = new PerformancePoint(1280, 720, 120);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint HD_200 = new PerformancePoint(1280, 720, 200);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint HD_240 = new PerformancePoint(1280, 720, 240);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint FHD_24 = new PerformancePoint(1920, 1080, 24);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint FHD_25 = new PerformancePoint(1920, 1080, 25);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint FHD_30 = new PerformancePoint(1920, 1080, 30);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint FHD_50 = new PerformancePoint(1920, 1080, 50);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint FHD_60 = new PerformancePoint(1920, 1080, 60);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint FHD_100 = new PerformancePoint(1920, 1080, 100);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint FHD_120 = new PerformancePoint(1920, 1080, 120);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint FHD_200 = new PerformancePoint(1920, 1080, 200);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint FHD_240 = new PerformancePoint(1920, 1080, 240);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint UHD_24 = new PerformancePoint(3840, 2160, 24);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint UHD_25 = new PerformancePoint(3840, 2160, 25);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint UHD_30 = new PerformancePoint(3840, 2160, 30);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint UHD_50 = new PerformancePoint(3840, 2160, 50);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint UHD_60 = new PerformancePoint(3840, 2160, 60);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint UHD_100 = new PerformancePoint(3840, 2160, 100);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint UHD_120 = new PerformancePoint(3840, 2160, 120);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint UHD_200 = new PerformancePoint(3840, 2160, 200);
++            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint UHD_240 = new PerformancePoint(3840, 2160, 240);
++            private final int mWidth;
++            private final int mHeight;
++            private final int mMaxFrameRate;
++            public PerformancePoint(int p0, int p1, int p2) { mWidth = p0; mHeight = p1; mMaxFrameRate = p2; }
++            public boolean covers(android.media.MediaFormat p0) {
++                if (p0 == null) return false;
++                int w = p0.containsKey(MediaFormat.KEY_WIDTH) ? p0.getInteger(MediaFormat.KEY_WIDTH) : 0;
++                int h = p0.containsKey(MediaFormat.KEY_HEIGHT) ? p0.getInteger(MediaFormat.KEY_HEIGHT) : 0;
++                int fps = p0.containsKey(MediaFormat.KEY_FRAME_RATE) ? p0.getInteger(MediaFormat.KEY_FRAME_RATE) : 0;
++                return Math.max(mWidth, mHeight) >= Math.max(w, h)
++                        && Math.min(mWidth, mHeight) >= Math.min(w, h)
++                        && mMaxFrameRate >= fps;
++            }
++            public boolean covers(android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint p0) {
++                if (p0 == null) return false;
++                return Math.max(mWidth, mHeight) >= Math.max(p0.mWidth, p0.mHeight)
++                        && Math.min(mWidth, mHeight) >= Math.min(p0.mWidth, p0.mHeight)
++                        && mMaxFrameRate >= p0.mMaxFrameRate;
++            }
+         }
+     }
+     // jbr-stubgen-classes end
+@@ -491,7 +532,7 @@ public final class MediaCodecInfo {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public String getCanonicalName() { return ""; }
++    public String getCanonicalName() { String n = getName(); return n != null ? n : ""; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -501,16 +542,16 @@ public final class MediaCodecInfo {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean isHardwareAccelerated() { return false; }
++    public boolean isHardwareAccelerated() { String n = getName(); return n != null && !isSoftwareOnly(); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean isSoftwareOnly() { return false; }
++    public boolean isSoftwareOnly() { String n = getName(); return n != null && (n.startsWith("OMX.google.") || n.startsWith("c2.android.")); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean isVendor() { return false; }
++    public boolean isVendor() { String n = getName(); return n != null && !isSoftwareOnly(); }
+     // jbr-stubgen end
+ }
+-- 
+2.56.1
+

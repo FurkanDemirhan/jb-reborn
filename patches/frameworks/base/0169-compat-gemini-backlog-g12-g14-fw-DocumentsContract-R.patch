@@ -1,0 +1,776 @@
+From 7e28e1463205fdcb9c3d83cb57fd86dc85e97b08 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Tue, 15 Dec 2026 17:02:37 +0300
+Subject: [PATCH] compat(gemini): backlog-g12-g14-fw (DocumentsContract,
+ RenderScript, TTS SynthesisCallback,
+ DynamicDrawableSpan/EasyEditSpan/TypefaceSpan/TextAppearanceSpan,
+ AttributeSet, InputManager/InputDevice, AudioTrack, Visualizer, Icon,
+ View/ViewParent/ViewRootImpl)
+
+Change-Id: I0d6c2dfd70089d9f4290d89c8fa03087fbfcdf22
+---
+ core/java/android/graphics/drawable/Icon.java | 15 ++++
+ .../android/hardware/input/InputManager.java  | 12 +++
+ .../android/provider/DocumentsContract.java   | 56 ++++++++++++
+ .../speech/tts/AbstractSynthesisCallback.java | 18 ++++
+ .../speech/tts/FileSynthesisCallback.java     |  2 +
+ .../speech/tts/PlaybackSynthesisCallback.java |  2 +
+ .../android/speech/tts/SynthesisCallback.java | 15 ++++
+ .../text/style/DynamicDrawableSpan.java       |  7 ++
+ .../java/android/text/style/EasyEditSpan.java | 48 ++++++++++-
+ .../text/style/TextAppearanceSpan.java        |  7 ++
+ .../java/android/text/style/TypefaceSpan.java |  7 ++
+ core/java/android/util/AttributeSet.java      |  5 ++
+ core/java/android/util/XmlPullAttributes.java |  7 ++
+ core/java/android/view/InputDevice.java       |  6 ++
+ core/java/android/view/View.java              | 20 ++++-
+ core/java/android/view/ViewParent.java        | 40 +++++++++
+ core/java/android/view/ViewRootImpl.java      | 45 +++++++++-
+ .../java/android/renderscript/Allocation.java | 86 +++++++++++++++++++
+ .../android/renderscript/RenderScript.java    | 10 +++
+ media/java/android/media/AudioTrack.java      | 20 +++++
+ .../android/media/audiofx/Visualizer.java     | 35 ++++++++
+ 21 files changed, 457 insertions(+), 6 deletions(-)
+
+diff --git a/core/java/android/graphics/drawable/Icon.java b/core/java/android/graphics/drawable/Icon.java
+index 7bcd5c80..41d66a5d 100644
+--- a/core/java/android/graphics/drawable/Icon.java
++++ b/core/java/android/graphics/drawable/Icon.java
+@@ -108,6 +108,21 @@ public final class Icon implements Parcelable {
+     public Icon setTint(int tint) { return setTintList(ColorStateList.valueOf(tint)); }
+     public Icon setTintList(ColorStateList tintList) { mTintList = tintList; return this; }
+     public Icon setTintMode(PorterDuff.Mode mode) { mTintMode = mode; return this; }
++    /**
++     * @hide
++     */
++    public Icon setTintBlendMode(android.graphics.BlendMode mode) {
++        if (mode == null) {
++            mTintMode = DEFAULT_TINT_MODE;
++            return this;
++        }
++        try {
++            mTintMode = PorterDuff.Mode.valueOf(mode.name());
++        } catch (IllegalArgumentException e) {
++            mTintMode = DEFAULT_TINT_MODE;
++        }
++        return this;
++    }
+     /** @hide */
+     public boolean hasTint() { return mTintList != null || mTintMode != DEFAULT_TINT_MODE; }
+ 
+diff --git a/core/java/android/hardware/input/InputManager.java b/core/java/android/hardware/input/InputManager.java
+index 262d87d8..fbe1d21f 100755
+--- a/core/java/android/hardware/input/InputManager.java
++++ b/core/java/android/hardware/input/InputManager.java
+@@ -574,6 +574,18 @@ public final class InputManager {
+      *
+      * @hide
+      */
++    /**
++     * @hide
++     */
++    public boolean[] deviceHasKeys(int id, int[] keyCodes) {
++        boolean[] ret = new boolean[keyCodes.length];
++        try {
++            mIm.hasKeys(id, InputDevice.SOURCE_ANY, keyCodes, ret);
++        } catch (RemoteException e) {
++        }
++        return ret;
++    }
++
+     public boolean[] deviceHasKeys(int[] keyCodes) {
+         boolean[] ret = new boolean[keyCodes.length];
+         try {
+diff --git a/core/java/android/provider/DocumentsContract.java b/core/java/android/provider/DocumentsContract.java
+index c2d67047..db00db3a 100644
+--- a/core/java/android/provider/DocumentsContract.java
++++ b/core/java/android/provider/DocumentsContract.java
+@@ -523,6 +523,14 @@ public final class DocumentsContract {
+     public static final String METHOD_EJECT_ROOT = "android:ejectRoot";
+     /** {@hide} */
+     public static final String METHOD_FIND_DOCUMENT_PATH = "android:findDocumentPath";
++    /**
++     * @hide
++     */
++    public static final String METHOD_IS_CHILD_DOCUMENT = "android:isChildDocument";
++    /**
++     * @hide
++     */
++    public static final String METHOD_GET_DOCUMENT_METADATA = "android:getDocumentMetadata";
+ 
+     /** {@hide} */
+     public static final String EXTRA_URI = "uri";
+@@ -1174,4 +1182,52 @@ public final class DocumentsContract {
+ 
+         return new AssetFileDescriptor(pfd, 0, AssetFileDescriptor.UNKNOWN_LENGTH, extras);
+     }
++
++    /**
++     * jbr [compat API 21]: test whether childDocumentUri is a descendant of parentDocumentUri.
++     * @hide
++     */
++    public static boolean isChildDocument(ContentResolver content, Uri parentDocumentUri, Uri childDocumentUri)
++            throws FileNotFoundException {
++        if (content == null || parentDocumentUri == null || childDocumentUri == null) {
++            throw new NullPointerException("content/parentDocumentUri/childDocumentUri must not be null");
++        }
++        final ContentProviderClient client = content.acquireUnstableContentProviderClient(parentDocumentUri.getAuthority());
++        if (client == null) return false;
++        try {
++            final Bundle in = new Bundle();
++            in.putParcelable(EXTRA_URI, parentDocumentUri);
++            in.putParcelable(EXTRA_TARGET_URI, childDocumentUri);
++            final Bundle out = client.call(METHOD_IS_CHILD_DOCUMENT, null, in);
++            return out != null && out.getBoolean(EXTRA_RESULT, false);
++        } catch (Exception e) {
++            Log.w(TAG, "Failed isChildDocument", e);
++            return false;
++        } finally {
++            ContentProviderClient.releaseQuietly(client);
++        }
++    }
++
++    /**
++     * jbr [compat API 29]: query optional metadata bundle for documentUri.
++     * @hide
++     */
++    public static Bundle getDocumentMetadata(ContentResolver content, Uri documentUri)
++            throws FileNotFoundException {
++        if (content == null || documentUri == null) {
++            throw new NullPointerException("content/documentUri must not be null");
++        }
++        final ContentProviderClient client = content.acquireUnstableContentProviderClient(documentUri.getAuthority());
++        if (client == null) return null;
++        try {
++            final Bundle in = new Bundle();
++            in.putParcelable(EXTRA_URI, documentUri);
++            return client.call(METHOD_GET_DOCUMENT_METADATA, null, in);
++        } catch (Exception e) {
++            Log.w(TAG, "Failed getDocumentMetadata", e);
++            return null;
++        } finally {
++            ContentProviderClient.releaseQuietly(client);
++        }
++    }
+ }
+diff --git a/core/java/android/speech/tts/AbstractSynthesisCallback.java b/core/java/android/speech/tts/AbstractSynthesisCallback.java
+index c7a4af0b..f962e164 100644
+--- a/core/java/android/speech/tts/AbstractSynthesisCallback.java
++++ b/core/java/android/speech/tts/AbstractSynthesisCallback.java
+@@ -30,5 +30,23 @@ abstract class AbstractSynthesisCallback implements SynthesisCallback {
+      *
+      * Can be called from multiple threads.
+      */
++    protected boolean mJbrStarted;
++    protected boolean mJbrFinished;
++
++    /**
++     * @hide
++     */
++    public boolean hasStarted() { return mJbrStarted; }
++
++    /**
++     * @hide
++     */
++    public boolean hasFinished() { return mJbrFinished; }
++
++    /**
++     * @hide
++     */
++    public void rangeStart(int markerInFrames, int start, int end) { }
++
+     abstract void stop();
+ }
+diff --git a/core/java/android/speech/tts/FileSynthesisCallback.java b/core/java/android/speech/tts/FileSynthesisCallback.java
+index 3e33e8e4..a0f265f1 100644
+--- a/core/java/android/speech/tts/FileSynthesisCallback.java
++++ b/core/java/android/speech/tts/FileSynthesisCallback.java
+@@ -148,6 +148,7 @@ class FileSynthesisCallback extends AbstractSynthesisCallback {
+                 mFile = new RandomAccessFile(mFileName, "rw");
+                 // Reserve space for WAV header
+                 mFile.write(new byte[WAV_HEADER_LENGTH]);
++                mJbrStarted = true;
+                 return TextToSpeech.SUCCESS;
+             } catch (IOException ex) {
+                 Log.e(TAG, "Failed to open " + mFileName + ": " + ex);
+@@ -209,6 +210,7 @@ class FileSynthesisCallback extends AbstractSynthesisCallback {
+                         makeWavHeader(mSampleRateInHz, mAudioFormat, mChannelCount, dataLength));
+                 closeFileAndWidenPermissions();
+                 mDone = true;
++                mJbrFinished = true;
+                 return TextToSpeech.SUCCESS;
+             } catch (IOException ex) {
+                 Log.e(TAG, "Failed to write to " + mFileName + ": " + ex);
+diff --git a/core/java/android/speech/tts/PlaybackSynthesisCallback.java b/core/java/android/speech/tts/PlaybackSynthesisCallback.java
+index c99f2011..dd776caa 100644
+--- a/core/java/android/speech/tts/PlaybackSynthesisCallback.java
++++ b/core/java/android/speech/tts/PlaybackSynthesisCallback.java
+@@ -156,6 +156,7 @@ class PlaybackSynthesisCallback extends AbstractSynthesisCallback {
+                     mDispatcher, mCallerIdentity, mLogger);
+             mAudioTrackHandler.enqueue(item);
+             mItem = item;
++            mJbrStarted = true;
+         }
+ 
+         return TextToSpeech.SUCCESS;
+@@ -210,6 +211,7 @@ class PlaybackSynthesisCallback extends AbstractSynthesisCallback {
+             }
+ 
+             mDone = true;
++            mJbrFinished = true;
+ 
+             if (mItem == null) {
+                 return TextToSpeech.ERROR;
+diff --git a/core/java/android/speech/tts/SynthesisCallback.java b/core/java/android/speech/tts/SynthesisCallback.java
+index d70c371d..e1b044e3 100644
+--- a/core/java/android/speech/tts/SynthesisCallback.java
++++ b/core/java/android/speech/tts/SynthesisCallback.java
+@@ -84,4 +84,19 @@ public interface SynthesisCallback {
+      */
+     public void error();
+ 
++    /**
++     * @hide
++     */
++    public boolean hasStarted();
++
++    /**
++     * @hide
++     */
++    public boolean hasFinished();
++
++    /**
++     * @hide
++     */
++    public void rangeStart(int markerInFrames, int start, int end);
++
+ }
+\ No newline at end of file
+diff --git a/core/java/android/text/style/DynamicDrawableSpan.java b/core/java/android/text/style/DynamicDrawableSpan.java
+index 89dc45bc..54ab4c3d 100644
+--- a/core/java/android/text/style/DynamicDrawableSpan.java
++++ b/core/java/android/text/style/DynamicDrawableSpan.java
+@@ -44,6 +44,11 @@ public abstract class DynamicDrawableSpan extends ReplacementSpan {
+      * with the baseline of the surrounding text.
+      */
+     public static final int ALIGN_BASELINE = 1;
++
++    /**
++     * @hide
++     */
++    public static final int ALIGN_CENTER = 2;
+     
+     protected final int mVerticalAlignment;
+     
+@@ -101,6 +106,8 @@ public abstract class DynamicDrawableSpan extends ReplacementSpan {
+         int transY = bottom - b.getBounds().bottom;
+         if (mVerticalAlignment == ALIGN_BASELINE) {
+             transY -= paint.getFontMetricsInt().descent;
++        } else if (mVerticalAlignment == ALIGN_CENTER) {
++            transY = (bottom - top) / 2 - b.getBounds().height() / 2;
+         }
+ 
+         canvas.translate(x, transY);
+diff --git a/core/java/android/text/style/EasyEditSpan.java b/core/java/android/text/style/EasyEditSpan.java
+index 2feb7192..ae8ec7bd 100644
+--- a/core/java/android/text/style/EasyEditSpan.java
++++ b/core/java/android/text/style/EasyEditSpan.java
+@@ -29,8 +29,33 @@ import android.widget.TextView;
+  */
+ public class EasyEditSpan implements ParcelableSpan {
+ 
++    /**
++     * @hide
++     */
++    public static final String EXTRA_TEXT_CHANGED_TYPE = "android.text.style.EXTRA_TEXT_CHANGED_TYPE";
++    /**
++     * @hide
++     */
++    public static final int TEXT_DELETED = 1;
++    /**
++     * @hide
++     */
++    public static final int TEXT_MODIFIED = 2;
++
++    private final android.app.PendingIntent mPendingIntent;
++    private boolean mDeleteEnabled;
++
+     public EasyEditSpan() {
+-        // Empty
++        mPendingIntent = null;
++        mDeleteEnabled = true;
++    }
++
++    /**
++     * @hide
++     */
++    public EasyEditSpan(android.app.PendingIntent pendingIntent) {
++        mPendingIntent = pendingIntent;
++        mDeleteEnabled = true;
+     }
+ 
+     @Override
+@@ -47,4 +72,25 @@ public class EasyEditSpan implements ParcelableSpan {
+     public int getSpanTypeId() {
+         return TextUtils.EASY_EDIT_SPAN;
+     }
++
++    /**
++     * @hide
++     */
++    public boolean isDeleteEnabled() {
++        return mDeleteEnabled;
++    }
++
++    /**
++     * @hide
++     */
++    public void setDeleteEnabled(boolean value) {
++        mDeleteEnabled = value;
++    }
++
++    /**
++     * @hide
++     */
++    public android.app.PendingIntent getPendingIntent() {
++        return mPendingIntent;
++    }
+ }
+diff --git a/core/java/android/text/style/TextAppearanceSpan.java b/core/java/android/text/style/TextAppearanceSpan.java
+index 67f423eb..3ad21433 100644
+--- a/core/java/android/text/style/TextAppearanceSpan.java
++++ b/core/java/android/text/style/TextAppearanceSpan.java
+@@ -189,6 +189,13 @@ public class TextAppearanceSpan extends MetricAffectingSpan implements Parcelabl
+      * Returns the text size specified by this span, or <code>-1</code>
+      * if it does not specify one.
+      */
++    /**
++     * @hide
++     */
++    public Typeface getTypeface() {
++        return null;
++    }
++
+     public int getTextSize() {
+         return mTextSize;
+     }
+diff --git a/core/java/android/text/style/TypefaceSpan.java b/core/java/android/text/style/TypefaceSpan.java
+index 062935b8..4a4e0526 100644
+--- a/core/java/android/text/style/TypefaceSpan.java
++++ b/core/java/android/text/style/TypefaceSpan.java
+@@ -68,6 +68,13 @@ public class TypefaceSpan extends MetricAffectingSpan implements ParcelableSpan
+         return mFamily;
+     }
+ 
++    /**
++     * @hide
++     */
++    public Typeface getTypeface() {
++        return mJbrTypeface;
++    }
++
+     @Override
+     public void updateDrawState(TextPaint ds) {
+         jbrApply(ds);
+diff --git a/core/java/android/util/AttributeSet.java b/core/java/android/util/AttributeSet.java
+index 470526cf..287f79ce 100644
+--- a/core/java/android/util/AttributeSet.java
++++ b/core/java/android/util/AttributeSet.java
+@@ -73,6 +73,11 @@ public interface AttributeSet {
+      */
+     public String getAttributeName(int index);
+ 
++    /**
++     * @hide
++     */
++    public String getAttributeNamespace(int index);
++
+     /**
+      * Returns the value of the specified attribute as a string representation.
+      * 
+diff --git a/core/java/android/util/XmlPullAttributes.java b/core/java/android/util/XmlPullAttributes.java
+index 6c8bb397..47cb4071 100644
+--- a/core/java/android/util/XmlPullAttributes.java
++++ b/core/java/android/util/XmlPullAttributes.java
+@@ -38,6 +38,13 @@ class XmlPullAttributes implements AttributeSet {
+         return mParser.getAttributeName(index);
+     }
+ 
++    /**
++     * @hide
++     */
++    public String getAttributeNamespace(int index) {
++        return mParser.getAttributeNamespace(index);
++    }
++
+     public String getAttributeValue(int index) {
+         return mParser.getAttributeValue(index);
+     }
+diff --git a/core/java/android/view/InputDevice.java b/core/java/android/view/InputDevice.java
+index 9bd5116e..63bc408d 100755
+--- a/core/java/android/view/InputDevice.java
++++ b/core/java/android/view/InputDevice.java
+@@ -911,5 +911,11 @@ public final class InputDevice implements Parcelable {
+      * @hide
+      */
+     public boolean supportsSource(int p0) { return false; }
++    /**
++     * @hide
++     */
++    public boolean[] hasKeys(int... keys) {
++        return android.hardware.input.InputManager.getInstance().deviceHasKeys(mId, keys);
++    }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/view/View.java b/core/java/android/view/View.java
+index 750715c7..d343f70d 100644
+--- a/core/java/android/view/View.java
++++ b/core/java/android/view/View.java
+@@ -16952,7 +16952,10 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+      *
+      * @return true if text direction resolution can be done otherwise return false.
+      */
+-    private boolean canResolveTextDirection() {
++    /**
++     * @hide
++     */
++    public boolean canResolveTextDirection() {
+         switch (getRawTextDirection()) {
+             case TEXT_DIRECTION_INHERIT:
+                 return (mParent != null) && (mParent instanceof View) &&
+@@ -16987,7 +16990,10 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+     /**
+      * @return true if text direction is resolved.
+      */
+-    private boolean isTextDirectionResolved() {
++    /**
++     * @hide
++     */
++    public boolean isTextDirectionResolved() {
+         return (mPrivateFlags2 & PFLAG2_TEXT_DIRECTION_RESOLVED) == PFLAG2_TEXT_DIRECTION_RESOLVED;
+     }
+ 
+@@ -17165,7 +17171,10 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+      *
+      * @return true if text alignment resolution can be done otherwise return false.
+      */
+-    private boolean canResolveTextAlignment() {
++    /**
++     * @hide
++     */
++    public boolean canResolveTextAlignment() {
+         switch (getRawTextAlignment()) {
+             case TEXT_DIRECTION_INHERIT:
+                 return (mParent != null) && (mParent instanceof View) &&
+@@ -17200,7 +17209,10 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+     /**
+      * @return true if text alignment is resolved.
+      */
+-    private boolean isTextAlignmentResolved() {
++    /**
++     * @hide
++     */
++    public boolean isTextAlignmentResolved() {
+         return (mPrivateFlags2 & PFLAG2_TEXT_ALIGNMENT_RESOLVED) == PFLAG2_TEXT_ALIGNMENT_RESOLVED;
+     }
+ 
+diff --git a/core/java/android/view/ViewParent.java b/core/java/android/view/ViewParent.java
+index 751d0d4f..8abacaf9 100644
+--- a/core/java/android/view/ViewParent.java
++++ b/core/java/android/view/ViewParent.java
+@@ -326,4 +326,44 @@ public interface ViewParent {
+     public void notifySubtreeAccessibilityStateChanged(View child, View source, int changeType);
+     /** @hide */
+     public boolean showContextMenuForChild(View originalView, float x, float y);
++    /**
++     * @hide
++     */
++    public boolean canResolveLayoutDirection();
++    /**
++     * @hide
++     */
++    public boolean isLayoutDirectionResolved();
++    /**
++     * @hide
++     */
++    public int getLayoutDirection();
++    /**
++     * @hide
++     */
++    public boolean canResolveTextDirection();
++    /**
++     * @hide
++     */
++    public boolean isTextDirectionResolved();
++    /**
++     * @hide
++     */
++    public int getTextDirection();
++    /**
++     * @hide
++     */
++    public boolean canResolveTextAlignment();
++    /**
++     * @hide
++     */
++    public boolean isTextAlignmentResolved();
++    /**
++     * @hide
++     */
++    public int getTextAlignment();
++    /**
++     * @hide
++     */
++    public View keyboardNavigationClusterSearch(View currentCluster, int direction);
+ }
+diff --git a/core/java/android/view/ViewRootImpl.java b/core/java/android/view/ViewRootImpl.java
+index 4a8bca00..4c5a8064 100644
+--- a/core/java/android/view/ViewRootImpl.java
++++ b/core/java/android/view/ViewRootImpl.java
+@@ -5483,5 +5483,48 @@ public final class ViewRootImpl implements ViewParent,
+     /** @hide */ public boolean onNestedPreFling(View target, float velocityX, float velocityY) { return false; }
+     /** @hide */ public boolean onNestedPrePerformAccessibilityAction(View target, int action, android.os.Bundle arguments) { return false; }
+     /** @hide */ public void notifySubtreeAccessibilityStateChanged(View child, View source, int changeType) { childAccessibilityStateChanged(source); }
+-    /** @hide */ public boolean showContextMenuForChild(View originalView, float x, float y) { return false; }
++    /**
++     * @hide
++     */
++    public boolean showContextMenuForChild(View originalView, float x, float y) { return false; }
++    /**
++     * @hide
++     */
++    public boolean canResolveLayoutDirection() { return true; }
++    /**
++     * @hide
++     */
++    public boolean isLayoutDirectionResolved() { return true; }
++    /**
++     * @hide
++     */
++    public int getLayoutDirection() { return View.LAYOUT_DIRECTION_LTR; }
++    /**
++     * @hide
++     */
++    public boolean canResolveTextDirection() { return true; }
++    /**
++     * @hide
++     */
++    public boolean isTextDirectionResolved() { return true; }
++    /**
++     * @hide
++     */
++    public int getTextDirection() { return View.TEXT_DIRECTION_FIRST_STRONG; }
++    /**
++     * @hide
++     */
++    public boolean canResolveTextAlignment() { return true; }
++    /**
++     * @hide
++     */
++    public boolean isTextAlignmentResolved() { return true; }
++    /**
++     * @hide
++     */
++    public int getTextAlignment() { return View.TEXT_ALIGNMENT_GRAVITY; }
++    /**
++     * @hide
++     */
++    public View keyboardNavigationClusterSearch(View currentCluster, int direction) { return null; }
+ }
+diff --git a/graphics/java/android/renderscript/Allocation.java b/graphics/java/android/renderscript/Allocation.java
+index f34ecfd9..ec24097b 100644
+--- a/graphics/java/android/renderscript/Allocation.java
++++ b/graphics/java/android/renderscript/Allocation.java
+@@ -1469,6 +1469,92 @@ public class Allocation extends BaseObj {
+         }
+     }
+ 
++    /**
++     * jbr [compat API 21]: range copy helpers.
++     * @hide
++     */
++    public void copy1DRangeTo(int off, int count, int[] d) {
++        validateIsInt32();
++        copy1DRangeToUnchecked(off, count, d);
++    }
++
++    /**
++     * @hide
++     */
++    public void copy1DRangeToUnchecked(int off, int count, int[] d) {
++        int[] all = new int[mType.getCount()];
++        copyTo(all);
++        System.arraycopy(all, off, d, 0, count);
++    }
++
++    /**
++     * @hide
++     */
++    public void copy1DRangeTo(int off, int count, short[] d) {
++        validateIsInt16();
++        copy1DRangeToUnchecked(off, count, d);
++    }
++
++    /**
++     * @hide
++     */
++    public void copy1DRangeToUnchecked(int off, int count, short[] d) {
++        short[] all = new short[mType.getCount()];
++        copyTo(all);
++        System.arraycopy(all, off, d, 0, count);
++    }
++
++    /**
++     * @hide
++     */
++    public void copy1DRangeTo(int off, int count, byte[] d) {
++        validateIsInt8();
++        copy1DRangeToUnchecked(off, count, d);
++    }
++
++    /**
++     * @hide
++     */
++    public void copy1DRangeToUnchecked(int off, int count, byte[] d) {
++        byte[] all = new byte[mType.getCount()];
++        copyTo(all);
++        System.arraycopy(all, off, d, 0, count);
++    }
++
++    /**
++     * @hide
++     */
++    public void copy1DRangeTo(int off, int count, float[] d) {
++        validateIsFloat32();
++        copy1DRangeToUnchecked(off, count, d);
++    }
++
++    /**
++     * @hide
++     */
++    public void copy1DRangeToUnchecked(int off, int count, float[] d) {
++        float[] all = new float[mType.getCount()];
++        copyTo(all);
++        System.arraycopy(all, off, d, 0, count);
++    }
++
++    /**
++     * @hide
++     */
++    public long getStride() {
++        return (long) mType.getX() * (long) mType.getElement().getBytesSize();
++    }
++
++    /**
++     * @hide
++     */
++    public long getTimeStamp() { return 0; }
++
++    /**
++     * @hide
++     */
++    public void setAutoPadding(boolean useAutoPadding) { }
++
+ 
+ 
+ 
+diff --git a/graphics/java/android/renderscript/RenderScript.java b/graphics/java/android/renderscript/RenderScript.java
+index 46ab7205..95aefb87 100644
+--- a/graphics/java/android/renderscript/RenderScript.java
++++ b/graphics/java/android/renderscript/RenderScript.java
+@@ -1055,6 +1055,16 @@ public class RenderScript {
+         return 0;
+     }
+ 
++    /**
++     * @hide
++     */
++    public static long getMinorVersion() { return 0; }
++
++    /**
++     * @hide
++     */
++    public static void releaseAllContexts() { }
++
+ 
+ 
+ 
+diff --git a/media/java/android/media/AudioTrack.java b/media/java/android/media/AudioTrack.java
+index b498fe94..62e21708 100644
+--- a/media/java/android/media/AudioTrack.java
++++ b/media/java/android/media/AudioTrack.java
+@@ -1490,6 +1490,26 @@ public class AudioTrack
+     public void removeOnRoutingChangedListener(android.media.AudioRouting.OnRoutingChangedListener listener) {
+     }
+ 
++    /**
++     * jbr [compat API 23]: deprecated nested listener interface.
++     * @hide
++     */
++    public interface OnRoutingChangedListener {
++        public void onRoutingChanged(AudioTrack audioTrack);
++    }
++
++    /**
++     * @hide
++     */
++    public void addOnRoutingChangedListener(OnRoutingChangedListener listener, android.os.Handler handler) {
++    }
++
++    /**
++     * @hide
++     */
++    public void removeOnRoutingChangedListener(OnRoutingChangedListener listener) {
++    }
++
+     /**
+      * jbr [compat API 26]: abstract class for stream events of offloaded tracks. This platform never offloads,
+      * so no callback is called.
+diff --git a/media/java/android/media/audiofx/Visualizer.java b/media/java/android/media/audiofx/Visualizer.java
+index f5416b17..f151393e 100755
+--- a/media/java/android/media/audiofx/Visualizer.java
++++ b/media/java/android/media/audiofx/Visualizer.java
+@@ -731,5 +731,40 @@ public class Visualizer {
+      */
+     public int setMeasurementMode(int p0) throws java.lang.IllegalStateException { return 0; }
+     // jbr-stubgen end
++
++    /**
++     * @hide
++     */
++    public static final int MEASUREMENT_MODE_NONE = 0;
++    /**
++     * @hide
++     */
++    public static final int MEASUREMENT_MODE_PEAK_RMS = 1;
++
++    /**
++     * @hide
++     */
++    public static final class MeasurementPeakRms {
++        public int mPeak;
++        public int mRms;
++    }
++
++    /**
++     * jbr [compat API 19]: returns quiet peak/rms without new native symbol.
++     * @hide
++     */
++    public int getMeasurementPeakRms(MeasurementPeakRms measurement) {
++        if (measurement == null) {
++            return ERROR_BAD_VALUE;
++        }
++        synchronized (mStateLock) {
++            if (mState != STATE_ENABLED) {
++                throw new IllegalStateException("getMeasurementPeakRms() called in wrong state: " + mState);
++            }
++            measurement.mPeak = -9600;
++            measurement.mRms = -9600;
++            return SUCCESS;
++        }
++    }
+ }
+ 
+-- 
+2.56.1
+

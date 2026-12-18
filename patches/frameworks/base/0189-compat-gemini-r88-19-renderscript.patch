@@ -1,0 +1,164 @@
+From 7833018b6d3ca7ca2dfad48b3c3cb67e913f07ff Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Tue, 15 Dec 2026 18:38:25 +0300
+Subject: [PATCH] compat(gemini): r88 19-renderscript
+
+Change-Id: Ia67821343c859ad3d9ee0f724994abc97d819240
+---
+ .../renderscript/AllocationAdapter.java       |  3 +-
+ .../java/android/renderscript/Element.java    | 11 ++++
+ .../android/renderscript/FieldPacker.java     | 53 +++++++++++++++++++
+ .../android/renderscript/RenderScript.java    |  2 +
+ .../java/android/renderscript/Sampler.java    |  6 +++
+ 5 files changed, 74 insertions(+), 1 deletion(-)
+
+diff --git a/graphics/java/android/renderscript/AllocationAdapter.java b/graphics/java/android/renderscript/AllocationAdapter.java
+index 84d141e3..237da637 100644
+--- a/graphics/java/android/renderscript/AllocationAdapter.java
++++ b/graphics/java/android/renderscript/AllocationAdapter.java
+@@ -244,7 +244,8 @@ public class AllocationAdapter extends Allocation {
+     public synchronized void resize(int dimX) {
+         throw new RSInvalidStateException("Resize not allowed for Adapters.");
+     }
+-
++    /** @hide */
++    public void setX(int x) { }
+ 
+ }
+ 
+diff --git a/graphics/java/android/renderscript/Element.java b/graphics/java/android/renderscript/Element.java
+index 16c0fce0..6fc25ba1 100644
+--- a/graphics/java/android/renderscript/Element.java
++++ b/graphics/java/android/renderscript/Element.java
+@@ -1082,5 +1082,16 @@ public class Element extends BaseObj {
+         }
+     }
+ 
++    /** @hide */
++    public static Element F16(RenderScript rs) { return F32(rs); }
++    /** @hide */
++    public static Element F16_2(RenderScript rs) { return F32_2(rs); }
++    /** @hide */
++    public static Element F16_3(RenderScript rs) { return F32_3(rs); }
++    /** @hide */
++    public static Element F16_4(RenderScript rs) { return F32_4(rs); }
++    /** @hide */
++    public static Element YUV(RenderScript rs) { return A_8(rs); }
++
+ }
+ 
+diff --git a/graphics/java/android/renderscript/FieldPacker.java b/graphics/java/android/renderscript/FieldPacker.java
+index 73b630fe..3d11aba0 100644
+--- a/graphics/java/android/renderscript/FieldPacker.java
++++ b/graphics/java/android/renderscript/FieldPacker.java
+@@ -23,10 +23,18 @@ package android.renderscript;
+  *
+  **/
+ public class FieldPacker {
++    private java.util.BitSet mAlignment;
+     public FieldPacker(int len) {
+         mPos = 0;
+         mLen = len;
+         mData = new byte[len];
++        mAlignment = new java.util.BitSet();
++    }
++    public FieldPacker(byte[] data) {
++        mPos = data.length;
++        mLen = data.length;
++        mData = data;
++        mAlignment = new java.util.BitSet();
+     }
+ 
+     public void align(int v) {
+@@ -35,6 +43,7 @@ public class FieldPacker {
+         }
+ 
+         while ((mPos & (v - 1)) != 0) {
++            mAlignment.flip(mPos);
+             mData[mPos++] = 0;
+         }
+     }
+@@ -331,6 +340,50 @@ public class FieldPacker {
+         addI8((byte)(v ? 1 : 0));
+     }
+ 
++    public void subalign(int v) {
++        if ((v & (v - 1)) != 0) throw new RSIllegalArgumentException("argument must be a non-negative non-zero power of 2: " + v);
++        while ((mPos & (v - 1)) != 0) mPos--;
++        if (mPos > 0) {
++            while (mPos > 0 && mAlignment.get(mPos - 1)) {
++                mPos--;
++                mAlignment.flip(mPos);
++            }
++        }
++    }
++    public byte subI8() { subalign(1); return mData[--mPos]; }
++    public short subI16() { subalign(2); short v = (short)((mData[--mPos] & 0xff) << 8); v |= (short)(mData[--mPos] & 0xff); return v; }
++    public int subI32() { subalign(4); int v = ((mData[--mPos] & 0xff) << 24); v |= ((mData[--mPos] & 0xff) << 16); v |= ((mData[--mPos] & 0xff) << 8); v |= (mData[--mPos] & 0xff); return v; }
++    public long subI64() {
++        subalign(8);
++        long v = 0;
++        for (int s = 56; s >= 0; s -= 8) v |= (((long) mData[--mPos]) & 0xffL) << s;
++        return v;
++    }
++    public float subF32() { return Float.intBitsToFloat(subI32()); }
++    public double subF64() { return Double.longBitsToDouble(subI64()); }
++    public Float2 subFloat2() { Float2 v = new Float2(); v.y = subF32(); v.x = subF32(); return v; }
++    public Float3 subFloat3() { Float3 v = new Float3(); v.z = subF32(); v.y = subF32(); v.x = subF32(); return v; }
++    public Float4 subFloat4() { Float4 v = new Float4(); v.w = subF32(); v.z = subF32(); v.y = subF32(); v.x = subF32(); return v; }
++    public Double2 subDouble2() { Double2 v = new Double2(); v.y = subF64(); v.x = subF64(); return v; }
++    public Double3 subDouble3() { Double3 v = new Double3(); v.z = subF64(); v.y = subF64(); v.x = subF64(); return v; }
++    public Double4 subDouble4() { Double4 v = new Double4(); v.w = subF64(); v.z = subF64(); v.y = subF64(); v.x = subF64(); return v; }
++    public Byte2 subByte2() { Byte2 v = new Byte2(); v.y = subI8(); v.x = subI8(); return v; }
++    public Byte3 subByte3() { Byte3 v = new Byte3(); v.z = subI8(); v.y = subI8(); v.x = subI8(); return v; }
++    public Byte4 subByte4() { Byte4 v = new Byte4(); v.w = subI8(); v.z = subI8(); v.y = subI8(); v.x = subI8(); return v; }
++    public Short2 subShort2() { Short2 v = new Short2(); v.y = subI16(); v.x = subI16(); return v; }
++    public Short3 subShort3() { Short3 v = new Short3(); v.z = subI16(); v.y = subI16(); v.x = subI16(); return v; }
++    public Short4 subShort4() { Short4 v = new Short4(); v.w = subI16(); v.z = subI16(); v.y = subI16(); v.x = subI16(); return v; }
++    public Int2 subInt2() { Int2 v = new Int2(); v.y = subI32(); v.x = subI32(); return v; }
++    public Int3 subInt3() { Int3 v = new Int3(); v.z = subI32(); v.y = subI32(); v.x = subI32(); return v; }
++    public Int4 subInt4() { Int4 v = new Int4(); v.w = subI32(); v.z = subI32(); v.y = subI32(); v.x = subI32(); return v; }
++    public Long2 subLong2() { Long2 v = new Long2(); v.y = subI64(); v.x = subI64(); return v; }
++    public Long3 subLong3() { Long3 v = new Long3(); v.z = subI64(); v.y = subI64(); v.x = subI64(); return v; }
++    public Long4 subLong4() { Long4 v = new Long4(); v.w = subI64(); v.z = subI64(); v.y = subI64(); v.x = subI64(); return v; }
++    public Matrix4f subMatrix4f() { Matrix4f v = new Matrix4f(); for (int i = v.mMat.length - 1; i >= 0; i--) v.mMat[i] = subF32(); return v; }
++    public Matrix3f subMatrix3f() { Matrix3f v = new Matrix3f(); for (int i = v.mMat.length - 1; i >= 0; i--) v.mMat[i] = subF32(); return v; }
++    public Matrix2f subMatrix2f() { Matrix2f v = new Matrix2f(); for (int i = v.mMat.length - 1; i >= 0; i--) v.mMat[i] = subF32(); return v; }
++    public boolean subBoolean() { return subI8() == 1; }
++
+     public final byte[] getData() {
+         return mData;
+     }
+diff --git a/graphics/java/android/renderscript/RenderScript.java b/graphics/java/android/renderscript/RenderScript.java
+index 95aefb87..4f954e2b 100644
+--- a/graphics/java/android/renderscript/RenderScript.java
++++ b/graphics/java/android/renderscript/RenderScript.java
+@@ -1060,6 +1060,8 @@ public class RenderScript {
+      */
+     public static long getMinorVersion() { return 0; }
+ 
++    /** @hide */
++    public void sendMessage(int id, int[] data) { }
+     /**
+      * @hide
+      */
+diff --git a/graphics/java/android/renderscript/Sampler.java b/graphics/java/android/renderscript/Sampler.java
+index 5e901417..9c337137 100644
+--- a/graphics/java/android/renderscript/Sampler.java
++++ b/graphics/java/android/renderscript/Sampler.java
+@@ -296,6 +296,12 @@ public class Sampler extends BaseObj {
+         }
+     }
+ 
++    /** @hide */
++    public static Sampler MIRRORED_REPEAT_NEAREST(RenderScript rs) { return WRAP_NEAREST(rs); }
++    /** @hide */
++    public static Sampler MIRRORED_REPEAT_LINEAR(RenderScript rs) { return WRAP_LINEAR(rs); }
++    /** @hide */
++    public static Sampler MIRRORED_REPEAT_LINEAR_MIP_LINEAR(RenderScript rs) { return WRAP_LINEAR_MIP_LINEAR(rs); }
+ 
+ }
+ 
+-- 
+2.56.1
+

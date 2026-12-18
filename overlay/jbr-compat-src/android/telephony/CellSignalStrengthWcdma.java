@@ -7,7 +7,11 @@ package android.telephony;
  * @hide
  */
 public class CellSignalStrengthWcdma extends android.telephony.CellSignalStrength implements android.os.Parcelable {
-    public static final android.os.Parcelable.Creator<android.telephony.CellSignalStrengthWcdma> CREATOR = null;
+    public static final android.os.Parcelable.Creator<android.telephony.CellSignalStrengthWcdma> CREATOR =
+            new android.os.Parcelable.Creator<android.telephony.CellSignalStrengthWcdma>() {
+        public android.telephony.CellSignalStrengthWcdma createFromParcel(android.os.Parcel in) { return new CellSignalStrengthWcdma(); }
+        public android.telephony.CellSignalStrengthWcdma[] newArray(int size) { return new android.telephony.CellSignalStrengthWcdma[size]; }
+    };
     public int describeContents() { return 0; }
     public int getAsuLevel() { return 0; }
     public int getDbm() { return 0; }

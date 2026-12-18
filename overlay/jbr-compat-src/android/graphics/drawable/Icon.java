@@ -87,7 +87,7 @@ public final class Icon implements Parcelable {
     public static Icon createWithAdaptiveBitmapContentUri(Uri uri) { return createWithAdaptiveBitmapContentUri(uri.toString()); }
     public static Icon createWithFilePath(String path) {
         if (path == null) throw new IllegalArgumentException("Path must not be null.");
-        Icon i = new Icon(TYPE_URI); i.mString1 = Uri.fromFile(new java.io.File(path)).toString(); return i;
+        Icon i = new Icon(TYPE_URI); i.mString1 = path; return i;  // raw path as in SDK; getUri() adds the file scheme
     }
     private Icon copyUri(Icon o) { mString1 = o.mString1; return this; }
 
@@ -96,7 +96,8 @@ public final class Icon implements Parcelable {
     public String getResPackage() { checkType(TYPE_RESOURCE, "getResPackage"); return mString1; }
     public Uri getUri() {
         if (mType != TYPE_URI && mType != TYPE_URI_ADAPTIVE_BITMAP) throw new IllegalStateException("called getUri() on " + this);
-        return Uri.parse(mString1);
+        Uri uri = Uri.parse(mString1);
+        return uri.getScheme() == null ? Uri.fromFile(new java.io.File(mString1)) : uri;
     }
     /** @hide */
     public Bitmap getBitmap() {
@@ -108,6 +109,21 @@ public final class Icon implements Parcelable {
     public Icon setTint(int tint) { return setTintList(ColorStateList.valueOf(tint)); }
     public Icon setTintList(ColorStateList tintList) { mTintList = tintList; return this; }
     public Icon setTintMode(PorterDuff.Mode mode) { mTintMode = mode; return this; }
+    /**
+     * @hide
+     */
+    public Icon setTintBlendMode(android.graphics.BlendMode mode) {
+        if (mode == null) {
+            mTintMode = DEFAULT_TINT_MODE;
+            return this;
+        }
+        try {
+            mTintMode = PorterDuff.Mode.valueOf(mode.name());
+        } catch (IllegalArgumentException e) {
+            mTintMode = DEFAULT_TINT_MODE;
+        }
+        return this;
+    }
     /** @hide */
     public boolean hasTint() { return mTintList != null || mTintMode != DEFAULT_TINT_MODE; }
 
@@ -183,8 +199,8 @@ public final class Icon implements Parcelable {
         switch (mType) {
             case TYPE_BITMAP: sb.append("BITMAP size=").append(mBitmap.getWidth()).append('x').append(mBitmap.getHeight()); break;
             case TYPE_ADAPTIVE_BITMAP: sb.append("BITMAP_MASKABLE size=").append(mBitmap.getWidth()).append('x').append(mBitmap.getHeight()); break;
-            case TYPE_RESOURCE: sb.append("RESOURCE pkg=").append(mString1).append(" id=0x").append(Integer.toHexString(mInt1)); break;
-            case TYPE_DATA: sb.append("DATA len=").append(mInt2); break;
+            case TYPE_RESOURCE: sb.append("RESOURCE pkg=").append(mString1).append(String.format(" id=0x%08x", mInt1)); break;
+            case TYPE_DATA: sb.append("DATA len=").append(mInt2); if (mInt1 != 0) sb.append(" off=").append(mInt1); break;
             default: sb.append("URI uri=").append(mString1);
         }
         return sb.append(')').toString();

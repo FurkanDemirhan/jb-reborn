@@ -93,9 +93,10 @@ public final class TextClassificationContext implements Parcelable {
 
     @Override
     public String toString() {
+        // Format of the Android 10 device build as probed (no userId); the ref/ copy prints userId.
         return String.format(Locale.US, "TextClassificationContext{"
-                + "packageName=%s, widgetType=%s, widgetVersion=%s, userId=%d}",
-                mPackageName, mWidgetType, mWidgetVersion, mUserId);
+                + "packageName=%s, widgetType=%s, widgetVersion=%s}",
+                mPackageName, mWidgetType, mWidgetVersion);
     }
 
     /**

@@ -1,0 +1,1906 @@
+From 76058559f7ac4bc5f4282e644b98bc54cb357a81 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 17 Dec 2026 15:37:36 +0300
+Subject: [PATCH] jbr [behaviour r10]: Html flags, AnimatorSet seek/reverse,
+ drag-and-drop permissions, Linkify Function overloads, ExifInterface streams,
+ EasyEditSpan(Parcel), InsetDrawable fractions,
+ ProgressBar.setProgress(int,boolean)
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Change-Id: Ie060a1a626708f00f51da5c90c32ca12e9407fe6
+---
+ core/java/android/animation/AnimatorSet.java  | 192 +++-
+ .../android/animation/ObjectAnimator.java     |  24 +
+ .../animation/PropertyValuesHolder.java       |  32 +
+ core/java/android/app/Activity.java           |  16 +-
+ core/java/android/text/Html.java              | 890 +++++++++++++++++-
+ core/java/android/text/TextUtils.java         |   2 +-
+ .../java/android/text/style/EasyEditSpan.java |  14 +-
+ core/java/android/text/util/Linkify.java      |  80 +-
+ .../android/view/DragAndDropPermissions.java  |  20 +-
+ core/java/android/widget/AbsSeekBar.java      |  10 +-
+ core/java/android/widget/ProgressBar.java     |  13 +-
+ .../graphics/drawable/InsetDrawable.java      |  80 +-
+ media/java/android/media/ExifInterface.java   |  69 +-
+ 13 files changed, 1362 insertions(+), 80 deletions(-)
+
+diff --git a/core/java/android/animation/AnimatorSet.java b/core/java/android/animation/AnimatorSet.java
+index 836c319d..ea16aab7 100644
+--- a/core/java/android/animation/AnimatorSet.java
++++ b/core/java/android/animation/AnimatorSet.java
+@@ -119,6 +119,10 @@ public final class AnimatorSet extends Animator {
+     // simply means that there is no duration set on the AnimatorSet. When a real duration is
+     // set, it is passed along to the child animations.
+     private long mDuration = -1;
++    // Position set by setCurrentPlayTime() or reached by reverse(); -1 when never set.
++    private long mCurrentPlayTime = -1;
++    // Driver of reverse(): seeks the children from the end of the timeline back to its start.
++    private ValueAnimator mReverseAnim = null;
+ 
+ 
+     /**
+@@ -289,6 +293,7 @@ public final class AnimatorSet extends Animator {
+     @Override
+     public void cancel() {
+         mTerminated = true;
++        stopReverse();
+         if (isStarted()) {
+             ArrayList<AnimatorListener> tmpListeners = null;
+             if (mListeners != null) {
+@@ -324,6 +329,13 @@ public final class AnimatorSet extends Animator {
+     @Override
+     public void end() {
+         mTerminated = true;
++        if (stopReverse()) {
++            // A reverse() playback ends at the start of the timeline.
++            seekChildren(0);
++            mCurrentPlayTime = 0;
++            finishReverse();
++            return;
++        }
+         if (isStarted()) {
+             if (mSortedNodes.size() != mNodes.size()) {
+                 // hasn't been started yet - sort the nodes now, then end them
+@@ -361,6 +373,9 @@ public final class AnimatorSet extends Animator {
+      */
+     @Override
+     public boolean isRunning() {
++        if (mReverseAnim != null) {
++            return true;
++        }
+         for (Node node : mNodes) {
+             if (node.animation.isRunning()) {
+                 return true;
+@@ -571,6 +586,8 @@ public final class AnimatorSet extends Animator {
+         anim.mNeedsSort = true;
+         anim.mTerminated = false;
+         anim.mStarted = false;
++        anim.mReverseAnim = null;
++        anim.mCurrentPlayTime = -1;
+         anim.mPlayingSet = new ArrayList<Animator>();
+         anim.mNodeMap = new HashMap<Animator, Node>();
+         anim.mNodes = new ArrayList<Node>();
+@@ -923,6 +940,8 @@ public final class AnimatorSet extends Animator {
+          * are done and it's time to send out an end event for the entire AnimatorSet.
+          */
+         public boolean done = false;
++        // Start of this node on its set's timeline; written by computeTimeline().
++        public long timelineStart = 0;
+ 
+         /**
+          * Constructs the Node with the animation that it encapsulates. A Node has no
+@@ -1171,21 +1190,178 @@ public final class AnimatorSet extends Animator {
+ 
+ 
+ 
+-    // jbr-stubgen begin
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * Returns the position last set by setCurrentPlayTime() or reached by reverse(), or 0.
++     * shortcut: a set that finished by playing forward reports 0, not its total duration.
+      * @hide
+      */
+-    public long getCurrentPlayTime() { return 0; }
++    public long getCurrentPlayTime() {
++        return mCurrentPlayTime < 0 ? 0 : mCurrentPlayTime;
++    }
++
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * Seeks every child to {@code playTime} on this set's timeline. The start delay and the
++     * WITH/AFTER offsets of each child are applied; children that are plain Animators (not
++     * ValueAnimator or AnimatorSet) cannot be seeked and are left alone.
++     * shortcut: a running set is re-seeked, but children that have not started yet still start
++     * from their own beginning when their dependency fires. Seeking stops a reverse() playback
++     * without notifying listeners.
+      * @hide
+      */
+-    public void reverse() {  }
++    public void setCurrentPlayTime(long playTime) {
++        if (stopReverse()) {
++            mStarted = false;
++        }
++        if (!mStarted) {
++            removeChildListeners();
++        }
++        mCurrentPlayTime = Math.max(0, playTime);
++        computeTimeline();
++        seekChildren(mCurrentPlayTime);
++    }
++
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * Plays the set backwards from the end of its timeline. A driver animator seeks the children
++     * along the timeline, so the dependency order is kept for sequential sets.
++     * shortcut: a running set is cancelled (listeners get cancel and end) and replayed backwards
++     * from its end, because the set does not track its clock to reverse from the current frame.
+      * @hide
+      */
+-    public void setCurrentPlayTime(long p0) {  }
+-    // jbr-stubgen end
++    public void reverse() {
++        if (isStarted()) {
++            cancel();
++        }
++
++        final long total = computeTimeline();
++        removeChildListeners();
++        mTerminated = false;
++        mStarted = true;
++        mCurrentPlayTime = total;
++        seekChildren(total);
++
++        if (mListeners != null) {
++            @SuppressWarnings("unchecked")
++            ArrayList<AnimatorListener> tmpListeners =
++                    (ArrayList<AnimatorListener>) mListeners.clone();
++            for (AnimatorListener listener : tmpListeners) {
++                listener.onAnimationStart(this);
++            }
++        }
++
++        ValueAnimator driver = ValueAnimator.ofFloat(1f, 0f);
++        driver.setDuration(total);
++        // A null interpolator is linear, so the timeline is not eased.
++        driver.setInterpolator(null);
++        driver.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
++            public void onAnimationUpdate(ValueAnimator animation) {
++                if (mReverseAnim == animation) {
++                    float fraction = ((Float) animation.getAnimatedValue()).floatValue();
++                    mCurrentPlayTime = (long) (total * fraction);
++                    seekChildren(mCurrentPlayTime);
++                }
++            }
++        });
++        driver.addListener(new AnimatorListenerAdapter() {
++            public void onAnimationEnd(Animator animation) {
++                // A driver that was stopped by cancel() or end() has already been replaced.
++                if (mReverseAnim == animation) {
++                    mReverseAnim = null;
++                    mCurrentPlayTime = 0;
++                    finishReverse();
++                }
++            }
++        });
++        mReverseAnim = driver;
++        driver.start();
++    }
++
++    /**
++     * Works out when each child starts on this set's timeline and returns the timeline length.
++     * A child starts after the start delay, or when its dependencies allow: WITH waits for the
++     * dependency's start (plus its start delay), AFTER waits for the dependency's end.
++     */
++    private long computeTimeline() {
++        sortNodes();
++        long total = 0;
++        for (Node node : mSortedNodes) {
++            long start = mStartDelay;
++            if (node.dependencies != null) {
++                for (Dependency dependency : node.dependencies) {
++                    Node dependencyNode = dependency.node;
++                    long at = dependencyNode.timelineStart;
++                    if (dependency.rule == Dependency.AFTER) {
++                        at += getSeekDuration(dependencyNode.animation);
++                    } else {
++                        at += dependencyNode.animation.getStartDelay();
++                    }
++                    start = Math.max(start, at);
++                }
++            }
++            node.timelineStart = start;
++            total = Math.max(total, start + getSeekDuration(node.animation));
++        }
++        return total;
++    }
++
++    /** Returns the length of a child on the timeline, including its own start delay. */
++    private static long getSeekDuration(Animator anim) {
++        if (anim instanceof AnimatorSet) {
++            return ((AnimatorSet) anim).computeTimeline();
++        }
++        return anim.getTotalDuration();
++    }
++
++    /** Seeks each seekable child to the part of its own range that {@code playTime} reaches. */
++    private void seekChildren(long playTime) {
++        for (Node node : mNodes) {
++            Animator anim = node.animation;
++            long childTime = Math.min(Math.max(playTime - node.timelineStart, 0),
++                    getSeekDuration(anim));
++            if (anim instanceof ValueAnimator) {
++                ((ValueAnimator) anim).setCurrentPlayTime(childTime);
++            } else if (anim instanceof AnimatorSet) {
++                ((AnimatorSet) anim).setCurrentPlayTime(childTime);
++            }
++        }
++    }
++
++    /** Removes the listeners that start() attaches to the children, so a seek fires nothing. */
++    private void removeChildListeners() {
++        for (Node node : mNodes) {
++            ArrayList<AnimatorListener> listeners = node.animation.getListeners();
++            if (listeners != null && listeners.size() > 0) {
++                ArrayList<AnimatorListener> copy = new ArrayList<AnimatorListener>(listeners);
++                for (AnimatorListener listener : copy) {
++                    if (listener instanceof DependencyListener
++                            || listener instanceof AnimatorSetListener) {
++                        node.animation.removeListener(listener);
++                    }
++                }
++            }
++        }
++    }
++
++    /** Stops a reverse() playback without notifying listeners; returns true if one was running. */
++    private boolean stopReverse() {
++        if (mReverseAnim == null) {
++            return false;
++        }
++        ValueAnimator driver = mReverseAnim;
++        mReverseAnim = null;
++        driver.cancel();
++        return true;
++    }
++
++    /** Ends a reverse() playback that reached the start of the timeline: tells the listeners. */
++    @SuppressWarnings("unchecked")
++    private void finishReverse() {
++        mStarted = false;
++        if (mListeners != null) {
++            ArrayList<AnimatorListener> tmpListeners =
++                    (ArrayList<AnimatorListener>) mListeners.clone();
++            for (AnimatorListener listener : tmpListeners) {
++                listener.onAnimationEnd(this);
++            }
++        }
++    }
+ }
+diff --git a/core/java/android/animation/ObjectAnimator.java b/core/java/android/animation/ObjectAnimator.java
+index 9e289adc..99b61b98 100644
+--- a/core/java/android/animation/ObjectAnimator.java
++++ b/core/java/android/animation/ObjectAnimator.java
+@@ -661,6 +661,30 @@ public final class ObjectAnimator extends ValueAnimator {
+         return kf;
+     }
+ 
++    /**
++     * Constructs an ObjectAnimator that animates the float[] property {@code propertyName} of
++     * {@code target} between {@code values}, converting each evaluated value to float[] with
++     * {@code converter}.
++     * @hide
++     */
++    public static <V> ObjectAnimator ofMultiFloat(Object target, String propertyName,
++            TypeConverter<V, float[]> converter, TypeEvaluator<V> evaluator, V... values) {
++        return ofPropertyValuesHolder(target,
++                PropertyValuesHolder.ofMultiFloat(propertyName, converter, evaluator, values));
++    }
++
++    /**
++     * Constructs an ObjectAnimator that animates the int[] property {@code propertyName} of
++     * {@code target} between {@code values}, converting each evaluated value to int[] with
++     * {@code converter}.
++     * @hide
++     */
++    public static <V> ObjectAnimator ofMultiInt(Object target, String propertyName,
++            TypeConverter<V, int[]> converter, TypeEvaluator<V> evaluator, V... values) {
++        return ofPropertyValuesHolder(target,
++                PropertyValuesHolder.ofMultiInt(propertyName, converter, evaluator, values));
++    }
++
+     // jbr-stubgen begin
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+diff --git a/core/java/android/animation/PropertyValuesHolder.java b/core/java/android/animation/PropertyValuesHolder.java
+index 18011a41..126ca438 100644
+--- a/core/java/android/animation/PropertyValuesHolder.java
++++ b/core/java/android/animation/PropertyValuesHolder.java
+@@ -1108,6 +1108,38 @@ public class PropertyValuesHolder implements Cloneable {
+         return pvh;
+     }
+ 
++    /**
++     * Constructs a PropertyValuesHolder that animates a float[] property. The values are
++     * evaluated with {@code evaluator}, and each result is converted to float[] by
++     * {@code converter} before it is set.
++     * @hide
++     */
++    public static <V> PropertyValuesHolder ofMultiFloat(String propertyName,
++            TypeConverter<V, float[]> converter, TypeEvaluator<V> evaluator, V... values) {
++        PropertyValuesHolder pvh = new PropertyValuesHolder(propertyName);
++        pvh.setObjectValues(values);
++        pvh.mValueType = float[].class;   // the setter takes the converted float[]
++        pvh.setEvaluator(evaluator);
++        pvh.setConverter(converter);
++        return pvh;
++    }
++
++    /**
++     * Constructs a PropertyValuesHolder that animates an int[] property. The values are
++     * evaluated with {@code evaluator}, and each result is converted to int[] by
++     * {@code converter} before it is set.
++     * @hide
++     */
++    public static <V> PropertyValuesHolder ofMultiInt(String propertyName,
++            TypeConverter<V, int[]> converter, TypeEvaluator<V> evaluator, V... values) {
++        PropertyValuesHolder pvh = new PropertyValuesHolder(propertyName);
++        pvh.setObjectValues(values);
++        pvh.mValueType = int[].class;   // the setter takes the converted int[]
++        pvh.setEvaluator(evaluator);
++        pvh.setConverter(converter);
++        return pvh;
++    }
++
+     // jbr-stubgen begin
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+diff --git a/core/java/android/app/Activity.java b/core/java/android/app/Activity.java
+index 894fe9ea..c840cd40 100644
+--- a/core/java/android/app/Activity.java
++++ b/core/java/android/app/Activity.java
+@@ -5405,6 +5405,17 @@ public class Activity extends ContextThemeWrapper
+ 
+ 
+ 
++
++    /**
++     * Returns permissions for the content URIs of a drag event. Never null, so callers do not
++     * need a null check.
++     * shortcut: 4.2.2 drags carry no URI grants, so the returned object does nothing.
++     * @hide
++     */
++    public android.view.DragAndDropPermissions requestDragAndDropPermissions(
++            android.view.DragEvent event) {
++        return new android.view.DragAndDropPermissions();
++    }
+ 
+     // jbr-stubgen begin
+     /**
+@@ -5593,11 +5604,6 @@ public class Activity extends ContextThemeWrapper
+      * @hide
+      */
+     public void reportFullyDrawn() {  }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public android.view.DragAndDropPermissions requestDragAndDropPermissions(android.view.DragEvent p0) { return null; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/text/Html.java b/core/java/android/text/Html.java
+index f56b8c27..aecd6df0 100644
+--- a/core/java/android/text/Html.java
++++ b/core/java/android/text/Html.java
+@@ -32,6 +32,8 @@ import android.graphics.Typeface;
+ import android.graphics.drawable.Drawable;
+ import android.text.style.AbsoluteSizeSpan;
+ import android.text.style.AlignmentSpan;
++import android.text.style.BackgroundColorSpan;
++import android.text.style.BulletSpan;
+ import android.text.style.CharacterStyle;
+ import android.text.style.ForegroundColorSpan;
+ import android.text.style.ImageSpan;
+@@ -52,6 +54,10 @@ import com.android.internal.util.XmlUtils;
+ import java.io.IOException;
+ import java.io.StringReader;
+ import java.util.HashMap;
++import java.util.Locale;
++import java.util.Map;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
+ 
+ /**
+  * This class processes HTML strings into displayable styled text.
+@@ -87,6 +93,87 @@ public class Html {
+                                  Editable output, XMLReader xmlReader);
+     }
+ 
++    /**
++     * Option for {@link #toHtml(Spanned, int)}: Wrap consecutive lines of text delimited by '\n'
++     * inside &lt;p&gt; elements. {@link BulletSpan}s are ignored.
++     */
++    public static final int TO_HTML_PARAGRAPH_LINES_CONSECUTIVE = 0x00000000;
++
++    /**
++     * Option for {@link #toHtml(Spanned, int)}: Wrap each line of text delimited by '\n' inside a
++     * &lt;p&gt; or a &lt;li&gt; element. This allows {@link ParagraphStyle}s attached to be
++     * encoded as CSS styles within the corresponding &lt;p&gt; or &lt;li&gt; element.
++     */
++    public static final int TO_HTML_PARAGRAPH_LINES_INDIVIDUAL = 0x00000001;
++
++    /**
++     * Flag indicating that texts inside &lt;p&gt; elements will be separated from other texts with
++     * one newline character by default.
++     */
++    public static final int FROM_HTML_SEPARATOR_LINE_BREAK_PARAGRAPH = 0x00000001;
++
++    /**
++     * Flag indicating that texts inside &lt;h1&gt;~&lt;h6&gt; elements will be separated from
++     * other texts with one newline character by default.
++     */
++    public static final int FROM_HTML_SEPARATOR_LINE_BREAK_HEADING = 0x00000002;
++
++    /**
++     * Flag indicating that texts inside &lt;li&gt; elements will be separated from other texts
++     * with one newline character by default.
++     */
++    public static final int FROM_HTML_SEPARATOR_LINE_BREAK_LIST_ITEM = 0x00000004;
++
++    /**
++     * Flag indicating that texts inside &lt;ul&gt; elements will be separated from other texts
++     * with one newline character by default.
++     */
++    public static final int FROM_HTML_SEPARATOR_LINE_BREAK_LIST = 0x00000008;
++
++    /**
++     * Flag indicating that texts inside &lt;div&gt; elements will be separated from other texts
++     * with one newline character by default.
++     */
++    public static final int FROM_HTML_SEPARATOR_LINE_BREAK_DIV = 0x00000010;
++
++    /**
++     * Flag indicating that texts inside &lt;blockquote&gt; elements will be separated from other
++     * texts with one newline character by default.
++     */
++    public static final int FROM_HTML_SEPARATOR_LINE_BREAK_BLOCKQUOTE = 0x00000020;
++
++    /**
++     * Flag indicating that CSS color values should be used instead of those defined in the
++     * legacy color table.
++     */
++    public static final int FROM_HTML_OPTION_USE_CSS_COLORS = 0x00000100;
++
++    /**
++     * Flags for {@link #fromHtml(String, int, ImageGetter, TagHandler)}: Separate block-level
++     * elements with blank lines (two newline characters) in between. This is the legacy behavior
++     * prior to N.
++     */
++    public static final int FROM_HTML_MODE_LEGACY = 0x00000000;
++
++    /**
++     * Flags for {@link #fromHtml(String, int, ImageGetter, TagHandler)}: Separate block-level
++     * elements with line breaks (single newline character) in between. This inverts the
++     * {@link Spanned} to HTML string conversion done with the option
++     * {@link #TO_HTML_PARAGRAPH_LINES_INDIVIDUAL}.
++     */
++    public static final int FROM_HTML_MODE_COMPACT =
++            FROM_HTML_SEPARATOR_LINE_BREAK_PARAGRAPH
++            | FROM_HTML_SEPARATOR_LINE_BREAK_HEADING
++            | FROM_HTML_SEPARATOR_LINE_BREAK_LIST_ITEM
++            | FROM_HTML_SEPARATOR_LINE_BREAK_LIST
++            | FROM_HTML_SEPARATOR_LINE_BREAK_DIV
++            | FROM_HTML_SEPARATOR_LINE_BREAK_BLOCKQUOTE;
++
++    /**
++     * The bit which indicates if lines delimited by '\n' will be grouped into &lt;p&gt; elements.
++     */
++    private static final int TO_HTML_PARAGRAPH_FLAG = 0x00000001;
++
+     private Html() { }
+ 
+     /**
+@@ -121,6 +208,28 @@ public class Html {
+      */
+     public static Spanned fromHtml(String source, ImageGetter imageGetter,
+                                    TagHandler tagHandler) {
++        return fromHtml(source, FROM_HTML_MODE_LEGACY, imageGetter, tagHandler);
++    }
++
++    /**
++     * Returns displayable styled text from the provided HTML string, using the given
++     * {@code FROM_HTML_*} flags. {@link #FROM_HTML_MODE_LEGACY} (0) gives the output this ROM
++     * has always produced.
++     *
++     * <p>This uses TagSoup to handle real HTML, including all of the brokenness found in the wild.
++     */
++    public static Spanned fromHtml(String source, int flags) {
++        return fromHtml(source, flags, null, null);
++    }
++
++    /**
++     * Returns displayable styled text from the provided HTML string, using the given
++     * {@code FROM_HTML_*} flags, an ImageGetter and a TagHandler (either may be null).
++     *
++     * <p>This uses TagSoup to handle real HTML, including all of the brokenness found in the wild.
++     */
++    public static Spanned fromHtml(String source, int flags, ImageGetter imageGetter,
++                                   TagHandler tagHandler) {
+         Parser parser = new Parser();
+         try {
+             parser.setProperty(Parser.schemaProperty, HtmlParser.schema);
+@@ -134,7 +243,7 @@ public class Html {
+ 
+         HtmlToSpannedConverter converter =
+                 new HtmlToSpannedConverter(source, imageGetter, tagHandler,
+-                        parser);
++                        parser, flags);
+         return converter.convert();
+     }
+ 
+@@ -147,6 +256,21 @@ public class Html {
+         return out.toString();
+     }
+ 
++    /**
++     * Returns an HTML representation of the provided Spanned text. A best effort is made to add
++     * HTML tags corresponding to spans. HTML metacharacters within the input text are escaped.
++     *
++     * @param text input text to convert
++     * @param option one of {@link #TO_HTML_PARAGRAPH_LINES_CONSECUTIVE} or
++     *     {@link #TO_HTML_PARAGRAPH_LINES_INDIVIDUAL}
++     * @return string containing input converted to HTML
++     */
++    public static String toHtml(Spanned text, int option) {
++        StringBuilder out = new StringBuilder();
++        withinHtml(out, text, option);
++        return out.toString();
++    }
++
+     /**
+      * Returns an HTML escaped representation of the given plain text.
+      */
+@@ -454,23 +578,288 @@ public class Html {
+ 
+ 
+ 
+-    // jbr-stubgen begin
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public static android.text.Spanned fromHtml(String p0, int p1) { return fromHtml(p0);   /* FROM_HTML_* separator flags: legacy (block elements as <br><br>) behaviour */ }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
++     * Writes the HTML for {@code option}. CONSECUTIVE keeps the 4.2.2 encoder, so toHtml(Spanned)
++     * output stays byte-identical.
++     * shortcut: CONSECUTIVE does not encode strike/size/colour spans as CSS the way Android 10 does.
+      */
+-    public static android.text.Spanned fromHtml(String p0, int p1, android.text.Html.ImageGetter p2, android.text.Html.TagHandler p3) { return fromHtml(p0, p2, p3); }
++    private static void withinHtml(StringBuilder out, Spanned text, int option) {
++        if ((option & TO_HTML_PARAGRAPH_FLAG) == TO_HTML_PARAGRAPH_LINES_CONSECUTIVE) {
++            withinHtml(out, text);
++            return;
++        }
++
++        withinDivIndividual(out, text, 0, text.length());
++    }
++
++    private static void withinDivIndividual(StringBuilder out, Spanned text, int start, int end) {
++        int next;
++        for (int i = start; i < end; i = next) {
++            next = text.nextSpanTransition(i, end, QuoteSpan.class);
++            QuoteSpan[] quotes = text.getSpans(i, next, QuoteSpan.class);
++
++            for (QuoteSpan quote : quotes) {
++                out.append("<blockquote>");
++            }
++
++            withinBlockquoteIndividual(out, text, i, next);
++
++            for (QuoteSpan quote : quotes) {
++                out.append("</blockquote>\n");
++            }
++        }
++    }
++
++    private static String getTextDirection(Spanned text, int start, int end) {
++        final int len = end - start;
++        final byte[] levels = new byte[ArrayUtils.idealByteArraySize(len)];
++        final char[] buffer = TextUtils.obtain(len);
++        TextUtils.getChars(text, start, end, buffer, 0);
++
++        int paraDir = AndroidBidi.bidi(Layout.DIR_REQUEST_DEFAULT_LTR, buffer, levels, len,
++                false /* no info */);
++        return paraDir == Layout.DIR_RIGHT_TO_LEFT ? " dir=\"rtl\"" : " dir=\"ltr\"";
++    }
++
++    private static String getTextStyles(Spanned text, int start, int end,
++            boolean forceNoVerticalMargin, boolean includeTextAlign) {
++        String margin = null;
++        String textAlign = null;
++
++        if (forceNoVerticalMargin) {
++            margin = "margin-top:0; margin-bottom:0;";
++        }
++        if (includeTextAlign) {
++            final AlignmentSpan[] alignmentSpans = text.getSpans(start, end, AlignmentSpan.class);
++
++            // Only use the last AlignmentSpan with flag SPAN_PARAGRAPH
++            for (int i = alignmentSpans.length - 1; i >= 0; i--) {
++                AlignmentSpan s = alignmentSpans[i];
++                if ((text.getSpanFlags(s) & Spanned.SPAN_PARAGRAPH) == Spanned.SPAN_PARAGRAPH) {
++                    final Layout.Alignment alignment = s.getAlignment();
++                    if (alignment == Layout.Alignment.ALIGN_NORMAL) {
++                        textAlign = "text-align:start;";
++                    } else if (alignment == Layout.Alignment.ALIGN_CENTER) {
++                        textAlign = "text-align:center;";
++                    } else if (alignment == Layout.Alignment.ALIGN_OPPOSITE) {
++                        textAlign = "text-align:end;";
++                    }
++                    break;
++                }
++            }
++        }
++
++        if (margin == null && textAlign == null) {
++            return "";
++        }
++
++        final StringBuilder style = new StringBuilder(" style=\"");
++        if (margin != null && textAlign != null) {
++            style.append(margin).append(" ").append(textAlign);
++        } else if (margin != null) {
++            style.append(margin);
++        } else if (textAlign != null) {
++            style.append(textAlign);
++        }
++
++        return style.append("\"").toString();
++    }
++
++    private static void withinBlockquoteIndividual(StringBuilder out, Spanned text, int start,
++            int end) {
++        boolean isInList = false;
++        int next;
++        for (int i = start; i <= end; i = next) {
++            next = TextUtils.indexOf(text, '\n', i, end);
++            if (next < 0) {
++                next = end;
++            }
++
++            if (next == i) {
++                if (isInList) {
++                    // Current paragraph is no longer a list item; close the previously opened list
++                    isInList = false;
++                    out.append("</ul>\n");
++                }
++                out.append("<br>\n");
++            } else {
++                boolean isListItem = false;
++                ParagraphStyle[] paragraphStyles = text.getSpans(i, next, ParagraphStyle.class);
++                for (ParagraphStyle paragraphStyle : paragraphStyles) {
++                    final int spanFlags = text.getSpanFlags(paragraphStyle);
++                    if ((spanFlags & Spanned.SPAN_PARAGRAPH) == Spanned.SPAN_PARAGRAPH
++                            && paragraphStyle instanceof BulletSpan) {
++                        isListItem = true;
++                        break;
++                    }
++                }
++
++                if (isListItem && !isInList) {
++                    // Current paragraph is the first item in a list
++                    isInList = true;
++                    out.append("<ul")
++                            .append(getTextStyles(text, i, next, true, false))
++                            .append(">\n");
++                }
++
++                if (isInList && !isListItem) {
++                    // Current paragraph is no longer a list item; close the previously opened list
++                    isInList = false;
++                    out.append("</ul>\n");
++                }
++
++                String tagType = isListItem ? "li" : "p";
++                out.append("<").append(tagType)
++                        .append(getTextDirection(text, i, next))
++                        .append(getTextStyles(text, i, next, !isListItem, true))
++                        .append(">");
++
++                withinParagraphStyled(out, text, i, next);
++
++                out.append("</");
++                out.append(tagType);
++                out.append(">\n");
++
++                if (next == end && isInList) {
++                    isInList = false;
++                    out.append("</ul>\n");
++                }
++            }
++
++            next++;
++        }
++    }
++
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
++     * Encodes the character styles of one paragraph for TO_HTML_PARAGRAPH_LINES_INDIVIDUAL.
++     * shortcut: the font-size span uses the system display density, not the calling
++     * application's resources.
+      */
+-    public static String toHtml(android.text.Spanned p0, int p1) { return toHtml(p0); }   // jbr C97 shortcut: CONSECUTIVE paragraph mode only
+-    // jbr-stubgen end
++    private static void withinParagraphStyled(StringBuilder out, Spanned text, int start,
++            int end) {
++        int next;
++        for (int i = start; i < end; i = next) {
++            next = text.nextSpanTransition(i, end, CharacterStyle.class);
++            CharacterStyle[] style = text.getSpans(i, next, CharacterStyle.class);
++
++            for (int j = 0; j < style.length; j++) {
++                if (style[j] instanceof StyleSpan) {
++                    int s = ((StyleSpan) style[j]).getStyle();
++
++                    if ((s & Typeface.BOLD) != 0) {
++                        out.append("<b>");
++                    }
++                    if ((s & Typeface.ITALIC) != 0) {
++                        out.append("<i>");
++                    }
++                }
++                if (style[j] instanceof TypefaceSpan) {
++                    String s = ((TypefaceSpan) style[j]).getFamily();
++
++                    if ("monospace".equals(s)) {
++                        out.append("<tt>");
++                    }
++                }
++                if (style[j] instanceof SuperscriptSpan) {
++                    out.append("<sup>");
++                }
++                if (style[j] instanceof SubscriptSpan) {
++                    out.append("<sub>");
++                }
++                if (style[j] instanceof UnderlineSpan) {
++                    out.append("<u>");
++                }
++                if (style[j] instanceof StrikethroughSpan) {
++                    out.append("<span style=\"text-decoration:line-through;\">");
++                }
++                if (style[j] instanceof URLSpan) {
++                    out.append("<a href=\"");
++                    out.append(((URLSpan) style[j]).getURL());
++                    out.append("\">");
++                }
++                if (style[j] instanceof ImageSpan) {
++                    out.append("<img src=\"");
++                    out.append(((ImageSpan) style[j]).getSource());
++                    out.append("\">");
++
++                    // Don't output the dummy character underlying the image.
++                    i = next;
++                }
++                if (style[j] instanceof AbsoluteSizeSpan) {
++                    AbsoluteSizeSpan s = ((AbsoluteSizeSpan) style[j]);
++                    float sizeDip = s.getSize();
++                    if (!s.getDip()) {
++                        sizeDip /= Resources.getSystem().getDisplayMetrics().density;
++                    }
++
++                    // px in CSS is the equivalance of dip in Android
++                    out.append(String.format("<span style=\"font-size:%.0fpx\";>", sizeDip));
++                }
++                if (style[j] instanceof RelativeSizeSpan) {
++                    float sizeEm = ((RelativeSizeSpan) style[j]).getSizeChange();
++                    out.append(String.format("<span style=\"font-size:%.2fem;\">", sizeEm));
++                }
++                if (style[j] instanceof ForegroundColorSpan) {
++                    int color = ((ForegroundColorSpan) style[j]).getForegroundColor();
++                    out.append(String.format("<span style=\"color:#%06X;\">", 0xFFFFFF & color));
++                }
++                if (style[j] instanceof BackgroundColorSpan) {
++                    int color = ((BackgroundColorSpan) style[j]).getBackgroundColor();
++                    out.append(String.format("<span style=\"background-color:#%06X;\">",
++                            0xFFFFFF & color));
++                }
++            }
++
++            withinStyle(out, text, i, next);
++
++            for (int j = style.length - 1; j >= 0; j--) {
++                if (style[j] instanceof BackgroundColorSpan) {
++                    out.append("</span>");
++                }
++                if (style[j] instanceof ForegroundColorSpan) {
++                    out.append("</span>");
++                }
++                if (style[j] instanceof RelativeSizeSpan) {
++                    out.append("</span>");
++                }
++                if (style[j] instanceof AbsoluteSizeSpan) {
++                    out.append("</span>");
++                }
++                if (style[j] instanceof URLSpan) {
++                    out.append("</a>");
++                }
++                if (style[j] instanceof StrikethroughSpan) {
++                    out.append("</span>");
++                }
++                if (style[j] instanceof UnderlineSpan) {
++                    out.append("</u>");
++                }
++                if (style[j] instanceof SubscriptSpan) {
++                    out.append("</sub>");
++                }
++                if (style[j] instanceof SuperscriptSpan) {
++                    out.append("</sup>");
++                }
++                if (style[j] instanceof TypefaceSpan) {
++                    String s = ((TypefaceSpan) style[j]).getFamily();
++
++                    if (s.equals("monospace")) {
++                        out.append("</tt>");
++                    }
++                }
++                if (style[j] instanceof StyleSpan) {
++                    int s = ((StyleSpan) style[j]).getStyle();
++
++                    if ((s & Typeface.BOLD) != 0) {
++                        out.append("</b>");
++                    }
++                    if ((s & Typeface.ITALIC) != 0) {
++                        out.append("</i>");
++                    }
++                }
++            }
++        }
++    }
+ }
+ 
+ class HtmlToSpannedConverter implements ContentHandler {
+@@ -484,15 +873,69 @@ class HtmlToSpannedConverter implements ContentHandler {
+     private SpannableStringBuilder mSpannableStringBuilder;
+     private Html.ImageGetter mImageGetter;
+     private Html.TagHandler mTagHandler;
++    private int mFlags;
++
++    private static Pattern sTextAlignPattern;
++    private static Pattern sForegroundColorPattern;
++    private static Pattern sBackgroundColorPattern;
++    private static Pattern sTextDecorationPattern;
++
++    /**
++     * Name-value mapping of HTML/CSS colors which have different values in the legacy table.
++     */
++    private static final Map<String, Integer> sColorMap;
++
++    static {
++        sColorMap = new HashMap<String, Integer>();
++        sColorMap.put("darkgray", 0xFFA9A9A9);
++        sColorMap.put("gray", 0xFF808080);
++        sColorMap.put("lightgray", 0xFFD3D3D3);
++        sColorMap.put("darkgrey", 0xFFA9A9A9);
++        sColorMap.put("grey", 0xFF808080);
++        sColorMap.put("lightgrey", 0xFFD3D3D3);
++        sColorMap.put("green", 0xFF008000);
++    }
++
++    private static Pattern getTextAlignPattern() {
++        if (sTextAlignPattern == null) {
++            sTextAlignPattern = Pattern.compile("(?:\\s+|\\A)text-align\\s*:\\s*(\\S*)\\b");
++        }
++        return sTextAlignPattern;
++    }
++
++    private static Pattern getForegroundColorPattern() {
++        if (sForegroundColorPattern == null) {
++            sForegroundColorPattern = Pattern.compile(
++                    "(?:\\s+|\\A)color\\s*:\\s*(\\S*)\\b");
++        }
++        return sForegroundColorPattern;
++    }
++
++    private static Pattern getBackgroundColorPattern() {
++        if (sBackgroundColorPattern == null) {
++            sBackgroundColorPattern = Pattern.compile(
++                    "(?:\\s+|\\A)background(?:-color)?\\s*:\\s*(\\S*)\\b");
++        }
++        return sBackgroundColorPattern;
++    }
++
++    private static Pattern getTextDecorationPattern() {
++        if (sTextDecorationPattern == null) {
++            sTextDecorationPattern = Pattern.compile(
++                    "(?:\\s+|\\A)text-decoration\\s*:\\s*(\\S*)\\b");
++        }
++        return sTextDecorationPattern;
++    }
+ 
+     public HtmlToSpannedConverter(
+             String source, Html.ImageGetter imageGetter, Html.TagHandler tagHandler,
+-            Parser parser) {
++            Parser parser, int flags) {
+         mSource = source;
+         mSpannableStringBuilder = new SpannableStringBuilder();
+         mImageGetter = imageGetter;
+         mTagHandler = tagHandler;
+         mReader = parser;
++        mFlags = flags;
+     }
+ 
+     public Spanned convert() {
+@@ -533,6 +976,11 @@ class HtmlToSpannedConverter implements ContentHandler {
+     }
+ 
+     private void handleStartTag(String tag, Attributes attributes) {
++        if (mFlags != Html.FROM_HTML_MODE_LEGACY) {
++            handleStartTagWithFlags(tag, attributes);
++            return;
++        }
++
+         if (tag.equalsIgnoreCase("br")) {
+             // We don't need to handle this. TagSoup will ensure that there's a </br> for each <br>
+             // so we can safely emite the linebreaks when we handle the close tag.
+@@ -584,6 +1032,11 @@ class HtmlToSpannedConverter implements ContentHandler {
+     }
+ 
+     private void handleEndTag(String tag) {
++        if (mFlags != Html.FROM_HTML_MODE_LEGACY) {
++            handleEndTagWithFlags(tag);
++            return;
++        }
++
+         if (tag.equalsIgnoreCase("br")) {
+             handleBr(mSpannableStringBuilder);
+         } else if (tag.equalsIgnoreCase("p")) {
+@@ -632,6 +1085,370 @@ class HtmlToSpannedConverter implements ContentHandler {
+         }
+     }
+ 
++    /**
++     * Start tags when any flag is set: the Android 10 tag set. The margins follow the
++     * FROM_HTML_SEPARATOR_LINE_BREAK_* flags.
++     */
++    private void handleStartTagWithFlags(String tag, Attributes attributes) {
++        if (tag.equalsIgnoreCase("br")) {
++            // TagSoup will ensure that there's a </br> for each <br>, so the newline is added there.
++        } else if (tag.equalsIgnoreCase("p")) {
++            startBlockElement(mSpannableStringBuilder, attributes, getMarginParagraph());
++            startCssStyle(mSpannableStringBuilder, attributes);
++        } else if (tag.equalsIgnoreCase("ul")) {
++            startBlockElement(mSpannableStringBuilder, attributes, getMarginList());
++        } else if (tag.equalsIgnoreCase("li")) {
++            startLi(mSpannableStringBuilder, attributes);
++        } else if (tag.equalsIgnoreCase("div")) {
++            startBlockElement(mSpannableStringBuilder, attributes, getMarginDiv());
++        } else if (tag.equalsIgnoreCase("span")) {
++            startCssStyle(mSpannableStringBuilder, attributes);
++        } else if (tag.equalsIgnoreCase("strong")) {
++            start(mSpannableStringBuilder, new Bold());
++        } else if (tag.equalsIgnoreCase("b")) {
++            start(mSpannableStringBuilder, new Bold());
++        } else if (tag.equalsIgnoreCase("em")) {
++            start(mSpannableStringBuilder, new Italic());
++        } else if (tag.equalsIgnoreCase("cite")) {
++            start(mSpannableStringBuilder, new Italic());
++        } else if (tag.equalsIgnoreCase("dfn")) {
++            start(mSpannableStringBuilder, new Italic());
++        } else if (tag.equalsIgnoreCase("i")) {
++            start(mSpannableStringBuilder, new Italic());
++        } else if (tag.equalsIgnoreCase("big")) {
++            start(mSpannableStringBuilder, new Big());
++        } else if (tag.equalsIgnoreCase("small")) {
++            start(mSpannableStringBuilder, new Small());
++        } else if (tag.equalsIgnoreCase("font")) {
++            startFontWithFlags(mSpannableStringBuilder, attributes);
++        } else if (tag.equalsIgnoreCase("blockquote")) {
++            startBlockquote(mSpannableStringBuilder, attributes);
++        } else if (tag.equalsIgnoreCase("tt")) {
++            start(mSpannableStringBuilder, new Monospace());
++        } else if (tag.equalsIgnoreCase("a")) {
++            startA(mSpannableStringBuilder, attributes);
++        } else if (tag.equalsIgnoreCase("u")) {
++            start(mSpannableStringBuilder, new Underline());
++        } else if (tag.equalsIgnoreCase("del")) {
++            start(mSpannableStringBuilder, new Strikethrough());
++        } else if (tag.equalsIgnoreCase("s")) {
++            start(mSpannableStringBuilder, new Strikethrough());
++        } else if (tag.equalsIgnoreCase("strike")) {
++            start(mSpannableStringBuilder, new Strikethrough());
++        } else if (tag.equalsIgnoreCase("sup")) {
++            start(mSpannableStringBuilder, new Super());
++        } else if (tag.equalsIgnoreCase("sub")) {
++            start(mSpannableStringBuilder, new Sub());
++        } else if (tag.length() == 2 &&
++                Character.toLowerCase(tag.charAt(0)) == 'h' &&
++                tag.charAt(1) >= '1' && tag.charAt(1) <= '6') {
++            startHeading(mSpannableStringBuilder, attributes, tag.charAt(1) - '1');
++        } else if (tag.equalsIgnoreCase("img")) {
++            startImg(mSpannableStringBuilder, attributes, mImageGetter);
++        } else if (mTagHandler != null) {
++            mTagHandler.handleTag(true, tag, mSpannableStringBuilder, mReader);
++        }
++    }
++
++    /** End tags when any flag is set; mirror of handleStartTagWithFlags(). */
++    private void handleEndTagWithFlags(String tag) {
++        if (tag.equalsIgnoreCase("br")) {
++            handleBr(mSpannableStringBuilder);
++        } else if (tag.equalsIgnoreCase("p")) {
++            endCssStyle(mSpannableStringBuilder);
++            endBlockElement(mSpannableStringBuilder);
++        } else if (tag.equalsIgnoreCase("ul")) {
++            endBlockElement(mSpannableStringBuilder);
++        } else if (tag.equalsIgnoreCase("li")) {
++            endLi(mSpannableStringBuilder);
++        } else if (tag.equalsIgnoreCase("div")) {
++            endBlockElement(mSpannableStringBuilder);
++        } else if (tag.equalsIgnoreCase("span")) {
++            endCssStyle(mSpannableStringBuilder);
++        } else if (tag.equalsIgnoreCase("strong")) {
++            endMark(mSpannableStringBuilder, Bold.class, new StyleSpan(Typeface.BOLD));
++        } else if (tag.equalsIgnoreCase("b")) {
++            endMark(mSpannableStringBuilder, Bold.class, new StyleSpan(Typeface.BOLD));
++        } else if (tag.equalsIgnoreCase("em")) {
++            endMark(mSpannableStringBuilder, Italic.class, new StyleSpan(Typeface.ITALIC));
++        } else if (tag.equalsIgnoreCase("cite")) {
++            endMark(mSpannableStringBuilder, Italic.class, new StyleSpan(Typeface.ITALIC));
++        } else if (tag.equalsIgnoreCase("dfn")) {
++            endMark(mSpannableStringBuilder, Italic.class, new StyleSpan(Typeface.ITALIC));
++        } else if (tag.equalsIgnoreCase("i")) {
++            endMark(mSpannableStringBuilder, Italic.class, new StyleSpan(Typeface.ITALIC));
++        } else if (tag.equalsIgnoreCase("big")) {
++            endMark(mSpannableStringBuilder, Big.class, new RelativeSizeSpan(1.25f));
++        } else if (tag.equalsIgnoreCase("small")) {
++            endMark(mSpannableStringBuilder, Small.class, new RelativeSizeSpan(0.8f));
++        } else if (tag.equalsIgnoreCase("font")) {
++            endFontWithFlags(mSpannableStringBuilder);
++        } else if (tag.equalsIgnoreCase("blockquote")) {
++            endBlockquote(mSpannableStringBuilder);
++        } else if (tag.equalsIgnoreCase("tt")) {
++            endMark(mSpannableStringBuilder, Monospace.class, new TypefaceSpan("monospace"));
++        } else if (tag.equalsIgnoreCase("a")) {
++            endA(mSpannableStringBuilder);
++        } else if (tag.equalsIgnoreCase("u")) {
++            endMark(mSpannableStringBuilder, Underline.class, new UnderlineSpan());
++        } else if (tag.equalsIgnoreCase("del")) {
++            endMark(mSpannableStringBuilder, Strikethrough.class, new StrikethroughSpan());
++        } else if (tag.equalsIgnoreCase("s")) {
++            endMark(mSpannableStringBuilder, Strikethrough.class, new StrikethroughSpan());
++        } else if (tag.equalsIgnoreCase("strike")) {
++            endMark(mSpannableStringBuilder, Strikethrough.class, new StrikethroughSpan());
++        } else if (tag.equalsIgnoreCase("sup")) {
++            endMark(mSpannableStringBuilder, Super.class, new SuperscriptSpan());
++        } else if (tag.equalsIgnoreCase("sub")) {
++            endMark(mSpannableStringBuilder, Sub.class, new SubscriptSpan());
++        } else if (tag.length() == 2 &&
++                Character.toLowerCase(tag.charAt(0)) == 'h' &&
++                tag.charAt(1) >= '1' && tag.charAt(1) <= '6') {
++            endHeading(mSpannableStringBuilder);
++        } else if (mTagHandler != null) {
++            mTagHandler.handleTag(false, tag, mSpannableStringBuilder, mReader);
++        }
++    }
++
++    /**
++     * Returns the number of newlines needed before and after a block element: 1 if the matching
++     * FROM_HTML_SEPARATOR_LINE_BREAK_* flag is set, otherwise 2.
++     */
++    private int getMargin(int flag) {
++        if ((flag & mFlags) != 0) {
++            return 1;
++        }
++        return 2;
++    }
++
++    private int getMarginParagraph() {
++        return getMargin(Html.FROM_HTML_SEPARATOR_LINE_BREAK_PARAGRAPH);
++    }
++
++    private int getMarginHeading() {
++        return getMargin(Html.FROM_HTML_SEPARATOR_LINE_BREAK_HEADING);
++    }
++
++    private int getMarginListItem() {
++        return getMargin(Html.FROM_HTML_SEPARATOR_LINE_BREAK_LIST_ITEM);
++    }
++
++    private int getMarginList() {
++        return getMargin(Html.FROM_HTML_SEPARATOR_LINE_BREAK_LIST);
++    }
++
++    private int getMarginDiv() {
++        return getMargin(Html.FROM_HTML_SEPARATOR_LINE_BREAK_DIV);
++    }
++
++    private int getMarginBlockquote() {
++        return getMargin(Html.FROM_HTML_SEPARATOR_LINE_BREAK_BLOCKQUOTE);
++    }
++
++    private static void appendNewlines(SpannableStringBuilder text, int minNewline) {
++        final int len = text.length();
++
++        if (len == 0) {
++            return;
++        }
++
++        int existingNewlines = 0;
++        for (int i = len - 1; i >= 0 && text.charAt(i) == '\n'; i--) {
++            existingNewlines++;
++        }
++
++        for (int j = existingNewlines; j < minNewline; j++) {
++            text.append("\n");
++        }
++    }
++
++    private static void startBlockElement(SpannableStringBuilder text, Attributes attributes,
++            int margin) {
++        if (margin > 0) {
++            appendNewlines(text, margin);
++            start(text, new Newline(margin));
++        }
++
++        String style = attributes.getValue("", "style");
++        if (style != null) {
++            Matcher m = getTextAlignPattern().matcher(style);
++            if (m.find()) {
++                String alignment = m.group(1);
++                if (alignment.equalsIgnoreCase("start")) {
++                    start(text, new Alignment(Layout.Alignment.ALIGN_NORMAL));
++                } else if (alignment.equalsIgnoreCase("center")) {
++                    start(text, new Alignment(Layout.Alignment.ALIGN_CENTER));
++                } else if (alignment.equalsIgnoreCase("end")) {
++                    start(text, new Alignment(Layout.Alignment.ALIGN_OPPOSITE));
++                }
++            }
++        }
++    }
++
++    private static void endBlockElement(SpannableStringBuilder text) {
++        Newline n = (Newline) getLast(text, Newline.class);
++        if (n != null) {
++            appendNewlines(text, n.mNumNewlines);
++            text.removeSpan(n);
++        }
++
++        Alignment a = (Alignment) getLast(text, Alignment.class);
++        if (a != null) {
++            setSpanFromMark(text, a, new AlignmentSpan.Standard(a.mAlignment));
++        }
++    }
++
++    private void startLi(SpannableStringBuilder text, Attributes attributes) {
++        startBlockElement(text, attributes, getMarginListItem());
++        start(text, new Bullet());
++        startCssStyle(text, attributes);
++    }
++
++    private static void endLi(SpannableStringBuilder text) {
++        endCssStyle(text);
++        endBlockElement(text);
++        endMark(text, Bullet.class, new BulletSpan());
++    }
++
++    private void startBlockquote(SpannableStringBuilder text, Attributes attributes) {
++        startBlockElement(text, attributes, getMarginBlockquote());
++        start(text, new Blockquote());
++    }
++
++    private static void endBlockquote(SpannableStringBuilder text) {
++        endBlockElement(text);
++        endMark(text, Blockquote.class, new QuoteSpan());
++    }
++
++    private void startHeading(SpannableStringBuilder text, Attributes attributes, int level) {
++        startBlockElement(text, attributes, getMarginHeading());
++        start(text, new Heading(level));
++    }
++
++    private static void endHeading(SpannableStringBuilder text) {
++        // RelativeSizeSpan and StyleSpan are CharacterStyles: their ranges must not include the
++        // newlines at the end, so the block end is applied after the spans are set.
++        Heading h = (Heading) getLast(text, Heading.class);
++        if (h != null) {
++            setSpanFromMark(text, h, new RelativeSizeSpan(HEADER_SIZES[h.mLevel]),
++                    new StyleSpan(Typeface.BOLD));
++        }
++
++        endBlockElement(text);
++    }
++
++    /**
++     * Returns the color for a CSS or HTML color value, or -1 if it cannot be read. The CSS table
++     * is used only when FROM_HTML_OPTION_USE_CSS_COLORS is set.
++     */
++    private int getHtmlColorWithFlags(String color) {
++        if ((mFlags & Html.FROM_HTML_OPTION_USE_CSS_COLORS)
++                == Html.FROM_HTML_OPTION_USE_CSS_COLORS) {
++            Integer i = sColorMap.get(color.toLowerCase(Locale.US));
++            if (i != null) {
++                return i;
++            }
++        }
++        return getHtmlColor(color);
++    }
++
++    private void startCssStyle(SpannableStringBuilder text, Attributes attributes) {
++        String style = attributes.getValue("", "style");
++        if (style != null) {
++            Matcher m = getForegroundColorPattern().matcher(style);
++            if (m.find()) {
++                int c = getHtmlColorWithFlags(m.group(1));
++                if (c != -1) {
++                    start(text, new Foreground(c | 0xFF000000));
++                }
++            }
++
++            m = getBackgroundColorPattern().matcher(style);
++            if (m.find()) {
++                int c = getHtmlColorWithFlags(m.group(1));
++                if (c != -1) {
++                    start(text, new Background(c | 0xFF000000));
++                }
++            }
++
++            m = getTextDecorationPattern().matcher(style);
++            if (m.find()) {
++                String textDecoration = m.group(1);
++                if (textDecoration.equalsIgnoreCase("line-through")) {
++                    start(text, new Strikethrough());
++                }
++            }
++        }
++    }
++
++    private static void endCssStyle(SpannableStringBuilder text) {
++        Strikethrough s = (Strikethrough) getLast(text, Strikethrough.class);
++        if (s != null) {
++            setSpanFromMark(text, s, new StrikethroughSpan());
++        }
++
++        Background b = (Background) getLast(text, Background.class);
++        if (b != null) {
++            setSpanFromMark(text, b, new BackgroundColorSpan(b.mBackgroundColor));
++        }
++
++        Foreground f = (Foreground) getLast(text, Foreground.class);
++        if (f != null) {
++            setSpanFromMark(text, f, new ForegroundColorSpan(f.mForegroundColor));
++        }
++    }
++
++    private void startFontWithFlags(SpannableStringBuilder text, Attributes attributes) {
++        String color = attributes.getValue("", "color");
++        String face = attributes.getValue("", "face");
++
++        if (!TextUtils.isEmpty(color)) {
++            int c = getHtmlColorWithFlags(color);
++            if (c != -1) {
++                start(text, new Foreground(c | 0xFF000000));
++            }
++        }
++
++        if (!TextUtils.isEmpty(face)) {
++            start(text, new Font(null, face));
++        }
++    }
++
++    private static void endFontWithFlags(SpannableStringBuilder text) {
++        Font font = (Font) getLast(text, Font.class);
++        if (font != null) {
++            setSpanFromMark(text, font, new TypefaceSpan(font.mFace));
++        }
++
++        Foreground foreground = (Foreground) getLast(text, Foreground.class);
++        if (foreground != null) {
++            setSpanFromMark(text, foreground,
++                    new ForegroundColorSpan(foreground.mForegroundColor));
++        }
++    }
++
++    /**
++     * Replaces the mark (the last span of class {@code kind}) with {@code spans} covering the
++     * text from the mark to the end. Does nothing for the span if the mark is empty.
++     */
++    private static void setSpanFromMark(Spannable text, Object mark, Object... spans) {
++        int where = text.getSpanStart(mark);
++        text.removeSpan(mark);
++        int len = text.length();
++        if (where != len) {
++            for (Object span : spans) {
++                text.setSpan(span, where, len, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
++            }
++        }
++    }
++
++    private static void endMark(SpannableStringBuilder text, Class kind, Object repl) {
++        Object mark = getLast(text, kind);
++        if (mark != null) {
++            setSpanFromMark(text, mark, repl);
++        }
++    }
++
+     private static void handleP(SpannableStringBuilder text) {
+         int len = text.length();
+ 
+@@ -910,6 +1727,49 @@ class HtmlToSpannedConverter implements ContentHandler {
+         }
+     }
+ 
++    private static class Strikethrough { }
++    private static class Bullet { }
++
++    private static class Foreground {
++        private int mForegroundColor;
++
++        public Foreground(int foregroundColor) {
++            mForegroundColor = foregroundColor;
++        }
++    }
++
++    private static class Background {
++        private int mBackgroundColor;
++
++        public Background(int backgroundColor) {
++            mBackgroundColor = backgroundColor;
++        }
++    }
++
++    private static class Heading {
++        private int mLevel;
++
++        public Heading(int level) {
++            mLevel = level;
++        }
++    }
++
++    private static class Newline {
++        private int mNumNewlines;
++
++        public Newline(int numNewlines) {
++            mNumNewlines = numNewlines;
++        }
++    }
++
++    private static class Alignment {
++        private Layout.Alignment mAlignment;
++
++        public Alignment(Layout.Alignment alignment) {
++            mAlignment = alignment;
++        }
++    }
++
+     private static HashMap<String,Integer> COLORS = buildColorMap();
+ 
+     private static HashMap<String,Integer> buildColorMap() {
+diff --git a/core/java/android/text/TextUtils.java b/core/java/android/text/TextUtils.java
+index 6e74a568..2f44dc65 100644
+--- a/core/java/android/text/TextUtils.java
++++ b/core/java/android/text/TextUtils.java
+@@ -757,7 +757,7 @@ public class TextUtils {
+                     break;
+ 
+                 case EASY_EDIT_SPAN:
+-                    readSpan(p, sp, new EasyEditSpan());
++                    readSpan(p, sp, new EasyEditSpan(p));
+                     break;
+ 
+                 case LOCALE_SPAN:
+diff --git a/core/java/android/text/style/EasyEditSpan.java b/core/java/android/text/style/EasyEditSpan.java
+index 9fdaf745..59491840 100644
+--- a/core/java/android/text/style/EasyEditSpan.java
++++ b/core/java/android/text/style/EasyEditSpan.java
+@@ -57,6 +57,16 @@ public class EasyEditSpan implements ParcelableSpan {
+         mPendingIntent = pendingIntent;
+         mDeleteEnabled = true;
+     }
++
++    /**
++     * Reads a span written by {@link #writeToParcel(Parcel, int)}; used by TextUtils.readSpan().
++     * @hide
++     */
++    public EasyEditSpan(Parcel source) {
++        mPendingIntent = source.readParcelable(null);
++        mDeleteEnabled = source.readByte() == 1;
++    }
++
+     @Override
+     public int describeContents() {
+         return 0;
+@@ -64,7 +74,9 @@ public class EasyEditSpan implements ParcelableSpan {
+ 
+     @Override
+     public void writeToParcel(Parcel dest, int flags) {
+-        // Empty
++        // Format: the pending intent (nullable), then one byte for mDeleteEnabled.
++        dest.writeParcelable(mPendingIntent, 0);
++        dest.writeByte((byte) (mDeleteEnabled ? 1 : 0));
+     }
+ 
+     @Override
+diff --git a/core/java/android/text/util/Linkify.java b/core/java/android/text/util/Linkify.java
+index b92b3fa0..6b829020 100644
+--- a/core/java/android/text/util/Linkify.java
++++ b/core/java/android/text/util/Linkify.java
+@@ -196,6 +196,16 @@ public class Linkify {
+      *  repeatedly on the same text.
+      */
+     public static final boolean addLinks(Spannable text, int mask) {
++        return addLinks(text, mask, null);
++    }
++
++    /**
++     *  Same as {@link #addLinks(Spannable, int)}, but the URLSpans come from
++     *  {@code urlSpanFactory}, or are plain URLSpans when it is null.
++     *  @hide
++     */
++    public static final boolean addLinks(Spannable text, int mask,
++            java.util.function.Function<String, URLSpan> urlSpanFactory) {
+         if (mask == 0) {
+             return false;
+         }
+@@ -237,7 +247,7 @@ public class Linkify {
+         }
+ 
+         for (LinkSpec link: links) {
+-            applyLink(link.url, link.start, link.end, text);
++            applyLink(link.url, link.start, link.end, text, urlSpanFactory);
+         }
+ 
+         return true;
+@@ -386,7 +396,12 @@ public class Linkify {
+     }
+ 
+     private static final void applyLink(String url, int start, int end, Spannable text) {
+-        URLSpan span = new URLSpan(url);
++        applyLink(url, start, end, text, null);
++    }
++
++    private static final void applyLink(String url, int start, int end, Spannable text,
++            java.util.function.Function<String, URLSpan> urlSpanFactory) {
++        URLSpan span = urlSpanFactory == null ? new URLSpan(url) : urlSpanFactory.apply(url);
+ 
+         text.setSpan(span, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+     }
+@@ -584,47 +599,62 @@ public class Linkify {
+ 
+ 
+ 
+-    // jbr-stubgen begin
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public static void addLinks(android.widget.TextView p0, java.util.regex.Pattern p1, String p2, String[] p3, android.text.util.Linkify.MatchFilter p4, android.text.util.Linkify.TransformFilter p5) {
+-        if (p0 == null) return;
+-        SpannableString s = SpannableString.valueOf(p0.getText());
+-        if (addLinks(s, p1, p2, p3, p4, p5)) { p0.setText(s); addLinkMovementMethod(p0); }
+-    }
+     /**
+-     * jbr [compat stub]: API 18-29 method, applies schemes + makeUrl.
+-     * @hide
++     *  Scans the text with the pattern and turns each match into a link, the same way as
++     *  {@link #addLinks(Spannable, Pattern, String, String[], MatchFilter, TransformFilter)}.
++     *  The URLSpans come from {@code urlSpanFactory}, or are plain URLSpans when it is null.
++     *  @hide
+      */
+-    public static boolean addLinks(android.text.Spannable p0, java.util.regex.Pattern p1, String p2, String[] p3, android.text.util.Linkify.MatchFilter p4, android.text.util.Linkify.TransformFilter p5) {
+-        if (p0 == null || p1 == null) return false;
+-        String defaultPrefix = (p2 == null) ? "" : p2.toLowerCase(java.util.Locale.ROOT);
++    public static boolean addLinks(Spannable text, Pattern pattern, String scheme,
++            String[] schemes, MatchFilter matchFilter, TransformFilter transformFilter,
++            java.util.function.Function<String, URLSpan> urlSpanFactory) {
++        if (text == null || pattern == null) return false;
++        String defaultPrefix = (scheme == null) ? "" : scheme.toLowerCase(java.util.Locale.ROOT);
+         String[] allSchemes;
+-        if (p3 == null || p3.length == 0) {
++        if (schemes == null || schemes.length == 0) {
+             allSchemes = new String[] { defaultPrefix };
+         } else {
+-            allSchemes = new String[p3.length + 1];
++            allSchemes = new String[schemes.length + 1];
+             allSchemes[0] = defaultPrefix;
+-            for (int i = 0; i < p3.length; i++) {
+-                allSchemes[i + 1] = (p3[i] == null) ? "" : p3[i].toLowerCase(java.util.Locale.ROOT);
++            for (int i = 0; i < schemes.length; i++) {
++                allSchemes[i + 1] = (schemes[i] == null)
++                        ? "" : schemes[i].toLowerCase(java.util.Locale.ROOT);
+             }
+         }
+         boolean hasMatches = false;
+-        Matcher m = p1.matcher(p0);
++        Matcher m = pattern.matcher(text);
+         while (m.find()) {
+             int start = m.start();
+             int end = m.end();
+-            boolean allowed = (p4 == null) || p4.acceptMatch(p0, start, end);
++            boolean allowed = (matchFilter == null) || matchFilter.acceptMatch(text, start, end);
+             if (allowed) {
+-                String url = makeUrl(m.group(0), allSchemes, m, p5);
+-                applyLink(url, start, end, p0);
++                String url = makeUrl(m.group(0), allSchemes, m, transformFilter);
++                applyLink(url, start, end, text, urlSpanFactory);
+                 hasMatches = true;
+             }
+         }
+         return hasMatches;
+     }
++
++    /**
++     *  Same as the 7-argument form with a null factory: plain URLSpans.
++     *  @hide
++     */
++    public static boolean addLinks(Spannable text, Pattern pattern, String scheme,
++            String[] schemes, MatchFilter matchFilter, TransformFilter transformFilter) {
++        return addLinks(text, pattern, scheme, schemes, matchFilter, transformFilter, null);
++    }
++
++    // jbr-stubgen begin
++    /**
++     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * @hide
++     */
++    public static void addLinks(android.widget.TextView p0, java.util.regex.Pattern p1, String p2, String[] p3, android.text.util.Linkify.MatchFilter p4, android.text.util.Linkify.TransformFilter p5) {
++        if (p0 == null) return;
++        SpannableString s = SpannableString.valueOf(p0.getText());
++        if (addLinks(s, p1, p2, p3, p4, p5)) { p0.setText(s); addLinkMovementMethod(p0); }
++    }
+     // jbr-stubgen end
+ }
+ 
+diff --git a/core/java/android/view/DragAndDropPermissions.java b/core/java/android/view/DragAndDropPermissions.java
+index 314659c8..8686ded5 100644
+--- a/core/java/android/view/DragAndDropPermissions.java
++++ b/core/java/android/view/DragAndDropPermissions.java
+@@ -1,9 +1,9 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
+-
+ package android.view;
+ 
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * Permissions for the content URIs of a drag, returned by
++ * {@link android.app.Activity#requestDragAndDropPermissions(DragEvent)}.
++ * shortcut: 4.2.2 drags carry no URI grants, so take(), takeTransient() and release() do nothing.
+  * @hide
+  */
+ public final class DragAndDropPermissions implements android.os.Parcelable {
+@@ -13,6 +13,20 @@ public final class DragAndDropPermissions implements android.os.Parcelable {
+         public android.view.DragAndDropPermissions[] newArray(int size) { return new android.view.DragAndDropPermissions[size]; }
+     };
+     public int describeContents() { return 0; }
++
++    /**
++     * Takes the permissions for the lifetime of the activity. Always reports success here.
++     * @hide
++     */
++    public boolean take() { return true; }
++
++    /**
++     * Takes the permissions until {@link #release()} is called. Always reports success here.
++     * @hide
++     */
++    public boolean takeTransient() { return true; }
++
++    /** Revokes the permissions. Nothing to revoke in 4.2.2. */
+     public void release() {  }
+     public void writeToParcel(android.os.Parcel p0, int p1) {  }
+ }
+diff --git a/core/java/android/widget/AbsSeekBar.java b/core/java/android/widget/AbsSeekBar.java
+index 11874f14..a011df20 100644
+--- a/core/java/android/widget/AbsSeekBar.java
++++ b/core/java/android/widget/AbsSeekBar.java
+@@ -448,7 +448,7 @@ public abstract class AbsSeekBar extends ProgressBar {
+         final int max = getMax();
+         progress += scale * max;
+         
+-        setProgress((int) progress, true);
++        setProgressInternal((int) progress, true);
+     }
+ 
+     /**
+@@ -489,13 +489,13 @@ public abstract class AbsSeekBar extends ProgressBar {
+             switch (keyCode) {
+                 case KeyEvent.KEYCODE_DPAD_LEFT:
+                     if (progress <= 0) break;
+-                    setProgress(progress - mKeyProgressIncrement, true);
++                    setProgressInternal(progress - mKeyProgressIncrement, true);
+                     onKeyChange();
+                     return true;
+             
+                 case KeyEvent.KEYCODE_DPAD_RIGHT:
+                     if (progress >= getMax()) break;
+-                    setProgress(progress + mKeyProgressIncrement, true);
++                    setProgressInternal(progress + mKeyProgressIncrement, true);
+                     onKeyChange();
+                     return true;
+             }
+@@ -541,7 +541,7 @@ public abstract class AbsSeekBar extends ProgressBar {
+                 if (progress <= 0) {
+                     return false;
+                 }
+-                setProgress(progress - increment, true);
++                setProgressInternal(progress - increment, true);
+                 onKeyChange();
+                 return true;
+             }
+@@ -549,7 +549,7 @@ public abstract class AbsSeekBar extends ProgressBar {
+                 if (progress >= getMax()) {
+                     return false;
+                 }
+-                setProgress(progress + increment, true);
++                setProgressInternal(progress + increment, true);
+                 onKeyChange();
+                 return true;
+             }
+diff --git a/core/java/android/widget/ProgressBar.java b/core/java/android/widget/ProgressBar.java
+index 95677f43..fe1bd88b 100644
+--- a/core/java/android/widget/ProgressBar.java
++++ b/core/java/android/widget/ProgressBar.java
+@@ -723,11 +723,20 @@ public class ProgressBar extends View {
+      */
+     @android.view.RemotableViewMethod
+     public synchronized void setProgress(int progress) {
+-        setProgress(progress, false);
++        setProgressInternal(progress, false);
+     }
+     
+     @android.view.RemotableViewMethod
+-    synchronized void setProgress(int progress, boolean fromUser) {
++    /**
++     * Android 7.0 (API 24) public overload. shortcut: the change is not animated on 4.2.2.
++     * (The package-private fromUser variant, which had this very signature, is setProgressInternal now:
++     * apps compiled against API 24 called it and failed with IllegalAccessError.)
++     */
++    public synchronized void setProgress(int progress, boolean animate) {
++        setProgressInternal(progress, false);
++    }
++
++    synchronized void setProgressInternal(int progress, boolean fromUser) {
+         if (mIndeterminate) {
+             return;
+         }
+diff --git a/graphics/java/android/graphics/drawable/InsetDrawable.java b/graphics/java/android/graphics/drawable/InsetDrawable.java
+index 327aac5b..08334b07 100644
+--- a/graphics/java/android/graphics/drawable/InsetDrawable.java
++++ b/graphics/java/android/graphics/drawable/InsetDrawable.java
+@@ -67,12 +67,40 @@ public class InsetDrawable extends DrawableWrapper implements Drawable.Callback
+         mInsetState.mInsetTop = insetTop;
+         mInsetState.mInsetRight = insetRight;
+         mInsetState.mInsetBottom = insetBottom;
+-        
++
+         if (drawable != null) {
+             drawable.setCallback(this);
+         }
+     }
+-    
++
++    /**
++     * Insets the drawable by the same fraction of its bounds on every side.
++     * shortcut: the intrinsic size does not grow to fit the fractional insets.
++     */
++    public InsetDrawable(Drawable drawable, float inset) {
++        this(drawable, inset, inset, inset, inset);
++    }
++
++    /**
++     * Insets the drawable by the given fractions of its bounds: each inset is the fraction times
++     * the width (left, right) or height (top, bottom) of the bounds, resolved when the bounds
++     * change. Fractions are added to any integer insets, which are zero for this constructor.
++     */
++    public InsetDrawable(Drawable drawable, float insetLeft, float insetTop,
++                         float insetRight, float insetBottom) {
++        this(null, null);
++
++        mInsetState.mDrawable = drawable;
++        mInsetState.mInsetLeftFraction = insetLeft;
++        mInsetState.mInsetTopFraction = insetTop;
++        mInsetState.mInsetRightFraction = insetRight;
++        mInsetState.mInsetBottomFraction = insetBottom;
++
++        if (drawable != null) {
++            drawable.setCallback(this);
++        }
++    }
++
+     @Override public void inflate(Resources r, XmlPullParser parser,
+                                   AttributeSet attrs)
+     throws XmlPullParserException, IOException {
+@@ -169,19 +197,34 @@ public class InsetDrawable extends DrawableWrapper implements Drawable.Callback
+     public boolean getPadding(Rect padding) {
+         boolean pad = mInsetState.mDrawable.getPadding(padding);
+ 
+-        padding.left += mInsetState.mInsetLeft;
+-        padding.right += mInsetState.mInsetRight;
+-        padding.top += mInsetState.mInsetTop;
+-        padding.bottom += mInsetState.mInsetBottom;
+-
+-        if (pad || (mInsetState.mInsetLeft | mInsetState.mInsetRight | 
+-                    mInsetState.mInsetTop | mInsetState.mInsetBottom) != 0) {
++        final Rect bounds = getBounds();
++        final int width = bounds.width();
++        final int height = bounds.height();
++        padding.left += mInsetState.mInsetLeft + insetOf(width, mInsetState.mInsetLeftFraction);
++        padding.right += mInsetState.mInsetRight + insetOf(width, mInsetState.mInsetRightFraction);
++        padding.top += mInsetState.mInsetTop + insetOf(height, mInsetState.mInsetTopFraction);
++        padding.bottom += mInsetState.mInsetBottom
++                + insetOf(height, mInsetState.mInsetBottomFraction);
++
++        if (pad || (mInsetState.mInsetLeft | mInsetState.mInsetRight |
++                    mInsetState.mInsetTop | mInsetState.mInsetBottom) != 0
++                || hasFractionalInsets()) {
+             return true;
+         } else {
+             return false;
+         }
+     }
+ 
++    /** Returns the inset that {@code fraction} of {@code size} gives, rounded down. */
++    private static int insetOf(int size, float fraction) {
++        return (int) (size * fraction);
++    }
++
++    private boolean hasFractionalInsets() {
++        return mInsetState.mInsetLeftFraction != 0 || mInsetState.mInsetTopFraction != 0
++                || mInsetState.mInsetRightFraction != 0 || mInsetState.mInsetBottomFraction != 0;
++    }
++
+     @Override
+     public boolean setVisible(boolean visible, boolean restart) {
+         mInsetState.mDrawable.setVisible(visible, restart);
+@@ -220,10 +263,12 @@ public class InsetDrawable extends DrawableWrapper implements Drawable.Callback
+         final Rect r = mTmpRect;
+         r.set(bounds);
+ 
+-        r.left += mInsetState.mInsetLeft;
+-        r.top += mInsetState.mInsetTop;
+-        r.right -= mInsetState.mInsetRight;
+-        r.bottom -= mInsetState.mInsetBottom;
++        final int width = bounds.width();
++        final int height = bounds.height();
++        r.left += mInsetState.mInsetLeft + insetOf(width, mInsetState.mInsetLeftFraction);
++        r.top += mInsetState.mInsetTop + insetOf(height, mInsetState.mInsetTopFraction);
++        r.right -= mInsetState.mInsetRight + insetOf(width, mInsetState.mInsetRightFraction);
++        r.bottom -= mInsetState.mInsetBottom + insetOf(height, mInsetState.mInsetBottomFraction);
+ 
+         mInsetState.mDrawable.setBounds(r.left, r.top, r.right, r.bottom);
+     }
+@@ -265,6 +310,11 @@ public class InsetDrawable extends DrawableWrapper implements Drawable.Callback
+         int mInsetRight;
+         int mInsetBottom;
+ 
++        // Fractions of the bounds' width (left, right) or height (top, bottom); zero for int insets.
++        float mInsetLeftFraction;
++        float mInsetTopFraction;
++        float mInsetRightFraction;
++        float mInsetBottomFraction;
+         boolean mCheckedConstantState;
+         boolean mCanConstantState;
+ 
+@@ -280,6 +330,10 @@ public class InsetDrawable extends DrawableWrapper implements Drawable.Callback
+                 mInsetTop = orig.mInsetTop;
+                 mInsetRight = orig.mInsetRight;
+                 mInsetBottom = orig.mInsetBottom;
++                mInsetLeftFraction = orig.mInsetLeftFraction;
++                mInsetTopFraction = orig.mInsetTopFraction;
++                mInsetRightFraction = orig.mInsetRightFraction;
++                mInsetBottomFraction = orig.mInsetBottomFraction;
+                 mCheckedConstantState = mCanConstantState = true;
+             }
+         }
+diff --git a/media/java/android/media/ExifInterface.java b/media/java/android/media/ExifInterface.java
+index 542d200a..5bb4aaea 100644
+--- a/media/java/android/media/ExifInterface.java
++++ b/media/java/android/media/ExifInterface.java
+@@ -16,7 +16,15 @@
+ 
+ package android.media;
+ 
++import android.os.ParcelFileDescriptor;
++
++import java.io.File;
++import java.io.FileDescriptor;
++import java.io.FileInputStream;
++import java.io.FileOutputStream;
+ import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
+ import java.text.ParsePosition;
+ import java.text.SimpleDateFormat;
+ import java.util.Date;
+@@ -106,6 +114,8 @@ public class ExifInterface {
+     private String mFilename;
+     private HashMap<String, String> mAttributes;
+     private boolean mHasThumbnail;
++    // True when mFilename is a temporary copy of a stream or descriptor, which cannot be saved back.
++    private boolean mIsTempCopy;
+ 
+     // Because the underlying implementation (jhead) uses static variables,
+     // there can only be one user at a time for the native functions (and
+@@ -123,13 +133,63 @@ public class ExifInterface {
+ 
+     /**
+      * Reads Exif tags from the specified JPEG file.
+-     * shortcut: the FileDescriptor and InputStream constructors are not added: the native code only takes
+-     * a file name, so they would need a temporary copy that could not be saved back.
+      */
+     public ExifInterface(java.io.File file) throws IOException {
+         this(file.getAbsolutePath());
+     }
+ 
++    /**
++     * Reads Exif tags from the JPEG data in the given stream. The stream is not closed.
++     * shortcut: the data is copied to a temporary file in java.io.tmpdir, which is deleted when
++     * the VM exits; saveAttributes() throws IOException for an instance made this way.
++     */
++    public ExifInterface(InputStream inputStream) throws IOException {
++        mFilename = copyToTempFile(inputStream);
++        mIsTempCopy = true;
++        loadAttributes();
++    }
++
++    /**
++     * Reads Exif tags from the JPEG data in the given file descriptor, from its start. The
++     * descriptor is left open.
++     * shortcut: the descriptor is duplicated and copied to a temporary file as for the
++     * InputStream constructor; saveAttributes() throws IOException for an instance made this way.
++     */
++    public ExifInterface(FileDescriptor fileDescriptor) throws IOException {
++        ParcelFileDescriptor dup = ParcelFileDescriptor.dup(fileDescriptor);
++        FileInputStream in = new ParcelFileDescriptor.AutoCloseInputStream(dup);
++        try {
++            in.getChannel().position(0);
++            mFilename = copyToTempFile(in);
++        } finally {
++            in.close();
++        }
++        mIsTempCopy = true;
++        loadAttributes();
++    }
++
++    /** Copies the stream to a new temporary file and returns its path. */
++    private static String copyToTempFile(InputStream in) throws IOException {
++        File temp = File.createTempFile("exif", ".jpg");
++        temp.deleteOnExit();
++        boolean copied = false;
++        OutputStream out = new FileOutputStream(temp);
++        try {
++            byte[] buffer = new byte[8192];
++            int n;
++            while ((n = in.read(buffer)) != -1) {
++                out.write(buffer, 0, n);
++            }
++            copied = true;
++        } finally {
++            out.close();
++            if (!copied) {
++                temp.delete();
++            }
++        }
++        return temp.getAbsolutePath();
++    }
++
+     /**
+      * Returns the value of the specified tag or {@code null} if there
+      * is no such tag in the JPEG file.
+@@ -250,6 +310,11 @@ public class ExifInterface {
+      * calls for each attribute.
+      */
+     public void saveAttributes() throws IOException {
++        // shortcut: a stream or descriptor was copied, so there is no original file to write back to
++        if (mIsTempCopy) {
++            throw new IOException("ExifInterface created from a stream or descriptor cannot save"
++                    + " attributes");
++        }
+         // format of string passed to native C code:
+         // "attrCnt attr1=valueLen value1attr2=value2Len value2..."
+         // example:
+-- 
+2.56.1
+

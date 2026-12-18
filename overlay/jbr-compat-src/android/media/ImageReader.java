@@ -465,6 +465,9 @@ public class ImageReader implements AutoCloseable {
 
     private synchronized native void nativeInit(Object weakSelf, int w, int h,
                                                     int fmt, int maxImgs);
+    /** @hide */
+    public void discardFreeBuffers() { }
+
     private synchronized native void nativeClose();
     private synchronized native void nativeReleaseImage(Image i);
     private synchronized native Surface nativeGetSurface();

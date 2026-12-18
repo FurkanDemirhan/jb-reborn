@@ -1,0 +1,724 @@
+From c5bad75d4303fad594e132045601e43fc9edb230 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Tue, 15 Dec 2026 13:41:57 +0300
+Subject: [PATCH] compat(gemini): graphics-sensor-g05-g06 (ImageDecoder,
+ PdfDocument, BlendModeColorFilter, ColorSpace, AnimatedStateListDrawable,
+ SensorManager)
+
+Change-Id: I3a1b0da40724213005a38da5fed8f3c2cd5f705a
+---
+ .../graphics/BlendModeColorFilter.java        |   8 +-
+ core/java/android/graphics/ColorSpace.java    |  50 ++-
+ core/java/android/graphics/ImageDecoder.java  | 343 +++++++++++++++---
+ .../drawable/AnimatedStateListDrawable.java   |   2 +-
+ .../android/graphics/pdf/PdfDocument.java     | 154 +++++++-
+ core/java/android/hardware/SensorManager.java |   6 +-
+ jbr-compat-classes.list                       |   1 +
+ 7 files changed, 483 insertions(+), 81 deletions(-)
+
+diff --git a/core/java/android/graphics/BlendModeColorFilter.java b/core/java/android/graphics/BlendModeColorFilter.java
+index b0d254b8..916e0629 100644
+--- a/core/java/android/graphics/BlendModeColorFilter.java
++++ b/core/java/android/graphics/BlendModeColorFilter.java
+@@ -7,7 +7,9 @@ package android.graphics;
+  * @hide
+  */
+ public final class BlendModeColorFilter extends android.graphics.ColorFilter {
+-    public BlendModeColorFilter(int p0, android.graphics.BlendMode p1) { }
+-    public int getColor() { return 0; }
+-    public android.graphics.BlendMode getMode() { return null; }
++    private final int mColor;
++    private final android.graphics.BlendMode mMode;
++    public BlendModeColorFilter(int p0, android.graphics.BlendMode p1) { mColor = p0; mMode = p1; }
++    public int getColor() { return mColor; }
++    public android.graphics.BlendMode getMode() { return mMode; }
+ }
+diff --git a/core/java/android/graphics/ColorSpace.java b/core/java/android/graphics/ColorSpace.java
+index e5a6b579..cce859e2 100644
+--- a/core/java/android/graphics/ColorSpace.java
++++ b/core/java/android/graphics/ColorSpace.java
+@@ -26,14 +26,46 @@ public abstract class ColorSpace {
+     public static android.graphics.ColorSpace.Connector connect(android.graphics.ColorSpace p0, android.graphics.ColorSpace.RenderIntent p1) { return null; }
+     public float[] fromXyz(float p0, float p1, float p2) { return new float[0]; }
+     public abstract float[] fromXyz(float[] p0);
+-    public static android.graphics.ColorSpace get(android.graphics.ColorSpace.Named p0) { return null; }
+-    public int getComponentCount() { return 0; }
+-    public int getId() { return 0; }
++    // jbr: stored metadata for Rgb & ColorSpace.get(Named) instances
++    String mName = "";
++    int mId = 0;
++    boolean mIsSrgb = false;
++    private static final android.graphics.ColorSpace[] sNamedSpaces =
++            new android.graphics.ColorSpace[android.graphics.ColorSpace.Named.values().length];
++    public static android.graphics.ColorSpace get(android.graphics.ColorSpace.Named p0) {
++        if (p0 == null) p0 = android.graphics.ColorSpace.Named.SRGB;
++        int idx = p0.ordinal();
++        synchronized (sNamedSpaces) {
++            android.graphics.ColorSpace cs = sNamedSpaces[idx];
++            if (cs == null) {
++                boolean isSrgb = (p0 == android.graphics.ColorSpace.Named.SRGB);
++                String nm = isSrgb ? "sRGB IEC61966-2.1" : p0.name();
++                android.graphics.ColorSpace.Rgb.TransferParameters tp;
++                if (isSrgb || p0 == android.graphics.ColorSpace.Named.DISPLAY_P3) {
++                    tp = new android.graphics.ColorSpace.Rgb.TransferParameters(
++                            1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045, 2.4);
++                } else if (p0 == android.graphics.ColorSpace.Named.LINEAR_SRGB
++                        || p0 == android.graphics.ColorSpace.Named.LINEAR_EXTENDED_SRGB) {
++                    tp = new android.graphics.ColorSpace.Rgb.TransferParameters(1.0, 0.0, 0.0, 0.0, 1.0);
++                } else {
++                    tp = new android.graphics.ColorSpace.Rgb.TransferParameters(1.0, 0.0, 0.0, 0.0, 2.2);
++                }
++                android.graphics.ColorSpace.Rgb rgb = new android.graphics.ColorSpace.Rgb(nm, new float[0], tp);
++                rgb.mId = idx;
++                rgb.mIsSrgb = isSrgb;
++                sNamedSpaces[idx] = rgb;
++                cs = rgb;
++            }
++            return cs;
++        }
++    }
++    public int getComponentCount() { return 3; }
++    public int getId() { return mId; }
+     public abstract float getMaxValue(int p0);
+     public abstract float getMinValue(int p0);
+     public android.graphics.ColorSpace.Model getModel() { return android.graphics.ColorSpace.Model.RGB; }   // jbr: Rgb is the only ColorSpace this ROM builds
+-    public String getName() { return ""; }
+-    public boolean isSrgb() { return false; }
++    public String getName() { return mName; }
++    public boolean isSrgb() { return mIsSrgb; }
+     public abstract boolean isWideGamut();
+     public static android.graphics.ColorSpace match(float[] p0, android.graphics.ColorSpace.Rgb.TransferParameters p1) { return null; }
+     public float[] toXyz(float p0, float p1, float p2) { return new float[0]; }
+@@ -78,10 +110,10 @@ public abstract class ColorSpace {
+     public static class Rgb extends android.graphics.ColorSpace {
+         // jbr: transfer function of this space (set by the constructors; primaries and white point are not kept)
+         private android.graphics.ColorSpace.Rgb.TransferParameters mTransfer;
+-        public Rgb(String p0, float[] p1, android.graphics.ColorSpace.Rgb.TransferParameters p2) { mTransfer = p2; }
+-        public Rgb(String p0, float[] p1, float[] p2, android.graphics.ColorSpace.Rgb.TransferParameters p3) { mTransfer = p3; }
+-        public Rgb(String p0, float[] p1, double p2) { mTransfer = new android.graphics.ColorSpace.Rgb.TransferParameters(1.0, 0.0, 0.0, 0.0, p2); }
+-        public Rgb(String p0, float[] p1, float[] p2, double p3) { mTransfer = new android.graphics.ColorSpace.Rgb.TransferParameters(1.0, 0.0, 0.0, 0.0, p3); }
++        public Rgb(String p0, float[] p1, android.graphics.ColorSpace.Rgb.TransferParameters p2) { if (p0 != null) mName = p0; mTransfer = p2; }
++        public Rgb(String p0, float[] p1, float[] p2, android.graphics.ColorSpace.Rgb.TransferParameters p3) { if (p0 != null) mName = p0; mTransfer = p3; }
++        public Rgb(String p0, float[] p1, double p2) { if (p0 != null) mName = p0; mTransfer = new android.graphics.ColorSpace.Rgb.TransferParameters(1.0, 0.0, 0.0, 0.0, p2); }
++        public Rgb(String p0, float[] p1, float[] p2, double p3) { if (p0 != null) mName = p0; mTransfer = new android.graphics.ColorSpace.Rgb.TransferParameters(1.0, 0.0, 0.0, 0.0, p3); }
+         // jbr: Android 10 parametric curves (response / rcpResponse). Java 7: anonymous classes, no lambdas.
+         private static double jbrClamp(double x) { return x < 0.0 ? 0.0 : x > 1.0 ? 1.0 : x; }
+         private static double jbrEotf(double x, android.graphics.ColorSpace.Rgb.TransferParameters t) {
+diff --git a/core/java/android/graphics/ImageDecoder.java b/core/java/android/graphics/ImageDecoder.java
+index 80f7cf3e..d790083b 100644
+--- a/core/java/android/graphics/ImageDecoder.java
++++ b/core/java/android/graphics/ImageDecoder.java
+@@ -1,9 +1,29 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/*
++ * jbr [compat API 28]: real ImageDecoder backed by BitmapFactory / BitmapDrawable.
++ * Licensed under the Apache License, Version 2.0.
++ */
+ 
+ package android.graphics;
+ 
++import android.content.ContentResolver;
++import android.content.res.AssetFileDescriptor;
++import android.content.res.AssetManager;
++import android.content.res.Resources;
++import android.graphics.drawable.BitmapDrawable;
++import android.graphics.drawable.Drawable;
++import android.net.Uri;
++import android.util.Size;
++
++import java.io.ByteArrayOutputStream;
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.nio.ByteBuffer;
++import java.util.concurrent.Callable;
++
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [compat API 28]: decodes Bitmaps and Drawables via BitmapFactory.
+  * @hide
+  */
+ public final class ImageDecoder implements java.lang.AutoCloseable {
+@@ -13,71 +33,304 @@ public final class ImageDecoder implements java.lang.AutoCloseable {
+     public static final int ALLOCATOR_SOFTWARE = 1;
+     public static final int MEMORY_POLICY_DEFAULT = 1;
+     public static final int MEMORY_POLICY_LOW_RAM = 0;
+-    public void close() {  }
+-    public static android.graphics.ImageDecoder.Source createSource(android.content.res.Resources p0, int p1) { return null; }
+-    public static android.graphics.ImageDecoder.Source createSource(android.content.ContentResolver p0, android.net.Uri p1) { return null; }
+-    public static android.graphics.ImageDecoder.Source createSource(android.content.res.AssetManager p0, String p1) { return null; }
+-    public static android.graphics.ImageDecoder.Source createSource(java.nio.ByteBuffer p0) { return null; }
+-    public static android.graphics.ImageDecoder.Source createSource(java.io.File p0) { return null; }
+-    public static android.graphics.ImageDecoder.Source createSource(java.util.concurrent.Callable<android.content.res.AssetFileDescriptor> p0) { return null; }
+-    public static android.graphics.Bitmap decodeBitmap(android.graphics.ImageDecoder.Source p0, android.graphics.ImageDecoder.OnHeaderDecodedListener p1) throws java.io.IOException { return null; }
+-    public static android.graphics.Bitmap decodeBitmap(android.graphics.ImageDecoder.Source p0) throws java.io.IOException { return null; }
+-    public static android.graphics.drawable.Drawable decodeDrawable(android.graphics.ImageDecoder.Source p0, android.graphics.ImageDecoder.OnHeaderDecodedListener p1) throws java.io.IOException { return null; }
+-    public static android.graphics.drawable.Drawable decodeDrawable(android.graphics.ImageDecoder.Source p0) throws java.io.IOException { return null; }
+-    public int getAllocator() { return 0; }
+-    public android.graphics.Rect getCrop() { return null; }
+-    public int getMemorySizePolicy() { return 0; }
+-    public android.graphics.ImageDecoder.OnPartialImageListener getOnPartialImageListener() { return null; }
+-    public android.graphics.PostProcessor getPostProcessor() { return null; }
+-    public boolean isDecodeAsAlphaMaskEnabled() { return false; }
+-    public static boolean isMimeTypeSupported(String p0) { return false; }
+-    public boolean isMutableRequired() { return false; }
+-    public boolean isUnpremultipliedRequired() { return false; }
+-    public void setAllocator(int p0) {  }
+-    public void setCrop(android.graphics.Rect p0) {  }
+-    public void setDecodeAsAlphaMaskEnabled(boolean p0) {  }
+-    public void setMemorySizePolicy(int p0) {  }
+-    public void setMutableRequired(boolean p0) {  }
+-    public void setOnPartialImageListener(android.graphics.ImageDecoder.OnPartialImageListener p0) {  }
+-    public void setPostProcessor(android.graphics.PostProcessor p0) {  }
+-    public void setTargetColorSpace(android.graphics.ColorSpace p0) {  }
+-    public void setTargetSampleSize(int p0) {  }
+-    public void setTargetSize(int p0, int p1) {  }
+-    public void setUnpremultipliedRequired(boolean p0) {  }
++
++    private int mAllocator = ALLOCATOR_DEFAULT;
++    private int mMemoryPolicy = MEMORY_POLICY_DEFAULT;
++    private Rect mCropRect;
++    private boolean mDecodeAsAlphaMask;
++    private boolean mMutable;
++    private boolean mUnpremultiplied;
++    private OnPartialImageListener mOnPartialImageListener;
++    private PostProcessor mPostProcessor;
++    private int mSampleSize = 1;
++    private int mDesiredWidth = -1;
++    private int mDesiredHeight = -1;
++
++    private ImageDecoder() {
++    }
++
++    public void close() {
++    }
++
++    public static Source createSource(Resources res, int resId) {
++        return new ResourceSource(res, resId);
++    }
++
++    public static Source createSource(ContentResolver cr, Uri uri) {
++        return new UriSource(cr, uri);
++    }
++
++    public static Source createSource(AssetManager assets, String fileName) {
++        return new AssetSource(assets, fileName);
++    }
++
++    public static Source createSource(ByteBuffer buffer) {
++        return new ByteBufferSource(buffer);
++    }
++
++    public static Source createSource(File file) {
++        return new FileSource(file);
++    }
++
++    public static Source createSource(Callable<AssetFileDescriptor> callable) {
++        return new CallableSource(callable);
++    }
++
++    public static Bitmap decodeBitmap(Source src, OnHeaderDecodedListener listener) throws IOException {
++        if (src == null) throw new IllegalArgumentException("Source is null");
++        byte[] data = src.readBytes();
++        BitmapFactory.Options bounds = new BitmapFactory.Options();
++        bounds.inJustDecodeBounds = true;
++        BitmapFactory.decodeByteArray(data, 0, data.length, bounds);
++        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
++            throw new DecodeException(DecodeException.SOURCE_MALFORMED_DATA, "Failed to decode image bounds", null, src);
++        }
++
++        ImageDecoder decoder = new ImageDecoder();
++        ImageInfo info = new ImageInfo(bounds.outWidth, bounds.outHeight, bounds.outMimeType);
++        if (listener != null) {
++            listener.onHeaderDecoded(decoder, info, src);
++        }
++
++        BitmapFactory.Options opts = new BitmapFactory.Options();
++        opts.inSampleSize = decoder.mSampleSize > 1 ? decoder.mSampleSize : 1;
++        opts.inMutable = decoder.mMutable || decoder.mPostProcessor != null;
++        opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
++        Bitmap bm = BitmapFactory.decodeByteArray(data, 0, data.length, opts);
++        if (bm == null) {
++            throw new DecodeException(DecodeException.SOURCE_MALFORMED_DATA, "Failed to decode bitmap", null, src);
++        }
++
++        if (decoder.mDesiredWidth > 0 && decoder.mDesiredHeight > 0
++                && (bm.getWidth() != decoder.mDesiredWidth || bm.getHeight() != decoder.mDesiredHeight)) {
++            Bitmap scaled = Bitmap.createScaledBitmap(bm, decoder.mDesiredWidth, decoder.mDesiredHeight, true);
++            if (scaled != bm) {
++                bm.recycle();
++                bm = scaled;
++            }
++        }
++
++        if (decoder.mCropRect != null) {
++            Rect r = new Rect(decoder.mCropRect);
++            r.intersect(0, 0, bm.getWidth(), bm.getHeight());
++            if (!r.isEmpty()) {
++                Bitmap cropped = Bitmap.createBitmap(bm, r.left, r.top, r.width(), r.height());
++                if (cropped != bm) {
++                    bm.recycle();
++                    bm = cropped;
++                }
++            }
++        }
++
++        if (decoder.mPostProcessor != null) {
++            if (!bm.isMutable()) {
++                Bitmap copy = bm.copy(Bitmap.Config.ARGB_8888, true);
++                bm.recycle();
++                bm = copy;
++            }
++            decoder.mPostProcessor.onPostProcess(new Canvas(bm));
++        }
++
++        if (decoder.mMutable && !bm.isMutable()) {
++            Bitmap copy = bm.copy(Bitmap.Config.ARGB_8888, true);
++            bm.recycle();
++            bm = copy;
++        }
++        return bm;
++    }
++
++    public static Bitmap decodeBitmap(Source src) throws IOException {
++        return decodeBitmap(src, null);
++    }
++
++    public static Drawable decodeDrawable(Source src, OnHeaderDecodedListener listener) throws IOException {
++        Bitmap bm = decodeBitmap(src, listener);
++        Resources res = src != null ? src.getResources() : null;
++        return new BitmapDrawable(res, bm);
++    }
++
++    public static Drawable decodeDrawable(Source src) throws IOException {
++        return decodeDrawable(src, null);
++    }
++
++    public int getAllocator() { return mAllocator; }
++    public Rect getCrop() { return mCropRect; }
++    public int getMemorySizePolicy() { return mMemoryPolicy; }
++    public OnPartialImageListener getOnPartialImageListener() { return mOnPartialImageListener; }
++    public PostProcessor getPostProcessor() { return mPostProcessor; }
++    public boolean isDecodeAsAlphaMaskEnabled() { return mDecodeAsAlphaMask; }
++
++    public static boolean isMimeTypeSupported(String mimeType) {
++        if (mimeType == null) return false;
++        String m = mimeType.toLowerCase();
++        return "image/png".equals(m) || "image/jpeg".equals(m) || "image/webp".equals(m)
++                || "image/gif".equals(m) || "image/bmp".equals(m)
++                || "image/x-ms-bmp".equals(m) || "image/vnd.wap.wbmp".equals(m);
++    }
++
++    public boolean isMutableRequired() { return mMutable; }
++    public boolean isUnpremultipliedRequired() { return mUnpremultiplied; }
++    public void setAllocator(int allocator) { mAllocator = allocator; }
++    public void setCrop(Rect subset) { mCropRect = subset; }
++    public void setDecodeAsAlphaMaskEnabled(boolean enabled) { mDecodeAsAlphaMask = enabled; }
++    public void setMemorySizePolicy(int policy) { mMemoryPolicy = policy; }
++    public void setMutableRequired(boolean mutable) { mMutable = mutable; }
++    public void setOnPartialImageListener(OnPartialImageListener listener) { mOnPartialImageListener = listener; }
++    public void setPostProcessor(PostProcessor postProcessor) { mPostProcessor = postProcessor; }
++    public void setTargetColorSpace(ColorSpace colorSpace) { }
++    public void setTargetSampleSize(int sampleSize) { mSampleSize = sampleSize; }
++    public void setTargetSize(int width, int height) { mDesiredWidth = width; mDesiredHeight = height; }
++    public void setUnpremultipliedRequired(boolean unpremultiplied) { mUnpremultiplied = unpremultiplied; }
++
++    private static byte[] readAll(InputStream in, Source src) throws IOException {
++        if (in == null) {
++            throw new DecodeException(DecodeException.SOURCE_EXCEPTION, "Null input stream", null, src);
++        }
++        try {
++            ByteArrayOutputStream out = new ByteArrayOutputStream();
++            byte[] buf = new byte[8192];
++            int n;
++            while ((n = in.read(buf)) >= 0) {
++                out.write(buf, 0, n);
++            }
++            return out.toByteArray();
++        } finally {
++            try { in.close(); } catch (IOException ignored) { }
++        }
++    }
++
+     /**
+-     * jbr [compat stub]. @hide
++     * jbr [compat API 28]. @hide
+      */
+     public static final class DecodeException extends java.io.IOException {
+         public static final int SOURCE_EXCEPTION = 1;
+         public static final int SOURCE_INCOMPLETE = 2;
+         public static final int SOURCE_MALFORMED_DATA = 3;
+-        public int getError() { return 0; }
+-        public android.graphics.ImageDecoder.Source getSource() { return null; }
++        private final int mError;
++        private final Source mSource;
++
++        /** @hide */
++        DecodeException(int error, String msg, Throwable cause, Source source) {
++            super(msg, cause);
++            mError = error;
++            mSource = source;
++        }
++
++        public int getError() { return mError; }
++        public Source getSource() { return mSource; }
+     }
++
+     /**
+-     * jbr [compat stub]. @hide
++     * jbr [compat API 28]. @hide
+      */
+     public static class ImageInfo {
+-        public android.graphics.ColorSpace getColorSpace() { return null; }
+-        public String getMimeType() { return ""; }
+-        public android.util.Size getSize() { return new android.util.Size(0, 0); }
++        private final Size mSize;
++        private final String mMimeType;
++
++        /** @hide */
++        ImageInfo(int w, int h, String mimeType) {
++            mSize = new Size(w, h);
++            mMimeType = mimeType != null ? mimeType : "";
++        }
++
++        public ColorSpace getColorSpace() { return null; }
++        public String getMimeType() { return mMimeType; }
++        public Size getSize() { return mSize; }
+         public boolean isAnimated() { return false; }
+     }
++
+     /**
+-     * jbr [compat stub]. @hide
++     * jbr [compat API 28]. @hide
+      */
+     public interface OnHeaderDecodedListener {
+-        void onHeaderDecoded(android.graphics.ImageDecoder p0, android.graphics.ImageDecoder.ImageInfo p1, android.graphics.ImageDecoder.Source p2);
++        void onHeaderDecoded(ImageDecoder decoder, ImageInfo info, Source source);
+     }
++
+     /**
+-     * jbr [compat stub]. @hide
++     * jbr [compat API 28]. @hide
+      */
+     public interface OnPartialImageListener {
+-        boolean onPartialImage(android.graphics.ImageDecoder.DecodeException p0);
++        boolean onPartialImage(DecodeException exception);
+     }
++
+     /**
+-     * jbr [compat stub]. @hide
++     * jbr [compat API 28]. @hide
+      */
+     public static abstract class Source {
++        Resources getResources() { return null; }
++        abstract byte[] readBytes() throws IOException;
++    }
++
++    private static final class ResourceSource extends Source {
++        private final Resources mRes;
++        private final int mResId;
++        ResourceSource(Resources res, int resId) { mRes = res; mResId = resId; }
++        Resources getResources() { return mRes; }
++        byte[] readBytes() throws IOException {
++            if (mRes == null) throw new DecodeException(DecodeException.SOURCE_EXCEPTION, "Null Resources", null, this);
++            try {
++                return readAll(mRes.openRawResource(mResId), this);
++            } catch (RuntimeException e) {
++                throw new DecodeException(DecodeException.SOURCE_EXCEPTION, e.getMessage(), e, this);
++            }
++        }
++    }
++
++    private static final class UriSource extends Source {
++        private final ContentResolver mCr;
++        private final Uri mUri;
++        UriSource(ContentResolver cr, Uri uri) { mCr = cr; mUri = uri; }
++        byte[] readBytes() throws IOException {
++            if (mCr == null || mUri == null) throw new DecodeException(DecodeException.SOURCE_EXCEPTION, "Null resolver/uri", null, this);
++            return readAll(mCr.openInputStream(mUri), this);
++        }
++    }
++
++    private static final class AssetSource extends Source {
++        private final AssetManager mAssets;
++        private final String mFileName;
++        AssetSource(AssetManager assets, String fileName) { mAssets = assets; mFileName = fileName; }
++        byte[] readBytes() throws IOException {
++            if (mAssets == null || mFileName == null) throw new DecodeException(DecodeException.SOURCE_EXCEPTION, "Null assets/file", null, this);
++            return readAll(mAssets.open(mFileName), this);
++        }
++    }
++
++    private static final class ByteBufferSource extends Source {
++        private final ByteBuffer mBuffer;
++        ByteBufferSource(ByteBuffer buffer) { mBuffer = buffer; }
++        byte[] readBytes() throws IOException {
++            if (mBuffer == null) throw new DecodeException(DecodeException.SOURCE_EXCEPTION, "Null ByteBuffer", null, this);
++            ByteBuffer dup = mBuffer.duplicate();
++            byte[] out = new byte[dup.remaining()];
++            dup.get(out);
++            return out;
++        }
++    }
++
++    private static final class FileSource extends Source {
++        private final File mFile;
++        FileSource(File file) { mFile = file; }
++        byte[] readBytes() throws IOException {
++            if (mFile == null) throw new DecodeException(DecodeException.SOURCE_EXCEPTION, "Null File", null, this);
++            return readAll(new FileInputStream(mFile), this);
++        }
++    }
++
++    private static final class CallableSource extends Source {
++        private final Callable<AssetFileDescriptor> mCallable;
++        CallableSource(Callable<AssetFileDescriptor> callable) { mCallable = callable; }
++        byte[] readBytes() throws IOException {
++            if (mCallable == null) throw new DecodeException(DecodeException.SOURCE_EXCEPTION, "Null Callable", null, this);
++            try {
++                AssetFileDescriptor afd = mCallable.call();
++                if (afd == null) throw new DecodeException(DecodeException.SOURCE_EXCEPTION, "Null AFD", null, this);
++                return readAll(afd.createInputStream(), this);
++            } catch (IOException e) {
++                throw e;
++            } catch (Exception e) {
++                throw new DecodeException(DecodeException.SOURCE_EXCEPTION, e.getMessage(), e, this);
++            }
++        }
+     }
+ }
+diff --git a/core/java/android/graphics/drawable/AnimatedStateListDrawable.java b/core/java/android/graphics/drawable/AnimatedStateListDrawable.java
+index abdf81dc..ef4155a7 100644
+--- a/core/java/android/graphics/drawable/AnimatedStateListDrawable.java
++++ b/core/java/android/graphics/drawable/AnimatedStateListDrawable.java
+@@ -8,6 +8,6 @@ package android.graphics.drawable;
+  */
+ public class AnimatedStateListDrawable extends android.graphics.drawable.StateListDrawable {
+     public AnimatedStateListDrawable() { }
+-    public void addState(int[] p0, android.graphics.drawable.Drawable p1, int p2) {  }
++    public void addState(int[] p0, android.graphics.drawable.Drawable p1, int p2) { addState(p0, p1); }
+     public <T extends android.graphics.drawable.Drawable & android.graphics.drawable.Animatable> void addTransition(int p0, int p1, T p2, boolean p3) {  }
+ }
+diff --git a/core/java/android/graphics/pdf/PdfDocument.java b/core/java/android/graphics/pdf/PdfDocument.java
+index bf8230e5..1b472d01 100644
+--- a/core/java/android/graphics/pdf/PdfDocument.java
++++ b/core/java/android/graphics/pdf/PdfDocument.java
+@@ -1,40 +1,154 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/*
++ * jbr [compat API 19]: non-null PdfDocument backed by Picture Canvas (no native PDF writer on 4.2.2).
++ * Licensed under the Apache License, Version 2.0.
++ */
+ 
+ package android.graphics.pdf;
+ 
++import android.graphics.Canvas;
++import android.graphics.Picture;
++import android.graphics.Rect;
++
++import java.io.IOException;
++import java.io.OutputStream;
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.List;
++
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [compat API 19]: provides PageInfo, Page, and recording Canvas without NPEs.
+  * @hide
+  */
+ public class PdfDocument {
+-    public PdfDocument() { }
+-    public void close() {  }
+-    public void finishPage(android.graphics.pdf.PdfDocument.Page p0) {  }
+-    public java.util.List<android.graphics.pdf.PdfDocument.PageInfo> getPages() { return java.util.Collections.emptyList(); }
+-    public android.graphics.pdf.PdfDocument.Page startPage(android.graphics.pdf.PdfDocument.PageInfo p0) { return null; }
+-    public void writeTo(java.io.OutputStream p0) throws java.io.IOException {  }
++    private final List<PageInfo> mPages = new ArrayList<PageInfo>();
++    private Page mCurrentPage;
++    private boolean mClosed;
++
++    public PdfDocument() {
++    }
++
++    public void close() {
++        mClosed = true;
++    }
++
++    public void finishPage(Page page) {
++        if (mClosed) throw new IllegalStateException("document is closed");
++        if (page == null) throw new IllegalArgumentException("page cannot be null");
++        if (page != mCurrentPage) throw new IllegalStateException("invalid page");
++        page.finish();
++        mPages.add(page.getInfo());
++        mCurrentPage = null;
++    }
++
++    public List<PageInfo> getPages() {
++        return Collections.unmodifiableList(new ArrayList<PageInfo>(mPages));
++    }
++
++    public Page startPage(PageInfo pageInfo) {
++        if (mClosed) throw new IllegalStateException("document is closed");
++        if (pageInfo == null) throw new IllegalArgumentException("pageInfo cannot be null");
++        if (mCurrentPage != null) throw new IllegalStateException("previous page not finished");
++        mCurrentPage = new Page(pageInfo);
++        return mCurrentPage;
++    }
++
++    public void writeTo(OutputStream out) throws IOException {
++        if (mClosed) throw new IllegalStateException("document is closed");
++        if (mCurrentPage != null) throw new IllegalStateException("current page not finished");
++    }
++
+     /**
+-     * jbr [compat stub]. @hide
++     * jbr [compat API 19]. @hide
+      */
+     public static final class Page {
+-        public android.graphics.Canvas getCanvas() { return null; }
+-        public android.graphics.pdf.PdfDocument.PageInfo getInfo() { return null; }
++        private final PageInfo mPageInfo;
++        private final Picture mPicture = new Picture();
++        private Canvas mCanvas;
++
++        private Page(PageInfo pageInfo) {
++            mPageInfo = pageInfo;
++            mCanvas = mPicture.beginRecording(pageInfo.getPageWidth(), pageInfo.getPageHeight());
++        }
++
++        private void finish() {
++            if (mCanvas != null) {
++                mPicture.endRecording();
++                mCanvas = null;
++            }
++        }
++
++        public Canvas getCanvas() {
++            return mCanvas;
++        }
++
++        public PageInfo getInfo() {
++            return mPageInfo;
++        }
+     }
++
+     /**
+-     * jbr [compat stub]. @hide
++     * jbr [compat API 19]. @hide
+      */
+     public static final class PageInfo {
+-        public android.graphics.Rect getContentRect() { return null; }
+-        public int getPageHeight() { return 0; }
+-        public int getPageNumber() { return 0; }
+-        public int getPageWidth() { return 0; }
++        private final int mPageWidth;
++        private final int mPageHeight;
++        private final int mPageNumber;
++        private final Rect mContentRect;
++
++        private PageInfo(int pageWidth, int pageHeight, int pageNumber, Rect contentRect) {
++            mPageWidth = pageWidth;
++            mPageHeight = pageHeight;
++            mPageNumber = pageNumber;
++            mContentRect = contentRect != null
++                    ? new Rect(contentRect)
++                    : new Rect(0, 0, pageWidth, pageHeight);
++        }
++
++        public Rect getContentRect() {
++            return mContentRect;
++        }
++
++        public int getPageHeight() {
++            return mPageHeight;
++        }
++
++        public int getPageNumber() {
++            return mPageNumber;
++        }
++
++        public int getPageWidth() {
++            return mPageWidth;
++        }
++
+         /**
+-         * jbr [compat stub]. @hide
++         * jbr [compat API 19]. @hide
+          */
+         public static final class Builder {
+-            public Builder(int p0, int p1, int p2) { }
+-            public android.graphics.pdf.PdfDocument.PageInfo create() { return null; }
+-            public android.graphics.pdf.PdfDocument.PageInfo.Builder setContentRect(android.graphics.Rect p0) { return this; }
++            private final int mPageWidth;
++            private final int mPageHeight;
++            private final int mPageNumber;
++            private Rect mContentRect;
++
++            public Builder(int pageWidth, int pageHeight, int pageNumber) {
++                if (pageWidth <= 0 || pageHeight <= 0) {
++                    throw new IllegalArgumentException("page width and height must be positive");
++                }
++                if (pageNumber < 0) {
++                    throw new IllegalArgumentException("pageNumber must be non negative");
++                }
++                mPageWidth = pageWidth;
++                mPageHeight = pageHeight;
++                mPageNumber = pageNumber;
++            }
++
++            public PageInfo create() {
++                return new PageInfo(mPageWidth, mPageHeight, mPageNumber, mContentRect);
++            }
++
++            public Builder setContentRect(Rect contentRect) {
++                mContentRect = contentRect;
++                return this;
++            }
+         }
+     }
+ }
+diff --git a/core/java/android/hardware/SensorManager.java b/core/java/android/hardware/SensorManager.java
+index 602ef186..8087d477 100644
+--- a/core/java/android/hardware/SensorManager.java
++++ b/core/java/android/hardware/SensorManager.java
+@@ -1478,7 +1478,7 @@ public abstract class SensorManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.hardware.Sensor getDefaultSensor(int p0, boolean p1) { return null; }
++    public android.hardware.Sensor getDefaultSensor(int p0, boolean p1) { return getDefaultSensor(p0); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -1503,12 +1503,12 @@ public abstract class SensorManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean registerListener(android.hardware.SensorEventListener p0, android.hardware.Sensor p1, int p2, int p3) { return false; }
++    public boolean registerListener(android.hardware.SensorEventListener p0, android.hardware.Sensor p1, int p2, int p3) { return registerListener(p0, p1, p2); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean registerListener(android.hardware.SensorEventListener p0, android.hardware.Sensor p1, int p2, int p3, android.os.Handler p4) { return false; }
++    public boolean registerListener(android.hardware.SensorEventListener p0, android.hardware.Sensor p1, int p2, int p3, android.os.Handler p4) { return registerListener(p0, p1, p2, p4); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/jbr-compat-classes.list b/jbr-compat-classes.list
+index bc9c002b..5440d720 100644
+--- a/jbr-compat-classes.list
++++ b/jbr-compat-classes.list
+@@ -287,6 +287,7 @@ android/graphics/ImageDecoder$DecodeException.class
+ android/graphics/ImageDecoder$ImageInfo.class
+ android/graphics/ImageDecoder$OnHeaderDecodedListener.class
+ android/graphics/ImageDecoder$OnPartialImageListener.class
++android/graphics/ImageDecoder$*.class
+ android/graphics/ImageDecoder$Source.class
+ android/graphics/ImageDecoder.class
+ android/graphics/Path$Op.class
+-- 
+2.56.1
+

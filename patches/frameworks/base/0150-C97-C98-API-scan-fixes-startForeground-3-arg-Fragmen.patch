@@ -1,0 +1,441 @@
+From 59469bafef691316c2e0c71ffe79d8033846d8ed Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Tue, 15 Dec 2026 12:34:03 +0300
+Subject: [PATCH] C97/C98: API scan fixes (startForeground 3-arg, Fragment
+ isStateSaved/onAttach(Context)/requestPermissions/commitNow, PendingIntent
+ 7-arg send, Keyguard isDeviceSecure/Locked,
+ NotificationManager.getImportance, Notification custom views, Calendar
+ standalone styles, Pattern UNICODE_CHARACTER_CLASS, Html.toHtml,
+ SessionInfo.isCommitted, RS Type factories, requireViewById,
+ AlertDialog.setView(int), areAnimatorsEnabled)
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Change-Id: I6d4be91f100618ff9417ce8932a69b3581c965c9
+---
+ .../java/android/animation/ValueAnimator.java |  2 +-
+ core/java/android/app/Activity.java           | 11 +++++++---
+ core/java/android/app/AlertDialog.java        |  4 +++-
+ core/java/android/app/BackStackRecord.java    |  4 ++++
+ core/java/android/app/Dialog.java             |  7 +++++-
+ core/java/android/app/Fragment.java           | 14 +++++++++---
+ core/java/android/app/FragmentManager.java    |  9 ++++++--
+ core/java/android/app/KeyguardManager.java    |  8 ++++---
+ core/java/android/app/Notification.java       | 11 +++++-----
+ .../java/android/app/NotificationManager.java |  2 +-
+ core/java/android/app/PendingIntent.java      |  2 +-
+ core/java/android/app/Service.java            |  7 ++++--
+ .../android/content/pm/PackageInstaller.java  |  5 +++++
+ .../drawable/AdaptiveIconDrawable.java        |  1 +
+ core/java/android/text/Html.java              |  2 +-
+ core/java/android/view/ViewConfiguration.java |  2 +-
+ drm/java/android/drm/DrmManagerClient.java    |  5 ++++-
+ graphics/java/android/renderscript/Type.java  | 22 +++++++++++++++++++
+ 18 files changed, 92 insertions(+), 26 deletions(-)
+
+diff --git a/core/java/android/animation/ValueAnimator.java b/core/java/android/animation/ValueAnimator.java
+index cf69d095..edfd0e98 100755
+--- a/core/java/android/animation/ValueAnimator.java
++++ b/core/java/android/animation/ValueAnimator.java
+@@ -1325,7 +1325,7 @@ public class ValueAnimator extends Animator {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static boolean areAnimatorsEnabled() { return false; }
++    public static boolean areAnimatorsEnabled() { return sDurationScale != 0; }   // jbr C98: A10 body (false made apps skip animations)
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/app/Activity.java b/core/java/android/app/Activity.java
+index 671c7366..6385c106 100644
+--- a/core/java/android/app/Activity.java
++++ b/core/java/android/app/Activity.java
+@@ -5423,12 +5423,12 @@ public class Activity extends ContextThemeWrapper
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void finishAfterTransition() {  }
++    public void finishAfterTransition() { finish(); }   // jbr C98 shortcut: no exit transition
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void finishAndRemoveTask() {  }
++    public void finishAndRemoveTask() { finish(); }   // jbr C98 shortcut: the task stays in recents
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -5598,7 +5598,12 @@ public class Activity extends ContextThemeWrapper
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public <T extends android.view.View> T requireViewById(int p0) { return null; }
++    @SuppressWarnings("unchecked")
++    public <T extends android.view.View> T requireViewById(int p0) {   // jbr C98: A10 throws instead of returning null
++        T v = (T) findViewById(p0);
++        if (v == null) throw new IllegalArgumentException("ID does not reference a View inside this Activity");
++        return v;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/app/AlertDialog.java b/core/java/android/app/AlertDialog.java
+index 7cd2356f..1cd173d8 100644
+--- a/core/java/android/app/AlertDialog.java
++++ b/core/java/android/app/AlertDialog.java
+@@ -1005,7 +1005,9 @@ public class AlertDialog extends Dialog implements DialogInterface {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.app.AlertDialog.Builder setView(int p0) { return this; }
++    public android.app.AlertDialog.Builder setView(int p0) {   // jbr C98 shortcut: inflated eagerly with the builder context
++        return setView(android.view.LayoutInflater.from(P.mContext).inflate(p0, null));
++    }
+     // jbr-stubgen end
+ }
+     
+diff --git a/core/java/android/app/BackStackRecord.java b/core/java/android/app/BackStackRecord.java
+index 1b1d3418..8d68775a 100644
+--- a/core/java/android/app/BackStackRecord.java
++++ b/core/java/android/app/BackStackRecord.java
+@@ -578,6 +578,10 @@ final class BackStackRecord extends FragmentTransaction implements
+         return commitInternal(true);
+     }
+     
++    // jbr C97 (API 24): synchronous commit
++    @Override public void commitNow() { commitInternal(false); mManager.execPendingActions(); }
++    @Override public void commitNowAllowingStateLoss() { commitInternal(true); mManager.execPendingActions(); }
++
+     int commitInternal(boolean allowStateLoss) {
+         if (mCommitted) throw new IllegalStateException("commit already called");
+         if (FragmentManagerImpl.DEBUG) {
+diff --git a/core/java/android/app/Dialog.java b/core/java/android/app/Dialog.java
+index c9aa611a..a74d3266 100644
+--- a/core/java/android/app/Dialog.java
++++ b/core/java/android/app/Dialog.java
+@@ -1333,6 +1333,11 @@ public class Dialog implements DialogInterface, Window.Callback,
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public <T extends android.view.View> T requireViewById(int p0) { return null; }
++    @SuppressWarnings("unchecked")
++    public <T extends android.view.View> T requireViewById(int p0) {   // jbr C98: A10 throws instead of returning null
++        T v = (T) findViewById(p0);
++        if (v == null) throw new IllegalArgumentException("ID does not reference a View inside this Dialog");
++        return v;
++    }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/app/Fragment.java b/core/java/android/app/Fragment.java
+index d51a827a..b062f5ed 100644
+--- a/core/java/android/app/Fragment.java
++++ b/core/java/android/app/Fragment.java
+@@ -2014,12 +2014,15 @@ public class Fragment implements ComponentCallbacks2, OnCreateContextMenuListene
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean isStateSaved() { return false; }
++    public boolean isStateSaved() { return mFragmentManager != null && mFragmentManager.isStateSaved(); }   // jbr C97
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void onAttach(android.content.Context p0) {  }
++    public void onAttach(android.content.Context p0) {   // jbr C97: A10 default chain Context -> Activity
++        mCalled = true;
++        if (p0 instanceof Activity) { mCalled = false; onAttach((Activity) p0); }
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -2069,7 +2072,12 @@ public class Fragment implements ComponentCallbacks2, OnCreateContextMenuListene
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void requestPermissions(String[] p0, int p1) {  }
++    public void requestPermissions(final String[] p0, final int p1) {   // jbr C97: install-time permissions, answer at once like Activity
++        if (mActivity == null) throw new IllegalStateException("Fragment " + this + " not attached to Activity");
++        final int[] r = new int[p0 == null ? 0 : p0.length];
++        for (int i = 0; i < r.length; i++) r[i] = mActivity.checkPermission(p0[i], android.os.Process.myPid(), android.os.Process.myUid());
++        mActivity.runOnUiThread(new Runnable() { public void run() { onRequestPermissionsResult(p1, p0, r); } });
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/app/FragmentManager.java b/core/java/android/app/FragmentManager.java
+index 3e5f4381..168c3cd4 100644
+--- a/core/java/android/app/FragmentManager.java
++++ b/core/java/android/app/FragmentManager.java
+@@ -427,7 +427,7 @@ public abstract class FragmentManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public java.util.List<android.app.Fragment> getFragments() { return java.util.Collections.emptyList(); }
++    public java.util.List<android.app.Fragment> getFragments() { return java.util.Collections.emptyList(); }   // overridden in FragmentManagerImpl
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -529,6 +529,11 @@ final class FragmentManagerImpl extends FragmentManager {
+     
+     boolean mNeedMenuInvalidate;
+     boolean mStateSaved;
++
++    @Override public boolean isStateSaved() { return mStateSaved; }   // jbr C97
++    @Override public java.util.List<Fragment> getFragments() {
++        return mAdded == null ? java.util.Collections.<Fragment>emptyList() : new ArrayList<Fragment>(mAdded);
++    }
+     boolean mDestroyed;
+     String mNoTransactionsBecause;
+     boolean mHavePendingDeferredStart;
+@@ -943,7 +948,7 @@ final class FragmentManagerImpl extends FragmentManager {
+                     f.mFragmentManager = mParent != null
+                             ? mParent.mChildFragmentManager : mActivity.mFragments;
+                     f.mCalled = false;
+-                    f.onAttach(mActivity);
++                    f.onAttach((android.content.Context) mActivity);   // jbr C97: API 23 overload first
+                     if (!f.mCalled) {
+                         throw new SuperNotCalledException("Fragment " + f
+                                 + " did not call through to super.onAttach()");
+diff --git a/core/java/android/app/KeyguardManager.java b/core/java/android/app/KeyguardManager.java
+index c40a10ed..827313ad 100644
+--- a/core/java/android/app/KeyguardManager.java
++++ b/core/java/android/app/KeyguardManager.java
+@@ -320,16 +320,18 @@ public class KeyguardManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean isDeviceLocked() { return false; }
++    public boolean isDeviceLocked() { return isKeyguardLocked(); }   // jbr C97
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean isDeviceSecure() { return false; }
++    public boolean isDeviceSecure() { return isKeyguardSecure(); }   // jbr C97
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void requestDismissKeyguard(android.app.Activity p0, android.app.KeyguardManager.KeyguardDismissCallback p1) {  }
++    public void requestDismissKeyguard(android.app.Activity p0, android.app.KeyguardManager.KeyguardDismissCallback p1) {   // jbr C97: the keyguard cannot be dismissed by apps here
++        if (p1 != null) { if (isKeyguardLocked()) p1.onDismissError(); else p1.onDismissSucceeded(); }
++    }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/app/Notification.java b/core/java/android/app/Notification.java
+index de5a1d4a..8483e54e 100644
+--- a/core/java/android/app/Notification.java
++++ b/core/java/android/app/Notification.java
+@@ -1731,7 +1731,7 @@ public class Notification implements Parcelable
+             n.ledOffMS = mLedOffMs;
+             n.defaults = mDefaults;
+             n.flags = mFlags;
+-            n.bigContentView = makeBigContentView();
++            n.bigContentView = mCustomBigContentView != null ? mCustomBigContentView : makeBigContentView();
+             if (mLedOnMs != 0 && mLedOffMs != 0) {
+                 n.flags |= FLAG_SHOW_LIGHTS;
+             }
+@@ -1842,12 +1842,12 @@ public class Notification implements Parcelable
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.widget.RemoteViews createBigContentView() { return null; }
++    public android.widget.RemoteViews createBigContentView() { return makeBigContentView(); }   // jbr C97
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.widget.RemoteViews createContentView() { return null; }
++    public android.widget.RemoteViews createContentView() { return makeContentView(); }   // jbr C97
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -1924,12 +1924,13 @@ public class Notification implements Parcelable
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.app.Notification.Builder setCustomBigContentView(android.widget.RemoteViews p0) { return this; }
++    public android.app.Notification.Builder setCustomBigContentView(android.widget.RemoteViews p0) { mCustomBigContentView = p0; return this; }   // jbr C97
++    private android.widget.RemoteViews mCustomBigContentView;
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.app.Notification.Builder setCustomContentView(android.widget.RemoteViews p0) { return this; }
++    public android.app.Notification.Builder setCustomContentView(android.widget.RemoteViews p0) { return setContent(p0); }   // jbr C97
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/app/NotificationManager.java b/core/java/android/app/NotificationManager.java
+index 116b65ae..2d0269d0 100644
+--- a/core/java/android/app/NotificationManager.java
++++ b/core/java/android/app/NotificationManager.java
+@@ -424,7 +424,7 @@ public class NotificationManager
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int getImportance() { return 0; }
++    public int getImportance() { return 3; }   // jbr C97: IMPORTANCE_DEFAULT; 4.2.2 has no per-app block, 0 (NONE) made apps think they are blocked
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/app/PendingIntent.java b/core/java/android/app/PendingIntent.java
+index b47be7fd..77269972 100644
+--- a/core/java/android/app/PendingIntent.java
++++ b/core/java/android/app/PendingIntent.java
+@@ -958,6 +958,6 @@ public final class PendingIntent implements Parcelable {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void send(android.content.Context p0, int p1, android.content.Intent p2, android.app.PendingIntent.OnFinished p3, android.os.Handler p4, String p5, android.os.Bundle p6) throws android.app.PendingIntent.CanceledException {  }
++    public void send(android.content.Context p0, int p1, android.content.Intent p2, android.app.PendingIntent.OnFinished p3, android.os.Handler p4, String p5, android.os.Bundle p6) throws android.app.PendingIntent.CanceledException { send(p0, p1, p2, p3, p4, p5); }   // jbr C97: options ignored (no ActivityOptions on 4.2.2)
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/app/Service.java b/core/java/android/app/Service.java
+index d44da3fb..87763756 100644
+--- a/core/java/android/app/Service.java
++++ b/core/java/android/app/Service.java
+@@ -656,6 +656,7 @@ public abstract class Service extends ContextWrapper implements ComponentCallbac
+      * @see #startForeground(int, Notification)
+      */
+     public final void stopForeground(boolean removeNotification) {
++        mFgType = 0;
+         try {
+             mActivityManager.setServiceForeground(
+                     new ComponentName(this, mClassName), mToken, 0, null,
+@@ -765,12 +766,14 @@ public abstract class Service extends ContextWrapper implements ComponentCallbac
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int getForegroundServiceType() { return 0; }
++    public int getForegroundServiceType() { return mFgType; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void startForeground(int p0, android.app.Notification p1, int p2) {  }
++    // jbr C97: API 29 form; the type is only recorded (4.2.2 AMS has no foreground service types)
++    public void startForeground(int p0, android.app.Notification p1, int p2) { mFgType = p2; startForeground(p0, p1); }
++    private int mFgType;
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/content/pm/PackageInstaller.java b/core/java/android/content/pm/PackageInstaller.java
+index bca4c5db..9264ab04 100644
+--- a/core/java/android/content/pm/PackageInstaller.java
++++ b/core/java/android/content/pm/PackageInstaller.java
+@@ -376,6 +376,11 @@ public class PackageInstaller {
+         public float getProgress() { return progress; }
+         public boolean isActive() { return active; }
+         public boolean isSealed() { return sealed; }
++        // jbr C97 (API 26/29): committed == sealed here; no staged (APEX) sessions on this platform
++        public boolean isCommitted() { return sealed; }
++        public boolean isStagedSessionApplied() { return false; }
++        public boolean isStagedSessionFailed() { return false; }
++        public boolean isStagedSessionReady() { return false; }
+         public int getInstallReason() { return installReason; }
+         public String getAppPackageName() { return appPackageName; }
+         public Bitmap getAppIcon() { return appIcon; }
+diff --git a/core/java/android/graphics/drawable/AdaptiveIconDrawable.java b/core/java/android/graphics/drawable/AdaptiveIconDrawable.java
+index c1fc5c0d..3a9b4d13 100644
+--- a/core/java/android/graphics/drawable/AdaptiveIconDrawable.java
++++ b/core/java/android/graphics/drawable/AdaptiveIconDrawable.java
+@@ -66,6 +66,7 @@ public class AdaptiveIconDrawable extends Drawable implements Drawable.Callback
+     @Override public int getAlpha() { return mAlpha; }
+     @Override public void setColorFilter(ColorFilter cf) { if (mBackground != null) mBackground.setColorFilter(cf); if (mForeground != null) mForeground.setColorFilter(cf); }
+     @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
++    public void setOpacity(int opacity) { }   // jbr C97: A10 stores but never reads it
+     @Override public void setTint(int tintColor) { if (mBackground != null) mBackground.setColorFilter(tintColor, PorterDuff.Mode.SRC_ATOP); if (mForeground != null) mForeground.setColorFilter(tintColor, PorterDuff.Mode.SRC_ATOP); }
+     @Override public int getIntrinsicWidth() { return (int) (Math.max(layerWidth(mBackground), layerWidth(mForeground)) * DEFAULT_VIEW_PORT_SCALE); }
+     @Override public int getIntrinsicHeight() { return (int) (Math.max(layerHeight(mBackground), layerHeight(mForeground)) * DEFAULT_VIEW_PORT_SCALE); }
+diff --git a/core/java/android/text/Html.java b/core/java/android/text/Html.java
+index 2b207e7e..f56b8c27 100644
+--- a/core/java/android/text/Html.java
++++ b/core/java/android/text/Html.java
+@@ -469,7 +469,7 @@ public class Html {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static String toHtml(android.text.Spanned p0, int p1) { return null; }
++    public static String toHtml(android.text.Spanned p0, int p1) { return toHtml(p0); }   // jbr C97 shortcut: CONSECUTIVE paragraph mode only
+     // jbr-stubgen end
+ }
+ 
+diff --git a/core/java/android/view/ViewConfiguration.java b/core/java/android/view/ViewConfiguration.java
+index 55095fc3..4cd4cba0 100644
+--- a/core/java/android/view/ViewConfiguration.java
++++ b/core/java/android/view/ViewConfiguration.java
+@@ -756,7 +756,7 @@ public class ViewConfiguration {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static float getAmbiguousGestureMultiplier() { return 0; }
++    public static float getAmbiguousGestureMultiplier() { return 2f; }   // jbr C97: A10 value
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/drm/java/android/drm/DrmManagerClient.java b/drm/java/android/drm/DrmManagerClient.java
+index 2907f10f..cc5cfa6e 100755
+--- a/drm/java/android/drm/DrmManagerClient.java
++++ b/drm/java/android/drm/DrmManagerClient.java
+@@ -42,7 +42,7 @@ import java.util.HashMap;
+  * to access DRM agents through the DRM framework.
+  *
+  */
+-public class DrmManagerClient {
++public class DrmManagerClient implements AutoCloseable {
+     /**
+      * Indicates that a request was successful or that no error occurred.
+      */
+@@ -265,6 +265,9 @@ public class DrmManagerClient {
+      * is no longer needed in your application. After release() is called,
+      * {@link DrmManagerClient} is no longer usable since it has lost all of its required resource.
+      */
++    // jbr C97 (API 24): AutoCloseable form of release()
++    public void close() { release(); }
++
+     public void release() {
+         if (mReleased) {
+             Log.w(TAG, "You have already called release()");
+diff --git a/graphics/java/android/renderscript/Type.java b/graphics/java/android/renderscript/Type.java
+index 5ee3c38b..bbcac43c 100644
+--- a/graphics/java/android/renderscript/Type.java
++++ b/graphics/java/android/renderscript/Type.java
+@@ -200,6 +200,20 @@ public class Type extends BaseObj {
+      * Builder class for Type.
+      *
+      */
++    // jbr C97 (API 17+ in A10): factory shortcuts over Builder
++    static public Type createX(RenderScript rs, Element e, int dimX) {
++        if (dimX < 1) throw new RSInvalidStateException("Dimension must be >= 1.");
++        return new Builder(rs, e).setX(dimX).create();
++    }
++    static public Type createXY(RenderScript rs, Element e, int dimX, int dimY) {
++        if (dimX < 1 || dimY < 1) throw new RSInvalidStateException("Dimension must be >= 1.");
++        return new Builder(rs, e).setX(dimX).setY(dimY).create();
++    }
++    static public Type createXYZ(RenderScript rs, Element e, int dimX, int dimY, int dimZ) {
++        if (dimX < 1 || dimY < 1 || dimZ < 1) throw new RSInvalidStateException("Dimension must be >= 1.");
++        return new Builder(rs, e).setX(dimX).setY(dimY).setZ(dimZ).create();
++    }
++
+     public static class Builder {
+         RenderScript mRS;
+         int mDimX = 1;
+@@ -244,6 +258,14 @@ public class Type extends BaseObj {
+             return this;
+         }
+ 
++        public Builder setZ(int value) {   // jbr C97 (API 17+ in A10)
++            if(value < 1) {
++                throw new RSIllegalArgumentException("Values of less than 1 for Dimension Z are not valid.");
++            }
++            mDimZ = value;
++            return this;
++        }
++
+         public Builder setMipmaps(boolean value) {
+             mDimMipmaps = value;
+             return this;
+-- 
+2.56.1
+

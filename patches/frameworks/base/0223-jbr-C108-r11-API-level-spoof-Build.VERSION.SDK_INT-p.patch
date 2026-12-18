@@ -1,0 +1,727 @@
+From 992b5410f9f500c3dcf692dd1016966e93419a19 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 17 Dec 2026 17:53:57 +0300
+Subject: [PATCH] jbr [C108/r11]: API level spoof (Build.VERSION.SDK_INT per
+ process), Round10 triage fixes (audio/print/keystore validation,
+ AnimatorSet.getTotalDuration, text classifier, LayerDrawable, Font,
+ VolumeShaper)
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Change-Id: I7aefd2917b02d5b17f9a2bce93c12180b080d002
+---
+ core/java/android/animation/AnimatorSet.java  | 28 +++++++-
+ core/java/android/app/ActivityThread.java     | 13 ++++
+ .../android/companion/AssociationRequest.java | 16 ++++-
+ core/java/android/graphics/fonts/Font.java    |  4 ++
+ core/java/android/icu/util/ULocale.java       |  2 +
+ core/java/android/media/AudioAttributes.java  | 12 +++-
+ core/java/android/media/VolumeShaper.java     | 68 ++++++++++++++++---
+ core/java/android/net/NetworkRequest.java     | 27 +++++++-
+ core/java/android/os/Build.java               | 38 ++++++++++-
+ core/java/android/print/PrintAttributes.java  | 25 +++++--
+ .../print/PrinterCapabilitiesInfo.java        | 13 ++--
+ .../keystore/KeyGenParameterSpec.java         |  5 +-
+ .../security/keystore/KeyProtection.java      |  5 +-
+ .../textclassifier/TextClassification.java    | 14 +++-
+ .../view/textclassifier/TextClassifier.java   |  6 ++
+ .../graphics/drawable/LayerDrawable.java      | 12 +++-
+ media/java/android/media/AudioFormat.java     | 22 +++++-
+ media/java/android/media/AudioManager.java    |  5 ++
+ media/java/android/media/AudioTrack.java      |  2 +-
+ media/java/android/media/Ringtone.java        |  2 +-
+ 20 files changed, 278 insertions(+), 41 deletions(-)
+
+diff --git a/core/java/android/animation/AnimatorSet.java b/core/java/android/animation/AnimatorSet.java
+index ea16aab7..f558da4d 100644
+--- a/core/java/android/animation/AnimatorSet.java
++++ b/core/java/android/animation/AnimatorSet.java
+@@ -1209,6 +1209,17 @@ public final class AnimatorSet extends Animator {
+      * @hide
+      */
+     public void setCurrentPlayTime(long playTime) {
++        // Android 10 range rule: 0 <= playTime <= total duration (the start delay is not part of playTime)
++        final long total = getTotalDuration();
++        if (playTime < 0 || (total != -1 && playTime > total - mStartDelay)) {
++            throw new UnsupportedOperationException("Error: Play time should always be in between"
++                    + "0 and duration.");
++        }
++        seekTo(playTime);
++    }
++
++    /** Seek without the public range check; nested sets are seeked here with their own clamped time. */
++    private void seekTo(long playTime) {
+         if (stopReverse()) {
+             mStarted = false;
+         }
+@@ -1220,6 +1231,21 @@ public final class AnimatorSet extends Animator {
+         seekChildren(mCurrentPlayTime);
+     }
+ 
++    /**
++     * Android 10: the set's length on its timeline, start delay included, or -1 (DURATION_INFINITE)
++     * when a child never ends. shortcut: the ROM timeline is computed on each call, not cached.
++     */
++    @Override
++    public long getTotalDuration() {
++        final long total = computeTimeline();
++        for (Node node : mNodes) {
++            if (getSeekDuration(node.animation) == -1) {
++                return -1;
++            }
++        }
++        return total;
++    }
++
+     /**
+      * Plays the set backwards from the end of its timeline. A driver animator seeks the children
+      * along the timeline, so the dependency order is kept for sequential sets.
+@@ -1320,7 +1346,7 @@ public final class AnimatorSet extends Animator {
+             if (anim instanceof ValueAnimator) {
+                 ((ValueAnimator) anim).setCurrentPlayTime(childTime);
+             } else if (anim instanceof AnimatorSet) {
+-                ((AnimatorSet) anim).setCurrentPlayTime(childTime);
++                ((AnimatorSet) anim).seekTo(childTime);
+             }
+         }
+     }
+diff --git a/core/java/android/app/ActivityThread.java b/core/java/android/app/ActivityThread.java
+index 895fdcd0..67902c75 100644
+--- a/core/java/android/app/ActivityThread.java
++++ b/core/java/android/app/ActivityThread.java
+@@ -4237,6 +4237,17 @@ public final class ActivityThread {
+         }
+ 
+         mBoundApplication = data;
++        // jbr [A90]: profile-guided AOT: start the ART method sampler (only active with dalvik.vm.profiler=1) for non-system main processes
++        if ((data.appInfo.flags & ApplicationInfo.FLAG_SYSTEM) == 0 && data.processName != null && data.processName.equals(data.appInfo.packageName)) {
++            try {
++                boolean jbrDone = false;   // the sampler costs CPU: stop once a profile-guided compile used >= 16000 samples (marker written by PackageManagerService)
++                try {
++                    java.io.BufferedReader jbrR = new java.io.BufferedReader(new java.io.FileReader("/data/dalvik-cache/profiles/" + data.appInfo.packageName + ".cnt"), 32);
++                    try { jbrDone = Long.parseLong(jbrR.readLine().trim()) >= 16000; } finally { jbrR.close(); }
++                } catch (Exception e) { }
++                if (!jbrDone) dalvik.system.VMRuntime.registerAppInfo(data.appInfo.packageName, data.appInfo.dataDir, data.processName);
++            } catch (Throwable t) { }
++        }
+         mConfiguration = new Configuration(data.config);
+         mCompatConfiguration = new Configuration(data.config);
+ 
+@@ -4245,6 +4256,8 @@ public final class ActivityThread {
+         mProfiler.profileFd = data.initProfileFd;
+         mProfiler.autoStopProfiler = data.initAutoStopProfiler;
+ 
++        // jbr [C108]: Settings > JB-Reborn > Compatibility: another Build.VERSION.SDK_INT for this app (system-wide or per app)
++        android.os.Build.VERSION.jbrApplySpoof(data.appInfo.packageName, (data.appInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0);
+         // send up app name; do this *before* waiting for debugger
+         Process.setArgV0(data.processName);
+         android.ddm.DdmHandleAppName.setAppName(data.processName,
+diff --git a/core/java/android/companion/AssociationRequest.java b/core/java/android/companion/AssociationRequest.java
+index c0c4559b..38bb5a72 100644
+--- a/core/java/android/companion/AssociationRequest.java
++++ b/core/java/android/companion/AssociationRequest.java
+@@ -1,4 +1,4 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/* Licensed under the Apache License, Version 2.0. Hand-edited: the Builder enforces single use (Android 10). */
+ 
+ package android.companion;
+ 
+@@ -67,12 +67,22 @@ public final class AssociationRequest implements android.os.Parcelable {
+     public static final class Builder {
+         private boolean mSingleDevice = false;
+         private final java.util.List<android.companion.DeviceFilter<?>> mDeviceFilters = new java.util.ArrayList<android.companion.DeviceFilter<?>>();
++        private boolean mUsed;
+         public Builder() { }
++        // Android 10 OneTimeUseBuilder: every setter and build() after build() throws
++        private void checkNotUsed() {
++            if (mUsed) throw new IllegalStateException("This Builder should not be reused. Use a new Builder instance instead");
++        }
+         public android.companion.AssociationRequest.Builder addDeviceFilter(android.companion.DeviceFilter<?> p0) {
++            checkNotUsed();
+             if (p0 != null) mDeviceFilters.add(p0);
+             return this;
+         }
+-        public android.companion.AssociationRequest build() { return new AssociationRequest(mSingleDevice, mDeviceFilters); }
+-        public android.companion.AssociationRequest.Builder setSingleDevice(boolean p0) { mSingleDevice = p0; return this; }
++        public android.companion.AssociationRequest build() {
++            checkNotUsed();
++            mUsed = true;
++            return new AssociationRequest(mSingleDevice, mDeviceFilters);
++        }
++        public android.companion.AssociationRequest.Builder setSingleDevice(boolean p0) { checkNotUsed(); mSingleDevice = p0; return this; }
+     }
+ }
+diff --git a/core/java/android/graphics/fonts/Font.java b/core/java/android/graphics/fonts/Font.java
+index 1de92292..9216783e 100644
+--- a/core/java/android/graphics/fonts/Font.java
++++ b/core/java/android/graphics/fonts/Font.java
+@@ -49,6 +49,10 @@ public final class Font {
+         private int mWeight = FontStyle.FONT_WEIGHT_NORMAL, mSlant = FontStyle.FONT_SLANT_UPRIGHT, mTtc;
+ 
+         public Builder(java.nio.ByteBuffer p0) {
++            // Android 10: only direct buffers can be the source of font data (null still gives an NPE)
++            if (!p0.isDirect()) {
++                throw new IllegalArgumentException("Only direct buffer can be used as the source of font data.");
++            }
+             ByteBuffer b = p0.duplicate(); b.rewind();
+             mData = new byte[b.remaining()]; b.get(mData);
+         }
+diff --git a/core/java/android/icu/util/ULocale.java b/core/java/android/icu/util/ULocale.java
+index bd257212..a965b8f9 100644
+--- a/core/java/android/icu/util/ULocale.java
++++ b/core/java/android/icu/util/ULocale.java
+@@ -28,6 +28,8 @@ public final class ULocale implements java.io.Serializable, Comparable<ULocale>
+     }
+ 
+     public static ULocale forLocale(Locale loc) { return loc == null ? null : new ULocale(loc); }
++    /** Android 10 public: the locale for a BCP-47 language tag, parsed like java.util.Locale.forLanguageTag. */
++    public static ULocale forLanguageTag(String languageTag) { return new ULocale(Locale.forLanguageTag(languageTag)); }
+     public static ULocale getDefault() { return new ULocale(Locale.getDefault()); }
+     public Locale toLocale() { return mLocale; }
+     public String getLanguage() { return mLocale.getLanguage(); }
+diff --git a/core/java/android/media/AudioAttributes.java b/core/java/android/media/AudioAttributes.java
+index 255129fc..3ce92aa4 100644
+--- a/core/java/android/media/AudioAttributes.java
++++ b/core/java/android/media/AudioAttributes.java
+@@ -72,13 +72,23 @@ public final class AudioAttributes implements Parcelable {
+             a.mUsage = mA.mUsage; a.mContentType = mA.mContentType; a.mFlags = mA.mFlags; a.mCapturePolicy = mA.mCapturePolicy; a.mHapticMuted = mA.mHapticMuted;
+             return a;
+         }
+-        public Builder setUsage(int usage) { mA.mUsage = usage; return this; }
++        // Android 10 setUsage: a value outside the usage constants (0..16) becomes USAGE_UNKNOWN
++        public Builder setUsage(int usage) { mA.mUsage = usage >= USAGE_UNKNOWN && usage <= USAGE_ASSISTANT ? usage : USAGE_UNKNOWN; return this; }
+         // Android 10: an unknown content type becomes CONTENT_TYPE_UNKNOWN (valid values are 0..4)
+         public Builder setContentType(int contentType) { mA.mContentType = contentType >= CONTENT_TYPE_UNKNOWN && contentType <= CONTENT_TYPE_SONIFICATION ? contentType : CONTENT_TYPE_UNKNOWN; return this; }
+         public Builder setFlags(int flags) { mA.mFlags |= flags; return this; }
+         public Builder setAllowedCapturePolicy(int policy) { mA.mCapturePolicy = policy; return this; }
+         public Builder setHapticChannelsMuted(boolean muted) { mA.mHapticMuted = muted; return this; }
+         public Builder setLegacyStreamType(int streamType) {
++            // Android 10: the accessibility stream was never a playback stream type
++            if (streamType == AudioManager.STREAM_ACCESSIBILITY) {
++                throw new IllegalArgumentException("STREAM_ACCESSIBILITY is not a legacy stream "
++                        + "type that was used for audio playback");
++            }
++            return setInternalLegacyStreamType(streamType);
++        }
++        // Android 10 setInternalLegacyStreamType: no check; AudioTrack and Ringtone map their own stream types with it
++        Builder setInternalLegacyStreamType(int streamType) {
+             switch (streamType) {
+                 case AudioManager.STREAM_VOICE_CALL: mA.mContentType = CONTENT_TYPE_SPEECH; mA.mUsage = USAGE_VOICE_COMMUNICATION; break;
+                 case AudioManager.STREAM_SYSTEM: mA.mContentType = CONTENT_TYPE_SONIFICATION; mA.mUsage = USAGE_ASSISTANCE_SONIFICATION; break;
+diff --git a/core/java/android/media/VolumeShaper.java b/core/java/android/media/VolumeShaper.java
+index 13e3b8cf..5cc804e2 100644
+--- a/core/java/android/media/VolumeShaper.java
++++ b/core/java/android/media/VolumeShaper.java
+@@ -1,4 +1,4 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/* Licensed under the Apache License, Version 2.0. Hand-edited: Builder curve, duration and interpolator checks (Android 10). */
+ 
+ package android.media;
+ 
+@@ -97,8 +97,9 @@ public final class VolumeShaper implements java.lang.AutoCloseable {
+         public static final class Builder {
+             private long mDurationMs = 1000;
+             private int mInterpolatorType = INTERPOLATOR_TYPE_CUBIC;
+-            private float[] mTimes = new float[] { 0.f, 1.f };
+-            private float[] mVolumes = new float[] { 1.f, 1.f };
++            // Android 10 has no default curve: build() without setCurve() throws IllegalStateException
++            private float[] mTimes;
++            private float[] mVolumes;
+             public Builder() { }
+             public Builder(android.media.VolumeShaper.Configuration p0) {
+                 if (p0 != null) {
+@@ -109,13 +110,50 @@ public final class VolumeShaper implements java.lang.AutoCloseable {
+                 }
+             }
+             public android.media.VolumeShaper.Configuration build() {
++                checkCurve(mTimes, mVolumes, true);
+                 return new Configuration(mDurationMs, mInterpolatorType, mTimes, mVolumes);
+             }
++            /**
++             * Android 10 checkCurveForErrors, linear scale only (this ROM has no dBFS option).
++             * ise selects IllegalStateException (build and the in-place edits) or IllegalArgumentException (setCurve).
++             */
++            private static void checkCurve(float[] times, float[] volumes, boolean ise) {
++                String error = null;
++                if (times == null) {
++                    error = "times array must be non-null";
++                } else if (volumes == null) {
++                    error = "volumes array must be non-null";
++                } else if (times.length != volumes.length) {
++                    error = "array length must match";
++                } else if (times.length < 2) {
++                    error = "array length must be at least 2";
++                } else if (times.length > 16) {
++                    error = "array length must be no larger than 16";
++                } else if (times[0] != 0.f) {
++                    error = "times must start at 0.f";
++                } else if (times[times.length - 1] != 1.f) {
++                    error = "times must end at 1.f";
++                }
++                for (int i = 1; error == null && i < times.length; ++i) {
++                    if (!(times[i] > times[i - 1])) error = "times not monotonic increasing, check index " + i;
++                }
++                for (int i = 0; error == null && volumes != null && i < volumes.length; ++i) {
++                    if (!(volumes[i] >= 0.f) || !(volumes[i] <= 1.f)) {
++                        error = "volumes for linear scale must be between 0.f and 1.f, check index " + i;
++                    }
++                }
++                if (error != null) {
++                    if (ise) throw new IllegalStateException(error);
++                    throw new IllegalArgumentException(error);
++                }
++            }
+             public android.media.VolumeShaper.Configuration.Builder invertVolumes() {
++                checkCurve(mTimes, mVolumes, true);
+                 for (int i = 0; i < mVolumes.length; i++) mVolumes[i] = 1.0f - mVolumes[i];
+                 return this;
+             }
+             public android.media.VolumeShaper.Configuration.Builder reflectTimes() {
++                checkCurve(mTimes, mVolumes, true);
+                 int n = mTimes.length;
+                 float[] t = new float[n];
+                 float[] v = new float[n];
+@@ -128,6 +166,7 @@ public final class VolumeShaper implements java.lang.AutoCloseable {
+                 return this;
+             }
+             public android.media.VolumeShaper.Configuration.Builder scaleToEndVolume(float p0) {
++                checkCurve(mTimes, mVolumes, true);
+                 if (mVolumes.length >= 2) {
+                     float start = mVolumes[0], end = mVolumes[mVolumes.length - 1];
+                     float span = end - start;
+@@ -140,6 +179,7 @@ public final class VolumeShaper implements java.lang.AutoCloseable {
+                 return this;
+             }
+             public android.media.VolumeShaper.Configuration.Builder scaleToStartVolume(float p0) {
++                checkCurve(mTimes, mVolumes, true);
+                 if (mVolumes.length >= 2) {
+                     float start = mVolumes[0], end = mVolumes[mVolumes.length - 1];
+                     float span = end - start;
+@@ -152,14 +192,24 @@ public final class VolumeShaper implements java.lang.AutoCloseable {
+                 return this;
+             }
+             public android.media.VolumeShaper.Configuration.Builder setCurve(float[] p0, float[] p1) {
+-                if (p0 != null && p1 != null) {
+-                    mTimes = p0.clone();
+-                    mVolumes = p1.clone();
+-                }
++                checkCurve(p0, p1, false);
++                mTimes = p0.clone();
++                mVolumes = p1.clone();
+                 return this;
+             }
+-            public android.media.VolumeShaper.Configuration.Builder setDuration(long p0) { mDurationMs = p0; return this; }
+-            public android.media.VolumeShaper.Configuration.Builder setInterpolatorType(int p0) { mInterpolatorType = p0; return this; }
++            public android.media.VolumeShaper.Configuration.Builder setDuration(long p0) {
++                if (p0 <= 0) throw new IllegalArgumentException("duration: " + p0 + " not positive");
++                mDurationMs = p0; return this;
++            }
++            public android.media.VolumeShaper.Configuration.Builder setInterpolatorType(int p0) {
++                switch (p0) {
++                    case INTERPOLATOR_TYPE_STEP: case INTERPOLATOR_TYPE_LINEAR:
++                    case INTERPOLATOR_TYPE_CUBIC: case INTERPOLATOR_TYPE_CUBIC_MONOTONIC:
++                        break;
++                    default: throw new IllegalArgumentException("invalid interpolatorType: " + p0);
++                }
++                mInterpolatorType = p0; return this;
++            }
+         }
+     }
+     /**
+diff --git a/core/java/android/net/NetworkRequest.java b/core/java/android/net/NetworkRequest.java
+index dcf621ab..9b86fd50 100644
+--- a/core/java/android/net/NetworkRequest.java
++++ b/core/java/android/net/NetworkRequest.java
+@@ -38,9 +38,22 @@ public class NetworkRequest implements Parcelable {
+     public static class Builder {
+         private final NetworkRequest mRequest = new NetworkRequest();
+         public Builder() { mRequest.mCaps = (1L << NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED) | (1L << NetworkCapabilities.NET_CAPABILITY_TRUSTED) | (1L << NetworkCapabilities.NET_CAPABILITY_NOT_VPN); }
+-        public Builder addCapability(int capability) { mRequest.mCaps |= 1L << capability; return this; }
++        // Android 10 capability bit sets (NetworkCapabilities.java RESTRICTED/FORCE_RESTRICTED/UNRESTRICTED_CAPABILITIES)
++        private static final long RESTRICTED_CAPS = (1L << 5) | (1L << 2) | (1L << 10) | (1L << 3) | (1L << 7)
++                | (1L << 4) | (1L << 8) | (1L << 9) | (1L << 23);   // CBS DUN EIMS FOTA IA IMS RCS XCAP MCX
++        private static final long FORCE_RESTRICTED_CAPS = 1L << 22;  // OEM_PAID
++        private static final long UNRESTRICTED_CAPS = (1L << 12) | (1L << 0) | (1L << 1) | (1L << 6); // INTERNET MMS SUPL WIFI_P2P
++        public Builder addCapability(int capability) {
++            // Android 10: valid capabilities are MMS(0)..PARTIAL_CONNECTIVITY(24)
++            if (capability < 0 || capability > 24) throw new IllegalArgumentException("NetworkCapability " + capability + " out of range");
++            mRequest.mCaps |= 1L << capability; return this;
++        }
+         public Builder removeCapability(int capability) { mRequest.mCaps &= ~(1L << capability); return this; }
+-        public Builder addTransportType(int transportType) { mRequest.mTransports |= 1 << transportType; return this; }
++        public Builder addTransportType(int transportType) {
++            // Android 10: valid transports are CELLULAR(0)..TRANSPORT_TEST(7)
++            if (transportType < 0 || transportType > 7) throw new IllegalArgumentException("TransportType " + transportType + " out of range");
++            mRequest.mTransports |= 1 << transportType; return this;
++        }
+         public Builder removeTransportType(int transportType) { mRequest.mTransports &= ~(1 << transportType); return this; }
+         public Builder setNetworkSpecifier(String networkSpecifier) { return this; }
+         /**
+@@ -49,6 +62,14 @@ public class NetworkRequest implements Parcelable {
+          * @hide
+          */
+         public Builder setNetworkSpecifier(NetworkSpecifier networkSpecifier) { return this; }
+-        public NetworkRequest build() { NetworkRequest r = new NetworkRequest(); r.mCaps = mRequest.mCaps; r.mTransports = mRequest.mTransports; return r; }
++        public NetworkRequest build() {
++            NetworkRequest r = new NetworkRequest(); r.mCaps = mRequest.mCaps; r.mTransports = mRequest.mTransports;
++            // Android 10 maybeMarkCapabilitiesRestricted, on the copy: NOT_RESTRICTED goes away for a restricted request
++            boolean forced = (r.mCaps & FORCE_RESTRICTED_CAPS) != 0;
++            boolean restricted = (r.mCaps & RESTRICTED_CAPS) != 0;
++            boolean unrestricted = (r.mCaps & UNRESTRICTED_CAPS) != 0;
++            if (forced || (restricted && !unrestricted)) r.mCaps &= ~(1L << NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED);
++            return r;
++        }
+     }
+ }
+diff --git a/core/java/android/os/Build.java b/core/java/android/os/Build.java
+index 30234667..dec69ee8 100644
+--- a/core/java/android/os/Build.java
++++ b/core/java/android/os/Build.java
+@@ -114,11 +114,45 @@ public class Build {
+          * The user-visible SDK version of the framework; its possible
+          * values are defined in {@link Build.VERSION_CODES}.
+          */
+-        public static final int SDK_INT = SystemProperties.getInt(
++        // jbr [C108]: not final, so an app process can be given another API level (Settings > JB-Reborn > Compatibility); not a
++        // compile-time constant either way, so apps always read it at run time.
++        public static int SDK_INT = SystemProperties.getInt(
+                 "ro.build.version.sdk", 0);
+ 
+         /** jbr [compat API 36]: major*100000+minor encoding of the SDK level. */
+-        public static final int SDK_INT_FULL = SDK_INT * 100000;
++        public static int SDK_INT_FULL = SDK_INT * 100000;
++
++        /** jbr [C108] @hide: system-wide spoofed API level (0 = off); written by Settings (uid system, persist.sys.* prefix). */
++        public static final String JBR_SDK_PROP_ALL = "persist.sys.jbr_sdk_all";
++
++        /** jbr [C108] @hide: property holding the spoofed level of one package: name = prefix + CRC32(package) as 8 hex digits (a property name is limited to 31 characters). */
++        public static String jbrSdkPropFor(String pkg) {
++            java.util.zip.CRC32 crc = new java.util.zip.CRC32();
++            crc.update(pkg.getBytes());
++            String h = Long.toHexString(crc.getValue());
++            while (h.length() < 8) h = "0" + h;
++            return "persist.sys.jbrsdk." + h;
++        }
++
++        /** jbr [C108] @hide: the level an app sees. A per-app value wins; the system-wide value skips system apps; only 1..29 count (nothing above Android 10). */
++        public static int jbrResolveSdk(int real, int global, int perApp, boolean systemApp) {
++            int v = perApp > 0 ? perApp : (systemApp ? 0 : global);
++            return v >= 1 && v <= 29 ? v : real;
++        }
++
++        /** jbr [C108] @hide: called once per app process (ActivityThread.handleBindApplication), before any app code runs. */
++        public static void jbrApplySpoof(String pkg, boolean systemApp) {
++            try {
++                int v = jbrResolveSdk(SDK_INT, SystemProperties.getInt(JBR_SDK_PROP_ALL, 0),
++                        SystemProperties.getInt(jbrSdkPropFor(pkg), 0), systemApp);
++                if (v != SDK_INT) {
++                    SDK_INT = v;
++                    SDK_INT_FULL = v * 100000;
++                }
++            } catch (Throwable t) {
++                // never block an app start because of the spoof
++            }
++        }
+ 
+         /**
+          * The current development codename, or the string "REL" if this is
+diff --git a/core/java/android/print/PrintAttributes.java b/core/java/android/print/PrintAttributes.java
+index c72763b8..d252fcb0 100644
+--- a/core/java/android/print/PrintAttributes.java
++++ b/core/java/android/print/PrintAttributes.java
+@@ -1,4 +1,4 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/* Licensed under the Apache License, Version 2.0. Hand-edited: Builder colour/duplex and MediaSize validation (Android 10). */
+ 
+ package android.print;
+ 
+@@ -89,8 +89,19 @@ public final class PrintAttributes implements android.os.Parcelable {
+         public android.print.PrintAttributes build() {
+             return new PrintAttributes(mMediaSize, mMinMargins, mResolution, mColorMode, mDuplexMode);
+         }
+-        public android.print.PrintAttributes.Builder setColorMode(int p0) { mColorMode = p0; return this; }
+-        public android.print.PrintAttributes.Builder setDuplexMode(int p0) { mDuplexMode = p0; return this; }
++        // Android 10 enforceValidColorMode / enforceValidDuplexMode: exactly one valid bit
++        public android.print.PrintAttributes.Builder setColorMode(int p0) {
++            if ((p0 & (COLOR_MODE_MONOCHROME | COLOR_MODE_COLOR)) == 0 || Integer.bitCount(p0) != 1) {
++                throw new IllegalArgumentException("invalid color mode: " + p0);
++            }
++            mColorMode = p0; return this;
++        }
++        public android.print.PrintAttributes.Builder setDuplexMode(int p0) {
++            if ((p0 & (DUPLEX_MODE_NONE | DUPLEX_MODE_LONG_EDGE | DUPLEX_MODE_SHORT_EDGE)) == 0 || Integer.bitCount(p0) != 1) {
++                throw new IllegalArgumentException("invalid duplex mode: " + p0);
++            }
++            mDuplexMode = p0; return this;
++        }
+         public android.print.PrintAttributes.Builder setMediaSize(android.print.PrintAttributes.MediaSize p0) { mMediaSize = p0; return this; }
+         public android.print.PrintAttributes.Builder setMinMargins(android.print.PrintAttributes.Margins p0) { mMinMargins = p0; return this; }
+         public android.print.PrintAttributes.Builder setResolution(android.print.PrintAttributes.Resolution p0) { mResolution = p0; return this; }
+@@ -204,7 +215,13 @@ public final class PrintAttributes implements android.os.Parcelable {
+         final String mLabel;
+         final int mWidthMils;
+         final int mHeightMils;
+-        public MediaSize(String p0, String p1, int p2, int p3) { mId = p0; mLabel = p1; mWidthMils = p2; mHeightMils = p3; }
++        // Android 10 public ctor -> the 6-argument check: non-empty id and label, positive size
++        public MediaSize(String p0, String p1, int p2, int p3) {
++            if (p0 == null || p0.length() == 0) throw new IllegalArgumentException("id cannot be empty.");
++            if (p2 <= 0 || p3 <= 0) throw new IllegalArgumentException("widthMils and heightMils cannot be less than or equal to zero.");
++            if (p1 == null || p1.length() == 0) throw new IllegalArgumentException("label cannot be empty.");
++            mId = p0; mLabel = p1; mWidthMils = p2; mHeightMils = p3;
++        }
+         public android.print.PrintAttributes.MediaSize asLandscape() {
+             return isPortrait() ? new MediaSize(mId, mLabel, mHeightMils, mWidthMils) : this;
+         }
+diff --git a/core/java/android/print/PrinterCapabilitiesInfo.java b/core/java/android/print/PrinterCapabilitiesInfo.java
+index 8296611c..80775208 100644
+--- a/core/java/android/print/PrinterCapabilitiesInfo.java
++++ b/core/java/android/print/PrinterCapabilitiesInfo.java
+@@ -1,4 +1,4 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/* Licensed under the Apache License, Version 2.0. Hand-edited: default attributes skip unset modes (Android 10). */
+ 
+ package android.print;
+ 
+@@ -62,13 +62,14 @@ public final class PrinterCapabilitiesInfo implements android.os.Parcelable {
+             c.mMinMargins = mProto.mMinMargins;
+             c.mColorModes = mProto.mColorModes;
+             c.mDuplexModes = mProto.mDuplexModes;
+-            c.mDefaults = new PrintAttributes.Builder()
++            // Android 10 leaves a colour or duplex mode of 0 (not offered) unset instead of validating it
++            PrintAttributes.Builder defaults = new PrintAttributes.Builder()
+                     .setMediaSize(mDefaultMediaSize)
+                     .setResolution(mDefaultResolution)
+-                    .setMinMargins(mProto.mMinMargins)
+-                    .setColorMode(mDefaultColorMode)
+-                    .setDuplexMode(mDefaultDuplexMode)
+-                    .build();
++                    .setMinMargins(mProto.mMinMargins);
++            if (mDefaultColorMode > 0) defaults.setColorMode(mDefaultColorMode);
++            if (mDefaultDuplexMode > 0) defaults.setDuplexMode(mDefaultDuplexMode);
++            c.mDefaults = defaults.build();
+             return c;
+         }
+         public android.print.PrinterCapabilitiesInfo.Builder setColorModes(int p0, int p1) { mProto.mColorModes = p0; mDefaultColorMode = p1; return this; }
+diff --git a/core/java/android/security/keystore/KeyGenParameterSpec.java b/core/java/android/security/keystore/KeyGenParameterSpec.java
+index 6254df37..1ebca311 100644
+--- a/core/java/android/security/keystore/KeyGenParameterSpec.java
++++ b/core/java/android/security/keystore/KeyGenParameterSpec.java
+@@ -106,7 +106,10 @@ public final class KeyGenParameterSpec implements AlgorithmParameterSpec {
+         public Builder setBlockModes(String... blockModes) { mBlockModes = blockModes == null ? new String[0] : blockModes.clone(); return this; }
+         public Builder setRandomizedEncryptionRequired(boolean required) { mRandomizedEncryptionRequired = required; return this; }
+         public Builder setUserAuthenticationRequired(boolean required) { mUserAuthenticationRequired = required; return this; }
+-        public Builder setUserAuthenticationValidityDurationSeconds(int seconds) { mUserAuthenticationValidityDurationSeconds = seconds; return this; }
++        public Builder setUserAuthenticationValidityDurationSeconds(int seconds) {
++            if (seconds < -1) throw new IllegalArgumentException("seconds must be -1 or larger");   // Android 10
++            mUserAuthenticationValidityDurationSeconds = seconds; return this;
++        }
+         public Builder setUserAuthenticationParameters(int timeout, int type) { mUserAuthenticationValidityDurationSeconds = timeout; return this; }
+         public Builder setUserAuthenticationValidWhileOnBody(boolean remainsValid) { return this; }
+         public Builder setInvalidatedByBiometricEnrollment(boolean invalidate) { mInvalidatedByBiometricEnrollment = invalidate; return this; }
+diff --git a/core/java/android/security/keystore/KeyProtection.java b/core/java/android/security/keystore/KeyProtection.java
+index c0b23335..3e455637 100644
+--- a/core/java/android/security/keystore/KeyProtection.java
++++ b/core/java/android/security/keystore/KeyProtection.java
+@@ -71,7 +71,10 @@ public final class KeyProtection implements ProtectionParameter {
+         public Builder setBlockModes(String... m) { mBlockModes = m == null ? new String[0] : m.clone(); return this; }
+         public Builder setRandomizedEncryptionRequired(boolean r) { mRandomizedEncryptionRequired = r; return this; }
+         public Builder setUserAuthenticationRequired(boolean r) { mUserAuthenticationRequired = r; return this; }
+-        public Builder setUserAuthenticationValidityDurationSeconds(int s) { mUserAuthenticationValidityDurationSeconds = s; return this; }
++        public Builder setUserAuthenticationValidityDurationSeconds(int s) {
++            if (s < -1) throw new IllegalArgumentException("seconds must be -1 or larger");   // Android 10
++            mUserAuthenticationValidityDurationSeconds = s; return this;
++        }
+         public Builder setUserAuthenticationParameters(int timeout, int type) { mUserAuthenticationValidityDurationSeconds = timeout; return this; }
+         public Builder setUserAuthenticationValidWhileOnBody(boolean b) { mUserAuthenticationValidWhileOnBody = b; return this; }
+         public Builder setInvalidatedByBiometricEnrollment(boolean b) { mInvalidatedByBiometricEnrollment = b; return this; }
+diff --git a/core/java/android/view/textclassifier/TextClassification.java b/core/java/android/view/textclassifier/TextClassification.java
+index d4d4f479..e537f661 100644
+--- a/core/java/android/view/textclassifier/TextClassification.java
++++ b/core/java/android/view/textclassifier/TextClassification.java
+@@ -69,8 +69,10 @@ public final class TextClassification implements android.os.Parcelable {
+     public static final class Builder {
+         private final TextClassification mResult = new TextClassification();
+         public Builder() { }
++        // Android 10 addAction: Preconditions.checkArgument(action != null)
+         public android.view.textclassifier.TextClassification.Builder addAction(android.app.RemoteAction p0) {
+-            if (p0 != null) mResult.mActions.add(p0);
++            if (p0 == null) throw new IllegalArgumentException("action cannot be null");
++            mResult.mActions.add(p0);
+             return this;
+         }
+         public android.view.textclassifier.TextClassification build() { return mResult; }
+@@ -101,6 +103,7 @@ public final class TextClassification implements android.os.Parcelable {
+         private final android.os.Bundle mExtras;
+         private String mCallingPackageName;
+         private int mUserId = android.os.UserHandle.USER_NULL;
++        private java.time.ZonedDateTime mReferenceTime;
+ 
+         private Request(CharSequence text, int startIndex, int endIndex,
+                 android.os.LocaleList defaultLocales, android.os.Bundle extras) {
+@@ -128,6 +131,8 @@ public final class TextClassification implements android.os.Parcelable {
+         public int getUserId() { return mUserId; }
+         /** @hide */
+         public android.os.Bundle getExtras() { return mExtras; }
++        /** Android 10 public getter: null unless a reference time was set on the Builder. */
++        public java.time.ZonedDateTime getReferenceTime() { return mReferenceTime; }
+         public int describeContents() { return 0; }
+ 
+         /** @hide */
+@@ -172,6 +177,7 @@ public final class TextClassification implements android.os.Parcelable {
+             private final int mEndIndex;
+             private android.os.LocaleList mDefaultLocales;
+             private android.os.Bundle mExtras;
++            private java.time.ZonedDateTime mReferenceTime;
+ 
+             /** @hide */
+             public Builder(CharSequence text, int startIndex, int endIndex) {
+@@ -184,10 +190,14 @@ public final class TextClassification implements android.os.Parcelable {
+             public android.view.textclassifier.TextClassification.Request.Builder setDefaultLocales(android.os.LocaleList defaultLocales) { mDefaultLocales = defaultLocales; return this; }
+             /** @hide */
+             public android.view.textclassifier.TextClassification.Request.Builder setExtras(android.os.Bundle extras) { mExtras = extras; return this; }
++            /** Android 10 public setter (reference time for relative dates); null means unset. */
++            public android.view.textclassifier.TextClassification.Request.Builder setReferenceTime(java.time.ZonedDateTime referenceTime) { mReferenceTime = referenceTime; return this; }
+             /** @hide */
+             public android.view.textclassifier.TextClassification.Request build() {
+-                return new Request(new android.text.SpannedString(mText), mStartIndex, mEndIndex,
++                Request r = new Request(new android.text.SpannedString(mText), mStartIndex, mEndIndex,
+                         mDefaultLocales, mExtras == null ? android.os.Bundle.EMPTY : mExtras);
++                r.mReferenceTime = mReferenceTime;
++                return r;
+             }
+         }
+     }
+diff --git a/core/java/android/view/textclassifier/TextClassifier.java b/core/java/android/view/textclassifier/TextClassifier.java
+index 96148992..87b67adb 100644
+--- a/core/java/android/view/textclassifier/TextClassifier.java
++++ b/core/java/android/view/textclassifier/TextClassifier.java
+@@ -64,6 +64,12 @@ public interface TextClassifier {
+      */
+     boolean isDestroyed();
+ 
++    /**
++     * Android 10 public method (default Integer.MAX_VALUE). Declared abstract because this ROM is
++     * Java 6 source (no default methods); the only implementation, NoOpTextClassifier, returns the default.
++     */
++    int getMaxGenerateLinksTextLength();
++
+     /**
+      * Argument checks shared by the request builders (Android 10 TextClassifier.Utils).
+      * @hide
+diff --git a/graphics/java/android/graphics/drawable/LayerDrawable.java b/graphics/java/android/graphics/drawable/LayerDrawable.java
+index 4373c174..a2309c72 100644
+--- a/graphics/java/android/graphics/drawable/LayerDrawable.java
++++ b/graphics/java/android/graphics/drawable/LayerDrawable.java
+@@ -47,6 +47,11 @@ import java.io.IOException;
+  * @attr ref android.R.styleable#LayerDrawableItem_id
+ */
+ public class LayerDrawable extends Drawable implements Drawable.Callback {
++    /** Android 10 public constants: an undefined start/end inset, and the two padding modes. */
++    public static final int INSET_UNDEFINED = Integer.MIN_VALUE;
++    public static final int PADDING_MODE_NEST = 0;
++    public static final int PADDING_MODE_STACK = 1;
++
+     LayerState mLayerState;
+ 
+     private int mOpacityOverride = PixelFormat.UNKNOWN;
+@@ -829,12 +834,13 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+         return mLayerState.mNum - 1;
+     }
+     /**
+-     * jbr [compat stub]: API 18-29 method, scans mChildren by mId.
+-     * @hide
++     * Android 10 public method: index of the first layer with this id (View.NO_ID matches layers
++     * without an id), or -1. shortcut: findDrawableByLayerId and setDrawableByLayerId still scan
++     * from the last layer, so they differ only when two layers share an id.
+      */
+     public int findIndexByLayerId(int p0) {
+         final ChildDrawable[] layers = mLayerState.mChildren;
+-        for (int i = mLayerState.mNum - 1; i >= 0; i--) {
++        for (int i = 0; i < mLayerState.mNum; i++) {
+             if (layers[i].mId == p0) return i;
+         }
+         return -1;
+diff --git a/media/java/android/media/AudioFormat.java b/media/java/android/media/AudioFormat.java
+index 5d187f4a..a77b1021 100644
+--- a/media/java/android/media/AudioFormat.java
++++ b/media/java/android/media/AudioFormat.java
+@@ -139,16 +139,32 @@ public class AudioFormat implements android.os.Parcelable {   // jbr [compat API
+             af.mJbrEncoding = mEncoding; af.mJbrSampleRate = mSampleRate; af.mJbrChannelMask = mChannelMask; af.mJbrChannelIndexMask = mChannelIndexMask;
+             return af;
+         }
++        // Android 10 rules: encodings 1..19 (1 = default, mapped to PCM 16-bit), anything else throws
+         public Builder setEncoding(int encoding) throws IllegalArgumentException {
++            if (encoding <= ENCODING_INVALID || encoding > 19) throw new IllegalArgumentException("Invalid encoding " + encoding);
+             if (encoding == ENCODING_DEFAULT) encoding = ENCODING_PCM_16BIT;
+             mEncoding = encoding; return this;
+         }
++        // Android 10 rule: 4000..192000 Hz, or 0 (unspecified)
+         public Builder setSampleRate(int sampleRate) throws IllegalArgumentException {
+-            if (sampleRate < 0 || sampleRate > 192000) throw new IllegalArgumentException("Invalid sample rate " + sampleRate);
++            if ((sampleRate < 4000 || sampleRate > 192000) && sampleRate != 0) throw new IllegalArgumentException("Invalid sample rate " + sampleRate);
+             mSampleRate = sampleRate; return this;
+         }
+-        public Builder setChannelMask(int channelMask) { mChannelMask = channelMask; return this; }
+-        public Builder setChannelIndexMask(int channelIndexMask) { mChannelIndexMask = channelIndexMask; return this; }
++        // Android 10 rules: a zero mask throws; a mask must have as many channels as the index mask already set
++        public Builder setChannelMask(int channelMask) {
++            if (channelMask == CHANNEL_INVALID) throw new IllegalArgumentException("Invalid zero channel mask");
++            if (mChannelIndexMask != 0 && Integer.bitCount(channelMask) != Integer.bitCount(mChannelIndexMask)) {
++                throw new IllegalArgumentException("Mismatched channel count for mask " + Integer.toHexString(channelMask).toUpperCase());
++            }
++            mChannelMask = channelMask; return this;
++        }
++        public Builder setChannelIndexMask(int channelIndexMask) {
++            if (channelIndexMask == 0) throw new IllegalArgumentException("Invalid zero channel index mask");
++            if (mChannelMask != 0 && Integer.bitCount(channelIndexMask) != Integer.bitCount(mChannelMask)) {
++                throw new IllegalArgumentException("Mismatched channel count for index mask " + Integer.toHexString(channelIndexMask).toUpperCase());
++            }
++            mChannelIndexMask = channelIndexMask; return this;
++        }
+     }
+ 
+     /** jbr: Parcelable as on API 21+ */
+diff --git a/media/java/android/media/AudioManager.java b/media/java/android/media/AudioManager.java
+index b819c1a8..596600cc 100644
+--- a/media/java/android/media/AudioManager.java
++++ b/media/java/android/media/AudioManager.java
+@@ -214,6 +214,11 @@ public class AudioManager {
+     public static final int STREAM_DTMF = AudioSystem.STREAM_DTMF;
+     /** @hide The audio stream for text to speech (TTS) */
+     public static final int STREAM_TTS = AudioSystem.STREAM_TTS;
++    /**
++     * The audio stream for accessibility (Android 10 public constant, value 10).
++     * shortcut: AudioSystem ends at STREAM_TTS = 9 and DEFAULT_STREAM_VOLUME has no entry for 10, so volume calls with this stream are unverified on the device; upgrade = add the stream to AudioSystem and the volume tables.
++     */
++    public static final int STREAM_ACCESSIBILITY = 10;
+     /** Number of audio streams */
+     /**
+      * @deprecated Use AudioSystem.getNumStreamTypes() instead
+diff --git a/media/java/android/media/AudioTrack.java b/media/java/android/media/AudioTrack.java
+index abf91747..11b54e9a 100644
+--- a/media/java/android/media/AudioTrack.java
++++ b/media/java/android/media/AudioTrack.java
+@@ -1333,7 +1333,7 @@ public class AudioTrack
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.media.AudioAttributes getAudioAttributes() { return mJbrAttributes != null ? mJbrAttributes : new AudioAttributes.Builder().setLegacyStreamType(mStreamType).build(); }
++    public android.media.AudioAttributes getAudioAttributes() { return mJbrAttributes != null ? mJbrAttributes : new AudioAttributes.Builder().setInternalLegacyStreamType(mStreamType).build(); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/media/java/android/media/Ringtone.java b/media/java/android/media/Ringtone.java
+index 62990567..030f9ef9 100644
+--- a/media/java/android/media/Ringtone.java
++++ b/media/java/android/media/Ringtone.java
+@@ -348,7 +348,7 @@ public class Ringtone {
+     private boolean mJbrLooping;
+     public android.media.AudioAttributes getAudioAttributes() {
+         return mJbrAudioAttributes != null ? mJbrAudioAttributes
+-                : new AudioAttributes.Builder().setLegacyStreamType(mStreamType).build();
++                : new AudioAttributes.Builder().setInternalLegacyStreamType(mStreamType).build();
+     }
+     /**
+      * jbr [compat stub]: API 18-29 method, stored volume.
+-- 
+2.56.1
+

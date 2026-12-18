@@ -1,0 +1,451 @@
+From 9c60d2e913b3ac750de44558ba8a7e75127634be Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Tue, 15 Dec 2026 14:03:48 +0300
+Subject: [PATCH] compat(gemini): os-pref-g11-g12 (Bundle Size/SizeF,
+ PersistableBundle Parcel, RemoteCallbackList, Binder workSourceUid, Process,
+ StorageManager, Preference*)
+
+Change-Id: I7a2f308c5fc8e16caa95e9989e320ad9ae518e78
+---
+ core/java/android/os/Binder.java              | 21 ++++++---
+ core/java/android/os/Bundle.java              |  8 ++--
+ core/java/android/os/Parcel.java              | 32 ++++++++++++--
+ core/java/android/os/Process.java             | 15 ++++---
+ core/java/android/os/RemoteCallbackList.java  | 20 +++++++--
+ .../android/os/storage/StorageManager.java    | 21 ++++++---
+ core/java/android/preference/Preference.java  | 43 +++++++++++--------
+ .../android/preference/PreferenceGroup.java   |  2 +
+ .../android/preference/PreferenceManager.java | 24 ++++++-----
+ 9 files changed, 127 insertions(+), 59 deletions(-)
+
+diff --git a/core/java/android/os/Binder.java b/core/java/android/os/Binder.java
+index 096fdb3c..71bb13f3 100644
+--- a/core/java/android/os/Binder.java
++++ b/core/java/android/os/Binder.java
+@@ -422,27 +422,34 @@ public class Binder implements IBinder {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static long clearCallingWorkSource() { return 0; }
++    private static final ThreadLocal<Integer> sJbrWorkSourceUid = new ThreadLocal<Integer>() {
++        protected Integer initialValue() { return Integer.valueOf(-1); }
++    };
++    public static long clearCallingWorkSource() { return setCallingWorkSourceUid(-1); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+     public static int getCallingUidOrThrow() { return getCallingUid(); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, returns thread-local work source uid.
+      * @hide
+      */
+-    public static int getCallingWorkSourceUid() { return 0; }
++    public static int getCallingWorkSourceUid() { return sJbrWorkSourceUid.get().intValue(); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, restores thread-local work source uid.
+      * @hide
+      */
+-    public static void restoreCallingWorkSource(long p0) {  }
++    public static void restoreCallingWorkSource(long p0) { sJbrWorkSourceUid.set(Integer.valueOf((int) p0)); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, sets thread-local work source uid.
+      * @hide
+      */
+-    public static long setCallingWorkSourceUid(int p0) { return 0; }
++    public static long setCallingWorkSourceUid(int p0) {
++        int prev = sJbrWorkSourceUid.get().intValue();
++        sJbrWorkSourceUid.set(Integer.valueOf(p0));
++        return prev;
++    }
+     // jbr-stubgen end
+ }
+ 
+diff --git a/core/java/android/os/Bundle.java b/core/java/android/os/Bundle.java
+index 7d5bef25..3b249c01 100644
+--- a/core/java/android/os/Bundle.java
++++ b/core/java/android/os/Bundle.java
+@@ -170,12 +170,12 @@ public final class Bundle extends BaseBundle implements Parcelable, Cloneable {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.util.Size getSize(String p0) { return null; }
++    public android.util.Size getSize(String p0) { unparcel(); Object o = mMap.get(p0); return o instanceof android.util.Size ? (android.util.Size) o : null; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.util.SizeF getSizeF(String p0) { return null; }
++    public android.util.SizeF getSizeF(String p0) { unparcel(); Object o = mMap.get(p0); return o instanceof android.util.SizeF ? (android.util.SizeF) o : null; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -188,11 +188,11 @@ public final class Bundle extends BaseBundle implements Parcelable, Cloneable {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void putSize(String p0, android.util.Size p1) {  }
++    public void putSize(String p0, android.util.Size p1) { unparcel(); mMap.put(p0, p1); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void putSizeF(String p0, android.util.SizeF p1) {  }
++    public void putSizeF(String p0, android.util.SizeF p1) { unparcel(); mMap.put(p0, p1); }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/os/Parcel.java b/core/java/android/os/Parcel.java
+index c840efe5..ebf55631 100644
+--- a/core/java/android/os/Parcel.java
++++ b/core/java/android/os/Parcel.java
+@@ -220,6 +220,8 @@ public final class Parcel {
+     private static final int VAL_SPARSEBOOLEANARRAY = 22;
+     private static final int VAL_BOOLEANARRAY = 23;
+     private static final int VAL_CHARSEQUENCEARRAY = 24;
++    private static final int VAL_SIZE = 26;
++    private static final int VAL_SIZEF = 27;
+ 
+     // The initial int32 in a Binder call's reply Parcel header:
+     private static final int EX_SECURITY = -1;
+@@ -1227,6 +1229,12 @@ public final class Parcel {
+         } else if (v instanceof Byte) {
+             writeInt(VAL_BYTE);
+             writeInt((Byte) v);
++        } else if (v instanceof android.util.Size) {
++            writeInt(VAL_SIZE);
++            writeSize((android.util.Size) v);
++        } else if (v instanceof android.util.SizeF) {
++            writeInt(VAL_SIZEF);
++            writeSizeF((android.util.SizeF) v);
+         } else if (v instanceof Serializable) {
+             // Must be last
+             writeInt(VAL_SERIALIZABLE);
+@@ -2027,6 +2035,12 @@ public final class Parcel {
+         case VAL_BUNDLE:
+             return readBundle(loader); // loading will be deferred
+ 
++        case VAL_SIZE:
++            return readSize();
++
++        case VAL_SIZEF:
++            return readSizeF();
++
+         default:
+             int off = dataPosition() - 4;
+             throw new RuntimeException(
+@@ -2344,12 +2358,19 @@ public final class Parcel {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.os.PersistableBundle readPersistableBundle() { return null; }
++    public android.os.PersistableBundle readPersistableBundle() { return readPersistableBundle(null); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, reads bundle contents.
+      * @hide
+      */
+-    public android.os.PersistableBundle readPersistableBundle(ClassLoader p0) { return null; }
++    public android.os.PersistableBundle readPersistableBundle(ClassLoader p0) {
++        android.os.Bundle b = readBundle(p0);
++        if (b == null) return null;
++        b.unparcel();
++        android.os.PersistableBundle pb = new android.os.PersistableBundle();
++        pb.mMap.putAll(b.mMap);
++        return pb;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -2379,7 +2400,10 @@ public final class Parcel {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void writePersistableBundle(android.os.PersistableBundle p0) {  }
++    public void writePersistableBundle(android.os.PersistableBundle p0) {
++        if (p0 == null) { writeInt(-1); return; }
++        p0.writeToParcel(this, 0);
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/os/Process.java b/core/java/android/os/Process.java
+index 4723c3a4..ffec3e57 100644
+--- a/core/java/android/os/Process.java
++++ b/core/java/android/os/Process.java
+@@ -1070,21 +1070,26 @@ public class Process {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static long getStartElapsedRealtime() { return 0; }
++    private static final long sJbrStartElapsedRealtime = android.os.SystemClock.elapsedRealtime();
++    private static final long sJbrStartUptimeMillis = android.os.SystemClock.uptimeMillis();
++    public static long getStartElapsedRealtime() { return sJbrStartElapsedRealtime; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, process start uptime.
+      * @hide
+      */
+-    public static long getStartUptimeMillis() { return 0; }
++    public static long getStartUptimeMillis() { return sJbrStartUptimeMillis; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+     public static boolean is64Bit() { return false; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, checks application UID range.
+      * @hide
+      */
+-    public static boolean isApplicationUid(int p0) { return false; }
++    public static boolean isApplicationUid(int p0) {
++        int appId = UserHandle.getAppId(p0);
++        return appId >= FIRST_APPLICATION_UID && appId <= LAST_APPLICATION_UID;
++    }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/os/RemoteCallbackList.java b/core/java/android/os/RemoteCallbackList.java
+index 8f74bfc0..fdb92b36 100644
+--- a/core/java/android/os/RemoteCallbackList.java
++++ b/core/java/android/os/RemoteCallbackList.java
+@@ -380,11 +380,25 @@ public class RemoteCallbackList<E extends IInterface> {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public Object getRegisteredCallbackCookie(int p0) { return null; }
++    public Object getRegisteredCallbackCookie(int p0) {
++        synchronized (mCallbacks) {
++            if (mKilled || p0 < 0 || p0 >= mCallbacks.size()) return null;
++            int i = 0;
++            for (Callback cb : mCallbacks.values()) { if (i++ == p0) return cb.mCookie; }
++            return null;
++        }
++    }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, returns callback item.
+      * @hide
+      */
+-    public E getRegisteredCallbackItem(int p0) { return null; }
++    public E getRegisteredCallbackItem(int p0) {
++        synchronized (mCallbacks) {
++            if (mKilled || p0 < 0 || p0 >= mCallbacks.size()) return null;
++            int i = 0;
++            for (Callback cb : mCallbacks.values()) { if (i++ == p0) return cb.mCallback; }
++            return null;
++        }
++    }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/os/storage/StorageManager.java b/core/java/android/os/storage/StorageManager.java
+index 06e516b2..b5e12b76 100644
+--- a/core/java/android/os/storage/StorageManager.java
++++ b/core/java/android/os/storage/StorageManager.java
+@@ -690,22 +690,31 @@ public class StorageManager
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.os.storage.StorageVolume getPrimaryStorageVolume() { return null; }
++    public android.os.storage.StorageVolume getPrimaryStorageVolume() { return getPrimaryVolume(); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, matches path against volume list.
+      * @hide
+      */
+-    public android.os.storage.StorageVolume getStorageVolume(java.io.File p0) { return null; }
++    public android.os.storage.StorageVolume getStorageVolume(java.io.File p0) {
++        if (p0 == null) return null;
++        String path;
++        try { path = p0.getCanonicalPath(); } catch (java.io.IOException e) { path = p0.getAbsolutePath(); }
++        for (android.os.storage.StorageVolume v : getVolumeList()) {
++            String vp = v.getPath();
++            if (vp != null && (path.equals(vp) || path.startsWith(vp + "/"))) return v;
++        }
++        return null;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+     public android.os.storage.StorageVolume getStorageVolume(android.net.Uri p0) { return null; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, returns volume list.
+      * @hide
+      */
+-    public java.util.List<android.os.storage.StorageVolume> getStorageVolumes() { return java.util.Collections.emptyList(); }
++    public java.util.List<android.os.storage.StorageVolume> getStorageVolumes() { return java.util.Collections.unmodifiableList(java.util.Arrays.asList(getVolumeList())); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -750,6 +759,6 @@ public class StorageManager
+      * jbr [compat stub]: API 18-29 field, default value only.
+      * @hide
+      */
+-    public static final java.util.UUID UUID_DEFAULT = null;
++    public static final java.util.UUID UUID_DEFAULT = java.util.UUID.fromString("41217664-9172-527a-b3d5-edabb50a7d69");
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/preference/Preference.java b/core/java/android/preference/Preference.java
+index 5a8a6b64..8173f6f4 100644
+--- a/core/java/android/preference/Preference.java
++++ b/core/java/android/preference/Preference.java
+@@ -128,6 +128,11 @@ public class Preference implements Comparable<Preference>, OnDependencyChangeLis
+     private OnPreferenceChangeInternalListener mListener;
+     
+     private List<Preference> mDependents;
++    /* package */ PreferenceGroup mParent;
++    private PreferenceDataStore mPreferenceDataStore;
++    private boolean mIconSpaceReserved = false;
++    private boolean mRecycleEnabled = true;
++    private boolean mSingleLineTitle = true;
+     
+     private boolean mBaseMethodCalled;
+     
+@@ -1859,52 +1864,52 @@ public class Preference implements Comparable<Preference>, OnDependencyChangeLis
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.preference.PreferenceGroup getParent() { return null; }
++    public android.preference.PreferenceGroup getParent() { return mParent; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, returns stored data store.
+      * @hide
+      */
+-    public android.preference.PreferenceDataStore getPreferenceDataStore() { return null; }
++    public android.preference.PreferenceDataStore getPreferenceDataStore() { return mPreferenceDataStore; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, stored flag.
+      * @hide
+      */
+-    public boolean isIconSpaceReserved() { return false; }
++    public boolean isIconSpaceReserved() { return mIconSpaceReserved; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, stored flag.
+      * @hide
+      */
+-    public boolean isRecycleEnabled() { return false; }
++    public boolean isRecycleEnabled() { return mRecycleEnabled; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, stored flag.
+      * @hide
+      */
+-    public boolean isSingleLineTitle() { return false; }
++    public boolean isSingleLineTitle() { return mSingleLineTitle; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, updates dependency.
+      * @hide
+      */
+-    public void onParentChanged(android.preference.Preference p0, boolean p1) {  }
++    public void onParentChanged(android.preference.Preference p0, boolean p1) { onDependencyChanged(p0, p1); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, stored flag.
+      * @hide
+      */
+-    public void setIconSpaceReserved(boolean p0) {  }
++    public void setIconSpaceReserved(boolean p0) { mIconSpaceReserved = p0; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, stores data store.
+      * @hide
+      */
+-    public void setPreferenceDataStore(android.preference.PreferenceDataStore p0) {  }
++    public void setPreferenceDataStore(android.preference.PreferenceDataStore p0) { mPreferenceDataStore = p0; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, stored flag.
+      * @hide
+      */
+-    public void setRecycleEnabled(boolean p0) {  }
++    public void setRecycleEnabled(boolean p0) { mRecycleEnabled = p0; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, stored flag.
+      * @hide
+      */
+-    public void setSingleLineTitle(boolean p0) {  }
++    public void setSingleLineTitle(boolean p0) { mSingleLineTitle = p0; }
+     /**
+      * jbr [compat stub]: API 21 constructor, the style resource is ignored.
+      * @hide
+diff --git a/core/java/android/preference/PreferenceGroup.java b/core/java/android/preference/PreferenceGroup.java
+index e82ac02e..10f17543 100644
+--- a/core/java/android/preference/PreferenceGroup.java
++++ b/core/java/android/preference/PreferenceGroup.java
+@@ -159,6 +159,7 @@ public abstract class PreferenceGroup extends Preference implements GenericInfla
+         synchronized(this) {
+             mPreferenceList.add(insertionIndex, preference);
+         }
++        preference.mParent = this;
+ 
+         preference.onAttachedToHierarchy(getPreferenceManager());
+         
+@@ -186,6 +187,7 @@ public abstract class PreferenceGroup extends Preference implements GenericInfla
+     private boolean removePreferenceInt(Preference preference) {
+         synchronized(this) {
+             preference.onPrepareForRemoval();
++            preference.mParent = null;
+             return mPreferenceList.remove(preference);
+         }
+     }
+diff --git a/core/java/android/preference/PreferenceManager.java b/core/java/android/preference/PreferenceManager.java
+index a68ff47c..ba4e6dbe 100644
+--- a/core/java/android/preference/PreferenceManager.java
++++ b/core/java/android/preference/PreferenceManager.java
+@@ -905,31 +905,33 @@ public class PreferenceManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.preference.PreferenceDataStore getPreferenceDataStore() { return null; }
++    private PreferenceDataStore mPreferenceDataStore;
++    private boolean mStorageDeviceProtected = false;
++    public android.preference.PreferenceDataStore getPreferenceDataStore() { return mPreferenceDataStore; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, stored storage flag.
+      * @hide
+      */
+-    public boolean isStorageDefault() { return false; }
++    public boolean isStorageDefault() { return !mStorageDeviceProtected; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, stored storage flag.
+      * @hide
+      */
+-    public boolean isStorageDeviceProtected() { return false; }
++    public boolean isStorageDeviceProtected() { return mStorageDeviceProtected; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, stores data store.
+      * @hide
+      */
+-    public void setPreferenceDataStore(android.preference.PreferenceDataStore p0) {  }
++    public void setPreferenceDataStore(android.preference.PreferenceDataStore p0) { mPreferenceDataStore = p0; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, sets default storage.
+      * @hide
+      */
+-    public void setStorageDefault() {  }
++    public void setStorageDefault() { mStorageDeviceProtected = false; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, sets device-protected storage.
+      * @hide
+      */
+-    public void setStorageDeviceProtected() {  }
++    public void setStorageDeviceProtected() { mStorageDeviceProtected = true; }
+     // jbr-stubgen end
+ }
+-- 
+2.56.1
+

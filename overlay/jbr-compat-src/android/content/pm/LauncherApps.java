@@ -108,7 +108,11 @@ public class LauncherApps {
      * jbr [compat stub]. @hide
      */
     public static final class PinItemRequest implements android.os.Parcelable {
-        public static final android.os.Parcelable.Creator<android.content.pm.LauncherApps.PinItemRequest> CREATOR = null;
+        public static final android.os.Parcelable.Creator<android.content.pm.LauncherApps.PinItemRequest> CREATOR =
+                new android.os.Parcelable.Creator<android.content.pm.LauncherApps.PinItemRequest>() {
+            public android.content.pm.LauncherApps.PinItemRequest createFromParcel(android.os.Parcel in) { return new PinItemRequest(); }
+            public android.content.pm.LauncherApps.PinItemRequest[] newArray(int size) { return new android.content.pm.LauncherApps.PinItemRequest[size]; }
+        };
         public static final int REQUEST_TYPE_APPWIDGET = 2;
         public static final int REQUEST_TYPE_SHORTCUT = 1;
         public boolean accept(android.os.Bundle p0) { return false; }

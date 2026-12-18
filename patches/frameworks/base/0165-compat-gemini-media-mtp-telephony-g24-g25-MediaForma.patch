@@ -1,0 +1,318 @@
+From b2b3bfe100bee8e0b31268e976a292f382e05bec Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Tue, 15 Dec 2026 14:47:47 +0300
+Subject: [PATCH] compat(gemini): media-mtp-telephony-g24-g25 (MediaFormat,
+ MediaMetadataRetriever, ThumbnailUtils, Ringtone, AudioManager capturePolicy,
+ MtpObjectInfo, PhoneNumberUtils)
+
+Change-Id: Ic61a1121ed6be3e459d3d63a512539a49fd2d06c
+---
+ media/java/android/media/AudioManager.java    |  5 +-
+ media/java/android/media/MediaFormat.java     | 18 ++++++-
+ .../android/media/MediaMetadataRetriever.java | 13 ++++-
+ media/java/android/media/Ringtone.java        | 32 ++++++++----
+ media/java/android/media/ThumbnailUtils.java  | 41 +++++++++++++--
+ media/java/android/mtp/MtpObjectInfo.java     | 51 ++++++-------------
+ .../android/telephony/PhoneNumberUtils.java   | 22 ++++++--
+ 7 files changed, 120 insertions(+), 62 deletions(-)
+
+diff --git a/media/java/android/media/AudioManager.java b/media/java/android/media/AudioManager.java
+index 71506d6a..82ac6826 100644
+--- a/media/java/android/media/AudioManager.java
++++ b/media/java/android/media/AudioManager.java
+@@ -2619,7 +2619,8 @@ public class AudioManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int getAllowedCapturePolicy() { return 0; }
++    private int mJbrAllowedCapturePolicy = 1;
++    public int getAllowedCapturePolicy() { return mJbrAllowedCapturePolicy; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -2689,7 +2690,7 @@ public class AudioManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setAllowedCapturePolicy(int p0) {  }
++    public void setAllowedCapturePolicy(int p0) { mJbrAllowedCapturePolicy = p0; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/media/java/android/media/MediaFormat.java b/media/java/android/media/MediaFormat.java
+index 017b46bc..f66f57ca 100644
+--- a/media/java/android/media/MediaFormat.java
++++ b/media/java/android/media/MediaFormat.java
+@@ -357,7 +357,12 @@ public final class MediaFormat {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static android.media.MediaFormat createSubtitleFormat(String p0, String p1) { return null; }
++    public static android.media.MediaFormat createSubtitleFormat(String p0, String p1) {
++        MediaFormat format = new MediaFormat();
++        format.setString(KEY_MIME, p0);
++        format.setString("language", p1);
++        return format;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -412,7 +417,16 @@ public final class MediaFormat {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int getValueTypeForKey(String p0) { return 0; }
++    public int getValueTypeForKey(String p0) {
++        Object v = mMap.get(p0);
++        if (v == null) return 0;
++        if (v instanceof Integer) return 1;
++        if (v instanceof Long) return 2;
++        if (v instanceof Float) return 3;
++        if (v instanceof String) return 4;
++        if (v instanceof java.nio.ByteBuffer) return 5;
++        return 0;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/media/java/android/media/MediaMetadataRetriever.java b/media/java/android/media/MediaMetadataRetriever.java
+index b972c0c4..f673b692 100644
+--- a/media/java/android/media/MediaMetadataRetriever.java
++++ b/media/java/android/media/MediaMetadataRetriever.java
+@@ -625,7 +625,18 @@ public class MediaMetadataRetriever implements AutoCloseable   // jbr [compat AP
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.graphics.Bitmap getScaledFrameAtTime(long p0, int p1, int p2, int p3) { return null; }
++    public android.graphics.Bitmap getScaledFrameAtTime(long p0, int p1, int p2, int p3) {
++        if (p2 <= 0 || p3 <= 0) throw new IllegalArgumentException("Invalid target dimensions");
++        Bitmap src = getFrameAtTime(p0, p1);
++        if (src == null) return null;
++        float scale = Math.min((float) p2 / Math.max(1, src.getWidth()), (float) p3 / Math.max(1, src.getHeight()));
++        if (scale >= 1.0f) return src;
++        int w = Math.max(1, Math.round(src.getWidth() * scale));
++        int h = Math.max(1, Math.round(src.getHeight() * scale));
++        Bitmap dst = Bitmap.createScaledBitmap(src, w, h, true);
++        if (dst != src) src.recycle();
++        return dst;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/media/java/android/media/Ringtone.java b/media/java/android/media/Ringtone.java
+index 4140ca9b..62990567 100644
+--- a/media/java/android/media/Ringtone.java
++++ b/media/java/android/media/Ringtone.java
+@@ -343,31 +343,41 @@ public class Ringtone {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.media.AudioAttributes getAudioAttributes() { return null; }
++    private AudioAttributes mJbrAudioAttributes;
++    private float mJbrVolume = 1.0f;
++    private boolean mJbrLooping;
++    public android.media.AudioAttributes getAudioAttributes() {
++        return mJbrAudioAttributes != null ? mJbrAudioAttributes
++                : new AudioAttributes.Builder().setLegacyStreamType(mStreamType).build();
++    }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, stored volume.
+      * @hide
+      */
+-    public float getVolume() { return 0; }
++    public float getVolume() { return mJbrVolume; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, stored looping.
+      * @hide
+      */
+-    public boolean isLooping() { return false; }
++    public boolean isLooping() { return mJbrLooping; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, stores attributes and sets stream type.
+      * @hide
+      */
+-    public void setAudioAttributes(android.media.AudioAttributes p0) throws java.lang.IllegalArgumentException { if (p0 == null) throw new IllegalArgumentException("Invalid null AudioAttributes for Ringtone"); setStreamType(AudioAttributes.toLegacyStreamType(p0)); }
++    public void setAudioAttributes(android.media.AudioAttributes p0) throws java.lang.IllegalArgumentException {
++        if (p0 == null) throw new IllegalArgumentException("Invalid null AudioAttributes for Ringtone");
++        mJbrAudioAttributes = p0;
++        setStreamType(AudioAttributes.toLegacyStreamType(p0));
++    }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, propagates to mLocalPlayer.
+      * @hide
+      */
+-    public void setLooping(boolean p0) {  }
++    public void setLooping(boolean p0) { mJbrLooping = p0; if (mLocalPlayer != null) mLocalPlayer.setLooping(p0); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, propagates to mLocalPlayer.
+      * @hide
+      */
+-    public void setVolume(float p0) {  }
++    public void setVolume(float p0) { mJbrVolume = p0; if (mLocalPlayer != null) mLocalPlayer.setVolume(p0, p0); }
+     // jbr-stubgen end
+ }
+diff --git a/media/java/android/media/ThumbnailUtils.java b/media/java/android/media/ThumbnailUtils.java
+index fa631ee2..12658ad4 100644
+--- a/media/java/android/media/ThumbnailUtils.java
++++ b/media/java/android/media/ThumbnailUtils.java
+@@ -584,16 +584,47 @@ public class ThumbnailUtils {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static android.graphics.Bitmap createAudioThumbnail(java.io.File p0, android.util.Size p1, android.os.CancellationSignal p2) throws java.io.IOException { return null; }
++    public static android.graphics.Bitmap createAudioThumbnail(java.io.File p0, android.util.Size p1, android.os.CancellationSignal p2) throws java.io.IOException {
++        if (p2 != null) p2.throwIfCanceled();
++        if (p0 == null || p1 == null) return null;
++        android.media.MediaMetadataRetriever mmr = new android.media.MediaMetadataRetriever();
++        try {
++            mmr.setDataSource(p0.getAbsolutePath());
++            byte[] art = mmr.getEmbeddedPicture();
++            if (art != null) {
++                Bitmap bm = BitmapFactory.decodeByteArray(art, 0, art.length);
++                if (bm != null) return extractThumbnail(bm, p1.getWidth(), p1.getHeight(), OPTIONS_RECYCLE_INPUT);
++            }
++        } catch (RuntimeException ignored) { } finally { try { mmr.release(); } catch (Exception ignored) { } }
++        return null;
++    }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, decodes file & scales to Size.
+      * @hide
+      */
+-    public static android.graphics.Bitmap createImageThumbnail(java.io.File p0, android.util.Size p1, android.os.CancellationSignal p2) throws java.io.IOException { return null; }
++    public static android.graphics.Bitmap createImageThumbnail(java.io.File p0, android.util.Size p1, android.os.CancellationSignal p2) throws java.io.IOException {
++        if (p2 != null) p2.throwIfCanceled();
++        if (p0 == null || p1 == null) return null;
++        BitmapFactory.Options opts = new BitmapFactory.Options();
++        opts.inJustDecodeBounds = true;
++        BitmapFactory.decodeFile(p0.getAbsolutePath(), opts);
++        if (opts.outWidth <= 0 || opts.outHeight <= 0) return null;
++        int sample = 1;
++        while (opts.outWidth / (sample * 2) >= p1.getWidth() && opts.outHeight / (sample * 2) >= p1.getHeight()) sample *= 2;
++        opts.inJustDecodeBounds = false;
++        opts.inSampleSize = sample;
++        Bitmap bm = BitmapFactory.decodeFile(p0.getAbsolutePath(), opts);
++        return bm != null ? extractThumbnail(bm, p1.getWidth(), p1.getHeight(), OPTIONS_RECYCLE_INPUT) : null;
++    }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, extracts video frame & scales to Size.
+      * @hide
+      */
+-    public static android.graphics.Bitmap createVideoThumbnail(java.io.File p0, android.util.Size p1, android.os.CancellationSignal p2) throws java.io.IOException { return null; }
++    public static android.graphics.Bitmap createVideoThumbnail(java.io.File p0, android.util.Size p1, android.os.CancellationSignal p2) throws java.io.IOException {
++        if (p2 != null) p2.throwIfCanceled();
++        if (p0 == null || p1 == null) return null;
++        Bitmap bm = createVideoThumbnail(p0.getAbsolutePath(), android.provider.MediaStore.Images.Thumbnails.MINI_KIND);
++        return bm != null ? extractThumbnail(bm, p1.getWidth(), p1.getHeight(), OPTIONS_RECYCLE_INPUT) : null;
++    }
+     // jbr-stubgen end
+ }
+diff --git a/media/java/android/mtp/MtpObjectInfo.java b/media/java/android/mtp/MtpObjectInfo.java
+index 54d70e71..4f385c23 100644
+--- a/media/java/android/mtp/MtpObjectInfo.java
++++ b/media/java/android/mtp/MtpObjectInfo.java
+@@ -364,41 +364,20 @@ public final class MtpObjectInfo {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public long getCompressedSizeLong() { return 0; }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public long getImagePixDepthLong() { return 0; }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public long getImagePixHeightLong() { return 0; }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public long getImagePixWidthLong() { return 0; }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public long getSequenceNumberLong() { return 0; }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public long getThumbCompressedSizeLong() { return 0; }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public long getThumbPixHeightLong() { return 0; }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public long getThumbPixWidthLong() { return 0; }
++    public long getCompressedSizeLong() { return getCompressedSize() & 0xFFFFFFFFL; }
++    /** @hide */
++    public long getImagePixDepthLong() { return getImagePixDepth() & 0xFFFFFFFFL; }
++    /** @hide */
++    public long getImagePixHeightLong() { return getImagePixHeight() & 0xFFFFFFFFL; }
++    /** @hide */
++    public long getImagePixWidthLong() { return getImagePixWidth() & 0xFFFFFFFFL; }
++    /** @hide */
++    public long getSequenceNumberLong() { return getSequenceNumber() & 0xFFFFFFFFL; }
++    /** @hide */
++    public long getThumbCompressedSizeLong() { return getThumbCompressedSize() & 0xFFFFFFFFL; }
++    /** @hide */
++    public long getThumbPixHeightLong() { return getThumbPixHeight() & 0xFFFFFFFFL; }
++    /** @hide */
++    public long getThumbPixWidthLong() { return getThumbPixWidth() & 0xFFFFFFFFL; }
+     // jbr-stubgen end
+ }
+diff --git a/telephony/java/android/telephony/PhoneNumberUtils.java b/telephony/java/android/telephony/PhoneNumberUtils.java
+index 95c40d0a..2e178558 100644
+--- a/telephony/java/android/telephony/PhoneNumberUtils.java
++++ b/telephony/java/android/telephony/PhoneNumberUtils.java
+@@ -2608,17 +2608,29 @@ public class PhoneNumberUtils
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static android.text.style.TtsSpan createTtsSpan(String p0) { return null; }
++    public static android.text.style.TtsSpan createTtsSpan(String p0) {
++        if (p0 == null) return null;
++        return new android.text.style.TtsSpan.TelephoneBuilder().setNumberParts(p0).build();
++    }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, wraps CharSequence with TtsSpan.
+      * @hide
+      */
+-    public static CharSequence createTtsSpannable(CharSequence p0) { return null; }
++    public static CharSequence createTtsSpannable(CharSequence p0) {
++        if (p0 == null) return null;
++        android.text.SpannableString sp = new android.text.SpannableString(p0);
++        sp.setSpan(createTtsSpan(p0.toString()), 0, sp.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
++        return sp;
++    }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, formats tel: URI.
+      * @hide
+      */
+-    public static String formatNumberToRFC3966(String p0, String p1) { return null; }
++    public static String formatNumberToRFC3966(String p0, String p1) {
++        if (p0 == null) return null;
++        String formatted = formatNumber(p0, p1);
++        return formatted != null ? "tel:" + formatted : null;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+-- 
+2.56.1
+

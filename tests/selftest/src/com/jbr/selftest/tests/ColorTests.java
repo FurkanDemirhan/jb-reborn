@@ -351,22 +351,12 @@ public class ColorTests {
                 Color.valueOf(0f, 0f, 0f, 0f).toArgb());
     }
 
-    public void testValueOfFloatsOutOfRangeThrows() {
-        assertThrows("valueOf(1.5f,...) throws IllegalArgumentException",
-                IllegalArgumentException.class, new Block() {
-                    public void run() throws Throwable {
-                        Color.valueOf(1.5f, 0f, 0f, 1f);
-                    }
-                });
+    public void testValueOfFloatsOutOfRangeThrows() {   // Android 10 saturates, it does not throw
+        assertEquals("red above one clamps", 1f, Color.valueOf(1.5f, 0f, 0f, 1f).red(), 0f);
     }
 
-    public void testValueOfFloatsNegativeThrows() {
-        assertThrows("valueOf(-0.1f,...) throws IllegalArgumentException",
-                IllegalArgumentException.class, new Block() {
-                    public void run() throws Throwable {
-                        Color.valueOf(-0.1f, 0f, 0f, 1f);
-                    }
-                });
+    public void testValueOfFloatsNegativeThrows() {   // Android 10 saturates, it does not throw
+        assertEquals("negative red clamps", 0f, Color.valueOf(-0.1f, 0f, 0f, 1f).red(), 0f);
     }
 
     public void testValueOfThreeFloatsIsOpaque() {
@@ -405,13 +395,8 @@ public class ColorTests {
                 Color.valueOf(Color.pack(color)).toArgb());
     }
 
-    public void testValueOfLongNonSrgbThrows() {
-        assertThrows("valueOf(non sRGB long) throws IllegalArgumentException",
-                IllegalArgumentException.class, new Block() {
-                    public void run() throws Throwable {
-                        Color.valueOf(1L);
-                    }
-                });
+    public void testValueOfLongNonSrgbThrows() {   // id 1 is LINEAR_SRGB on Android 10: a valid colour, no throw
+        assertEquals("black with zero alpha in linear sRGB", 0f, Color.valueOf(1L).alpha(), 0f);
     }
 
     public void testStaticRedOfLong() {

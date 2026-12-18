@@ -31,8 +31,11 @@ public final class KeyGenParameterSpec implements AlgorithmParameterSpec {
 
     private KeyGenParameterSpec(Builder b) {
         mKeystoreAlias = b.mKeystoreAlias; mPurposes = b.mPurposes; mKeySize = b.mKeySize; mSpec = b.mSpec;
-        mCertificateSubject = b.mCertificateSubject; mCertificateSerialNumber = b.mCertificateSerialNumber;
-        mCertificateNotBefore = b.mCertificateNotBefore; mCertificateNotAfter = b.mCertificateNotAfter;
+        // Android 10 defaults, used when the builder value is unset or null
+        mCertificateSubject = b.mCertificateSubject != null ? b.mCertificateSubject : new X500Principal("CN=fake");
+        mCertificateSerialNumber = b.mCertificateSerialNumber != null ? b.mCertificateSerialNumber : BigInteger.ONE;
+        mCertificateNotBefore = b.mCertificateNotBefore != null ? b.mCertificateNotBefore : new Date(0L);
+        mCertificateNotAfter = b.mCertificateNotAfter != null ? b.mCertificateNotAfter : new Date(2461449600000L);
         mKeyValidityStart = b.mKeyValidityStart; mKeyValidityForOriginationEnd = b.mKeyValidityForOriginationEnd; mKeyValidityForConsumptionEnd = b.mKeyValidityForConsumptionEnd;
         mDigests = b.mDigests; mEncryptionPaddings = b.mEncryptionPaddings; mSignaturePaddings = b.mSignaturePaddings; mBlockModes = b.mBlockModes;
         mRandomizedEncryptionRequired = b.mRandomizedEncryptionRequired; mUserAuthenticationRequired = b.mUserAuthenticationRequired;
@@ -103,7 +106,10 @@ public final class KeyGenParameterSpec implements AlgorithmParameterSpec {
         public Builder setBlockModes(String... blockModes) { mBlockModes = blockModes == null ? new String[0] : blockModes.clone(); return this; }
         public Builder setRandomizedEncryptionRequired(boolean required) { mRandomizedEncryptionRequired = required; return this; }
         public Builder setUserAuthenticationRequired(boolean required) { mUserAuthenticationRequired = required; return this; }
-        public Builder setUserAuthenticationValidityDurationSeconds(int seconds) { mUserAuthenticationValidityDurationSeconds = seconds; return this; }
+        public Builder setUserAuthenticationValidityDurationSeconds(int seconds) {
+            if (seconds < -1) throw new IllegalArgumentException("seconds must be -1 or larger");   // Android 10
+            mUserAuthenticationValidityDurationSeconds = seconds; return this;
+        }
         public Builder setUserAuthenticationParameters(int timeout, int type) { mUserAuthenticationValidityDurationSeconds = timeout; return this; }
         public Builder setUserAuthenticationValidWhileOnBody(boolean remainsValid) { return this; }
         public Builder setInvalidatedByBiometricEnrollment(boolean invalidate) { mInvalidatedByBiometricEnrollment = invalidate; return this; }

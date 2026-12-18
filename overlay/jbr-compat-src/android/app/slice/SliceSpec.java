@@ -25,7 +25,7 @@ public final class SliceSpec implements Parcelable {
         mRevision = revision;
     }
 
-    private SliceSpec(Parcel source) {
+    public SliceSpec(Parcel source) {   // public on Android 10 (API parity)
         mType = source.readString();
         mRevision = source.readInt();
     }
@@ -85,6 +85,6 @@ public final class SliceSpec implements Parcelable {
 
     @Override
     public String toString() {
-        return "SliceSpec{type=" + mType + ", revision=" + mRevision + "}";
+        return String.format("SliceSpec{%s,%d}", mType, mRevision);
     }
 }

@@ -1,0 +1,676 @@
+From c4dfa3d792d18fba8342ce3739f5386822dfca69 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 16 Dec 2026 16:49:16 +0300
+Subject: [PATCH] behaviour fixes: 100+ API members now match Android 10
+ (scripts/api-diff.py)
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Change-Id: I277eea0a06c2a1f25954adec7e0688ab6ebe2012
+---
+ core/java/android/app/Notification.java       | 50 +++++++++++--------
+ core/java/android/graphics/ColorSpace.java    | 18 +++----
+ .../android/graphics/HardwareRenderer.java    |  5 +-
+ core/java/android/graphics/RenderNode.java    | 20 +++++---
+ .../drawable/AnimatedImageDrawable.java       |  2 +-
+ .../drawable/ColorStateListDrawable.java      | 13 +++--
+ core/java/android/graphics/drawable/Icon.java |  9 ++--
+ .../android/graphics/text/LineBreaker.java    | 22 +++++---
+ core/java/android/media/AudioAttributes.java  | 32 +++++++++---
+ core/java/android/text/TextUtils.java         |  5 +-
+ .../accessibility/AccessibilityNodeInfo.java  |  4 ++
+ .../AccessibilityWindowInfo.java              |  8 +--
+ graphics/java/android/graphics/Color.java     |  2 +-
+ graphics/java/android/graphics/Matrix.java    |  6 ++-
+ graphics/java/android/graphics/Outline.java   |  7 +--
+ graphics/java/android/graphics/Paint.java     |  2 +-
+ .../graphics/drawable/GradientDrawable.java   | 10 ++--
+ .../graphics/drawable/RotateDrawable.java     | 10 ++--
+ .../android/telephony/PhoneNumberUtils.java   |  6 +--
+ 19 files changed, 146 insertions(+), 85 deletions(-)
+
+diff --git a/core/java/android/app/Notification.java b/core/java/android/app/Notification.java
+index e5fa619b..0eaa78e6 100644
+--- a/core/java/android/app/Notification.java
++++ b/core/java/android/app/Notification.java
+@@ -715,13 +715,14 @@ public class Notification implements Parcelable
+      */
+     public static class Action implements Parcelable {
+         private Bundle mJbrExtras = new Bundle();
++        private boolean mJbrAllowGeneratedReplies = true;
+         /** API 20. @hide */
+         public Bundle getExtras() { return mJbrExtras; }
+         /** jbr [compat API 28-29] */
+-        public boolean getAllowGeneratedReplies() { return false; }
++        public boolean getAllowGeneratedReplies() { return mJbrAllowGeneratedReplies; }
+         public int getSemanticAction() { return 0; }
+         public boolean isContextual() { return false; }
+-        public android.graphics.drawable.Icon getIcon() { return null; }
++        public android.graphics.drawable.Icon getIcon() { return icon != 0 ? android.graphics.drawable.Icon.createWithResource("", icon) : null; }
+ 
+         /** API 20: remote inputs are not supported on this platform. @hide */
+         public RemoteInput[] getRemoteInputs() { return null; }
+@@ -748,11 +749,10 @@ public class Notification implements Parcelable
+         }
+         @Override
+         public Action clone() {
+-            return new Action(
+-                this.icon,
+-                this.title.toString(),
+-                this.actionIntent // safe to alias
+-            );
++            Action a = new Action(this.icon, this.title, this.actionIntent); // safe to alias
++            a.mJbrExtras.putAll(mJbrExtras);
++            a.mJbrAllowGeneratedReplies = mJbrAllowGeneratedReplies;
++            return a;
+         }
+         @Override
+         public int describeContents() {
+@@ -824,21 +824,23 @@ public class Notification implements Parcelable
+             private final CharSequence mTitle;
+             private final PendingIntent mIntent;
+             private final Bundle mBuilderExtras = new Bundle();
++            private boolean mBuilderAllowGeneratedReplies = true;
+             public Builder(int p0, CharSequence p1, android.app.PendingIntent p2) { mIcon = p0; mTitle = p1; mIntent = p2; }
+             public Builder(android.graphics.drawable.Icon p0, CharSequence p1, android.app.PendingIntent p2) {
+                 this(p0 != null && p0.getType() == android.graphics.drawable.Icon.TYPE_RESOURCE ? p0.getResId() : 0, p1, p2);
+             }
+-            public Builder(Action a) { this(a.icon, a.title, a.actionIntent); mBuilderExtras.putAll(a.getExtras()); }
++            public Builder(Action a) { this(a.icon, a.title, a.actionIntent); mBuilderExtras.putAll(a.getExtras()); mBuilderAllowGeneratedReplies = a.getAllowGeneratedReplies(); }
+             public android.app.Notification.Action build() {
+                 Action a = new Action(mIcon, mTitle, mIntent);
+                 a.mJbrExtras.putAll(mBuilderExtras);
++                a.mJbrAllowGeneratedReplies = mBuilderAllowGeneratedReplies;
+                 return a;
+             }
+             public android.app.Notification.Action.Builder addExtras(android.os.Bundle p0) { if (p0 != null) mBuilderExtras.putAll(p0); return this; }
+             public android.app.Notification.Action.Builder addRemoteInput(android.app.RemoteInput p0) { return this; }
+             public android.app.Notification.Action.Builder extend(android.app.Notification.Action.Extender p0) { return p0 != null ? p0.extend(this) : this; }
+             public android.os.Bundle getExtras() { return mBuilderExtras; }
+-            public android.app.Notification.Action.Builder setAllowGeneratedReplies(boolean p0) { return this; }
++            public android.app.Notification.Action.Builder setAllowGeneratedReplies(boolean p0) { mBuilderAllowGeneratedReplies = p0; return this; }
+             public android.app.Notification.Action.Builder setContextual(boolean p0) { return this; }
+             public android.app.Notification.Action.Builder setSemanticAction(int p0) { return this; }
+         }
+@@ -852,6 +854,7 @@ public class Notification implements Parcelable
+          * jbr [compat stub]. @hide
+          */
+         public static final class WearableExtender implements android.app.Notification.Action.Extender {
++            private boolean mJbrAvailableOffline = true;
+             public WearableExtender() { }
+             public android.app.Notification.Action.WearableExtender clone() { return this; }
+             public android.app.Notification.Action.Builder extend(android.app.Notification.Action.Builder p0) { return null; }
+@@ -860,8 +863,8 @@ public class Notification implements Parcelable
+             public boolean getHintDisplayActionInline() { return false; }
+             public boolean getHintLaunchesActivity() { return false; }
+             public CharSequence getInProgressLabel() { return null; }
+-            public boolean isAvailableOffline() { return false; }
+-            public android.app.Notification.Action.WearableExtender setAvailableOffline(boolean p0) { return this; }
++            public boolean isAvailableOffline() { return mJbrAvailableOffline; }
++            public android.app.Notification.Action.WearableExtender setAvailableOffline(boolean p0) { mJbrAvailableOffline = p0; return this; }
+             public android.app.Notification.Action.WearableExtender setCancelLabel(CharSequence p0) { return this; }
+             public android.app.Notification.Action.WearableExtender setConfirmLabel(CharSequence p0) { return this; }
+             public android.app.Notification.Action.WearableExtender setHintDisplayActionInline(boolean p0) { return this; }
+@@ -3103,6 +3106,10 @@ public class Notification implements Parcelable
+         public static final int SIZE_XSMALL = 1;
+         public static final int UNSET_ACTION_INDEX = -1;
+         private final java.util.ArrayList<android.app.Notification.Action> mJbrActions = new java.util.ArrayList<android.app.Notification.Action>();
++        private int mJbrContentAction = UNSET_ACTION_INDEX;
++        private int mJbrContentIconGravity = android.view.Gravity.END;
++        private boolean mJbrContentIntentAvailableOffline = true;
++        private int mJbrGravity = android.view.Gravity.BOTTOM;
+         public WearableExtender() { }
+         public WearableExtender(android.app.Notification p0) { }
+         public android.app.Notification.WearableExtender addAction(android.app.Notification.Action p0) { if (p0 != null) mJbrActions.add(p0); return this; }
+@@ -3116,15 +3123,15 @@ public class Notification implements Parcelable
+         public android.app.Notification.Builder extend(android.app.Notification.Builder p0) { return p0; }
+         public android.graphics.Bitmap getBackground() { return null; }
+         public String getBridgeTag() { return null; }
+-        public int getContentAction() { return 0; }
++        public int getContentAction() { return mJbrContentAction; }
+         public int getContentIcon() { return 0; }
+-        public int getContentIconGravity() { return 0; }
+-        public boolean getContentIntentAvailableOffline() { return false; }
++        public int getContentIconGravity() { return mJbrContentIconGravity; }
++        public boolean getContentIntentAvailableOffline() { return mJbrContentIntentAvailableOffline; }
+         public int getCustomContentHeight() { return 0; }
+         public int getCustomSizePreset() { return 0; }
+         public String getDismissalId() { return null; }
+         public android.app.PendingIntent getDisplayIntent() { return null; }
+-        public int getGravity() { return 0; }
++        public int getGravity() { return mJbrGravity; }
+         public boolean getHintAmbientBigPicture() { return false; }
+         public boolean getHintAvoidBackgroundClipping() { return false; }
+         public boolean getHintContentIntentLaunchesActivity() { return false; }
+@@ -3135,15 +3142,15 @@ public class Notification implements Parcelable
+         public boolean getStartScrollBottom() { return false; }
+         public android.app.Notification.WearableExtender setBackground(android.graphics.Bitmap p0) { return this; }
+         public android.app.Notification.WearableExtender setBridgeTag(String p0) { return this; }
+-        public android.app.Notification.WearableExtender setContentAction(int p0) { return this; }
++        public android.app.Notification.WearableExtender setContentAction(int p0) { mJbrContentAction = p0; return this; }
+         public android.app.Notification.WearableExtender setContentIcon(int p0) { return this; }
+-        public android.app.Notification.WearableExtender setContentIconGravity(int p0) { return this; }
+-        public android.app.Notification.WearableExtender setContentIntentAvailableOffline(boolean p0) { return this; }
++        public android.app.Notification.WearableExtender setContentIconGravity(int p0) { mJbrContentIconGravity = p0; return this; }
++        public android.app.Notification.WearableExtender setContentIntentAvailableOffline(boolean p0) { mJbrContentIntentAvailableOffline = p0; return this; }
+         public android.app.Notification.WearableExtender setCustomContentHeight(int p0) { return this; }
+         public android.app.Notification.WearableExtender setCustomSizePreset(int p0) { return this; }
+         public android.app.Notification.WearableExtender setDismissalId(String p0) { return this; }
+         public android.app.Notification.WearableExtender setDisplayIntent(android.app.PendingIntent p0) { return this; }
+-        public android.app.Notification.WearableExtender setGravity(int p0) { return this; }
++        public android.app.Notification.WearableExtender setGravity(int p0) { mJbrGravity = p0; return this; }
+         public android.app.Notification.WearableExtender setHintAmbientBigPicture(boolean p0) { return this; }
+         public android.app.Notification.WearableExtender setHintAvoidBackgroundClipping(boolean p0) { return this; }
+         public android.app.Notification.WearableExtender setHintContentIntentLaunchesActivity(boolean p0) { return this; }
+@@ -3223,7 +3230,10 @@ public class Notification implements Parcelable
+      * jbr [compat stub]: API 18-29 field, default value only.
+      * @hide
+      */
+-    public static final android.media.AudioAttributes AUDIO_ATTRIBUTES_DEFAULT = null;
++    public static final android.media.AudioAttributes AUDIO_ATTRIBUTES_DEFAULT = new android.media.AudioAttributes.Builder()
++            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
++            .setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION)
++            .build();
+     /**
+      * jbr [compat stub]: API 18-29 field, default value only.
+      * @hide
+diff --git a/core/java/android/graphics/ColorSpace.java b/core/java/android/graphics/ColorSpace.java
+index cce859e2..64013c5b 100644
+--- a/core/java/android/graphics/ColorSpace.java
++++ b/core/java/android/graphics/ColorSpace.java
+@@ -7,15 +7,15 @@ package android.graphics;
+  * @hide
+  */
+ public abstract class ColorSpace {
+-    public static final float[] ILLUMINANT_A = null;
+-    public static final float[] ILLUMINANT_B = null;
+-    public static final float[] ILLUMINANT_C = null;
+-    public static final float[] ILLUMINANT_D50 = null;
+-    public static final float[] ILLUMINANT_D55 = null;
+-    public static final float[] ILLUMINANT_D60 = null;
+-    public static final float[] ILLUMINANT_D65 = null;
+-    public static final float[] ILLUMINANT_D75 = null;
+-    public static final float[] ILLUMINANT_E = null;
++    public static final float[] ILLUMINANT_A = { 0.44757f, 0.40745f };
++    public static final float[] ILLUMINANT_B = { 0.34842f, 0.35161f };
++    public static final float[] ILLUMINANT_C = { 0.31006f, 0.31616f };
++    public static final float[] ILLUMINANT_D50 = { 0.34567f, 0.35850f };
++    public static final float[] ILLUMINANT_D55 = { 0.33242f, 0.34743f };
++    public static final float[] ILLUMINANT_D60 = { 0.32168f, 0.33767f };
++    public static final float[] ILLUMINANT_D65 = { 0.31271f, 0.32902f };
++    public static final float[] ILLUMINANT_D75 = { 0.29902f, 0.31485f };
++    public static final float[] ILLUMINANT_E = { 0.33333f, 0.33333f };
+     public static final int MAX_ID = 63;
+     public static final int MIN_ID = -1;
+     public static android.graphics.ColorSpace adapt(android.graphics.ColorSpace p0, float[] p1) { return null; }
+diff --git a/core/java/android/graphics/HardwareRenderer.java b/core/java/android/graphics/HardwareRenderer.java
+index 351460a0..f21a72f9 100644
+--- a/core/java/android/graphics/HardwareRenderer.java
++++ b/core/java/android/graphics/HardwareRenderer.java
+@@ -12,17 +12,18 @@ public class HardwareRenderer {
+     public static final int SYNC_LOST_SURFACE_REWARD_IF_FOUND = 2;
+     public static final int SYNC_OK = 0;
+     public static final int SYNC_REDRAW_REQUESTED = 1;
++    private boolean mJbrOpaque = true;   // Android 10 default
+     public HardwareRenderer() { }
+     public void clearContent() {  }
+     public android.graphics.HardwareRenderer.FrameRenderRequest createRenderRequest() { return null; }
+     public void destroy() {  }
+-    public boolean isOpaque() { return false; }
++    public boolean isOpaque() { return mJbrOpaque; }
+     public void notifyFramePending() {  }
+     public void setContentRoot(android.graphics.RenderNode p0) {  }
+     public void setLightSourceAlpha(float p0, float p1) {  }
+     public void setLightSourceGeometry(float p0, float p1, float p2, float p3) {  }
+     public void setName(String p0) {  }
+-    public void setOpaque(boolean p0) {  }
++    public void setOpaque(boolean p0) { mJbrOpaque = p0; }
+     public void setSurface(android.view.Surface p0) {  }
+     public void start() {  }
+     public void stop() {  }
+diff --git a/core/java/android/graphics/RenderNode.java b/core/java/android/graphics/RenderNode.java
+index 206f2ced..c5401f9a 100644
+--- a/core/java/android/graphics/RenderNode.java
++++ b/core/java/android/graphics/RenderNode.java
+@@ -23,9 +23,12 @@ public final class RenderNode {
+     private float mRotationX, mRotationY, mRotationZ;
+     private float mScaleX = 1.0f, mScaleY = 1.0f;
+     private float mTranslationX, mTranslationY, mTranslationZ;
+-    private boolean mHasOverlappingRendering = true;
++    private boolean mHasOverlappingRendering = false;
+     private boolean mForceDarkAllowed = true;
+     private boolean mUseCompositingLayer = false;
++    private android.graphics.Rect mClipRect;
++    private boolean mProjectBackwards = false;
++    private boolean mProjectionReceiver = false;
+     public RenderNode(String p0) { mName = p0; }
+     public android.graphics.RecordingCanvas beginRecording(int p0, int p1) { return null; }
+     public android.graphics.RecordingCanvas beginRecording() { return null; }
+@@ -88,13 +91,18 @@ public final class RenderNode {
+     public boolean setAlpha(float p0) { if (mAlpha == p0) return false; mAlpha = p0; return true; }
+     public boolean setAmbientShadowColor(int p0) { if (mAmbientShadowColor == p0) return false; mAmbientShadowColor = p0; return true; }
+     public boolean setCameraDistance(float p0) { if (mCameraDistance == p0) return false; mCameraDistance = p0; return true; }
+-    public boolean setClipRect(android.graphics.Rect p0) { return false; }
++    public boolean setClipRect(android.graphics.Rect p0) {
++        // native setClipBounds/setClipBoundsEmpty report a change against the previous clip state
++        boolean changed = (mClipRect != null) != (p0 != null) || (p0 != null && !p0.equals(mClipRect));
++        mClipRect = p0 == null ? null : new android.graphics.Rect(p0);
++        return changed;
++    }
+     public boolean setClipToBounds(boolean p0) { if (mClipToBounds == p0) return false; mClipToBounds = p0; return true; }
+-    public boolean setClipToOutline(boolean p0) { if (mClipToOutline == p0) return false; mClipToOutline = p0; return true; }
++    public boolean setClipToOutline(boolean p0) { mClipToOutline = p0; return true; }  // native always reports true
+     public boolean setElevation(float p0) { if (mElevation == p0) return false; mElevation = p0; return true; }
+     public boolean setForceDarkAllowed(boolean p0) { if (mForceDarkAllowed == p0) return false; mForceDarkAllowed = p0; return true; }
+     public boolean setHasOverlappingRendering(boolean p0) { if (mHasOverlappingRendering == p0) return false; mHasOverlappingRendering = p0; return true; }
+-    public boolean setOutline(android.graphics.Outline p0) { return false; }
++    public boolean setOutline(android.graphics.Outline p0) { return true; }  // shortcut: outline is not stored (no getter), native always reports true
+     public boolean setPivotX(float p0) { boolean changed = !mPivotExplicitlySet || mPivotX != p0; mPivotX = p0; mPivotExplicitlySet = true; return changed; }
+     public boolean setPivotY(float p0) { boolean changed = !mPivotExplicitlySet || mPivotY != p0; mPivotY = p0; mPivotExplicitlySet = true; return changed; }
+     public boolean setPosition(int p0, int p1, int p2, int p3) {
+@@ -103,8 +111,8 @@ public final class RenderNode {
+         return true;
+     }
+     public boolean setPosition(android.graphics.Rect p0) { return p0 != null && setPosition(p0.left, p0.top, p0.right, p0.bottom); }
+-    public boolean setProjectBackwards(boolean p0) { return false; }
+-    public boolean setProjectionReceiver(boolean p0) { return false; }
++    public boolean setProjectBackwards(boolean p0) { if (mProjectBackwards == p0) return false; mProjectBackwards = p0; return true; }
++    public boolean setProjectionReceiver(boolean p0) { if (mProjectionReceiver == p0) return false; mProjectionReceiver = p0; return true; }
+     public boolean setRotationX(float p0) { if (mRotationX == p0) return false; mRotationX = p0; return true; }
+     public boolean setRotationY(float p0) { if (mRotationY == p0) return false; mRotationY = p0; return true; }
+     public boolean setRotationZ(float p0) { if (mRotationZ == p0) return false; mRotationZ = p0; return true; }
+diff --git a/core/java/android/graphics/drawable/AnimatedImageDrawable.java b/core/java/android/graphics/drawable/AnimatedImageDrawable.java
+index 1aadd688..b9801f56 100644
+--- a/core/java/android/graphics/drawable/AnimatedImageDrawable.java
++++ b/core/java/android/graphics/drawable/AnimatedImageDrawable.java
+@@ -11,7 +11,7 @@ public class AnimatedImageDrawable extends android.graphics.drawable.Drawable im
+     public AnimatedImageDrawable() { }
+     public void clearAnimationCallbacks() {  }
+     public void draw(android.graphics.Canvas p0) {  }
+-    public int getOpacity() { return 0; }
++    public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
+     public int getRepeatCount() { return 0; }
+     public boolean isAutoMirrored() { return false; }
+     public boolean isRunning() { return false; }
+diff --git a/core/java/android/graphics/drawable/ColorStateListDrawable.java b/core/java/android/graphics/drawable/ColorStateListDrawable.java
+index 36d5d7f4..a3a93466 100644
+--- a/core/java/android/graphics/drawable/ColorStateListDrawable.java
++++ b/core/java/android/graphics/drawable/ColorStateListDrawable.java
+@@ -8,16 +8,21 @@ package android.graphics.drawable;
+  */
+ public class ColorStateListDrawable extends android.graphics.drawable.Drawable implements android.graphics.drawable.Drawable.Callback {
+     public ColorStateListDrawable() { }
+-    public ColorStateListDrawable(android.content.res.ColorStateList p0) { }
++    private android.content.res.ColorStateList mJbrColorStateList;
++    public ColorStateListDrawable(android.content.res.ColorStateList p0) { mJbrColorStateList = p0; }
+     public void clearAlpha() {  }
+     public void draw(android.graphics.Canvas p0) {  }
+-    public android.content.res.ColorStateList getColorStateList() { return null; }
+-    public int getOpacity() { return 0; }
++    /** Android 10 default: a ColorStateList of colour 0 when none was set. */
++    public android.content.res.ColorStateList getColorStateList() { return mJbrColorStateList != null ? mJbrColorStateList : android.content.res.ColorStateList.valueOf(0); }
++    public int getOpacity() {
++        int alpha = android.graphics.Color.alpha(mJbrColorStateList != null ? mJbrColorStateList.getDefaultColor() : 0);
++        return alpha == 255 ? android.graphics.PixelFormat.OPAQUE : alpha == 0 ? android.graphics.PixelFormat.TRANSPARENT : android.graphics.PixelFormat.TRANSLUCENT;
++    }
+     public boolean hasFocusStateSpecified() { return false; }
+     public void invalidateDrawable(android.graphics.drawable.Drawable p0) {  }
+     public void scheduleDrawable(android.graphics.drawable.Drawable p0, Runnable p1, long p2) {  }
+     public void setAlpha(int p0) {  }
+     public void setColorFilter(android.graphics.ColorFilter p0) {  }
+-    public void setColorStateList(android.content.res.ColorStateList p0) {  }
++    public void setColorStateList(android.content.res.ColorStateList p0) { mJbrColorStateList = p0; }
+     public void unscheduleDrawable(android.graphics.drawable.Drawable p0, Runnable p1) {  }
+ }
+diff --git a/core/java/android/graphics/drawable/Icon.java b/core/java/android/graphics/drawable/Icon.java
+index 41d66a5d..0476e235 100644
+--- a/core/java/android/graphics/drawable/Icon.java
++++ b/core/java/android/graphics/drawable/Icon.java
+@@ -87,7 +87,7 @@ public final class Icon implements Parcelable {
+     public static Icon createWithAdaptiveBitmapContentUri(Uri uri) { return createWithAdaptiveBitmapContentUri(uri.toString()); }
+     public static Icon createWithFilePath(String path) {
+         if (path == null) throw new IllegalArgumentException("Path must not be null.");
+-        Icon i = new Icon(TYPE_URI); i.mString1 = Uri.fromFile(new java.io.File(path)).toString(); return i;
++        Icon i = new Icon(TYPE_URI); i.mString1 = path; return i;  // raw path as in SDK; getUri() adds the file scheme
+     }
+     private Icon copyUri(Icon o) { mString1 = o.mString1; return this; }
+ 
+@@ -96,7 +96,8 @@ public final class Icon implements Parcelable {
+     public String getResPackage() { checkType(TYPE_RESOURCE, "getResPackage"); return mString1; }
+     public Uri getUri() {
+         if (mType != TYPE_URI && mType != TYPE_URI_ADAPTIVE_BITMAP) throw new IllegalStateException("called getUri() on " + this);
+-        return Uri.parse(mString1);
++        Uri uri = Uri.parse(mString1);
++        return uri.getScheme() == null ? Uri.fromFile(new java.io.File(mString1)) : uri;
+     }
+     /** @hide */
+     public Bitmap getBitmap() {
+@@ -198,8 +199,8 @@ public final class Icon implements Parcelable {
+         switch (mType) {
+             case TYPE_BITMAP: sb.append("BITMAP size=").append(mBitmap.getWidth()).append('x').append(mBitmap.getHeight()); break;
+             case TYPE_ADAPTIVE_BITMAP: sb.append("BITMAP_MASKABLE size=").append(mBitmap.getWidth()).append('x').append(mBitmap.getHeight()); break;
+-            case TYPE_RESOURCE: sb.append("RESOURCE pkg=").append(mString1).append(" id=0x").append(Integer.toHexString(mInt1)); break;
+-            case TYPE_DATA: sb.append("DATA len=").append(mInt2); break;
++            case TYPE_RESOURCE: sb.append("RESOURCE pkg=").append(mString1).append(String.format(" id=0x%08x", mInt1)); break;
++            case TYPE_DATA: sb.append("DATA len=").append(mInt2); if (mInt1 != 0) sb.append(" off=").append(mInt1); break;
+             default: sb.append("URI uri=").append(mString1);
+         }
+         return sb.append(')').toString();
+diff --git a/core/java/android/graphics/text/LineBreaker.java b/core/java/android/graphics/text/LineBreaker.java
+index 7fbabdaf..d4459495 100644
+--- a/core/java/android/graphics/text/LineBreaker.java
++++ b/core/java/android/graphics/text/LineBreaker.java
+@@ -31,15 +31,21 @@ public class LineBreaker {
+      * jbr [compat stub]. @hide
+      */
+     public static class ParagraphConstraints {
++        // state holder with Android 10 defaults (tab stops null, widths 0)
++        private float mJbrWidth;
++        private float mJbrFirstWidth;
++        private int mJbrFirstWidthLineCount;
++        private float[] mJbrTabStops;
++        private float mJbrDefaultTabStop;
+         public ParagraphConstraints() { }
+-        public float getDefaultTabStop() { return 0; }
+-        public float getFirstWidth() { return 0; }
+-        public int getFirstWidthLineCount() { return 0; }
+-        public float[] getTabStops() { return new float[0]; }
+-        public float getWidth() { return 0; }
+-        public void setIndent(float p0, int p1) {  }
+-        public void setTabStops(float[] p0, float p1) {  }
+-        public void setWidth(float p0) {  }
++        public float getDefaultTabStop() { return mJbrDefaultTabStop; }
++        public float getFirstWidth() { return mJbrFirstWidth; }
++        public int getFirstWidthLineCount() { return mJbrFirstWidthLineCount; }
++        public float[] getTabStops() { return mJbrTabStops; }
++        public float getWidth() { return mJbrWidth; }
++        public void setIndent(float p0, int p1) { mJbrFirstWidth = p0; mJbrFirstWidthLineCount = p1; }
++        public void setTabStops(float[] p0, float p1) { mJbrTabStops = p0; mJbrDefaultTabStop = p1; }
++        public void setWidth(float p0) { mJbrWidth = p0; }
+     }
+     /**
+      * jbr [compat stub]. @hide
+diff --git a/core/java/android/media/AudioAttributes.java b/core/java/android/media/AudioAttributes.java
+index 0bb9b6b7..e1145594 100644
+--- a/core/java/android/media/AudioAttributes.java
++++ b/core/java/android/media/AudioAttributes.java
+@@ -24,14 +24,26 @@ public final class AudioAttributes implements Parcelable {
+     public static final int FLAG_AUDIBILITY_ENFORCED = 0x1, FLAG_HW_AV_SYNC = 0x10, FLAG_LOW_LATENCY = 0x100;
+     public static final int ALLOW_CAPTURE_BY_ALL = 1, ALLOW_CAPTURE_BY_SYSTEM = 2, ALLOW_CAPTURE_BY_NONE = 3;
+ 
++    private static final int FLAG_MUTE_HAPTIC = 0x800;
++    private static final String[] USAGE_NAMES = { "USAGE_UNKNOWN", "USAGE_MEDIA", "USAGE_VOICE_COMMUNICATION",
++            "USAGE_VOICE_COMMUNICATION_SIGNALLING", "USAGE_ALARM", "USAGE_NOTIFICATION", "USAGE_NOTIFICATION_RINGTONE",
++            "USAGE_NOTIFICATION_COMMUNICATION_REQUEST", "USAGE_NOTIFICATION_COMMUNICATION_INSTANT",
++            "USAGE_NOTIFICATION_COMMUNICATION_DELAYED", "USAGE_NOTIFICATION_EVENT", "USAGE_ASSISTANCE_ACCESSIBILITY",
++            "USAGE_ASSISTANCE_NAVIGATION_GUIDANCE", "USAGE_ASSISTANCE_SONIFICATION", "USAGE_GAME", "USAGE_VIRTUAL_SOURCE",
++            "USAGE_ASSISTANT" };
++    private static final String[] CONTENT_TYPE_NAMES = { "CONTENT_TYPE_UNKNOWN", "CONTENT_TYPE_SPEECH", "CONTENT_TYPE_MUSIC",
++            "CONTENT_TYPE_MOVIE", "CONTENT_TYPE_SONIFICATION" };
++
+     private int mUsage = USAGE_UNKNOWN, mContentType = CONTENT_TYPE_UNKNOWN, mFlags, mCapturePolicy = ALLOW_CAPTURE_BY_ALL;
++    // Android 10 default is muted; kept apart from mFlags so getFlags() only reports public flags.
++    private boolean mHapticMuted = true;
+     private AudioAttributes() { }
+ 
+     public int getUsage() { return mUsage; }
+     public int getContentType() { return mContentType; }
+     public int getFlags() { return mFlags; }
+     public int getAllowedCapturePolicy() { return mCapturePolicy; }
+-    public boolean areHapticChannelsMuted() { return true; }
++    public boolean areHapticChannelsMuted() { return mHapticMuted; }
+ 
+     /** Stream type used for volume control of this sound (as AudioAttributes.toLegacyStreamType on API 21+). */
+     public int getVolumeControlStream() { return toLegacyStreamType(this); }
+@@ -53,17 +65,17 @@ public final class AudioAttributes implements Parcelable {
+     public static class Builder {
+         private final AudioAttributes mA = new AudioAttributes();
+         public Builder() { }
+-        public Builder(AudioAttributes aa) { mA.mUsage = aa.mUsage; mA.mContentType = aa.mContentType; mA.mFlags = aa.mFlags; mA.mCapturePolicy = aa.mCapturePolicy; }
++        public Builder(AudioAttributes aa) { mA.mUsage = aa.mUsage; mA.mContentType = aa.mContentType; mA.mFlags = aa.mFlags; mA.mCapturePolicy = aa.mCapturePolicy; mA.mHapticMuted = aa.mHapticMuted; }
+         public AudioAttributes build() {
+             AudioAttributes a = new AudioAttributes();
+-            a.mUsage = mA.mUsage; a.mContentType = mA.mContentType; a.mFlags = mA.mFlags; a.mCapturePolicy = mA.mCapturePolicy;
++            a.mUsage = mA.mUsage; a.mContentType = mA.mContentType; a.mFlags = mA.mFlags; a.mCapturePolicy = mA.mCapturePolicy; a.mHapticMuted = mA.mHapticMuted;
+             return a;
+         }
+         public Builder setUsage(int usage) { mA.mUsage = usage; return this; }
+         public Builder setContentType(int contentType) { mA.mContentType = contentType; return this; }
+         public Builder setFlags(int flags) { mA.mFlags |= flags; return this; }
+         public Builder setAllowedCapturePolicy(int policy) { mA.mCapturePolicy = policy; return this; }
+-        public Builder setHapticChannelsMuted(boolean muted) { return this; }
++        public Builder setHapticChannelsMuted(boolean muted) { mA.mHapticMuted = muted; return this; }
+         public Builder setLegacyStreamType(int streamType) {
+             switch (streamType) {
+                 case AudioManager.STREAM_VOICE_CALL: mA.mContentType = CONTENT_TYPE_SPEECH; mA.mUsage = USAGE_VOICE_COMMUNICATION; break;
+@@ -84,13 +96,19 @@ public final class AudioAttributes implements Parcelable {
+         return a.mUsage == mUsage && a.mContentType == mContentType && a.mFlags == mFlags && a.mCapturePolicy == mCapturePolicy;
+     }
+     @Override public int hashCode() { return ((mUsage * 31 + mContentType) * 31 + mFlags) * 31 + mCapturePolicy; }
+-    @Override public String toString() { return "AudioAttributes: usage=" + mUsage + " content=" + mContentType + " flags=0x" + Integer.toHexString(mFlags); }
++    // Same layout as Android 10 toString(); tags are never set here, so they are always empty.
++    @Override public String toString() {
++        int flags = mFlags | (mHapticMuted ? FLAG_MUTE_HAPTIC : 0);
++        return "AudioAttributes: usage=" + (mUsage >= 0 && mUsage < USAGE_NAMES.length ? USAGE_NAMES[mUsage] : "unknown usage " + mUsage)
++                + " content=" + (mContentType >= 0 && mContentType < CONTENT_TYPE_NAMES.length ? CONTENT_TYPE_NAMES[mContentType] : "unknown content type " + mContentType)
++                + " flags=0x" + Integer.toHexString(flags).toUpperCase() + " tags= bundle=null";
++    }
+ 
+     public int describeContents() { return 0; }
+-    public void writeToParcel(Parcel dest, int flags) { dest.writeInt(mUsage); dest.writeInt(mContentType); dest.writeInt(mFlags); dest.writeInt(mCapturePolicy); }
++    public void writeToParcel(Parcel dest, int flags) { dest.writeInt(mUsage); dest.writeInt(mContentType); dest.writeInt(mFlags); dest.writeInt(mCapturePolicy); dest.writeInt(mHapticMuted ? 1 : 0); }
+     public static final Parcelable.Creator<AudioAttributes> CREATOR = new Parcelable.Creator<AudioAttributes>() {
+         public AudioAttributes createFromParcel(Parcel in) {
+-            AudioAttributes a = new AudioAttributes(); a.mUsage = in.readInt(); a.mContentType = in.readInt(); a.mFlags = in.readInt(); a.mCapturePolicy = in.readInt(); return a;
++            AudioAttributes a = new AudioAttributes(); a.mUsage = in.readInt(); a.mContentType = in.readInt(); a.mFlags = in.readInt(); a.mCapturePolicy = in.readInt(); a.mHapticMuted = in.readInt() != 0; return a;
+         }
+         public AudioAttributes[] newArray(int size) { return new AudioAttributes[size]; }
+     };
+diff --git a/core/java/android/text/TextUtils.java b/core/java/android/text/TextUtils.java
+index bd5282d1..6e74a568 100644
+--- a/core/java/android/text/TextUtils.java
++++ b/core/java/android/text/TextUtils.java
+@@ -1834,7 +1834,10 @@ public class TextUtils {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static CharSequence listEllipsize(android.content.Context p0, java.util.List<java.lang.CharSequence> p1, String p2, android.text.TextPaint p3, float p4, int p5) { return null; }
++    public static CharSequence listEllipsize(android.content.Context p0, java.util.List<java.lang.CharSequence> p1, String p2, android.text.TextPaint p3, float p4, int p5) {
++        if (p1 == null || p1.isEmpty()) return "";   // Android 10 early return
++        return null;   // shortcut: non-empty lists are not ellipsized yet (needs the Android 10 paint/plurals algorithm), upgrade when that is ported
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/view/accessibility/AccessibilityNodeInfo.java b/core/java/android/view/accessibility/AccessibilityNodeInfo.java
+index 00dda696..0760cd57 100644
+--- a/core/java/android/view/accessibility/AccessibilityNodeInfo.java
++++ b/core/java/android/view/accessibility/AccessibilityNodeInfo.java
+@@ -1952,7 +1952,11 @@ public class AccessibilityNodeInfo implements Parcelable {
+         builder.append("; packageName: ").append(mPackageName);
+         builder.append("; className: ").append(mClassName);
+         builder.append("; text: ").append(mText);
++        builder.append("; error: ").append(mJbrError);
++        builder.append("; maxTextLength: ").append(mJbrMaxTextLength);
+         builder.append("; contentDescription: ").append(mContentDescription);
++        builder.append("; tooltipText: ").append(mJbrTooltipText);
++        builder.append("; viewIdResName: ").append(mJbrViewIdResourceName);
+ 
+         builder.append("; checkable: ").append(isCheckable());
+         builder.append("; checked: ").append(isChecked());
+diff --git a/core/java/android/view/accessibility/AccessibilityWindowInfo.java b/core/java/android/view/accessibility/AccessibilityWindowInfo.java
+index 11486047..368cd984 100644
+--- a/core/java/android/view/accessibility/AccessibilityWindowInfo.java
++++ b/core/java/android/view/accessibility/AccessibilityWindowInfo.java
+@@ -22,12 +22,12 @@ public final class AccessibilityWindowInfo implements android.os.Parcelable {
+     public void getBoundsInScreen(android.graphics.Rect p0) {  }
+     public android.view.accessibility.AccessibilityWindowInfo getChild(int p0) { return this; }
+     public int getChildCount() { return 0; }
+-    public int getId() { return 0; }
+-    public int getLayer() { return 0; }
+-    public android.view.accessibility.AccessibilityWindowInfo getParent() { return this; }
++    public int getId() { return -1; }
++    public int getLayer() { return -1; }
++    public android.view.accessibility.AccessibilityWindowInfo getParent() { return null; }
+     public android.view.accessibility.AccessibilityNodeInfo getRoot() { return null; }
+     public CharSequence getTitle() { return null; }
+-    public int getType() { return 0; }
++    public int getType() { return -1; }
+     public boolean isAccessibilityFocused() { return false; }
+     public boolean isActive() { return false; }
+     public boolean isFocused() { return false; }
+diff --git a/graphics/java/android/graphics/Color.java b/graphics/java/android/graphics/Color.java
+index 94db4479..f13a3554 100644
+--- a/graphics/java/android/graphics/Color.java
++++ b/graphics/java/android/graphics/Color.java
+@@ -674,7 +674,7 @@ public class Color {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static android.graphics.Color valueOf(float p0, float p1, float p2) { return valueOf(p0, p1, p2, 1.0f); }   // jbr [C70]
++    public static android.graphics.Color valueOf(float p0, float p1, float p2) { return new Color(p0, p1, p2, 1.0f); }   // jbr [C70]: Android 10 does not range-check here
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/graphics/java/android/graphics/Matrix.java b/graphics/java/android/graphics/Matrix.java
+index 83aa9be3..7d9adba2 100644
+--- a/graphics/java/android/graphics/Matrix.java
++++ b/graphics/java/android/graphics/Matrix.java
+@@ -921,6 +921,10 @@ public class Matrix {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean isAffine() { return false; }
++    public boolean isAffine() {
++        float[] v = new float[9];
++        getValues(v);
++        return v[6] == 0 && v[7] == 0 && v[8] == 1;   // no perspective row, as in SkMatrix::hasPerspective
++    }
+     // jbr-stubgen end
+ }
+diff --git a/graphics/java/android/graphics/Outline.java b/graphics/java/android/graphics/Outline.java
+index f045120b..7a9b259f 100644
+--- a/graphics/java/android/graphics/Outline.java
++++ b/graphics/java/android/graphics/Outline.java
+@@ -6,7 +6,7 @@ package android.graphics;
+ /** Outline of a shape (API 21). Stored; this platform does not use outlines for shadows or clipping. */
+ public final class Outline {
+     private Rect mRect;
+-    private float mRadius;
++    private float mRadius = Float.NEGATIVE_INFINITY;
+     private float mAlpha;
+     private boolean mEmpty = true;
+ 
+@@ -17,9 +17,9 @@ public final class Outline {
+         set(src);
+     }
+ 
+-    public void setEmpty() { mRect = null; mRadius = 0; mEmpty = true; }
++    public void setEmpty() { mRect = null; mRadius = Float.NEGATIVE_INFINITY; mEmpty = true; }
+     public boolean isEmpty() { return mEmpty; }
+-    public boolean canClip() { return mRect != null; }
++    public boolean canClip() { return mRect != null || mEmpty; }  // only a convex path (non-empty, no rect) cannot clip
+     public void setAlpha(float alpha) { mAlpha = alpha; }
+     public float getAlpha() { return mAlpha; }
+ 
+@@ -73,6 +73,7 @@ public final class Outline {
+             setEmpty();
+         } else {
+             mRect = null;
++            mRadius = Float.NEGATIVE_INFINITY;
+             mEmpty = false;
+         }
+     }
+diff --git a/graphics/java/android/graphics/Paint.java b/graphics/java/android/graphics/Paint.java
+index 6c0e81be..1a1326f5 100644
+--- a/graphics/java/android/graphics/Paint.java
++++ b/graphics/java/android/graphics/Paint.java
+@@ -2632,7 +2632,7 @@ public class Paint {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setFontFeatureSettings(String p0) { mFontFeatureSettings = p0; }
++    public void setFontFeatureSettings(String p0) { mFontFeatureSettings = "".equals(p0) ? null : p0; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/graphics/java/android/graphics/drawable/GradientDrawable.java b/graphics/java/android/graphics/drawable/GradientDrawable.java
+index 2dd50891..b75ad5e0 100644
+--- a/graphics/java/android/graphics/drawable/GradientDrawable.java
++++ b/graphics/java/android/graphics/drawable/GradientDrawable.java
+@@ -1089,10 +1089,10 @@ public class GradientDrawable extends Drawable {
+         public Rect mPadding;
+         public int mWidth = -1;
+         public int mHeight = -1;
+-        public float mInnerRadiusRatio;
+-        public float mThicknessRatio;
+-        public int mInnerRadius;
+-        public int mThickness;
++        public float mInnerRadiusRatio = 3.0f;   // Android 10 defaults
++        public float mThicknessRatio = 9.0f;
++        public int mInnerRadius = -1;            // -1: use the ratio
++        public int mThickness = -1;
+         private float mCenterX = 0.5f;
+         private float mCenterY = 0.5f;
+         private float mGradientRadius = 0.5f;
+@@ -1376,7 +1376,7 @@ public class GradientDrawable extends Drawable {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public float getGradientRadius() { return mGradientState != null ? mGradientState.mGradientRadius : 0.5f; }
++    public float getGradientRadius() { return mGradientState != null && mGradientState.mGradient == RADIAL_GRADIENT ? mGradientState.mGradientRadius : 0f; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/graphics/java/android/graphics/drawable/RotateDrawable.java b/graphics/java/android/graphics/drawable/RotateDrawable.java
+index 0805a703..c736cdbd 100644
+--- a/graphics/java/android/graphics/drawable/RotateDrawable.java
++++ b/graphics/java/android/graphics/drawable/RotateDrawable.java
+@@ -297,13 +297,13 @@ public class RotateDrawable extends DrawableWrapper implements Drawable.Callback
+ 
+         int mChangingConfigurations;
+         
+-        boolean mPivotXRel;
+-        float mPivotX;
+-        boolean mPivotYRel;
+-        float mPivotY;
++        boolean mPivotXRel = true;   // Android 10 defaults: centre pivot, relative
++        float mPivotX = 0.5f;
++        boolean mPivotYRel = true;
++        float mPivotY = 0.5f;
+ 
+         float mFromDegrees;
+-        float mToDegrees;
++        float mToDegrees = 360.0f;
+ 
+         float mCurrentDegrees;
+ 
+diff --git a/telephony/java/android/telephony/PhoneNumberUtils.java b/telephony/java/android/telephony/PhoneNumberUtils.java
+index 2e178558..1c478611 100644
+--- a/telephony/java/android/telephony/PhoneNumberUtils.java
++++ b/telephony/java/android/telephony/PhoneNumberUtils.java
+@@ -2598,12 +2598,12 @@ public class PhoneNumberUtils
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static String calledPartyBCDFragmentToString(byte[] p0, int p1, int p2, int p3) { return null; }
++    public static String calledPartyBCDFragmentToString(byte[] p0, int p1, int p2, int p3) { return calledPartyBCDFragmentToString(p0, p1, p2); }  // shortcut: bcdExtType ignored (EF_ADN table only), upgrade if CALLED_PARTY table needed
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static String calledPartyBCDToString(byte[] p0, int p1, int p2, int p3) { return null; }
++    public static String calledPartyBCDToString(byte[] p0, int p1, int p2, int p3) { return calledPartyBCDToString(p0, p1, p2); }  // shortcut: bcdExtType ignored (EF_ADN table only), upgrade if CALLED_PARTY table needed
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -2640,6 +2640,6 @@ public class PhoneNumberUtils
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static byte[] numberToCalledPartyBCD(String p0, int p1) { return new byte[0]; }
++    public static byte[] numberToCalledPartyBCD(String p0, int p1) { return numberToCalledPartyBCD(p0); }  // shortcut: bcdExtType ignored (EF_ADN table only)
+     // jbr-stubgen end
+ }
+-- 
+2.56.1
+

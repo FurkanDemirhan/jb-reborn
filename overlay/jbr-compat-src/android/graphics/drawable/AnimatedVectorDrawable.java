@@ -31,6 +31,8 @@ import java.io.IOException;
  */
 public class AnimatedVectorDrawable extends Drawable implements Animatable {
     private Drawable mDrawable;
+    private int mAlpha = 255;
+    private ColorFilter mColorFilter;   // shortcut: alpha/filter set before inflate() are not pushed to mDrawable, upgrade by applying them after mutate()
 
     public AnimatedVectorDrawable() {
     }
@@ -69,12 +71,24 @@ public class AnimatedVectorDrawable extends Drawable implements Animatable {
 
     @Override
     public void setAlpha(int alpha) {
+        mAlpha = alpha;
         if (mDrawable != null) mDrawable.setAlpha(alpha);
     }
 
     @Override
+    public int getAlpha() {
+        return mAlpha;
+    }
+
+    @Override
     public void setColorFilter(ColorFilter cf) {
+        mColorFilter = cf;
         if (mDrawable != null) mDrawable.setColorFilter(cf);
+    }
+
+    @Override
+    public ColorFilter getColorFilter() {
+        return mColorFilter;
     }
 
     @Override

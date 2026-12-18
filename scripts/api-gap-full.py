@@ -78,3 +78,5 @@ md += ["", "## Missing members (class: names)\n"]
 for c, v in sorted(miss_m.items(), key=lambda kv: (-len(kv[1]), kv[0])): md.append("- `%s` (%d): %s" % (c, len(v), ", ".join(v[:40]) + (" ..." if len(v) > 40 else "")))
 open(out, "w").write("\n".join(md) + "\n")
 print("\n".join(md[:3]))
+if "--json" in sys.argv:   # full lists (the .md caps members at 40 per class): {"classes": [...], "members": {class: [m:name|f:name]}}
+    json.dump({"classes": miss_c, "members": miss_m}, open(sys.argv[sys.argv.index("--json") + 1], "w"), indent=0)

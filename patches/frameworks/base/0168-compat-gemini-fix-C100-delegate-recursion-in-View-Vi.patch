@@ -1,0 +1,193 @@
+From f8f76f2c5e56fc16610883980b145f31060747de Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Tue, 15 Dec 2026 16:53:08 +0300
+Subject: [PATCH] compat(gemini): fix C100 delegate recursion in
+ View/ViewGroup/PopupWindow/AbsListView/QuickContactBadge
+
+Change-Id: Iad75a2affe5b7094a80dd3b7e6fe3bc3a945562a
+---
+ core/java/android/view/View.java              |  6 ++---
+ core/java/android/view/ViewGroup.java         | 26 +++++++++++++++++--
+ core/java/android/widget/AbsListView.java     | 23 ++++++++++++++--
+ core/java/android/widget/PopupWindow.java     |  4 +--
+ .../android/widget/QuickContactBadge.java     | 24 +++++++++++++++--
+ 5 files changed, 72 insertions(+), 11 deletions(-)
+
+diff --git a/core/java/android/view/View.java b/core/java/android/view/View.java
+index 7e132abc..750715c7 100644
+--- a/core/java/android/view/View.java
++++ b/core/java/android/view/View.java
+@@ -19380,7 +19380,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setFocusable(int p0) { jbrExtras().mFocusableMode = p0; setFocusable(p0 != 0); }
++    public void setFocusable(int p0) { jbrExtras().mFocusableMode = p0; if (p0 == 0) setFlags(0, FOCUSABLE_IN_TOUCH_MODE); setFlags(p0 != 0 ? FOCUSABLE : NOT_FOCUSABLE, FOCUSABLE_MASK); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -19535,12 +19535,12 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean showContextMenu(float p0, float p1) { return showContextMenu(); }
++    public boolean showContextMenu(float p0, float p1) { android.view.ViewParent p = getParent(); return p != null && p.showContextMenuForChild(this); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.view.ActionMode startActionMode(android.view.ActionMode.Callback p0, int p1) { return startActionMode(p0); }
++    public android.view.ActionMode startActionMode(android.view.ActionMode.Callback p0, int p1) { android.view.ViewParent p = getParent(); if (p == null) return null; return (p instanceof android.view.ViewGroup) ? ((android.view.ViewGroup) p).startActionModeForChild(this, p0, p1) : p.startActionModeForChild(this, p0); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/view/ViewGroup.java b/core/java/android/view/ViewGroup.java
+index c4189584..40f667da 100644
+--- a/core/java/android/view/ViewGroup.java
++++ b/core/java/android/view/ViewGroup.java
+@@ -6526,16 +6526,38 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager
+      * @hide
+      */
+     public void setTransitionGroup(boolean p0) { mJbrTransitionGroup = p0; }
++    private boolean mJbrInShowContextMenuChild;
++    private boolean mJbrInStartActionModeChild;
+     /**
+      * jbr [compat stub]: API 18-29 method, delegates to 1-arg.
+      * @hide
+      */
+-    public boolean showContextMenuForChild(android.view.View p0, float p1, float p2) { return showContextMenuForChild(p0); }
++    public boolean showContextMenuForChild(android.view.View p0, float p1, float p2) {
++        if (!mJbrInShowContextMenuChild) {
++            mJbrInShowContextMenuChild = true;
++            try {
++                return showContextMenuForChild(p0);
++            } finally {
++                mJbrInShowContextMenuChild = false;
++            }
++        }
++        return mParent != null && mParent.showContextMenuForChild(p0);
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, delegates to 2-arg.
+      * @hide
+      */
+-    public android.view.ActionMode startActionModeForChild(android.view.View p0, android.view.ActionMode.Callback p1, int p2) { return startActionModeForChild(p0, p1); }
++    public android.view.ActionMode startActionModeForChild(android.view.View p0, android.view.ActionMode.Callback p1, int p2) {
++        if (!mJbrInStartActionModeChild) {
++            mJbrInStartActionModeChild = true;
++            try {
++                return startActionModeForChild(p0, p1);
++            } finally {
++                mJbrInStartActionModeChild = false;
++            }
++        }
++        return mParent != null ? mParent.startActionModeForChild(p0, p1) : null;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/widget/AbsListView.java b/core/java/android/widget/AbsListView.java
+index 31570921..1cc66c1c 100644
+--- a/core/java/android/widget/AbsListView.java
++++ b/core/java/android/widget/AbsListView.java
+@@ -6619,7 +6619,7 @@ public abstract class AbsListView extends AdapterView<ListAdapter> implements Te
+      * jbr [compat stub]: API 18-29 method, delegates to smoothScrollBy.
+      * @hide
+      */
+-    public void scrollListBy(int p0) { smoothScrollBy(p0, 0); }
++    public void scrollListBy(int p0) { trackMotionScroll(-p0, -p0); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -6639,7 +6639,26 @@ public abstract class AbsListView extends AdapterView<ListAdapter> implements Te
+      * jbr [compat stub]: API 18-29 method, delegates to setSelection.
+      * @hide
+      */
+-    public void setSelectionFromTop(int p0, int p1) { setSelection(p0); }
++    public void setSelectionFromTop(int p0, int p1) {
++        if (mAdapter == null) return;
++        int pos = p0;
++        if (!isInTouchMode()) {
++            pos = lookForSelectablePosition(pos, true);
++            if (pos >= 0) setNextSelectedPositionInt(pos);
++        } else {
++            mResurrectToPosition = pos;
++        }
++        if (pos >= 0) {
++            mLayoutMode = LAYOUT_SPECIFIC;
++            mSpecificTop = mListPadding.top + p1;
++            if (mNeedSync) {
++                mSyncPosition = pos;
++                mSyncRowId = mAdapter.getItemId(pos);
++            }
++            if (mPositionScroller != null) mPositionScroller.stop();
++            requestLayout();
++        }
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/widget/PopupWindow.java b/core/java/android/widget/PopupWindow.java
+index ff8b1c38..f57fb352 100644
+--- a/core/java/android/widget/PopupWindow.java
++++ b/core/java/android/widget/PopupWindow.java
+@@ -1710,7 +1710,7 @@ public class PopupWindow {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean isClippedToScreen() { return isClippingEnabled(); }
++    public boolean isClippedToScreen() { return mClippingEnabled; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -1750,7 +1750,7 @@ public class PopupWindow {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setIsClippedToScreen(boolean p0) { setClippingEnabled(p0); }
++    public void setIsClippedToScreen(boolean p0) { mClippingEnabled = p0; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/widget/QuickContactBadge.java b/core/java/android/widget/QuickContactBadge.java
+index 966bbfe4..e164abf7 100644
+--- a/core/java/android/widget/QuickContactBadge.java
++++ b/core/java/android/widget/QuickContactBadge.java
+@@ -368,12 +368,32 @@ public class QuickContactBadge extends ImageView implements OnClickListener {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void assignContactFromEmail(String p0, boolean p1, android.os.Bundle p2) { assignContactFromEmail(p0, p1); }
++    public void assignContactFromEmail(String p0, boolean p1, android.os.Bundle p2) {
++        mContactEmail = p0;
++        if (!p1) {
++            mQueryHandler.startQuery(TOKEN_EMAIL_LOOKUP, null,
++                    Uri.withAppendedPath(Email.CONTENT_LOOKUP_URI, Uri.encode(mContactEmail)),
++                    EMAIL_LOOKUP_PROJECTION, null, null, null);
++        } else {
++            mContactUri = null;
++            onContactUriChanged();
++        }
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, delegates to 2-arg overload.
+      * @hide
+      */
+-    public void assignContactFromPhone(String p0, boolean p1, android.os.Bundle p2) { assignContactFromPhone(p0, p1); }
++    public void assignContactFromPhone(String p0, boolean p1, android.os.Bundle p2) {
++        mContactPhone = p0;
++        if (!p1) {
++            mQueryHandler.startQuery(TOKEN_PHONE_LOOKUP, null,
++                    Uri.withAppendedPath(PhoneLookup.CONTENT_FILTER_URI, mContactPhone),
++                    PHONE_LOOKUP_PROJECTION, null, null, null);
++        } else {
++            mContactUri = null;
++            onContactUriChanged();
++        }
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+-- 
+2.56.1
+

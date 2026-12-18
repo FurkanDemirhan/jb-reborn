@@ -16,7 +16,7 @@ public final class UsageStatsManager {
     public static final int STANDBY_BUCKET_FREQUENT = 30;
     public static final int STANDBY_BUCKET_RARE = 40;
     public static final int STANDBY_BUCKET_WORKING_SET = 20;
-    public int getAppStandbyBucket() { return 0; }
+    public int getAppStandbyBucket() { return STANDBY_BUCKET_ACTIVE; }
     public boolean isAppInactive(String p0) { return false; }
     public java.util.Map<java.lang.String,android.app.usage.UsageStats> queryAndAggregateUsageStats(long p0, long p1) { return java.util.Collections.emptyMap(); }
     public java.util.List<android.app.usage.ConfigurationStats> queryConfigurations(int p0, long p1, long p2) { return java.util.Collections.emptyList(); }

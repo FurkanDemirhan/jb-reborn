@@ -316,4 +316,15 @@ public class JavaTimeInstantTests {
         assertTrue("within 10s", Duration.between(ticked.instant(), base).compareTo(Duration.ofSeconds(10)) < 0);
         assertEquals("zone", ZoneOffset.UTC, ticked.getZone());
     }
+
+    public void testRangeOfTimeField() {   // was NoSuchMethodError: invoke-super of an inherited interface default
+        java.time.temporal.ValueRange hours = java.time.temporal.ValueRange.of(0, 23);
+        assertEquals("LocalTime", hours, java.time.LocalTime.of(3, 4).range(ChronoField.HOUR_OF_DAY));
+        assertEquals("LocalDateTime", hours, java.time.LocalDateTime.of(2020, 1, 2, 3, 4).range(ChronoField.HOUR_OF_DAY));
+    }
+
+    public void testArraysSpliterator() {
+        assertEquals("size", Long.valueOf(2), Long.valueOf(java.util.Arrays.spliterator(new int[] {2, 1}).estimateSize()));
+        assertTrue("asList ordered", java.util.Arrays.asList("b", "a").spliterator().hasCharacteristics(java.util.Spliterator.ORDERED));
+    }
 }

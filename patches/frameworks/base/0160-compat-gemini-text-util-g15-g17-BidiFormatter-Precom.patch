@@ -1,0 +1,740 @@
+From 39b1e8987d24eb0f90fc3303bfea2f7736ac8030 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Tue, 15 Dec 2026 14:04:07 +0300
+Subject: [PATCH] compat(gemini): text-util-g15-g17 (BidiFormatter,
+ PrecomputedText+Params, TtsSpan+13 builders, Bullet/QuoteSpan,
+ *KeyListener(Locale), Linkify 6-arg)
+
+Change-Id: I0e2e51f0edd62ba0087721f95f130e96de44b081
+---
+ core/java/android/text/BidiFormatter.java     | 134 +++++++++--
+ core/java/android/text/PrecomputedText.java   | 104 ++++++---
+ .../android/text/method/DateKeyListener.java  |   2 +-
+ .../text/method/DateTimeKeyListener.java      |   2 +-
+ .../text/method/DigitsKeyListener.java        |   6 +-
+ .../android/text/method/TimeKeyListener.java  |   2 +-
+ core/java/android/text/style/BulletSpan.java  |   6 +-
+ core/java/android/text/style/QuoteSpan.java   |   6 +-
+ core/java/android/text/style/TtsSpan.java     | 211 ++++++++++--------
+ core/java/android/text/util/Linkify.java      |  36 ++-
+ 10 files changed, 352 insertions(+), 157 deletions(-)
+
+diff --git a/core/java/android/text/BidiFormatter.java b/core/java/android/text/BidiFormatter.java
+index 9da20c11..2342ed5f 100644
+--- a/core/java/android/text/BidiFormatter.java
++++ b/core/java/android/text/BidiFormatter.java
+@@ -3,34 +3,124 @@
+ package android.text;
+ 
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [compat stub]: Android API class added after 4.2.2, full directional formatting (see scripts/api-stubgen-classes.py).
+  * @hide
+  */
+ public final class BidiFormatter {
+-    public static android.text.BidiFormatter getInstance() { return null; }
+-    public static android.text.BidiFormatter getInstance(boolean p0) { return null; }
+-    public static android.text.BidiFormatter getInstance(java.util.Locale p0) { return null; }
+-    public boolean getStereoReset() { return false; }
+-    public boolean isRtl(String p0) { return false; }
+-    public boolean isRtl(CharSequence p0) { return false; }
+-    public boolean isRtlContext() { return false; }
+-    public String unicodeWrap(String p0, android.text.TextDirectionHeuristic p1, boolean p2) { return null; }
+-    public CharSequence unicodeWrap(CharSequence p0, android.text.TextDirectionHeuristic p1, boolean p2) { return null; }
+-    public String unicodeWrap(String p0, android.text.TextDirectionHeuristic p1) { return null; }
+-    public CharSequence unicodeWrap(CharSequence p0, android.text.TextDirectionHeuristic p1) { return null; }
+-    public String unicodeWrap(String p0, boolean p1) { return null; }
+-    public CharSequence unicodeWrap(CharSequence p0, boolean p1) { return null; }
+-    public String unicodeWrap(String p0) { return null; }
+-    public CharSequence unicodeWrap(CharSequence p0) { return null; }
++    private static final int FLAG_STEREO_RESET = 2;
++    private static final char LRM = '‎';
++    private static final char RLM = '‏';
++    private static final char LRE = '‪';
++    private static final char RLE = '‫';
++    private static final char PDF = '‬';
++    private static final BidiFormatter DEFAULT_LTR_INSTANCE = new BidiFormatter(false, FLAG_STEREO_RESET, TextDirectionHeuristics.FIRSTSTRONG_LTR);
++    private static final BidiFormatter DEFAULT_RTL_INSTANCE = new BidiFormatter(true, FLAG_STEREO_RESET, TextDirectionHeuristics.FIRSTSTRONG_LTR);
++
++    private final boolean mIsRtlContext;
++    private final int mFlags;
++    private final TextDirectionHeuristic mDefaultTextDirectionHeuristic;
++
++    private BidiFormatter(boolean isRtlContext, int flags, TextDirectionHeuristic heuristic) {
++        mIsRtlContext = isRtlContext;
++        mFlags = flags;
++        mDefaultTextDirectionHeuristic = heuristic != null ? heuristic : TextDirectionHeuristics.FIRSTSTRONG_LTR;
++    }
++
++    private static boolean isRtlLocale(java.util.Locale locale) {
++        return TextUtils.getLayoutDirectionFromLocale(locale) == android.view.View.LAYOUT_DIRECTION_RTL;
++    }
++
++    public static android.text.BidiFormatter getInstance() { return getInstance(java.util.Locale.getDefault()); }
++    public static android.text.BidiFormatter getInstance(boolean p0) { return p0 ? DEFAULT_RTL_INSTANCE : DEFAULT_LTR_INSTANCE; }
++    public static android.text.BidiFormatter getInstance(java.util.Locale p0) { return isRtlLocale(p0) ? DEFAULT_RTL_INSTANCE : DEFAULT_LTR_INSTANCE; }
++    public boolean getStereoReset() { return (mFlags & FLAG_STEREO_RESET) != 0; }
++    public boolean isRtl(String p0) { return isRtl((CharSequence) p0); }
++    public boolean isRtl(CharSequence p0) {
++        if (p0 == null) return false;
++        return mDefaultTextDirectionHeuristic.isRtl(p0, 0, p0.length());
++    }
++    public boolean isRtlContext() { return mIsRtlContext; }
++
++    private String markBefore(CharSequence str, TextDirectionHeuristic heuristic) {
++        boolean isRtl = heuristic.isRtl(str, 0, str.length());
++        if (!mIsRtlContext && (isRtl || getExitDir(str) == 1)) return String.valueOf(LRM);
++        if (mIsRtlContext && (!isRtl || getExitDir(str) == -1)) return String.valueOf(RLM);
++        return "";
++    }
++    private String markAfter(CharSequence str, TextDirectionHeuristic heuristic) {
++        boolean isRtl = heuristic.isRtl(str, 0, str.length());
++        if (!mIsRtlContext && (isRtl || getEntryDir(str) == 1)) return String.valueOf(LRM);
++        if (mIsRtlContext && (!isRtl || getEntryDir(str) == -1)) return String.valueOf(RLM);
++        return "";
++    }
++    private static int getEntryDir(CharSequence s) {
++        for (int i = 0; i < s.length(); i++) {
++            byte d = Character.getDirectionality(s.charAt(i));
++            if (d == Character.DIRECTIONALITY_LEFT_TO_RIGHT) return -1;
++            if (d == Character.DIRECTIONALITY_RIGHT_TO_LEFT || d == Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC) return 1;
++        }
++        return 0;
++    }
++    private static int getExitDir(CharSequence s) {
++        for (int i = s.length() - 1; i >= 0; i--) {
++            byte d = Character.getDirectionality(s.charAt(i));
++            if (d == Character.DIRECTIONALITY_LEFT_TO_RIGHT) return -1;
++            if (d == Character.DIRECTIONALITY_RIGHT_TO_LEFT || d == Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC) return 1;
++        }
++        return 0;
++    }
++
++    public String unicodeWrap(String p0, android.text.TextDirectionHeuristic p1, boolean p2) {
++        if (p0 == null) return null;
++        return unicodeWrap((CharSequence) p0, p1, p2).toString();
++    }
++    public CharSequence unicodeWrap(CharSequence p0, android.text.TextDirectionHeuristic p1, boolean p2) {
++        if (p0 == null) return null;
++        TextDirectionHeuristic h = p1 != null ? p1 : mDefaultTextDirectionHeuristic;
++        boolean isRtl = h.isRtl(p0, 0, p0.length());
++        SpannableStringBuilder result = new SpannableStringBuilder();
++        if (getStereoReset() && p2) {
++            result.append(markBefore(p0, isRtl ? TextDirectionHeuristics.RTL : TextDirectionHeuristics.LTR));
++        }
++        if (isRtl != mIsRtlContext) {
++            result.append(isRtl ? RLE : LRE);
++            result.append(p0);
++            result.append(PDF);
++        } else {
++            result.append(p0);
++        }
++        if (p2) {
++            result.append(markAfter(p0, isRtl ? TextDirectionHeuristics.RTL : TextDirectionHeuristics.LTR));
++        }
++        return result;
++    }
++    public String unicodeWrap(String p0, android.text.TextDirectionHeuristic p1) { return unicodeWrap(p0, p1, true); }
++    public CharSequence unicodeWrap(CharSequence p0, android.text.TextDirectionHeuristic p1) { return unicodeWrap(p0, p1, true); }
++    public String unicodeWrap(String p0, boolean p1) { return unicodeWrap(p0, mDefaultTextDirectionHeuristic, p1); }
++    public CharSequence unicodeWrap(CharSequence p0, boolean p1) { return unicodeWrap(p0, mDefaultTextDirectionHeuristic, p1); }
++    public String unicodeWrap(String p0) { return unicodeWrap(p0, mDefaultTextDirectionHeuristic, true); }
++    public CharSequence unicodeWrap(CharSequence p0) { return unicodeWrap(p0, mDefaultTextDirectionHeuristic, true); }
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static final class Builder {
+-        public Builder() { }
+-        public Builder(boolean p0) { }
+-        public Builder(java.util.Locale p0) { }
+-        public android.text.BidiFormatter build() { return null; }
+-        public android.text.BidiFormatter.Builder setTextDirectionHeuristic(android.text.TextDirectionHeuristic p0) { return this; }
+-        public android.text.BidiFormatter.Builder stereoReset(boolean p0) { return this; }
++        private boolean mIsRtlContext;
++        private int mFlags = FLAG_STEREO_RESET;
++        private TextDirectionHeuristic mHeuristic = TextDirectionHeuristics.FIRSTSTRONG_LTR;
++        public Builder() { initialize(isRtlLocale(java.util.Locale.getDefault())); }
++        public Builder(boolean p0) { initialize(p0); }
++        public Builder(java.util.Locale p0) { initialize(isRtlLocale(p0)); }
++        private void initialize(boolean isRtlContext) { mIsRtlContext = isRtlContext; }
++        public android.text.BidiFormatter build() {
++            if (mFlags == FLAG_STEREO_RESET && mHeuristic == TextDirectionHeuristics.FIRSTSTRONG_LTR) {
++                return mIsRtlContext ? DEFAULT_RTL_INSTANCE : DEFAULT_LTR_INSTANCE;
++            }
++            return new BidiFormatter(mIsRtlContext, mFlags, mHeuristic);
++        }
++        public android.text.BidiFormatter.Builder setTextDirectionHeuristic(android.text.TextDirectionHeuristic p0) { mHeuristic = p0; return this; }
++        public android.text.BidiFormatter.Builder stereoReset(boolean p0) {
++            if (p0) mFlags |= FLAG_STEREO_RESET; else mFlags &= ~FLAG_STEREO_RESET;
++            return this;
++        }
+     }
+ }
+diff --git a/core/java/android/text/PrecomputedText.java b/core/java/android/text/PrecomputedText.java
+index fed4ff6e..508f5c1e 100644
+--- a/core/java/android/text/PrecomputedText.java
++++ b/core/java/android/text/PrecomputedText.java
+@@ -3,45 +3,93 @@
+ package android.text;
+ 
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [compat stub]: Android API class added after 4.2.2, SpannableString-backed wrapper (see scripts/api-stubgen-classes.py).
+  * @hide
+  */
+ public class PrecomputedText implements android.text.Spannable {
+-    public char charAt(int p0) { return 0; }
+-    public static android.text.PrecomputedText create(CharSequence p0, android.text.PrecomputedText.Params p1) { return null; }
+-    public void getBounds(int p0, int p1, android.graphics.Rect p2) {  }
+-    public int getParagraphCount() { return 0; }
+-    public int getParagraphEnd(int p0) { return 0; }
+-    public int getParagraphStart(int p0) { return 0; }
+-    public android.text.PrecomputedText.Params getParams() { return null; }
+-    public int getSpanEnd(Object p0) { return 0; }
+-    public int getSpanFlags(Object p0) { return 0; }
+-    public int getSpanStart(Object p0) { return 0; }
+-    public <T> T[] getSpans(int p0, int p1, Class<T> p2) { return null; }
+-    public float getWidth(int p0, int p1) { return 0; }
+-    public int length() { return 0; }
+-    public int nextSpanTransition(int p0, int p1, Class p2) { return 0; }
+-    public void removeSpan(Object p0) {  }
+-    public void setSpan(Object p0, int p1, int p2, int p3) {  }
+-    public CharSequence subSequence(int p0, int p1) { return null; }
++    private final SpannableString mText;
++    private final Params mParams;
++    private final int[] mParagraphEnds;
++
++    private PrecomputedText(CharSequence text, Params params) {
++        mText = new SpannableString(text != null ? text : "");
++        mParams = params;
++        java.util.List<Integer> ends = new java.util.ArrayList<Integer>();
++        int len = mText.length();
++        for (int i = 0; i < len; i++) {
++            if (mText.charAt(i) == '\n') ends.add(i + 1);
++        }
++        if (len == 0 || mText.charAt(len - 1) != '\n') ends.add(len);
++        mParagraphEnds = new int[ends.size()];
++        for (int i = 0; i < mParagraphEnds.length; i++) mParagraphEnds[i] = ends.get(i).intValue();
++    }
++
++    public char charAt(int p0) { return mText.charAt(p0); }
++    public static android.text.PrecomputedText create(CharSequence p0, android.text.PrecomputedText.Params p1) {
++        return new PrecomputedText(p0, p1);
++    }
++    public void getBounds(int p0, int p1, android.graphics.Rect p2) {
++        if (p2 == null) return;
++        if (mParams != null && mParams.getTextPaint() != null) {
++            mParams.getTextPaint().getTextBounds(mText.toString(), p0, p1, p2);
++        } else {
++            p2.setEmpty();
++        }
++    }
++    public int getParagraphCount() { return mParagraphEnds.length; }
++    public int getParagraphEnd(int p0) { return mParagraphEnds[p0]; }
++    public int getParagraphStart(int p0) { return p0 == 0 ? 0 : mParagraphEnds[p0 - 1]; }
++    public android.text.PrecomputedText.Params getParams() { return mParams; }
++    public int getSpanEnd(Object p0) { return mText.getSpanEnd(p0); }
++    public int getSpanFlags(Object p0) { return mText.getSpanFlags(p0); }
++    public int getSpanStart(Object p0) { return mText.getSpanStart(p0); }
++    public <T> T[] getSpans(int p0, int p1, Class<T> p2) { return mText.getSpans(p0, p1, p2); }
++    public float getWidth(int p0, int p1) {
++        if (mParams != null && mParams.getTextPaint() != null) {
++            return mParams.getTextPaint().measureText(mText, p0, p1);
++        }
++        return 0f;
++    }
++    public int length() { return mText.length(); }
++    public int nextSpanTransition(int p0, int p1, Class p2) { return mText.nextSpanTransition(p0, p1, p2); }
++    public void removeSpan(Object p0) { mText.removeSpan(p0); }
++    public void setSpan(Object p0, int p1, int p2, int p3) { mText.setSpan(p0, p1, p2, p3); }
++    public CharSequence subSequence(int p0, int p1) { return mText.subSequence(p0, p1); }
++    public String toString() { return mText.toString(); }
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static final class Params {
+-        public int getBreakStrategy() { return 0; }
+-        public int getHyphenationFrequency() { return 0; }
+-        public android.text.TextDirectionHeuristic getTextDirection() { return null; }
+-        public android.text.TextPaint getTextPaint() { return null; }
++        private final TextPaint mPaint;
++        private final TextDirectionHeuristic mTextDir;
++        private final int mBreakStrategy;
++        private final int mHyphenationFrequency;
++        private Params(TextPaint paint, TextDirectionHeuristic textDir, int breakStrategy, int hyphenationFrequency) {
++            mPaint = paint; mTextDir = textDir; mBreakStrategy = breakStrategy; mHyphenationFrequency = hyphenationFrequency;
++        }
++        public int getBreakStrategy() { return mBreakStrategy; }
++        public int getHyphenationFrequency() { return mHyphenationFrequency; }
++        public android.text.TextDirectionHeuristic getTextDirection() { return mTextDir; }
++        public android.text.TextPaint getTextPaint() { return mPaint; }
+         /**
+          * jbr [compat stub]. @hide
+          */
+         public static class Builder {
+-            public Builder(android.text.TextPaint p0) { }
+-            public Builder(android.text.PrecomputedText.Params p0) { }
+-            public android.text.PrecomputedText.Params build() { return null; }
+-            public android.text.PrecomputedText.Params.Builder setBreakStrategy(int p0) { return this; }
+-            public android.text.PrecomputedText.Params.Builder setHyphenationFrequency(int p0) { return this; }
+-            public android.text.PrecomputedText.Params.Builder setTextDirection(android.text.TextDirectionHeuristic p0) { return this; }
++            private final TextPaint mPaint;
++            private int mBreakStrategy = 1;
++            private int mHyphenationFrequency = 1;
++            private TextDirectionHeuristic mTextDir = TextDirectionHeuristics.FIRSTSTRONG_LTR;
++            public Builder(android.text.TextPaint p0) { mPaint = p0; }
++            public Builder(android.text.PrecomputedText.Params p0) {
++                mPaint = p0.getTextPaint();
++                mBreakStrategy = p0.getBreakStrategy();
++                mHyphenationFrequency = p0.getHyphenationFrequency();
++                mTextDir = p0.getTextDirection();
++            }
++            public android.text.PrecomputedText.Params build() { return new Params(mPaint, mTextDir, mBreakStrategy, mHyphenationFrequency); }
++            public android.text.PrecomputedText.Params.Builder setBreakStrategy(int p0) { mBreakStrategy = p0; return this; }
++            public android.text.PrecomputedText.Params.Builder setHyphenationFrequency(int p0) { mHyphenationFrequency = p0; return this; }
++            public android.text.PrecomputedText.Params.Builder setTextDirection(android.text.TextDirectionHeuristic p0) { mTextDir = p0; return this; }
+         }
+     }
+ }
+diff --git a/core/java/android/text/method/DateKeyListener.java b/core/java/android/text/method/DateKeyListener.java
+index 8d9ce881..d67cd242 100644
+--- a/core/java/android/text/method/DateKeyListener.java
++++ b/core/java/android/text/method/DateKeyListener.java
+@@ -114,6 +114,6 @@ public class DateKeyListener extends NumberKeyListener
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static android.text.method.DateKeyListener getInstance(java.util.Locale p0) { return null; }
++    public static android.text.method.DateKeyListener getInstance(java.util.Locale p0) { return getInstance(); }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/text/method/DateTimeKeyListener.java b/core/java/android/text/method/DateTimeKeyListener.java
+index fe854f66..87e573e2 100644
+--- a/core/java/android/text/method/DateTimeKeyListener.java
++++ b/core/java/android/text/method/DateTimeKeyListener.java
+@@ -114,6 +114,6 @@ public class DateTimeKeyListener extends NumberKeyListener
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static android.text.method.DateTimeKeyListener getInstance(java.util.Locale p0) { return null; }
++    public static android.text.method.DateTimeKeyListener getInstance(java.util.Locale p0) { return getInstance(); }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/text/method/DigitsKeyListener.java b/core/java/android/text/method/DigitsKeyListener.java
+index be261767..7aa39195 100644
+--- a/core/java/android/text/method/DigitsKeyListener.java
++++ b/core/java/android/text/method/DigitsKeyListener.java
+@@ -274,11 +274,11 @@ public class DigitsKeyListener extends NumberKeyListener
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static android.text.method.DigitsKeyListener getInstance(java.util.Locale p0) { return null; }
++    public static android.text.method.DigitsKeyListener getInstance(java.util.Locale p0) { return getInstance(); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, delegates to non-locale overload.
+      * @hide
+      */
+-    public static android.text.method.DigitsKeyListener getInstance(java.util.Locale p0, boolean p1, boolean p2) { return null; }
++    public static android.text.method.DigitsKeyListener getInstance(java.util.Locale p0, boolean p1, boolean p2) { return getInstance(p1, p2); }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/text/method/TimeKeyListener.java b/core/java/android/text/method/TimeKeyListener.java
+index 98de035a..9c79e06e 100644
+--- a/core/java/android/text/method/TimeKeyListener.java
++++ b/core/java/android/text/method/TimeKeyListener.java
+@@ -114,6 +114,6 @@ public class TimeKeyListener extends NumberKeyListener
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static android.text.method.TimeKeyListener getInstance(java.util.Locale p0) { return null; }
++    public static android.text.method.TimeKeyListener getInstance(java.util.Locale p0) { return getInstance(); }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/text/style/BulletSpan.java b/core/java/android/text/style/BulletSpan.java
+index bfe2d965..b1090ab2 100644
+--- a/core/java/android/text/style/BulletSpan.java
++++ b/core/java/android/text/style/BulletSpan.java
+@@ -172,11 +172,11 @@ public class BulletSpan implements LeadingMarginSpan, ParcelableSpan {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int getBulletRadius() { return 0; }
++    public int getBulletRadius() { return BULLET_RADIUS; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, returns mGapWidth.
+      * @hide
+      */
+-    public int getGapWidth() { return 0; }
++    public int getGapWidth() { return mGapWidth; }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/text/style/QuoteSpan.java b/core/java/android/text/style/QuoteSpan.java
+index 98a8a4dc..ee572600 100644
+--- a/core/java/android/text/style/QuoteSpan.java
++++ b/core/java/android/text/style/QuoteSpan.java
+@@ -133,11 +133,11 @@ public class QuoteSpan implements LeadingMarginSpan, ParcelableSpan {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int getGapWidth() { return 0; }
++    public int getGapWidth() { return GAP_WIDTH; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, returns STRIPE_WIDTH.
+      * @hide
+      */
+-    public int getStripeWidth() { return 0; }
++    public int getStripeWidth() { return STRIPE_WIDTH; }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/text/style/TtsSpan.java b/core/java/android/text/style/TtsSpan.java
+index 90856542..931a07bf 100644
+--- a/core/java/android/text/style/TtsSpan.java
++++ b/core/java/android/text/style/TtsSpan.java
+@@ -87,172 +87,199 @@ public class TtsSpan implements android.text.ParcelableSpan {
+     public static final int WEEKDAY_THURSDAY = 5;
+     public static final int WEEKDAY_TUESDAY = 3;
+     public static final int WEEKDAY_WEDNESDAY = 4;
+-    public TtsSpan(String p0, android.os.PersistableBundle p1) { }
+-    public TtsSpan(android.os.Parcel p0) { }
++    private final String mType;
++    private final android.os.PersistableBundle mArgs;
++
++    public TtsSpan(String p0, android.os.PersistableBundle p1) {
++        mType = p0;
++        mArgs = p1 != null ? p1 : new android.os.PersistableBundle();
++    }
++    public TtsSpan(android.os.Parcel p0) {
++        mType = p0.readString();
++        mArgs = p0.readPersistableBundle();
++    }
+     public int describeContents() { return 0; }
+-    public android.os.PersistableBundle getArgs() { return null; }
+-    public int getSpanTypeId() { return 0; }
+-    public String getType() { return null; }
+-    public void writeToParcel(android.os.Parcel p0, int p1) {  }
++    public android.os.PersistableBundle getArgs() { return mArgs; }
++    public int getSpanTypeId() { return 24; }
++    public String getType() { return mType; }
++    public void writeToParcel(android.os.Parcel p0, int p1) {
++        p0.writeString(mType);
++        p0.writePersistableBundle(mArgs);
++    }
+     /**
+      * jbr [compat stub]. @hide
+      */
++    @SuppressWarnings("unchecked")
+     public static class Builder<C extends android.text.style.TtsSpan.Builder<?>> {
+-        public Builder(String p0) { }
+-        public android.text.style.TtsSpan build() { return null; }
+-        public C setIntArgument(String p0, int p1) { return null; }
+-        public C setLongArgument(String p0, long p1) { return null; }
+-        public C setStringArgument(String p0, String p1) { return null; }
++        private final String mType;
++        private final android.os.PersistableBundle mArgs = new android.os.PersistableBundle();
++        public Builder(String p0) { mType = p0; }
++        public android.text.style.TtsSpan build() { return new TtsSpan(mType, new android.os.PersistableBundle(mArgs)); }
++        public C setIntArgument(String p0, int p1) { mArgs.putInt(p0, p1); return (C) this; }
++        public C setLongArgument(String p0, long p1) { mArgs.putLong(p0, p1); return (C) this; }
++        public C setStringArgument(String p0, String p1) { mArgs.putString(p0, p1); return (C) this; }
+     }
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static class CardinalBuilder extends android.text.style.TtsSpan.SemioticClassBuilder<android.text.style.TtsSpan.CardinalBuilder> {
+-        public CardinalBuilder() { super((String) null); }
+-        public CardinalBuilder(long p0) { super((String) null); }
+-        public CardinalBuilder(String p0) { super((String) null); }
+-        public android.text.style.TtsSpan.CardinalBuilder setNumber(long p0) { return this; }
+-        public android.text.style.TtsSpan.CardinalBuilder setNumber(String p0) { return this; }
++        public CardinalBuilder() { super(TYPE_CARDINAL); }
++        public CardinalBuilder(long p0) { this(); setNumber(p0); }
++        public CardinalBuilder(String p0) { this(); setNumber(p0); }
++        public android.text.style.TtsSpan.CardinalBuilder setNumber(long p0) { return setNumber(String.valueOf(p0)); }
++        public android.text.style.TtsSpan.CardinalBuilder setNumber(String p0) { return setStringArgument(ARG_NUMBER, p0); }
+     }
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static class DateBuilder extends android.text.style.TtsSpan.SemioticClassBuilder<android.text.style.TtsSpan.DateBuilder> {
+-        public DateBuilder() { super((String) null); }
+-        public DateBuilder(Integer p0, Integer p1, Integer p2, Integer p3) { super((String) null); }
+-        public android.text.style.TtsSpan.DateBuilder setDay(int p0) { return this; }
+-        public android.text.style.TtsSpan.DateBuilder setMonth(int p0) { return this; }
+-        public android.text.style.TtsSpan.DateBuilder setWeekday(int p0) { return this; }
+-        public android.text.style.TtsSpan.DateBuilder setYear(int p0) { return this; }
++        public DateBuilder() { super(TYPE_DATE); }
++        public DateBuilder(Integer p0, Integer p1, Integer p2, Integer p3) {
++            this();
++            if (p0 != null) setWeekday(p0.intValue());
++            if (p1 != null) setDay(p1.intValue());
++            if (p2 != null) setMonth(p2.intValue());
++            if (p3 != null) setYear(p3.intValue());
++        }
++        public android.text.style.TtsSpan.DateBuilder setDay(int p0) { return setIntArgument(ARG_DAY, p0); }
++        public android.text.style.TtsSpan.DateBuilder setMonth(int p0) { return setIntArgument(ARG_MONTH, p0); }
++        public android.text.style.TtsSpan.DateBuilder setWeekday(int p0) { return setIntArgument(ARG_WEEKDAY, p0); }
++        public android.text.style.TtsSpan.DateBuilder setYear(int p0) { return setIntArgument(ARG_YEAR, p0); }
+     }
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static class DecimalBuilder extends android.text.style.TtsSpan.SemioticClassBuilder<android.text.style.TtsSpan.DecimalBuilder> {
+-        public DecimalBuilder() { super((String) null); }
+-        public DecimalBuilder(double p0, int p1, int p2) { super((String) null); }
+-        public DecimalBuilder(String p0, String p1) { super((String) null); }
+-        public android.text.style.TtsSpan.DecimalBuilder setArgumentsFromDouble(double p0, int p1, int p2) { return this; }
+-        public android.text.style.TtsSpan.DecimalBuilder setFractionalPart(String p0) { return this; }
+-        public android.text.style.TtsSpan.DecimalBuilder setIntegerPart(long p0) { return this; }
+-        public android.text.style.TtsSpan.DecimalBuilder setIntegerPart(String p0) { return this; }
++        public DecimalBuilder() { super(TYPE_DECIMAL); }
++        public DecimalBuilder(double p0, int p1, int p2) { this(); setArgumentsFromDouble(p0, p1, p2); }
++        public DecimalBuilder(String p0, String p1) { this(); setIntegerPart(p0); setFractionalPart(p1); }
++        public android.text.style.TtsSpan.DecimalBuilder setArgumentsFromDouble(double p0, int p1, int p2) {
++            String s = String.valueOf(p0);
++            int dot = s.indexOf('.');
++            if (dot >= 0) { setIntegerPart(s.substring(0, dot)); setFractionalPart(s.substring(dot + 1)); }
++            else { setIntegerPart(s); }
++            return this;
++        }
++        public android.text.style.TtsSpan.DecimalBuilder setFractionalPart(String p0) { return setStringArgument(ARG_FRACTIONAL_PART, p0); }
++        public android.text.style.TtsSpan.DecimalBuilder setIntegerPart(long p0) { return setIntegerPart(String.valueOf(p0)); }
++        public android.text.style.TtsSpan.DecimalBuilder setIntegerPart(String p0) { return setStringArgument(ARG_INTEGER_PART, p0); }
+     }
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static class DigitsBuilder extends android.text.style.TtsSpan.SemioticClassBuilder<android.text.style.TtsSpan.DigitsBuilder> {
+-        public DigitsBuilder() { super((String) null); }
+-        public DigitsBuilder(String p0) { super((String) null); }
+-        public android.text.style.TtsSpan.DigitsBuilder setDigits(String p0) { return this; }
++        public DigitsBuilder() { super(TYPE_DIGITS); }
++        public DigitsBuilder(String p0) { this(); setDigits(p0); }
++        public android.text.style.TtsSpan.DigitsBuilder setDigits(String p0) { return setStringArgument(ARG_DIGITS, p0); }
+     }
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static class ElectronicBuilder extends android.text.style.TtsSpan.SemioticClassBuilder<android.text.style.TtsSpan.ElectronicBuilder> {
+-        public ElectronicBuilder() { super((String) null); }
+-        public android.text.style.TtsSpan.ElectronicBuilder setDomain(String p0) { return this; }
+-        public android.text.style.TtsSpan.ElectronicBuilder setEmailArguments(String p0, String p1) { return this; }
+-        public android.text.style.TtsSpan.ElectronicBuilder setFragmentId(String p0) { return this; }
+-        public android.text.style.TtsSpan.ElectronicBuilder setPassword(String p0) { return this; }
+-        public android.text.style.TtsSpan.ElectronicBuilder setPath(String p0) { return this; }
+-        public android.text.style.TtsSpan.ElectronicBuilder setPort(int p0) { return this; }
+-        public android.text.style.TtsSpan.ElectronicBuilder setProtocol(String p0) { return this; }
+-        public android.text.style.TtsSpan.ElectronicBuilder setQueryString(String p0) { return this; }
+-        public android.text.style.TtsSpan.ElectronicBuilder setUsername(String p0) { return this; }
++        public ElectronicBuilder() { super(TYPE_ELECTRONIC); }
++        public android.text.style.TtsSpan.ElectronicBuilder setDomain(String p0) { return setStringArgument(ARG_DOMAIN, p0); }
++        public android.text.style.TtsSpan.ElectronicBuilder setEmailArguments(String p0, String p1) { return setUsername(p0).setDomain(p1); }
++        public android.text.style.TtsSpan.ElectronicBuilder setFragmentId(String p0) { return setStringArgument(ARG_FRAGMENT_ID, p0); }
++        public android.text.style.TtsSpan.ElectronicBuilder setPassword(String p0) { return setStringArgument(ARG_PASSWORD, p0); }
++        public android.text.style.TtsSpan.ElectronicBuilder setPath(String p0) { return setStringArgument(ARG_PATH, p0); }
++        public android.text.style.TtsSpan.ElectronicBuilder setPort(int p0) { return setIntArgument(ARG_PORT, p0); }
++        public android.text.style.TtsSpan.ElectronicBuilder setProtocol(String p0) { return setStringArgument(ARG_PROTOCOL, p0); }
++        public android.text.style.TtsSpan.ElectronicBuilder setQueryString(String p0) { return setStringArgument(ARG_QUERY_STRING, p0); }
++        public android.text.style.TtsSpan.ElectronicBuilder setUsername(String p0) { return setStringArgument(ARG_USERNAME, p0); }
+     }
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static class FractionBuilder extends android.text.style.TtsSpan.SemioticClassBuilder<android.text.style.TtsSpan.FractionBuilder> {
+-        public FractionBuilder() { super((String) null); }
+-        public FractionBuilder(long p0, long p1, long p2) { super((String) null); }
+-        public android.text.style.TtsSpan.FractionBuilder setDenominator(long p0) { return this; }
+-        public android.text.style.TtsSpan.FractionBuilder setDenominator(String p0) { return this; }
+-        public android.text.style.TtsSpan.FractionBuilder setIntegerPart(long p0) { return this; }
+-        public android.text.style.TtsSpan.FractionBuilder setIntegerPart(String p0) { return this; }
+-        public android.text.style.TtsSpan.FractionBuilder setNumerator(long p0) { return this; }
+-        public android.text.style.TtsSpan.FractionBuilder setNumerator(String p0) { return this; }
++        public FractionBuilder() { super(TYPE_FRACTION); }
++        public FractionBuilder(long p0, long p1, long p2) { this(); setIntegerPart(p0); setNumerator(p1); setDenominator(p2); }
++        public android.text.style.TtsSpan.FractionBuilder setDenominator(long p0) { return setDenominator(String.valueOf(p0)); }
++        public android.text.style.TtsSpan.FractionBuilder setDenominator(String p0) { return setStringArgument(ARG_DENOMINATOR, p0); }
++        public android.text.style.TtsSpan.FractionBuilder setIntegerPart(long p0) { return setIntegerPart(String.valueOf(p0)); }
++        public android.text.style.TtsSpan.FractionBuilder setIntegerPart(String p0) { return setStringArgument(ARG_INTEGER_PART, p0); }
++        public android.text.style.TtsSpan.FractionBuilder setNumerator(long p0) { return setNumerator(String.valueOf(p0)); }
++        public android.text.style.TtsSpan.FractionBuilder setNumerator(String p0) { return setStringArgument(ARG_NUMERATOR, p0); }
+     }
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static class MeasureBuilder extends android.text.style.TtsSpan.SemioticClassBuilder<android.text.style.TtsSpan.MeasureBuilder> {
+-        public MeasureBuilder() { super((String) null); }
+-        public android.text.style.TtsSpan.MeasureBuilder setDenominator(long p0) { return this; }
+-        public android.text.style.TtsSpan.MeasureBuilder setDenominator(String p0) { return this; }
+-        public android.text.style.TtsSpan.MeasureBuilder setFractionalPart(String p0) { return this; }
+-        public android.text.style.TtsSpan.MeasureBuilder setIntegerPart(long p0) { return this; }
+-        public android.text.style.TtsSpan.MeasureBuilder setIntegerPart(String p0) { return this; }
+-        public android.text.style.TtsSpan.MeasureBuilder setNumber(long p0) { return this; }
+-        public android.text.style.TtsSpan.MeasureBuilder setNumber(String p0) { return this; }
+-        public android.text.style.TtsSpan.MeasureBuilder setNumerator(long p0) { return this; }
+-        public android.text.style.TtsSpan.MeasureBuilder setNumerator(String p0) { return this; }
+-        public android.text.style.TtsSpan.MeasureBuilder setUnit(String p0) { return this; }
++        public MeasureBuilder() { super(TYPE_MEASURE); }
++        public android.text.style.TtsSpan.MeasureBuilder setDenominator(long p0) { return setDenominator(String.valueOf(p0)); }
++        public android.text.style.TtsSpan.MeasureBuilder setDenominator(String p0) { return setStringArgument(ARG_DENOMINATOR, p0); }
++        public android.text.style.TtsSpan.MeasureBuilder setFractionalPart(String p0) { return setStringArgument(ARG_FRACTIONAL_PART, p0); }
++        public android.text.style.TtsSpan.MeasureBuilder setIntegerPart(long p0) { return setIntegerPart(String.valueOf(p0)); }
++        public android.text.style.TtsSpan.MeasureBuilder setIntegerPart(String p0) { return setStringArgument(ARG_INTEGER_PART, p0); }
++        public android.text.style.TtsSpan.MeasureBuilder setNumber(long p0) { return setNumber(String.valueOf(p0)); }
++        public android.text.style.TtsSpan.MeasureBuilder setNumber(String p0) { return setStringArgument(ARG_NUMBER, p0); }
++        public android.text.style.TtsSpan.MeasureBuilder setNumerator(long p0) { return setNumerator(String.valueOf(p0)); }
++        public android.text.style.TtsSpan.MeasureBuilder setNumerator(String p0) { return setStringArgument(ARG_NUMERATOR, p0); }
++        public android.text.style.TtsSpan.MeasureBuilder setUnit(String p0) { return setStringArgument(ARG_UNIT, p0); }
+     }
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static class MoneyBuilder extends android.text.style.TtsSpan.SemioticClassBuilder<android.text.style.TtsSpan.MoneyBuilder> {
+-        public MoneyBuilder() { super((String) null); }
+-        public android.text.style.TtsSpan.MoneyBuilder setCurrency(String p0) { return this; }
+-        public android.text.style.TtsSpan.MoneyBuilder setFractionalPart(String p0) { return this; }
+-        public android.text.style.TtsSpan.MoneyBuilder setIntegerPart(long p0) { return this; }
+-        public android.text.style.TtsSpan.MoneyBuilder setIntegerPart(String p0) { return this; }
+-        public android.text.style.TtsSpan.MoneyBuilder setQuantity(String p0) { return this; }
++        public MoneyBuilder() { super(TYPE_MONEY); }
++        public android.text.style.TtsSpan.MoneyBuilder setCurrency(String p0) { return setStringArgument(ARG_CURRENCY, p0); }
++        public android.text.style.TtsSpan.MoneyBuilder setFractionalPart(String p0) { return setStringArgument(ARG_FRACTIONAL_PART, p0); }
++        public android.text.style.TtsSpan.MoneyBuilder setIntegerPart(long p0) { return setIntegerPart(String.valueOf(p0)); }
++        public android.text.style.TtsSpan.MoneyBuilder setIntegerPart(String p0) { return setStringArgument(ARG_INTEGER_PART, p0); }
++        public android.text.style.TtsSpan.MoneyBuilder setQuantity(String p0) { return setStringArgument(ARG_QUANTITY, p0); }
+     }
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static class OrdinalBuilder extends android.text.style.TtsSpan.SemioticClassBuilder<android.text.style.TtsSpan.OrdinalBuilder> {
+-        public OrdinalBuilder() { super((String) null); }
+-        public OrdinalBuilder(long p0) { super((String) null); }
+-        public OrdinalBuilder(String p0) { super((String) null); }
+-        public android.text.style.TtsSpan.OrdinalBuilder setNumber(long p0) { return this; }
+-        public android.text.style.TtsSpan.OrdinalBuilder setNumber(String p0) { return this; }
++        public OrdinalBuilder() { super(TYPE_ORDINAL); }
++        public OrdinalBuilder(long p0) { this(); setNumber(p0); }
++        public OrdinalBuilder(String p0) { this(); setNumber(p0); }
++        public android.text.style.TtsSpan.OrdinalBuilder setNumber(long p0) { return setNumber(String.valueOf(p0)); }
++        public android.text.style.TtsSpan.OrdinalBuilder setNumber(String p0) { return setStringArgument(ARG_NUMBER, p0); }
+     }
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static class SemioticClassBuilder<C extends android.text.style.TtsSpan.SemioticClassBuilder<?>> extends android.text.style.TtsSpan.Builder<C> {
+-        public SemioticClassBuilder(String p0) { super((String) null); }
+-        public C setAnimacy(String p0) { return null; }
+-        public C setCase(String p0) { return null; }
+-        public C setGender(String p0) { return null; }
+-        public C setMultiplicity(String p0) { return null; }
++        public SemioticClassBuilder(String p0) { super(p0); }
++        public C setAnimacy(String p0) { return setStringArgument(ARG_ANIMACY, p0); }
++        public C setCase(String p0) { return setStringArgument(ARG_CASE, p0); }
++        public C setGender(String p0) { return setStringArgument(ARG_GENDER, p0); }
++        public C setMultiplicity(String p0) { return setStringArgument(ARG_MULTIPLICITY, p0); }
+     }
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static class TelephoneBuilder extends android.text.style.TtsSpan.SemioticClassBuilder<android.text.style.TtsSpan.TelephoneBuilder> {
+-        public TelephoneBuilder() { super((String) null); }
+-        public TelephoneBuilder(String p0) { super((String) null); }
+-        public android.text.style.TtsSpan.TelephoneBuilder setCountryCode(String p0) { return this; }
+-        public android.text.style.TtsSpan.TelephoneBuilder setExtension(String p0) { return this; }
+-        public android.text.style.TtsSpan.TelephoneBuilder setNumberParts(String p0) { return this; }
++        public TelephoneBuilder() { super(TYPE_TELEPHONE); }
++        public TelephoneBuilder(String p0) { this(); setNumberParts(p0); }
++        public android.text.style.TtsSpan.TelephoneBuilder setCountryCode(String p0) { return setStringArgument(ARG_COUNTRY_CODE, p0); }
++        public android.text.style.TtsSpan.TelephoneBuilder setExtension(String p0) { return setStringArgument(ARG_EXTENSION, p0); }
++        public android.text.style.TtsSpan.TelephoneBuilder setNumberParts(String p0) { return setStringArgument(ARG_NUMBER_PARTS, p0); }
+     }
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static class TextBuilder extends android.text.style.TtsSpan.SemioticClassBuilder<android.text.style.TtsSpan.TextBuilder> {
+-        public TextBuilder() { super((String) null); }
+-        public TextBuilder(String p0) { super((String) null); }
+-        public android.text.style.TtsSpan.TextBuilder setText(String p0) { return this; }
++        public TextBuilder() { super(TYPE_TEXT); }
++        public TextBuilder(String p0) { this(); setText(p0); }
++        public android.text.style.TtsSpan.TextBuilder setText(String p0) { return setStringArgument(ARG_TEXT, p0); }
+     }
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static class TimeBuilder extends android.text.style.TtsSpan.SemioticClassBuilder<android.text.style.TtsSpan.TimeBuilder> {
+-        public TimeBuilder() { super((String) null); }
+-        public TimeBuilder(int p0, int p1) { super((String) null); }
+-        public android.text.style.TtsSpan.TimeBuilder setHours(int p0) { return this; }
+-        public android.text.style.TtsSpan.TimeBuilder setMinutes(int p0) { return this; }
++        public TimeBuilder() { super(TYPE_TIME); }
++        public TimeBuilder(int p0, int p1) { this(); setHours(p0); setMinutes(p1); }
++        public android.text.style.TtsSpan.TimeBuilder setHours(int p0) { return setIntArgument(ARG_HOURS, p0); }
++        public android.text.style.TtsSpan.TimeBuilder setMinutes(int p0) { return setIntArgument(ARG_MINUTES, p0); }
+     }
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static class VerbatimBuilder extends android.text.style.TtsSpan.SemioticClassBuilder<android.text.style.TtsSpan.VerbatimBuilder> {
+-        public VerbatimBuilder() { super((String) null); }
+-        public VerbatimBuilder(String p0) { super((String) null); }
+-        public android.text.style.TtsSpan.VerbatimBuilder setVerbatim(String p0) { return this; }
++        public VerbatimBuilder() { super(TYPE_VERBATIM); }
++        public VerbatimBuilder(String p0) { this(); setVerbatim(p0); }
++        public android.text.style.TtsSpan.VerbatimBuilder setVerbatim(String p0) { return setStringArgument(ARG_VERBATIM, p0); }
+     }
+ }
+diff --git a/core/java/android/text/util/Linkify.java b/core/java/android/text/util/Linkify.java
+index efd7e4a0..b92b3fa0 100644
+--- a/core/java/android/text/util/Linkify.java
++++ b/core/java/android/text/util/Linkify.java
+@@ -589,12 +589,42 @@ public class Linkify {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static void addLinks(android.widget.TextView p0, java.util.regex.Pattern p1, String p2, String[] p3, android.text.util.Linkify.MatchFilter p4, android.text.util.Linkify.TransformFilter p5) {  }
++    public static void addLinks(android.widget.TextView p0, java.util.regex.Pattern p1, String p2, String[] p3, android.text.util.Linkify.MatchFilter p4, android.text.util.Linkify.TransformFilter p5) {
++        if (p0 == null) return;
++        SpannableString s = SpannableString.valueOf(p0.getText());
++        if (addLinks(s, p1, p2, p3, p4, p5)) { p0.setText(s); addLinkMovementMethod(p0); }
++    }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, applies schemes + makeUrl.
+      * @hide
+      */
+-    public static boolean addLinks(android.text.Spannable p0, java.util.regex.Pattern p1, String p2, String[] p3, android.text.util.Linkify.MatchFilter p4, android.text.util.Linkify.TransformFilter p5) { return false; }
++    public static boolean addLinks(android.text.Spannable p0, java.util.regex.Pattern p1, String p2, String[] p3, android.text.util.Linkify.MatchFilter p4, android.text.util.Linkify.TransformFilter p5) {
++        if (p0 == null || p1 == null) return false;
++        String defaultPrefix = (p2 == null) ? "" : p2.toLowerCase(java.util.Locale.ROOT);
++        String[] allSchemes;
++        if (p3 == null || p3.length == 0) {
++            allSchemes = new String[] { defaultPrefix };
++        } else {
++            allSchemes = new String[p3.length + 1];
++            allSchemes[0] = defaultPrefix;
++            for (int i = 0; i < p3.length; i++) {
++                allSchemes[i + 1] = (p3[i] == null) ? "" : p3[i].toLowerCase(java.util.Locale.ROOT);
++            }
++        }
++        boolean hasMatches = false;
++        Matcher m = p1.matcher(p0);
++        while (m.find()) {
++            int start = m.start();
++            int end = m.end();
++            boolean allowed = (p4 == null) || p4.acceptMatch(p0, start, end);
++            if (allowed) {
++                String url = makeUrl(m.group(0), allSchemes, m, p5);
++                applyLink(url, start, end, p0);
++                hasMatches = true;
++            }
++        }
++        return hasMatches;
++    }
+     // jbr-stubgen end
+ }
+ 
+-- 
+2.56.1
+

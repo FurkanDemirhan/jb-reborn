@@ -63,7 +63,7 @@ public class ApkProbe2Tests {
         java.io.InputStream in = r.openRawResource(0x7f090000);
         int n = 0; byte[] b = new byte[4096]; for (int k; (k = in.read(b)) > 0; ) n += k; in.close();
         assertEquals("bytes", 3316, n);
-        android.graphics.Typeface tf = r.getFont(0x7f090000);
+        android.graphics.Typeface tf = (android.graphics.Typeface) r.getClass().getMethod("getFont", int.class).invoke(r, 0x7f090000);   // not in the stub jar
         assertTrue("getFont", tf != null);
     }
 }

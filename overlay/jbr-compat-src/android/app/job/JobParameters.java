@@ -48,6 +48,8 @@ public class JobParameters implements Parcelable {
     public JobWorkItem dequeueWork() { return null; }
     public void completeWork(JobWorkItem work) { }
     public boolean isExpeditedJob() { return false; }
+    public android.content.ClipData getClipData() { return null; }
+    public int getClipGrantFlags() { return 0; }
 
     @Override
     public int describeContents() { return 0; }

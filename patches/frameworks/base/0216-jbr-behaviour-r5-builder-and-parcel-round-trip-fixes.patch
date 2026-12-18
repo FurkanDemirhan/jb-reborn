@@ -1,0 +1,1042 @@
+From 3785432337873f162ee95ee0648778bdc5ec4380 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 16 Dec 2026 21:45:27 +0300
+Subject: [PATCH] jbr [behaviour r5]: builder and parcel round-trip fixes to
+ match Android 10
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Change-Id: I1989b287115c0062af7a3e844c9ff1bcd5bb66a3
+---
+ core/java/android/app/ActivityManager.java    |   2 +-
+ core/java/android/app/Notification.java       |  12 +-
+ .../java/android/app/NotificationManager.java |  65 +++++++++
+ .../android/app/admin/SystemUpdatePolicy.java |   5 +-
+ core/java/android/app/slice/Slice.java        |   9 +-
+ .../java/android/bluetooth/le/ScanResult.java |  26 +++-
+ .../android/companion/AssociationRequest.java |  13 ++
+ core/java/android/content/pm/ModuleInfo.java  |  10 ++
+ .../android/content/res/Configuration.java    |   5 +
+ core/java/android/graphics/ColorSpace.java    |   3 +-
+ .../android/graphics/fonts/SystemFonts.java   |  15 +-
+ core/java/android/media/AudioAttributes.java  |   6 +-
+ core/java/android/media/VolumeShaper.java     |  14 ++
+ .../java/android/net/NetworkCapabilities.java |   9 ++
+ core/java/android/net/NetworkRequest.java     |   9 ++
+ core/java/android/net/ProxyInfo.java          | 132 ++++++++++++++++--
+ .../wifi/hotspot2/PasspointConfiguration.java |  11 ++
+ core/java/android/os/Debug.java               |  34 +++--
+ core/java/android/print/PrintAttributes.java  |  32 +++++
+ .../security/keystore/KeyProtection.java      |  27 ++--
+ .../service/notification/ZenPolicy.java       |  15 ++
+ .../AccessibilityWindowInfo.java              |   9 ++
+ .../view/textclassifier/SelectionEvent.java   |   4 +-
+ graphics/java/android/graphics/Paint.java     |   5 +
+ graphics/java/android/graphics/Path.java      |   3 +-
+ media/java/android/media/AudioFormat.java     |  15 ++
+ media/java/android/media/AudioTrack.java      |   7 +-
+ 27 files changed, 441 insertions(+), 56 deletions(-)
+
+diff --git a/core/java/android/app/ActivityManager.java b/core/java/android/app/ActivityManager.java
+index 0b98ad07..357d196c 100644
+--- a/core/java/android/app/ActivityManager.java
++++ b/core/java/android/app/ActivityManager.java
+@@ -1508,7 +1508,7 @@ public class ActivityManager {
+          * while in the background.
+          * @hide
+          */
+-        public static final int IMPORTANCE_CANT_SAVE_STATE = 170;
++        public static final int IMPORTANCE_CANT_SAVE_STATE = 350;
+         
+         /**
+          * Constant for {@link #importance}: this process is contains services
+diff --git a/core/java/android/app/Notification.java b/core/java/android/app/Notification.java
+index 0eaa78e6..7010ca78 100644
+--- a/core/java/android/app/Notification.java
++++ b/core/java/android/app/Notification.java
+@@ -716,11 +716,12 @@ public class Notification implements Parcelable
+     public static class Action implements Parcelable {
+         private Bundle mJbrExtras = new Bundle();
+         private boolean mJbrAllowGeneratedReplies = true;
++        private int mJbrSemanticAction;
+         /** API 20. @hide */
+         public Bundle getExtras() { return mJbrExtras; }
+         /** jbr [compat API 28-29] */
+         public boolean getAllowGeneratedReplies() { return mJbrAllowGeneratedReplies; }
+-        public int getSemanticAction() { return 0; }
++        public int getSemanticAction() { return mJbrSemanticAction; }
+         public boolean isContextual() { return false; }
+         public android.graphics.drawable.Icon getIcon() { return icon != 0 ? android.graphics.drawable.Icon.createWithResource("", icon) : null; }
+ 
+@@ -741,6 +742,7 @@ public class Notification implements Parcelable
+             if (in.readInt() == 1) {
+                 actionIntent = PendingIntent.CREATOR.createFromParcel(in);
+             }
++            mJbrSemanticAction = in.readInt();
+         }
+         public Action(int icon_, CharSequence title_, PendingIntent intent_) {
+             this.icon = icon_;
+@@ -752,6 +754,7 @@ public class Notification implements Parcelable
+             Action a = new Action(this.icon, this.title, this.actionIntent); // safe to alias
+             a.mJbrExtras.putAll(mJbrExtras);
+             a.mJbrAllowGeneratedReplies = mJbrAllowGeneratedReplies;
++            a.mJbrSemanticAction = mJbrSemanticAction;
+             return a;
+         }
+         @Override
+@@ -768,6 +771,7 @@ public class Notification implements Parcelable
+             } else {
+                 out.writeInt(0);
+             }
++            out.writeInt(mJbrSemanticAction);
+         }
+         public static final Parcelable.Creator<Action> CREATOR
+         = new Parcelable.Creator<Action>() {
+@@ -825,15 +829,17 @@ public class Notification implements Parcelable
+             private final PendingIntent mIntent;
+             private final Bundle mBuilderExtras = new Bundle();
+             private boolean mBuilderAllowGeneratedReplies = true;
++            private int mBuilderSemanticAction;
+             public Builder(int p0, CharSequence p1, android.app.PendingIntent p2) { mIcon = p0; mTitle = p1; mIntent = p2; }
+             public Builder(android.graphics.drawable.Icon p0, CharSequence p1, android.app.PendingIntent p2) {
+                 this(p0 != null && p0.getType() == android.graphics.drawable.Icon.TYPE_RESOURCE ? p0.getResId() : 0, p1, p2);
+             }
+-            public Builder(Action a) { this(a.icon, a.title, a.actionIntent); mBuilderExtras.putAll(a.getExtras()); mBuilderAllowGeneratedReplies = a.getAllowGeneratedReplies(); }
++            public Builder(Action a) { this(a.icon, a.title, a.actionIntent); mBuilderExtras.putAll(a.getExtras()); mBuilderAllowGeneratedReplies = a.getAllowGeneratedReplies(); mBuilderSemanticAction = a.getSemanticAction(); }
+             public android.app.Notification.Action build() {
+                 Action a = new Action(mIcon, mTitle, mIntent);
+                 a.mJbrExtras.putAll(mBuilderExtras);
+                 a.mJbrAllowGeneratedReplies = mBuilderAllowGeneratedReplies;
++                a.mJbrSemanticAction = mBuilderSemanticAction;
+                 return a;
+             }
+             public android.app.Notification.Action.Builder addExtras(android.os.Bundle p0) { if (p0 != null) mBuilderExtras.putAll(p0); return this; }
+@@ -842,7 +848,7 @@ public class Notification implements Parcelable
+             public android.os.Bundle getExtras() { return mBuilderExtras; }
+             public android.app.Notification.Action.Builder setAllowGeneratedReplies(boolean p0) { mBuilderAllowGeneratedReplies = p0; return this; }
+             public android.app.Notification.Action.Builder setContextual(boolean p0) { return this; }
+-            public android.app.Notification.Action.Builder setSemanticAction(int p0) { return this; }
++            public android.app.Notification.Action.Builder setSemanticAction(int p0) { mBuilderSemanticAction = p0; return this; }
+         }
+         /**
+          * jbr [compat stub]. @hide
+diff --git a/core/java/android/app/NotificationManager.java b/core/java/android/app/NotificationManager.java
+index 4ae19af9..a32a4190 100644
+--- a/core/java/android/app/NotificationManager.java
++++ b/core/java/android/app/NotificationManager.java
+@@ -444,6 +444,71 @@ public class NotificationManager
+             p0.writeInt(priorityMessageSenders);
+             p0.writeInt(suppressedVisualEffects);
+         }
++        // Same as Android 10 (Objects.hash of the four fields; Arrays.hashCode(int[]) gives the same value).
++        @Override
++        public int hashCode() {
++            return java.util.Arrays.hashCode(new int[] { priorityCategories, priorityCallSenders,
++                    priorityMessageSenders, suppressedVisualEffects });
++        }
++        @Override
++        public boolean equals(Object o) {
++            if (!(o instanceof Policy)) return false;
++            if (o == this) return true;
++            final Policy other = (Policy) o;
++            return other.priorityCategories == priorityCategories
++                    && other.priorityCallSenders == priorityCallSenders
++                    && other.priorityMessageSenders == priorityMessageSenders
++                    && suppressedVisualEffectsEqual(suppressedVisualEffects,
++                    other.suppressedVisualEffects);
++        }
++        // Android 10 rule: SCREEN_ON/SCREEN_OFF are shorthands for the effects they imply.
++        private boolean suppressedVisualEffectsEqual(int suppressedEffects,
++                int otherSuppressedVisualEffects) {
++            if (suppressedEffects == otherSuppressedVisualEffects) {
++                return true;
++            }
++            if ((suppressedEffects & SUPPRESSED_EFFECT_SCREEN_ON) != 0) {
++                suppressedEffects |= SUPPRESSED_EFFECT_PEEK;
++            }
++            if ((suppressedEffects & SUPPRESSED_EFFECT_SCREEN_OFF) != 0) {
++                suppressedEffects |= SUPPRESSED_EFFECT_FULL_SCREEN_INTENT;
++                suppressedEffects |= SUPPRESSED_EFFECT_LIGHTS;
++                suppressedEffects |= SUPPRESSED_EFFECT_AMBIENT;
++            }
++            if ((otherSuppressedVisualEffects & SUPPRESSED_EFFECT_SCREEN_ON) != 0) {
++                otherSuppressedVisualEffects |= SUPPRESSED_EFFECT_PEEK;
++            }
++            if ((otherSuppressedVisualEffects & SUPPRESSED_EFFECT_SCREEN_OFF) != 0) {
++                otherSuppressedVisualEffects |= SUPPRESSED_EFFECT_FULL_SCREEN_INTENT;
++                otherSuppressedVisualEffects |= SUPPRESSED_EFFECT_LIGHTS;
++                otherSuppressedVisualEffects |= SUPPRESSED_EFFECT_AMBIENT;
++            }
++            if ((suppressedEffects & SUPPRESSED_EFFECT_SCREEN_ON)
++                    != (otherSuppressedVisualEffects & SUPPRESSED_EFFECT_SCREEN_ON)) {
++                int currSuppressedEffects = (suppressedEffects & SUPPRESSED_EFFECT_SCREEN_ON) != 0
++                        ? otherSuppressedVisualEffects : suppressedEffects;
++                if ((currSuppressedEffects & SUPPRESSED_EFFECT_PEEK) == 0) {
++                    return false;
++                }
++            }
++            if ((suppressedEffects & SUPPRESSED_EFFECT_SCREEN_OFF)
++                    != (otherSuppressedVisualEffects & SUPPRESSED_EFFECT_SCREEN_OFF)) {
++                int currSuppressedEffects = (suppressedEffects & SUPPRESSED_EFFECT_SCREEN_OFF) != 0
++                        ? otherSuppressedVisualEffects : suppressedEffects;
++                if ((currSuppressedEffects & SUPPRESSED_EFFECT_FULL_SCREEN_INTENT) == 0
++                        || (currSuppressedEffects & SUPPRESSED_EFFECT_LIGHTS) == 0
++                        || (currSuppressedEffects & SUPPRESSED_EFFECT_AMBIENT) == 0) {
++                    return false;
++                }
++            }
++            int thisWithoutOldEffects = suppressedEffects
++                    & ~SUPPRESSED_EFFECT_SCREEN_ON
++                    & ~SUPPRESSED_EFFECT_SCREEN_OFF;
++            int otherWithoutOldEffects = otherSuppressedVisualEffects
++                    & ~SUPPRESSED_EFFECT_SCREEN_ON
++                    & ~SUPPRESSED_EFFECT_SCREEN_OFF;
++            return thisWithoutOldEffects == otherWithoutOldEffects;
++        }
+     }
+     // jbr-stubgen-classes end
+ 
+diff --git a/core/java/android/app/admin/SystemUpdatePolicy.java b/core/java/android/app/admin/SystemUpdatePolicy.java
+index 1c4b4b9f..33b02c5a 100644
+--- a/core/java/android/app/admin/SystemUpdatePolicy.java
++++ b/core/java/android/app/admin/SystemUpdatePolicy.java
+@@ -51,8 +51,9 @@ public final class SystemUpdatePolicy implements android.os.Parcelable {
+     }
+     public int describeContents() { return 0; }
+     public java.util.List<android.app.admin.FreezePeriod> getFreezePeriods() { return mFreezePeriods; }
+-    public int getInstallWindowEnd() { return mMaintenanceWindowEnd; }
+-    public int getInstallWindowStart() { return mMaintenanceWindowStart; }
++    // Android 10: -1 unless the policy is a windowed one.
++    public int getInstallWindowEnd() { return mPolicyType == TYPE_INSTALL_WINDOWED ? mMaintenanceWindowEnd : -1; }
++    public int getInstallWindowStart() { return mPolicyType == TYPE_INSTALL_WINDOWED ? mMaintenanceWindowStart : -1; }
+     public int getPolicyType() { return mPolicyType; }
+     public android.app.admin.SystemUpdatePolicy setFreezePeriods(java.util.List<android.app.admin.FreezePeriod> p0) {
+         mFreezePeriods.clear();
+diff --git a/core/java/android/app/slice/Slice.java b/core/java/android/app/slice/Slice.java
+index 51a8d6ea..8f62a482 100644
+--- a/core/java/android/app/slice/Slice.java
++++ b/core/java/android/app/slice/Slice.java
+@@ -25,6 +25,7 @@ import java.util.List;
+  */
+ public final class Slice implements Parcelable {
+     public static final String HINT_ACTIONS = "actions";
++    public static final String HINT_CALLER_NEEDED = "caller_needed";
+     public static final String HINT_ERROR = "error";
+     public static final String HINT_HORIZONTAL = "horizontal";
+     public static final String HINT_KEYWORDS = "keywords";
+@@ -86,9 +87,8 @@ public final class Slice implements Parcelable {
+         return mHints.contains(hint);
+     }
+ 
+-    /** Always false on this ROM (no slice host asks for callers). */
+     public boolean isCallerNeeded() {
+-        return false;
++        return hasHint(HINT_CALLER_NEEDED);
+     }
+ 
+     @Override
+@@ -137,6 +137,11 @@ public final class Slice implements Parcelable {
+         }
+ 
+         public Builder setCallerNeeded(boolean callerNeeded) {
++            if (callerNeeded) {
++                mHints.add(HINT_CALLER_NEEDED);
++            } else {
++                mHints.remove(HINT_CALLER_NEEDED);
++            }
+             return this;
+         }
+ 
+diff --git a/core/java/android/bluetooth/le/ScanResult.java b/core/java/android/bluetooth/le/ScanResult.java
+index afa5bbbf..b98c0363 100644
+--- a/core/java/android/bluetooth/le/ScanResult.java
++++ b/core/java/android/bluetooth/le/ScanResult.java
+@@ -9,7 +9,7 @@ package android.bluetooth.le;
+ public final class ScanResult implements android.os.Parcelable {
+     public static final android.os.Parcelable.Creator<android.bluetooth.le.ScanResult> CREATOR =
+             new android.os.Parcelable.Creator<android.bluetooth.le.ScanResult>() {
+-        public android.bluetooth.le.ScanResult createFromParcel(android.os.Parcel in) { return new ScanResult((android.bluetooth.BluetoothDevice) null, (android.bluetooth.le.ScanRecord) null, 0, 0L); }
++        public android.bluetooth.le.ScanResult createFromParcel(android.os.Parcel in) { return new ScanResult(in); }
+         public android.bluetooth.le.ScanResult[] newArray(int size) { return new android.bluetooth.le.ScanResult[size]; }
+     };
+     public static final int DATA_COMPLETE = 0;
+@@ -44,6 +44,18 @@ public final class ScanResult implements android.os.Parcelable {
+         mScanRecord = p8;
+         mTimestampNanos = p9;
+     }
++    // shortcut: the scan record is not parcelled (our ScanRecord holds no data), parcel its bytes once it does.
++    private ScanResult(android.os.Parcel in) {
++        mDevice = in.readParcelable(android.bluetooth.BluetoothDevice.class.getClassLoader());
++        mRssi = in.readInt();
++        mTimestampNanos = in.readLong();
++        mEventType = in.readInt();
++        mPrimaryPhy = in.readInt();
++        mSecondaryPhy = in.readInt();
++        mAdvertisingSid = in.readInt();
++        mTxPower = in.readInt();
++        mPeriodicAdvertisingInterval = in.readInt();
++    }
+     public int describeContents() { return 0; }
+     public int getAdvertisingSid() { return mAdvertisingSid; }
+     public int getDataStatus() { return (mEventType >> 5) & 0x03; }
+@@ -57,5 +69,15 @@ public final class ScanResult implements android.os.Parcelable {
+     public int getTxPower() { return mTxPower; }
+     public boolean isConnectable() { return (mEventType & 0x01) != 0; }
+     public boolean isLegacy() { return (mEventType & 0x10) != 0; }
+-    public void writeToParcel(android.os.Parcel p0, int p1) {  }
++    public void writeToParcel(android.os.Parcel p0, int p1) {
++        p0.writeParcelable(mDevice, p1);
++        p0.writeInt(mRssi);
++        p0.writeLong(mTimestampNanos);
++        p0.writeInt(mEventType);
++        p0.writeInt(mPrimaryPhy);
++        p0.writeInt(mSecondaryPhy);
++        p0.writeInt(mAdvertisingSid);
++        p0.writeInt(mTxPower);
++        p0.writeInt(mPeriodicAdvertisingInterval);
++    }
+ }
+diff --git a/core/java/android/companion/AssociationRequest.java b/core/java/android/companion/AssociationRequest.java
+index 01e26158..65eb6a33 100644
+--- a/core/java/android/companion/AssociationRequest.java
++++ b/core/java/android/companion/AssociationRequest.java
+@@ -33,6 +33,19 @@ public final class AssociationRequest implements android.os.Parcelable {
+         // shortcut: device filters are not parcelled (DeviceFilter has no parcel form here), upgrade when DeviceFilter is Parcelable.
+     }
+ 
++    @Override
++    public boolean equals(Object o) {
++        if (this == o) return true;
++        if (o == null || getClass() != o.getClass()) return false;
++        AssociationRequest that = (AssociationRequest) o;
++        return mSingleDevice == that.mSingleDevice && mDeviceFilters.equals(that.mDeviceFilters);
++    }
++
++    @Override
++    public int hashCode() {
++        return java.util.Arrays.hashCode(new Object[] { mSingleDevice, mDeviceFilters });
++    }
++
+     @Override
+     public String toString() {
+         return "AssociationRequest{mSingleDevice=" + mSingleDevice + ", mDeviceFilters=" + mDeviceFilters + "}";
+diff --git a/core/java/android/content/pm/ModuleInfo.java b/core/java/android/content/pm/ModuleInfo.java
+index 3d81dfd9..7c169e7a 100644
+--- a/core/java/android/content/pm/ModuleInfo.java
++++ b/core/java/android/content/pm/ModuleInfo.java
+@@ -17,4 +17,14 @@ public final class ModuleInfo implements android.os.Parcelable {
+     public String getPackageName() { return null; }
+     public boolean isHidden() { return false; }
+     public void writeToParcel(android.os.Parcel p0, int p1) {  }
++    // Value-based like Android 10, over the observable state (the stub has no fields; getters are constant).
++    @Override
++    public int hashCode() { return java.util.Arrays.hashCode(new Object[] { getName(), getPackageName(), isHidden() }); }
++    @Override
++    public boolean equals(Object obj) {
++        if (!(obj instanceof ModuleInfo)) return false;
++        ModuleInfo o = (ModuleInfo) obj;
++        return java.util.Arrays.equals(new Object[] { getName(), getPackageName(), isHidden() },
++                new Object[] { o.getName(), o.getPackageName(), o.isHidden() });
++    }
+ }
+diff --git a/core/java/android/content/res/Configuration.java b/core/java/android/content/res/Configuration.java
+index 6687c7dd..44f2213c 100644
+--- a/core/java/android/content/res/Configuration.java
++++ b/core/java/android/content/res/Configuration.java
+@@ -64,6 +64,8 @@ public final class Configuration implements Parcelable, Comparable<Configuration
+      * resource qualifier.
+      */
+     public Locale locale;
++    /** jbr: full list from setLocales(); getLocales() returns it only while its first entry is still {@link #locale}. */
++    private android.os.LocaleList mLocaleList;
+ 
+     /**
+      * Locale should persist on setting.  This is hidden because it is really
+@@ -560,6 +562,7 @@ public final class Configuration implements Parcelable, Comparable<Configuration
+         if (o.locale != null) {
+             locale = (Locale) o.locale.clone();
+         }
++        mLocaleList = o.mLocaleList;
+         userSetLocale = o.userSetLocale;
+         touchscreen = o.touchscreen;
+         keyboard = o.keyboard;
+@@ -1211,6 +1214,7 @@ public final class Configuration implements Parcelable, Comparable<Configuration
+      */
+     /** jbr [compat API 24]: the 4.2 configuration carries a single locale; unset gives an empty list as on Android 10. */
+     public android.os.LocaleList getLocales() {
++        if (mLocaleList != null && !mLocaleList.isEmpty() && mLocaleList.get(0).equals(locale)) return mLocaleList;
+         return locale != null ? new android.os.LocaleList(locale) : android.os.LocaleList.getEmptyLocaleList();
+     }
+ 
+@@ -1221,6 +1225,7 @@ public final class Configuration implements Parcelable, Comparable<Configuration
+         } else {
+             setLocale(locales.get(0));
+         }
++        mLocaleList = locales;
+     }
+ 
+     public void setLocale(Locale loc) {
+diff --git a/core/java/android/graphics/ColorSpace.java b/core/java/android/graphics/ColorSpace.java
+index 4d63daa6..c716cdad 100644
+--- a/core/java/android/graphics/ColorSpace.java
++++ b/core/java/android/graphics/ColorSpace.java
+@@ -117,7 +117,8 @@ public abstract class ColorSpace {
+         public android.graphics.ColorSpace getSource() { return mSource; }
+         // shortcut: no chromatic adaptation between spaces with different white points (Android 10 routes through D50), upgrade when a D50 space must be connected
+         public float[] transform(float p0, float p1, float p2) { return transform(new float[] { p0, p1, p2 }); }
+-        public float[] transform(float[] p0) { return mDestination.fromXyz(mSource.toXyz(p0)); }
++        // Android 10 identity connector returns the input untouched (no clamping)
++        public float[] transform(float[] p0) { return mSource == mDestination ? p0 : mDestination.fromXyz(mSource.toXyz(p0)); }
+     }
+     /**
+      * jbr [compat stub]. @hide
+diff --git a/core/java/android/graphics/fonts/SystemFonts.java b/core/java/android/graphics/fonts/SystemFonts.java
+index 8da19e21..8c6deab8 100644
+--- a/core/java/android/graphics/fonts/SystemFonts.java
++++ b/core/java/android/graphics/fonts/SystemFonts.java
+@@ -7,5 +7,18 @@ package android.graphics.fonts;
+  * @hide
+  */
+ public final class SystemFonts {
+-    public static java.util.Set<android.graphics.fonts.Font> getAvailableFonts() { return java.util.Collections.emptySet(); }
++    // Android 10 lists the fonts from fonts.xml; 4.2.2 has no font config, so every font file in /system/fonts is used.
++    public static java.util.Set<android.graphics.fonts.Font> getAvailableFonts() {
++        java.util.Set<android.graphics.fonts.Font> fonts = new java.util.HashSet<android.graphics.fonts.Font>();
++        java.io.File[] files = new java.io.File("/system/fonts").listFiles();
++        if (files == null) return fonts;
++        for (java.io.File f : files) {
++            try {
++                fonts.add(new Font.Builder(f).build());
++            } catch (java.io.IOException ignored) {
++                // not a font Typeface can load: skip it, as Android 10 skips fonts that fail to map
++            }
++        }
++        return fonts;
++    }
+ }
+diff --git a/core/java/android/media/AudioAttributes.java b/core/java/android/media/AudioAttributes.java
+index e1145594..255129fc 100644
+--- a/core/java/android/media/AudioAttributes.java
++++ b/core/java/android/media/AudioAttributes.java
+@@ -41,7 +41,8 @@ public final class AudioAttributes implements Parcelable {
+ 
+     public int getUsage() { return mUsage; }
+     public int getContentType() { return mContentType; }
+-    public int getFlags() { return mFlags; }
++    // Android 10 reports only the public flags (AudioAttributes.FLAG_ALL_PUBLIC)
++    public int getFlags() { return mFlags & (FLAG_AUDIBILITY_ENFORCED | FLAG_HW_AV_SYNC | FLAG_LOW_LATENCY); }
+     public int getAllowedCapturePolicy() { return mCapturePolicy; }
+     public boolean areHapticChannelsMuted() { return mHapticMuted; }
+ 
+@@ -72,7 +73,8 @@ public final class AudioAttributes implements Parcelable {
+             return a;
+         }
+         public Builder setUsage(int usage) { mA.mUsage = usage; return this; }
+-        public Builder setContentType(int contentType) { mA.mContentType = contentType; return this; }
++        // Android 10: an unknown content type becomes CONTENT_TYPE_UNKNOWN (valid values are 0..4)
++        public Builder setContentType(int contentType) { mA.mContentType = contentType >= CONTENT_TYPE_UNKNOWN && contentType <= CONTENT_TYPE_SONIFICATION ? contentType : CONTENT_TYPE_UNKNOWN; return this; }
+         public Builder setFlags(int flags) { mA.mFlags |= flags; return this; }
+         public Builder setAllowedCapturePolicy(int policy) { mA.mCapturePolicy = policy; return this; }
+         public Builder setHapticChannelsMuted(boolean muted) { mA.mHapticMuted = muted; return this; }
+diff --git a/core/java/android/media/VolumeShaper.java b/core/java/android/media/VolumeShaper.java
+index 5d9688a5..13e3b8cf 100644
+--- a/core/java/android/media/VolumeShaper.java
++++ b/core/java/android/media/VolumeShaper.java
+@@ -66,6 +66,20 @@ public final class VolumeShaper implements java.lang.AutoCloseable {
+             mVolumes = in.createFloatArray();
+         }
+         public int describeContents() { return 0; }
++        // jbr: value-based equality so a parcelled copy compares equal, as on Android 10
++        @Override
++        public boolean equals(Object o) {
++            if (o == this) return true;
++            if (!(o instanceof Configuration)) return false;
++            Configuration other = (Configuration) o;
++            return mDurationMs == other.mDurationMs && mInterpolatorType == other.mInterpolatorType
++                    && java.util.Arrays.equals(mTimes, other.mTimes) && java.util.Arrays.equals(mVolumes, other.mVolumes);
++        }
++        @Override
++        public int hashCode() {
++            return (((int) (mDurationMs ^ (mDurationMs >>> 32))) * 31 + mInterpolatorType) * 31
++                    + java.util.Arrays.hashCode(mTimes) * 31 + java.util.Arrays.hashCode(mVolumes);
++        }
+         public long getDuration() { return mDurationMs; }
+         public int getInterpolatorType() { return mInterpolatorType; }
+         public static int getMaximumCurvePoints() { return 16; }
+diff --git a/core/java/android/net/NetworkCapabilities.java b/core/java/android/net/NetworkCapabilities.java
+index 28392876..d5505c32 100644
+--- a/core/java/android/net/NetworkCapabilities.java
++++ b/core/java/android/net/NetworkCapabilities.java
+@@ -102,6 +102,15 @@ public final class NetworkCapabilities implements Parcelable {
+      */
+     public TransportInfo getTransportInfo() { return null; }
+ 
++    // jbr: value-based equality over the fields this backport keeps, so a parcelled copy compares equal
++    @Override public boolean equals(Object o) {
++        if (!(o instanceof NetworkCapabilities)) return false;
++        NetworkCapabilities nc = (NetworkCapabilities) o;
++        return nc.mTransport == mTransport && nc.mMetered == mMetered;
++    }
++
++    @Override public int hashCode() { return mTransport * 31 + (mMetered ? 1 : 0); }
++
+     public int describeContents() { return 0; }
+ 
+     public void writeToParcel(Parcel dest, int flags) {
+diff --git a/core/java/android/net/NetworkRequest.java b/core/java/android/net/NetworkRequest.java
+index ad85b3ab..dcf621ab 100644
+--- a/core/java/android/net/NetworkRequest.java
++++ b/core/java/android/net/NetworkRequest.java
+@@ -17,6 +17,15 @@ public class NetworkRequest implements Parcelable {
+     public boolean hasCapability(int capability) { return capability >= 0 && capability < 63 && (mCaps & (1L << capability)) != 0; }
+     public boolean hasTransport(int transportType) { return transportType >= 0 && transportType < 31 && (mTransports & (1 << transportType)) != 0; }
+ 
++    // jbr: value-based equality so a parcelled copy compares equal, as on Android 10
++    @Override public boolean equals(Object obj) {
++        if (!(obj instanceof NetworkRequest)) return false;
++        NetworkRequest that = (NetworkRequest) obj;
++        return that.mCaps == mCaps && that.mTransports == mTransports;
++    }
++
++    @Override public int hashCode() { return ((int) (mCaps ^ (mCaps >>> 32))) * 31 + mTransports; }
++
+     public int describeContents() { return 0; }
+     public void writeToParcel(Parcel dest, int flags) { dest.writeLong(mCaps); dest.writeInt(mTransports); }
+     public static final Parcelable.Creator<NetworkRequest> CREATOR = new Parcelable.Creator<NetworkRequest>() {
+diff --git a/core/java/android/net/ProxyInfo.java b/core/java/android/net/ProxyInfo.java
+index 73c36483..c4bcfca0 100644
+--- a/core/java/android/net/ProxyInfo.java
++++ b/core/java/android/net/ProxyInfo.java
+@@ -1,20 +1,122 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/* jbr [hand-written, C93]: Android 10 ProxyInfo as a plain value class (host/port/exclusion list/PAC url). It is not wired to the system proxy: 4.2 has ProxyProperties for that. Licensed under the Apache License, Version 2.0. */
+ 
+ package android.net;
+ 
+-/**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
+- * @hide
+- */
+-public class ProxyInfo implements android.os.Parcelable {
+-    public static final android.os.Parcelable.Creator<android.net.ProxyInfo> CREATOR = null;
+-    public static android.net.ProxyInfo buildDirectProxy(String p0, int p1) { return null; }
+-    public static android.net.ProxyInfo buildDirectProxy(String p0, int p1, java.util.List<java.lang.String> p2) { return null; }
+-    public static android.net.ProxyInfo buildPacProxy(android.net.Uri p0) { return null; }
++import android.os.Parcel;
++import android.os.Parcelable;
++import android.text.TextUtils;
++
++import java.util.List;
++import java.util.Locale;
++
++public class ProxyInfo implements Parcelable {
++    // Same values as Android 10 uses for a PAC proxy.
++    private static final String LOCAL_HOST = "localhost";
++    private static final int LOCAL_PORT = -1;
++    private static final String LOCAL_EXCL_LIST = "";
++
++    private final String mHost;
++    private final int mPort;
++    private final String mExclusionList;          // comma-joined, null when not given (as Android 10)
++    private final String[] mParsedExclusionList;  // null only for the copy of a null source
++    private final Uri mPacFileUrl;                // null = no PAC script (Android 10 returns Uri.EMPTY)
++
++    private ProxyInfo(String host, int port, String exclList, String[] parsedExclList, Uri pac) {
++        mHost = host; mPort = port; mExclusionList = exclList; mParsedExclusionList = parsedExclList; mPacFileUrl = pac;
++    }
++
++    private static String[] parseExclusionList(String exclList) {
++        return exclList == null ? new String[0] : exclList.toLowerCase(Locale.ROOT).split(",");
++    }
++
++    public ProxyInfo(ProxyInfo source) {
++        if (source != null) {
++            mHost = source.mHost; mPort = source.mPort; mPacFileUrl = source.mPacFileUrl;
++            mExclusionList = source.mExclusionList; mParsedExclusionList = source.mParsedExclusionList;
++        } else {
++            mHost = null; mPort = 0; mPacFileUrl = null; mExclusionList = null; mParsedExclusionList = null;
++        }
++    }
++
++    public static ProxyInfo buildDirectProxy(String host, int port) { return new ProxyInfo(host, port, null, new String[0], null); }
++
++    public static ProxyInfo buildDirectProxy(String host, int port, List<String> exclList) {
++        String[] array = exclList.toArray(new String[exclList.size()]);
++        return new ProxyInfo(host, port, TextUtils.join(",", array), array, null);
++    }
++
++    public static ProxyInfo buildPacProxy(Uri pacUri) {
++        if (pacUri == null) throw new NullPointerException();
++        return new ProxyInfo(LOCAL_HOST, LOCAL_PORT, LOCAL_EXCL_LIST, parseExclusionList(LOCAL_EXCL_LIST), pacUri);
++    }
++
++    public Uri getPacFileUrl() { return mPacFileUrl == null ? Uri.EMPTY : mPacFileUrl; }
++    public String getHost() { return mHost; }
++    public int getPort() { return mPort; }
++    public String[] getExclusionList() { return mParsedExclusionList; }
++    public boolean isValid() { return mPacFileUrl != null || (mHost != null && mHost.length() > 0 && mPort > 0 && mPort <= 65535); }
++
++    @Override public String toString() {
++        StringBuilder sb = new StringBuilder();
++        if (mPacFileUrl != null) sb.append("PAC Script: ").append(mPacFileUrl);
++        if (mHost != null) {
++            sb.append("[").append(mHost).append("] ").append(Integer.toString(mPort));
++            if (mExclusionList != null) sb.append(" xl=").append(mExclusionList);
++        } else {
++            sb.append("[ProxyProperties.mHost == null]");
++        }
++        return sb.toString();
++    }
++    // jbr: Android 10 rules: a PAC URL on either side decides equality; otherwise host, port and exclusion list
++    @Override
++    public boolean equals(Object o) {
++        if (!(o instanceof ProxyInfo)) return false;
++        ProxyInfo p = (ProxyInfo) o;
++        if (mPacFileUrl != null || p.mPacFileUrl != null) {
++            return getPacFileUrl().equals(p.getPacFileUrl()) && mPort == p.mPort;
++        }
++        return mPort == p.mPort && (mHost == null ? p.mHost == null : mHost.equals(p.mHost))
++                && (mExclusionList == null ? p.mExclusionList == null : mExclusionList.equals(p.mExclusionList));
++    }
++
++    @Override
++    public int hashCode() {
++        return ((mHost == null) ? 0 : mHost.hashCode()) + ((mExclusionList == null) ? 0 : mExclusionList.hashCode()) + mPort;
++    }
++
+     public int describeContents() { return 0; }
+-    public String[] getExclusionList() { return new String[0]; }
+-    public String getHost() { return null; }
+-    public android.net.Uri getPacFileUrl() { return null; }
+-    public int getPort() { return 0; }
+-    public void writeToParcel(android.os.Parcel p0, int p1) {  }
++    public void writeToParcel(Parcel out, int flags) {
++        if (mPacFileUrl != null) {
++            out.writeByte((byte) 1);
++            mPacFileUrl.writeToParcel(out, flags);
++            out.writeInt(mPort);
++            return;
++        }
++        out.writeByte((byte) 0);
++        if (mHost != null) {
++            out.writeByte((byte) 1);
++            out.writeString(mHost);
++            out.writeInt(mPort);
++        } else {
++            out.writeByte((byte) 0);
++        }
++        out.writeString(mExclusionList);
++        out.writeStringArray(mParsedExclusionList);
++    }
++
++    public static final Parcelable.Creator<ProxyInfo> CREATOR = new Parcelable.Creator<ProxyInfo>() {
++        public ProxyInfo createFromParcel(Parcel in) {
++            if (in.readByte() != 0) {
++                Uri url = Uri.CREATOR.createFromParcel(in);
++                int localPort = in.readInt();
++                return new ProxyInfo(LOCAL_HOST, localPort, LOCAL_EXCL_LIST, parseExclusionList(LOCAL_EXCL_LIST), url);
++            }
++            String host = null; int port = 0;
++            if (in.readByte() != 0) { host = in.readString(); port = in.readInt(); }
++            String exclList = in.readString();
++            String[] parsed = in.createStringArray();
++            return new ProxyInfo(host, port, exclList, parsed, null);
++        }
++        public ProxyInfo[] newArray(int size) { return new ProxyInfo[size]; }
++    };
+ }
+diff --git a/core/java/android/net/wifi/hotspot2/PasspointConfiguration.java b/core/java/android/net/wifi/hotspot2/PasspointConfiguration.java
+index f159c3b0..bb583f14 100644
+--- a/core/java/android/net/wifi/hotspot2/PasspointConfiguration.java
++++ b/core/java/android/net/wifi/hotspot2/PasspointConfiguration.java
+@@ -31,4 +31,15 @@ public final class PasspointConfiguration implements android.os.Parcelable {
+         p0.writeParcelable(mCredential, p1);
+         p0.writeParcelable(mHomeSp, p1);
+     }
++    // Android 10 compares by value; Credential has no equals() here yet, so a non-null credential still compares by identity.
++    @Override
++    public boolean equals(Object thatObject) {
++        if (this == thatObject) return true;
++        if (!(thatObject instanceof PasspointConfiguration)) return false;
++        PasspointConfiguration that = (PasspointConfiguration) thatObject;
++        return (mHomeSp == null ? that.mHomeSp == null : mHomeSp.equals(that.mHomeSp))
++                && (mCredential == null ? that.mCredential == null : mCredential.equals(that.mCredential));
++    }
++    @Override
++    public int hashCode() { return java.util.Arrays.hashCode(new Object[] { mHomeSp, mCredential }); }
+ }
+diff --git a/core/java/android/os/Debug.java b/core/java/android/os/Debug.java
+index 40d9e52c..a34161a9 100644
+--- a/core/java/android/os/Debug.java
++++ b/core/java/android/os/Debug.java
+@@ -282,16 +282,26 @@ public final class Debug
+ 
+ 
+     // jbr-stubgen begin
++    /** jbr: one value of {@link #getMemoryStats()}, or null. @hide */
++    public String getMemoryStat(String p0) { return getMemoryStats().get(p0); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public String getMemoryStat(String p0) { return null; }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr: Android 10's summary keys. 4.2.2 does not split code, stack, graphics or swap
++     * out of "other", so those read 0 and are counted in private-other.
+      * @hide
+      */
+-    public java.util.Map<java.lang.String,java.lang.String> getMemoryStats() { return java.util.Collections.emptyMap(); }
++    public java.util.Map<java.lang.String,java.lang.String> getMemoryStats() {
++        java.util.Map<String, String> stats = new java.util.HashMap<String, String>();
++        stats.put("summary.java-heap", Integer.toString(dalvikPrivateDirty));
++        stats.put("summary.native-heap", Integer.toString(nativePrivateDirty));
++        stats.put("summary.code", "0");
++        stats.put("summary.stack", "0");
++        stats.put("summary.graphics", "0");
++        stats.put("summary.private-other", Integer.toString(otherPrivateDirty));
++        stats.put("summary.system", Integer.toString(Math.max(0, getTotalPss() - getTotalPrivateDirty())));
++        stats.put("summary.total-pss", Integer.toString(getTotalPss()));
++        stats.put("summary.total-swap", "0");
++        return stats;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -501,7 +511,7 @@ href="{@docRoot}guide/developing/tools/traceview.html">Traceview: A Graphical Lo
+      * tracing.
+      */
+     public static void startMethodTracing() {
+-        VMDebug.startMethodTracing(DEFAULT_TRACE_FILE_PATH, 0, 0);
++        VMDebug.startMethodTracing(DEFAULT_TRACE_FILE_PATH, 0, 0, false, 0);
+     }
+ 
+     /**
+@@ -569,7 +579,7 @@ href="{@docRoot}guide/developing/tools/traceview.html">Traceview: A Graphical Lo
+         if (!pathName.endsWith(DEFAULT_TRACE_EXTENSION))
+             pathName = pathName + DEFAULT_TRACE_EXTENSION;
+ 
+-        VMDebug.startMethodTracing(pathName, bufferSize, flags);
++        VMDebug.startMethodTracing(pathName, bufferSize, flags, false, 0);
+     }
+ 
+     /**
+@@ -583,7 +593,7 @@ href="{@docRoot}guide/developing/tools/traceview.html">Traceview: A Graphical Lo
+      */
+     public static void startMethodTracing(String traceName, FileDescriptor fd,
+         int bufferSize, int flags) {
+-        VMDebug.startMethodTracing(traceName, fd, bufferSize, flags);
++        VMDebug.startMethodTracing(traceName, fd, bufferSize, flags, false, 0);
+     }
+ 
+     /**
+@@ -594,7 +604,7 @@ href="{@docRoot}guide/developing/tools/traceview.html">Traceview: A Graphical Lo
+      * @hide
+      */
+     public static void startMethodTracingDdms(int bufferSize, int flags) {
+-        VMDebug.startMethodTracingDdms(bufferSize, flags);
++        VMDebug.startMethodTracingDdms(bufferSize, flags, false, 0);
+     }
+ 
+     /**
+@@ -602,7 +612,7 @@ href="{@docRoot}guide/developing/tools/traceview.html">Traceview: A Graphical Lo
+      * @hide
+      */
+     public static boolean isMethodTracingActive() {
+-        return VMDebug.isMethodTracingActive();
++        return VMDebug.getMethodTracingMode() != 0;
+     }
+ 
+     /**
+diff --git a/core/java/android/print/PrintAttributes.java b/core/java/android/print/PrintAttributes.java
+index d35ea990..c72763b8 100644
+--- a/core/java/android/print/PrintAttributes.java
++++ b/core/java/android/print/PrintAttributes.java
+@@ -46,6 +46,20 @@ public final class PrintAttributes implements android.os.Parcelable {
+     public android.print.PrintAttributes.MediaSize getMediaSize() { return mMediaSize; }
+     public android.print.PrintAttributes.Margins getMinMargins() { return mMinMargins; }
+     public android.print.PrintAttributes.Resolution getResolution() { return mResolution; }
++    /** jbr: as Android 10, so an unset media size throws NullPointerException here too */
++    public boolean isPortrait() { return mMediaSize.isPortrait(); }
++    // jbr: value-based equality over the attributes, as on Android 10
++    @Override public int hashCode() {
++        return (((mColorMode * 31 + mDuplexMode) * 31 + (mMinMargins == null ? 0 : mMinMargins.hashCode())) * 31
++                + (mMediaSize == null ? 0 : mMediaSize.hashCode())) * 31 + (mResolution == null ? 0 : mResolution.hashCode());
++    }
++    @Override public boolean equals(Object o) {
++        if (!(o instanceof PrintAttributes)) return false;
++        PrintAttributes p = (PrintAttributes) o;
++        return mColorMode == p.mColorMode && mDuplexMode == p.mDuplexMode && same(mMinMargins, p.mMinMargins)
++                && same(mMediaSize, p.mMediaSize) && same(mResolution, p.mResolution);
++    }
++    private static boolean same(Object a, Object b) { return a == null ? b == null : a.equals(b); }
+     public void writeToParcel(android.os.Parcel p0, int p1) {
+         if (mMediaSize != null) {
+             p0.writeInt(1); p0.writeString(mMediaSize.mId); p0.writeString(mMediaSize.mLabel);
+@@ -88,6 +102,12 @@ public final class PrintAttributes implements android.os.Parcelable {
+         public static final android.print.PrintAttributes.Margins NO_MARGINS = new Margins(0, 0, 0, 0);
+         final int mLeftMils, mTopMils, mRightMils, mBottomMils;
+         public Margins(int p0, int p1, int p2, int p3) { mLeftMils = p0; mTopMils = p1; mRightMils = p2; mBottomMils = p3; }
++        @Override public int hashCode() { return ((mLeftMils * 31 + mTopMils) * 31 + mRightMils) * 31 + mBottomMils; }
++        @Override public boolean equals(Object o) {
++            if (!(o instanceof Margins)) return false;
++            Margins m = (Margins) o;
++            return m.mLeftMils == mLeftMils && m.mTopMils == mTopMils && m.mRightMils == mRightMils && m.mBottomMils == mBottomMils;
++        }
+         public int getBottomMils() { return mBottomMils; }
+         public int getLeftMils() { return mLeftMils; }
+         public int getRightMils() { return mRightMils; }
+@@ -194,6 +214,12 @@ public final class PrintAttributes implements android.os.Parcelable {
+         public int getHeightMils() { return mHeightMils; }
+         public String getId() { return mId; }
+         public String getLabel(android.content.pm.PackageManager p0) { return mLabel != null ? mLabel : mId; }
++        @Override public int hashCode() { return mWidthMils * 31 + mHeightMils; }
++        @Override public boolean equals(Object o) {   // as Android 10: the dimensions decide
++            if (!(o instanceof MediaSize)) return false;
++            MediaSize m = (MediaSize) o;
++            return m.mWidthMils == mWidthMils && m.mHeightMils == mHeightMils;
++        }
+         public int getWidthMils() { return mWidthMils; }
+         public boolean isPortrait() { return mHeightMils >= mWidthMils; }
+     }
+@@ -206,6 +232,12 @@ public final class PrintAttributes implements android.os.Parcelable {
+         final int mHorizontalDpi;
+         final int mVerticalDpi;
+         public Resolution(String p0, String p1, int p2, int p3) { mId = p0; mLabel = p1; mHorizontalDpi = p2; mVerticalDpi = p3; }
++        @Override public int hashCode() { return (mId == null ? 0 : mId.hashCode()) * 31 + mHorizontalDpi * 31 + mVerticalDpi; }
++        @Override public boolean equals(Object o) {
++            if (!(o instanceof Resolution)) return false;
++            Resolution r = (Resolution) o;
++            return r.mHorizontalDpi == mHorizontalDpi && r.mVerticalDpi == mVerticalDpi && (mId == null ? r.mId == null : mId.equals(r.mId));
++        }
+         public int getHorizontalDpi() { return mHorizontalDpi; }
+         public String getId() { return mId; }
+         public String getLabel() { return mLabel; }
+diff --git a/core/java/android/security/keystore/KeyProtection.java b/core/java/android/security/keystore/KeyProtection.java
+index 2f22d7fe..c0b23335 100644
+--- a/core/java/android/security/keystore/KeyProtection.java
++++ b/core/java/android/security/keystore/KeyProtection.java
+@@ -20,8 +20,13 @@ public final class KeyProtection implements ProtectionParameter {
+     private final boolean mRandomizedEncryptionRequired, mUserAuthenticationRequired;
+     private final int mUserAuthenticationValidityDurationSeconds;
+     private final Date mKeyValidityStart, mKeyValidityForOriginationEnd, mKeyValidityForConsumptionEnd;
++    private final boolean mInvalidatedByBiometricEnrollment, mUserAuthenticationValidWhileOnBody, mUnlockedDeviceRequired;
++    private final boolean mUserPresenceRequired, mUserConfirmationRequired;
+ 
+     private KeyProtection(Builder b) {
++        mInvalidatedByBiometricEnrollment = b.mInvalidatedByBiometricEnrollment;
++        mUserAuthenticationValidWhileOnBody = b.mUserAuthenticationValidWhileOnBody; mUnlockedDeviceRequired = b.mUnlockedDeviceRequired;
++        mUserPresenceRequired = b.mUserPresenceRequired; mUserConfirmationRequired = b.mUserConfirmationRequired;
+         mPurposes = b.mPurposes; mBlockModes = b.mBlockModes; mEncryptionPaddings = b.mEncryptionPaddings; mSignaturePaddings = b.mSignaturePaddings;
+         mDigests = b.mDigests; mRandomizedEncryptionRequired = b.mRandomizedEncryptionRequired; mUserAuthenticationRequired = b.mUserAuthenticationRequired;
+         mUserAuthenticationValidityDurationSeconds = b.mUserAuthenticationValidityDurationSeconds; mKeyValidityStart = b.mKeyValidityStart;
+@@ -40,11 +45,11 @@ public final class KeyProtection implements ProtectionParameter {
+     public Date getKeyValidityStart() { return mKeyValidityStart; }
+     public Date getKeyValidityForOriginationEnd() { return mKeyValidityForOriginationEnd; }
+     public Date getKeyValidityForConsumptionEnd() { return mKeyValidityForConsumptionEnd; }
+-    public boolean isInvalidatedByBiometricEnrollment() { return true; }
+-    public boolean isUserAuthenticationValidWhileOnBody() { return false; }
+-    public boolean isUnlockedDeviceRequired() { return false; }
+-    public boolean isUserPresenceRequired() { return false; }
+-    public boolean isUserConfirmationRequired() { return false; }
++    public boolean isInvalidatedByBiometricEnrollment() { return mInvalidatedByBiometricEnrollment; }
++    public boolean isUserAuthenticationValidWhileOnBody() { return mUserAuthenticationValidWhileOnBody; }
++    public boolean isUnlockedDeviceRequired() { return mUnlockedDeviceRequired; }
++    public boolean isUserPresenceRequired() { return mUserPresenceRequired; }
++    public boolean isUserConfirmationRequired() { return mUserConfirmationRequired; }
+ 
+     public static final class Builder {
+         private final int mPurposes;
+@@ -52,6 +57,8 @@ public final class KeyProtection implements ProtectionParameter {
+         private boolean mRandomizedEncryptionRequired = true, mUserAuthenticationRequired;
+         private int mUserAuthenticationValidityDurationSeconds = -1;
+         private Date mKeyValidityStart, mKeyValidityForOriginationEnd, mKeyValidityForConsumptionEnd;
++        private boolean mInvalidatedByBiometricEnrollment = true, mUserAuthenticationValidWhileOnBody, mUnlockedDeviceRequired;
++        private boolean mUserPresenceRequired, mUserConfirmationRequired;
+ 
+         public Builder(int purposes) { mPurposes = purposes; }
+         public Builder setKeyValidityStart(Date d) { mKeyValidityStart = d; return this; }
+@@ -66,11 +73,11 @@ public final class KeyProtection implements ProtectionParameter {
+         public Builder setUserAuthenticationRequired(boolean r) { mUserAuthenticationRequired = r; return this; }
+         public Builder setUserAuthenticationValidityDurationSeconds(int s) { mUserAuthenticationValidityDurationSeconds = s; return this; }
+         public Builder setUserAuthenticationParameters(int timeout, int type) { mUserAuthenticationValidityDurationSeconds = timeout; return this; }
+-        public Builder setUserAuthenticationValidWhileOnBody(boolean b) { return this; }
+-        public Builder setInvalidatedByBiometricEnrollment(boolean b) { return this; }
+-        public Builder setUnlockedDeviceRequired(boolean b) { return this; }
+-        public Builder setUserPresenceRequired(boolean b) { return this; }
+-        public Builder setUserConfirmationRequired(boolean b) { return this; }
++        public Builder setUserAuthenticationValidWhileOnBody(boolean b) { mUserAuthenticationValidWhileOnBody = b; return this; }
++        public Builder setInvalidatedByBiometricEnrollment(boolean b) { mInvalidatedByBiometricEnrollment = b; return this; }
++        public Builder setUnlockedDeviceRequired(boolean b) { mUnlockedDeviceRequired = b; return this; }
++        public Builder setUserPresenceRequired(boolean b) { mUserPresenceRequired = b; return this; }
++        public Builder setUserConfirmationRequired(boolean b) { mUserConfirmationRequired = b; return this; }
+         public Builder setIsStrongBoxBacked(boolean b) { return this; }
+         public KeyProtection build() { return new KeyProtection(this); }
+     }
+diff --git a/core/java/android/service/notification/ZenPolicy.java b/core/java/android/service/notification/ZenPolicy.java
+index 7de7f9c9..777cc25a 100644
+--- a/core/java/android/service/notification/ZenPolicy.java
++++ b/core/java/android/service/notification/ZenPolicy.java
+@@ -56,6 +56,21 @@ public final class ZenPolicy implements android.os.Parcelable {
+         p0.writeIntArray(mCats);
+         p0.writeIntArray(mVis);
+     }
++    @Override
++    public boolean equals(Object o) {
++        if (!(o instanceof ZenPolicy)) return false;
++        if (o == this) return true;
++        final ZenPolicy other = (ZenPolicy) o;
++        return other.mPriorityCallSenders == mPriorityCallSenders
++                && other.mPriorityMessageSenders == mPriorityMessageSenders
++                && java.util.Arrays.equals(other.mCats, mCats)
++                && java.util.Arrays.equals(other.mVis, mVis);
++    }
++    @Override
++    public int hashCode() {
++        return java.util.Arrays.hashCode(new Object[] { mPriorityCallSenders, mPriorityMessageSenders,
++                java.util.Arrays.hashCode(mCats), java.util.Arrays.hashCode(mVis) });
++    }
+     /**
+      * jbr [compat stub]. @hide
+      */
+diff --git a/core/java/android/view/accessibility/AccessibilityWindowInfo.java b/core/java/android/view/accessibility/AccessibilityWindowInfo.java
+index 368cd984..c5d2f93a 100644
+--- a/core/java/android/view/accessibility/AccessibilityWindowInfo.java
++++ b/core/java/android/view/accessibility/AccessibilityWindowInfo.java
+@@ -36,4 +36,13 @@ public final class AccessibilityWindowInfo implements android.os.Parcelable {
+     public static android.view.accessibility.AccessibilityWindowInfo obtain(android.view.accessibility.AccessibilityWindowInfo p0) { return new AccessibilityWindowInfo(); }
+     public void recycle() {  }
+     public void writeToParcel(android.os.Parcel p0, int p1) {  }
++    // Same as Android 10: identity is the window id.
++    @Override
++    public int hashCode() { return getId(); }
++    @Override
++    public boolean equals(Object obj) {
++        if (this == obj) return true;
++        if (obj == null || getClass() != obj.getClass()) return false;
++        return getId() == ((AccessibilityWindowInfo) obj).getId();
++    }
+ }
+diff --git a/core/java/android/view/textclassifier/SelectionEvent.java b/core/java/android/view/textclassifier/SelectionEvent.java
+index 009a5ffa..90b2a4d1 100644
+--- a/core/java/android/view/textclassifier/SelectionEvent.java
++++ b/core/java/android/view/textclassifier/SelectionEvent.java
+@@ -662,12 +662,12 @@ public final class SelectionEvent implements Parcelable {
+         return String.format(Locale.US,
+                 "SelectionEvent {absoluteStart=%d, absoluteEnd=%d, eventType=%d, entityType=%s, "
+                         + "widgetVersion=%s, packageName=%s, widgetType=%s, invocationMethod=%s, "
+-                        + "userId=%d, resultId=%s, eventTime=%d, durationSinceSessionStart=%d, "
++                        + "resultId=%s, eventTime=%d, durationSinceSessionStart=%d, "
+                         + "durationSincePreviousEvent=%d, eventIndex=%d,"
+                         + "sessionId=%s, start=%d, end=%d, smartStart=%d, smartEnd=%d}",
+                 mAbsoluteStart, mAbsoluteEnd, mEventType, mEntityType,
+                 mWidgetVersion, mPackageName, mWidgetType, mInvocationMethod,
+-                mUserId, mResultId, mEventTime, mDurationSinceSessionStart,
++                mResultId, mEventTime, mDurationSinceSessionStart,
+                 mDurationSincePreviousEvent, mEventIndex,
+                 mSessionId, mStart, mEnd, mSmartStart, mSmartEnd);
+     }
+diff --git a/graphics/java/android/graphics/Paint.java b/graphics/java/android/graphics/Paint.java
+index 1a1326f5..57965535 100644
+--- a/graphics/java/android/graphics/Paint.java
++++ b/graphics/java/android/graphics/Paint.java
+@@ -2420,6 +2420,9 @@ public class Paint {
+ 
+ 
+ 
++
++    /** jbr: full list from setTextLocales(); getTextLocales() returns it only while its first entry is the text locale. */
++    private android.os.LocaleList mTextLocales;
+ 
+     // jbr-stubgen begin
+     /**
+@@ -2544,6 +2547,7 @@ public class Paint {
+      */
+     public android.os.LocaleList getTextLocales() {
+         java.util.Locale l = getTextLocale();
++        if (mTextLocales != null && !mTextLocales.isEmpty() && mTextLocales.get(0).equals(l)) return mTextLocales;
+         return new android.os.LocaleList(l != null ? l : java.util.Locale.getDefault());
+     }
+     /**
+@@ -2659,6 +2663,7 @@ public class Paint {
+      */
+     public void setTextLocales(android.os.LocaleList p0) {
+         if (p0 != null && !p0.isEmpty()) setTextLocale(p0.get(0));
++        mTextLocales = p0;
+     }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+diff --git a/graphics/java/android/graphics/Path.java b/graphics/java/android/graphics/Path.java
+index 648f556f..a0dec85b 100644
+--- a/graphics/java/android/graphics/Path.java
++++ b/graphics/java/android/graphics/Path.java
+@@ -667,7 +667,8 @@ public class Path {
+ 
+     /** jbr [compat API 21]: convexity is not tracked; reporting false is always a valid (conservative) answer. */
+     public boolean isConvex() {
+-        return false;
++        // shortcut: an empty path is convex as in Android 10 (Skia); other paths stay false, upgrade when a convexity check is ported (native Skia, not in this ROM)
++        return isEmpty();
+     }
+ 
+ 
+diff --git a/media/java/android/media/AudioFormat.java b/media/java/android/media/AudioFormat.java
+index be5b3c48..da70ddcb 100644
+--- a/media/java/android/media/AudioFormat.java
++++ b/media/java/android/media/AudioFormat.java
+@@ -165,6 +165,21 @@ public class AudioFormat implements android.os.Parcelable {   // jbr [compat API
+ 
+ 
+ 
++    // jbr: value-based equality so a parcelled copy compares equal, as on Android 10
++    @Override
++    public boolean equals(Object o) {
++        if (this == o) return true;
++        if (o == null || getClass() != o.getClass()) return false;
++        AudioFormat that = (AudioFormat) o;
++        return mJbrEncoding == that.mJbrEncoding && mJbrSampleRate == that.mJbrSampleRate
++                && mJbrChannelMask == that.mJbrChannelMask && mJbrChannelIndexMask == that.mJbrChannelIndexMask;
++    }
++
++    @Override
++    public int hashCode() {
++        return ((mJbrEncoding * 31 + mJbrSampleRate) * 31 + mJbrChannelMask) * 31 + mJbrChannelIndexMask;
++    }
++
+     // jbr-stubgen begin
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+diff --git a/media/java/android/media/AudioTrack.java b/media/java/android/media/AudioTrack.java
+index 3f0d8638..81575e08 100644
+--- a/media/java/android/media/AudioTrack.java
++++ b/media/java/android/media/AudioTrack.java
+@@ -1307,7 +1307,9 @@ public class AudioTrack
+             int enc = mFormat.getEncoding() == AudioFormat.ENCODING_INVALID ? AudioFormat.ENCODING_PCM_16BIT : mFormat.getEncoding();
+             int size = mBufferSize > 0 ? mBufferSize : Math.max(getMinBufferSize(rate, ch, enc), 4096);
+             try {
+-                return new AudioTrack(AudioAttributes.toLegacyStreamType(mAttributes), rate, ch, enc, size, mMode, mSessionId);
++                AudioTrack track = new AudioTrack(AudioAttributes.toLegacyStreamType(mAttributes), rate, ch, enc, size, mMode, mSessionId);
++                track.mJbrAttributes = mAttributes;   // Android 10 reports the attributes as set, not the stream-type mapping
++                return track;
+             } catch (IllegalArgumentException e) {
+                 throw new UnsupportedOperationException(e.getMessage());
+             }
+@@ -1319,6 +1321,7 @@ public class AudioTrack
+ 
+ 
+     private PlaybackParams mJbrPlaybackParams;
++    private AudioAttributes mJbrAttributes;   // set by AudioTrack.Builder.build(); null for the legacy constructor
+ 
+     // jbr-stubgen begin
+     /**
+@@ -1330,7 +1333,7 @@ public class AudioTrack
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.media.AudioAttributes getAudioAttributes() { return new AudioAttributes.Builder().setLegacyStreamType(mStreamType).build(); }
++    public android.media.AudioAttributes getAudioAttributes() { return mJbrAttributes != null ? mJbrAttributes : new AudioAttributes.Builder().setLegacyStreamType(mStreamType).build(); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+-- 
+2.56.1
+

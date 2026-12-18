@@ -1,0 +1,318 @@
+From 100ab9e2f543112b6f59e6c7f89ac5cebd2bc5d5 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 16 Dec 2026 17:02:15 +0300
+Subject: [PATCH] behaviour fixes round 2 (Font file check,
+ LocaleList/PersistableBundle toString, drawables, ColorSpace.Named order,
+ JobInfo interval)
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Change-Id: I49058a72ca2358c9bd298d6c88c97ce8a58f6ec2
+---
+ core/java/android/app/job/JobInfo.java        |  4 +--
+ core/java/android/graphics/ColorSpace.java    | 34 ++++++++++++++++---
+ core/java/android/graphics/RenderNode.java    |  8 ++++-
+ .../drawable/AnimatedVectorDrawable.java      | 14 ++++++++
+ .../drawable/ColorStateListDrawable.java      | 14 ++++++--
+ core/java/android/net/LinkAddress.java        |  3 +-
+ core/java/android/os/LocaleList.java          | 10 +++++-
+ core/java/android/os/PersistableBundle.java   |  8 +++++
+ graphics/java/android/graphics/Color.java     | 13 ++++---
+ .../graphics/drawable/VectorDrawable.java     |  5 +++
+ 10 files changed, 97 insertions(+), 16 deletions(-)
+
+diff --git a/core/java/android/app/job/JobInfo.java b/core/java/android/app/job/JobInfo.java
+index 4330f6c3..7b745293 100644
+--- a/core/java/android/app/job/JobInfo.java
++++ b/core/java/android/app/job/JobInfo.java
+@@ -81,7 +81,7 @@ public class JobInfo implements Parcelable {
+     public long getMaxExecutionDelayMillis() { return maxExecutionDelayMillis; }
+     public boolean isPeriodic() { return isPeriodic; }
+     public boolean isPersisted() { return isPersisted; }
+-    public long getIntervalMillis() { return intervalMillis < MIN_PERIOD_MILLIS ? MIN_PERIOD_MILLIS : intervalMillis; }
++    public long getIntervalMillis() { return intervalMillis; }   // raw value as Android 10; the 15 min floor is applied in Builder.setPeriodic
+     public long getFlexMillis() { return flexMillis; }
+     public long getInitialBackoffMillis() { return initialBackoffMillis; }
+     public int getBackoffPolicy() { return backoffPolicy; }
+@@ -209,7 +209,7 @@ public class JobInfo implements Parcelable {
+         public Builder setRequiresStorageNotLow(boolean b) { mRequiresStorageNotLow = b; return this; }
+         public Builder setPeriodic(long intervalMillis) { return setPeriodic(intervalMillis, intervalMillis); }
+         public Builder setPeriodic(long intervalMillis, long flexMillis) {
+-            mIsPeriodic = true; mIntervalMillis = intervalMillis; mFlexMillis = flexMillis; return this;
++            mIsPeriodic = true; mIntervalMillis = Math.max(intervalMillis, MIN_PERIOD_MILLIS); mFlexMillis = flexMillis; return this;
+         }
+         public Builder setMinimumLatency(long minLatencyMillis) { mMinLatencyMillis = minLatencyMillis; return this; }
+         public Builder setOverrideDeadline(long maxExecutionDelayMillis) { mMaxExecutionDelayMillis = maxExecutionDelayMillis; return this; }
+diff --git a/core/java/android/graphics/ColorSpace.java b/core/java/android/graphics/ColorSpace.java
+index 64013c5b..afad8e82 100644
+--- a/core/java/android/graphics/ColorSpace.java
++++ b/core/java/android/graphics/ColorSpace.java
+@@ -39,7 +39,7 @@ public abstract class ColorSpace {
+             android.graphics.ColorSpace cs = sNamedSpaces[idx];
+             if (cs == null) {
+                 boolean isSrgb = (p0 == android.graphics.ColorSpace.Named.SRGB);
+-                String nm = isSrgb ? "sRGB IEC61966-2.1" : p0.name();
++                String nm = jbrName(p0);
+                 android.graphics.ColorSpace.Rgb.TransferParameters tp;
+                 if (isSrgb || p0 == android.graphics.ColorSpace.Named.DISPLAY_P3) {
+                     tp = new android.graphics.ColorSpace.Rgb.TransferParameters(
+@@ -53,12 +53,36 @@ public abstract class ColorSpace {
+                 android.graphics.ColorSpace.Rgb rgb = new android.graphics.ColorSpace.Rgb(nm, new float[0], tp);
+                 rgb.mId = idx;
+                 rgb.mIsSrgb = isSrgb;
++                if (p0 == android.graphics.ColorSpace.Named.EXTENDED_SRGB) { rgb.mMin = -0.799f; rgb.mMax = 2.399f; }
++                else if (p0 == android.graphics.ColorSpace.Named.LINEAR_EXTENDED_SRGB) { rgb.mMin = -0.5f; rgb.mMax = 7.499f; }
+                 sNamedSpaces[idx] = rgb;
+                 cs = rgb;
+             }
+             return cs;
+         }
+     }
++    // Android 10 display names of the Named spaces
++    private static String jbrName(android.graphics.ColorSpace.Named n) {
++        switch (n) {
++            case SRGB: return "sRGB IEC61966-2.1";
++            case LINEAR_SRGB: return "sRGB IEC61966-2.1 (Linear)";
++            case EXTENDED_SRGB: return "scRGB-nl IEC 61966-2-2:2003";
++            case LINEAR_EXTENDED_SRGB: return "scRGB IEC 61966-2-2:2003";
++            case BT709: return "Rec. ITU-R BT.709-5";
++            case BT2020: return "Rec. ITU-R BT.2020-1";
++            case DCI_P3: return "SMPTE RP 431-2-2007 DCI (P3)";
++            case DISPLAY_P3: return "Display P3";
++            case NTSC_1953: return "NTSC (1953)";
++            case SMPTE_C: return "SMPTE-C RGB";
++            case ADOBE_RGB: return "Adobe RGB (1998)";
++            case PRO_PHOTO_RGB: return "ROMM RGB ISO 22028-2:2013";
++            case ACES: return "SMPTE ST 2065-1:2012 ACES";
++            case ACESCG: return "Academy S-2014-004 ACEScg";
++            case CIE_XYZ: return "Generic XYZ";
++            case CIE_LAB: return "Generic L*a*b*";
++            default: return n.name();
++        }
++    }
+     public int getComponentCount() { return 3; }
+     public int getId() { return mId; }
+     public abstract float getMaxValue(int p0);
+@@ -96,7 +120,8 @@ public abstract class ColorSpace {
+      * jbr [compat stub]. @hide
+      */
+     public enum Named {
+-        ACES, ACESCG, ADOBE_RGB, BT2020, BT709, CIE_LAB, CIE_XYZ, DCI_P3, DISPLAY_P3, EXTENDED_SRGB, LINEAR_EXTENDED_SRGB, LINEAR_SRGB, NTSC_1953, PRO_PHOTO_RGB, SMPTE_C, SRGB;
++        // jbr: declared in Android 10 order, so ordinal() is the Android 10 id and values()[i] is the same space
++        SRGB, LINEAR_SRGB, EXTENDED_SRGB, LINEAR_EXTENDED_SRGB, BT709, BT2020, DCI_P3, DISPLAY_P3, NTSC_1953, SMPTE_C, ADOBE_RGB, PRO_PHOTO_RGB, ACES, ACESCG, CIE_XYZ, CIE_LAB;
+     }
+     /**
+      * jbr [compat stub]. @hide
+@@ -110,6 +135,7 @@ public abstract class ColorSpace {
+     public static class Rgb extends android.graphics.ColorSpace {
+         // jbr: transfer function of this space (set by the constructors; primaries and white point are not kept)
+         private android.graphics.ColorSpace.Rgb.TransferParameters mTransfer;
++        private float mMin = 0.0f, mMax = 1.0f;   // jbr: component range, as Android 10 Rgb (0..1 unless an extended space)
+         public Rgb(String p0, float[] p1, android.graphics.ColorSpace.Rgb.TransferParameters p2) { if (p0 != null) mName = p0; mTransfer = p2; }
+         public Rgb(String p0, float[] p1, float[] p2, android.graphics.ColorSpace.Rgb.TransferParameters p3) { if (p0 != null) mName = p0; mTransfer = p3; }
+         public Rgb(String p0, float[] p1, double p2) { if (p0 != null) mName = p0; mTransfer = new android.graphics.ColorSpace.Rgb.TransferParameters(1.0, 0.0, 0.0, 0.0, p2); }
+@@ -140,8 +166,8 @@ public abstract class ColorSpace {
+         public float[] fromXyz(float[] p0) { return new float[0]; }
+         public float[] getInverseTransform(float[] p0) { return new float[0]; }
+         public float[] getInverseTransform() { return new float[0]; }
+-        public float getMaxValue(int p0) { return 0; }
+-        public float getMinValue(int p0) { return 0; }
++        public float getMaxValue(int p0) { return mMax; }
++        public float getMinValue(int p0) { return mMin; }
+         public float[] getPrimaries(float[] p0) { return new float[0]; }
+         public float[] getPrimaries() { return new float[0]; }
+         public android.graphics.ColorSpace.Rgb.TransferParameters getTransferParameters() { return mTransfer; }
+diff --git a/core/java/android/graphics/RenderNode.java b/core/java/android/graphics/RenderNode.java
+index c5401f9a..b69d800d 100644
+--- a/core/java/android/graphics/RenderNode.java
++++ b/core/java/android/graphics/RenderNode.java
+@@ -88,7 +88,13 @@ public final class RenderNode {
+     public boolean offsetLeftAndRight(int p0) { if (p0 == 0) return false; mLeft += p0; mRight += p0; return true; }
+     public boolean offsetTopAndBottom(int p0) { if (p0 == 0) return false; mTop += p0; mBottom += p0; return true; }
+     public boolean resetPivot() { if (!mPivotExplicitlySet) return false; mPivotExplicitlySet = false; return true; }
+-    public boolean setAlpha(float p0) { if (mAlpha == p0) return false; mAlpha = p0; return true; }
++    // clamped first, as Android 10 MathUtils::clampAlpha (ALPHA_EPSILON 0.001), so the change report matches
++    public boolean setAlpha(float p0) {
++        float a = p0 <= 0.001f ? 0f : (p0 >= 0.999f ? 1f : p0);
++        if (mAlpha == a) return false;
++        mAlpha = a;
++        return true;
++    }
+     public boolean setAmbientShadowColor(int p0) { if (mAmbientShadowColor == p0) return false; mAmbientShadowColor = p0; return true; }
+     public boolean setCameraDistance(float p0) { if (mCameraDistance == p0) return false; mCameraDistance = p0; return true; }
+     public boolean setClipRect(android.graphics.Rect p0) {
+diff --git a/core/java/android/graphics/drawable/AnimatedVectorDrawable.java b/core/java/android/graphics/drawable/AnimatedVectorDrawable.java
+index 900ff6e6..43ba53d9 100644
+--- a/core/java/android/graphics/drawable/AnimatedVectorDrawable.java
++++ b/core/java/android/graphics/drawable/AnimatedVectorDrawable.java
+@@ -31,6 +31,8 @@ import java.io.IOException;
+  */
+ public class AnimatedVectorDrawable extends Drawable implements Animatable {
+     private Drawable mDrawable;
++    private int mAlpha = 255;
++    private ColorFilter mColorFilter;   // shortcut: alpha/filter set before inflate() are not pushed to mDrawable, upgrade by applying them after mutate()
+ 
+     public AnimatedVectorDrawable() {
+     }
+@@ -69,14 +71,26 @@ public class AnimatedVectorDrawable extends Drawable implements Animatable {
+ 
+     @Override
+     public void setAlpha(int alpha) {
++        mAlpha = alpha;
+         if (mDrawable != null) mDrawable.setAlpha(alpha);
+     }
+ 
++    @Override
++    public int getAlpha() {
++        return mAlpha;
++    }
++
+     @Override
+     public void setColorFilter(ColorFilter cf) {
++        mColorFilter = cf;
+         if (mDrawable != null) mDrawable.setColorFilter(cf);
+     }
+ 
++    @Override
++    public ColorFilter getColorFilter() {
++        return mColorFilter;
++    }
++
+     @Override
+     public int getOpacity() {
+         return mDrawable != null ? mDrawable.getOpacity() : PixelFormat.TRANSLUCENT;
+diff --git a/core/java/android/graphics/drawable/ColorStateListDrawable.java b/core/java/android/graphics/drawable/ColorStateListDrawable.java
+index a3a93466..363264bc 100644
+--- a/core/java/android/graphics/drawable/ColorStateListDrawable.java
++++ b/core/java/android/graphics/drawable/ColorStateListDrawable.java
+@@ -9,8 +9,15 @@ package android.graphics.drawable;
+ public class ColorStateListDrawable extends android.graphics.drawable.Drawable implements android.graphics.drawable.Drawable.Callback {
+     public ColorStateListDrawable() { }
+     private android.content.res.ColorStateList mJbrColorStateList;
++    private int mJbrAlpha = -1;   // -1: the colour's own alpha is used (Android 10 mState.mAlpha)
++    private android.graphics.ColorFilter mJbrColorFilter;
+     public ColorStateListDrawable(android.content.res.ColorStateList p0) { mJbrColorStateList = p0; }
+-    public void clearAlpha() {  }
++    public void clearAlpha() { mJbrAlpha = -1; }
++    /** Android 10: an explicit alpha replaces the alpha of the current colour; otherwise the colour's own alpha. */
++    public int getAlpha() {
++        if (mJbrAlpha != -1) return Math.max(0, Math.min(255, mJbrAlpha));
++        return android.graphics.Color.alpha(mJbrColorStateList != null ? mJbrColorStateList.getColorForState(getState(), mJbrColorStateList.getDefaultColor()) : 0);
++    }
+     public void draw(android.graphics.Canvas p0) {  }
+     /** Android 10 default: a ColorStateList of colour 0 when none was set. */
+     public android.content.res.ColorStateList getColorStateList() { return mJbrColorStateList != null ? mJbrColorStateList : android.content.res.ColorStateList.valueOf(0); }
+@@ -21,8 +28,9 @@ public class ColorStateListDrawable extends android.graphics.drawable.Drawable i
+     public boolean hasFocusStateSpecified() { return false; }
+     public void invalidateDrawable(android.graphics.drawable.Drawable p0) {  }
+     public void scheduleDrawable(android.graphics.drawable.Drawable p0, Runnable p1, long p2) {  }
+-    public void setAlpha(int p0) {  }
+-    public void setColorFilter(android.graphics.ColorFilter p0) {  }
++    public void setAlpha(int p0) { mJbrAlpha = p0; }
++    public void setColorFilter(android.graphics.ColorFilter p0) { mJbrColorFilter = p0; }
++    public android.graphics.ColorFilter getColorFilter() { return mJbrColorFilter; }
+     public void setColorStateList(android.content.res.ColorStateList p0) { mJbrColorStateList = p0; }
+     public void unscheduleDrawable(android.graphics.drawable.Drawable p0, Runnable p1) {  }
+ }
+diff --git a/core/java/android/net/LinkAddress.java b/core/java/android/net/LinkAddress.java
+index 5586dd87..e7ceb6d2 100644
+--- a/core/java/android/net/LinkAddress.java
++++ b/core/java/android/net/LinkAddress.java
+@@ -97,7 +97,8 @@ public class LinkAddress implements Parcelable {
+      * Get network prefix length
+      */
+     public int getFlags() { return 0; }   // jbr [compat API 29]: no address flags on 4.2.2
+-    public int getScope() { return address == null ? 0 : address.isLoopbackAddress() ? 254 : address.isLinkLocalAddress() ? 253 : 0; }
++    // same precedence as Android 10 scopeForUnicastAddress: any-local (HOST) first, then loopback/link-local (LINK)
++    public int getScope() { return address == null ? 0 : address.isAnyLocalAddress() ? 254 : (address.isLoopbackAddress() || address.isLinkLocalAddress()) ? 253 : 0; }
+ 
+     public int getNetworkPrefixLength() {
+         return prefixLength;
+diff --git a/core/java/android/os/LocaleList.java b/core/java/android/os/LocaleList.java
+index 8df72556..81578580 100644
+--- a/core/java/android/os/LocaleList.java
++++ b/core/java/android/os/LocaleList.java
+@@ -79,7 +79,15 @@ public final class LocaleList implements Parcelable {
+         return o instanceof LocaleList && java.util.Arrays.equals(mList, ((LocaleList) o).mList);
+     }
+     @Override public int hashCode() { return java.util.Arrays.hashCode(mList); }
+-    @Override public String toString() { return "[" + toLanguageTags() + "]"; }
++    // Android 10 prints Locale.toString() ("en_US") per entry, not the language tag
++    @Override public String toString() {
++        StringBuilder sb = new StringBuilder("[");
++        for (int i = 0; i < mList.length; i++) {
++            if (i > 0) sb.append(',');
++            sb.append(mList[i]);
++        }
++        return sb.append(']').toString();
++    }
+     public int describeContents() { return 0; }
+     public void writeToParcel(Parcel dest, int flags) { dest.writeString(toLanguageTags()); }
+ 
+diff --git a/core/java/android/os/PersistableBundle.java b/core/java/android/os/PersistableBundle.java
+index 4ba4a11a..ce1b45fd 100644
+--- a/core/java/android/os/PersistableBundle.java
++++ b/core/java/android/os/PersistableBundle.java
+@@ -68,6 +68,14 @@ public final class PersistableBundle extends BaseBundle implements Cloneable, Pa
+         return 0;
+     }
+ 
++    @Override
++    public synchronized String toString() {
++        if (mParcelledData != null) {
++            return "PersistableBundle[mParcelledData.dataSize=" + mParcelledData.dataSize() + "]";
++        }
++        return "PersistableBundle[" + mMap.toString() + "]";
++    }
++
+     public static final Parcelable.Creator<PersistableBundle> CREATOR = new Parcelable.Creator<PersistableBundle>() {
+         @Override
+         public PersistableBundle createFromParcel(Parcel in) {
+diff --git a/graphics/java/android/graphics/Color.java b/graphics/java/android/graphics/Color.java
+index f13a3554..f60d46c0 100644
+--- a/graphics/java/android/graphics/Color.java
++++ b/graphics/java/android/graphics/Color.java
+@@ -680,10 +680,9 @@ public class Color {
+      * @hide
+      */
+     public static android.graphics.Color valueOf(float p0, float p1, float p2, float p3) {
+-        if (p0 < 0 || p0 > 1 || p1 < 0 || p1 > 1 || p2 < 0 || p2 > 1 || p3 < 0 || p3 > 1) {
+-            throw new IllegalArgumentException("Component out of range");
+-        }
+-        return new Color(p0, p1, p2, p3);
++        // Android 10 saturates each component to [0, 1] instead of throwing
++        return new Color(Math.min(1.0f, Math.max(0.0f, p0)), Math.min(1.0f, Math.max(0.0f, p1)),
++                Math.min(1.0f, Math.max(0.0f, p2)), Math.min(1.0f, Math.max(0.0f, p3)));
+     }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+@@ -699,5 +698,11 @@ public class Color {
+         return valueOf(p0[0], p0[1], p0[2], p0.length >= 4 ? p0[3] : 1.0f);
+     }
+     // jbr-stubgen end
++
++    // Android 10 format for colours in sRGB (the only space this tree models)
++    @Override
++    public String toString() {
++        return "Color(" + mRed + ", " + mGreen + ", " + mBlue + ", " + mAlpha + ", sRGB IEC61966-2.1)";
++    }
+ }
+ 
+diff --git a/graphics/java/android/graphics/drawable/VectorDrawable.java b/graphics/java/android/graphics/drawable/VectorDrawable.java
+index 5e062284..76a13b24 100644
+--- a/graphics/java/android/graphics/drawable/VectorDrawable.java
++++ b/graphics/java/android/graphics/drawable/VectorDrawable.java
+@@ -305,6 +305,11 @@ public class VectorDrawable extends Drawable {
+         invalidateSelf();
+     }
+ 
++    @Override
++    public ColorFilter getColorFilter() {
++        return mColorFilter;
++    }
++
+     @Override
+     public void setTintList(ColorStateList tint) {
+         final VectorDrawableState state = mVectorState;
+-- 
+2.56.1
+

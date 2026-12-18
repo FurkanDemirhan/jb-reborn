@@ -57,6 +57,10 @@ else:
             if (lk >= 0) {
                 flock(lk, LOCK_EX);
             }
+            if (access(zip_path, F_OK) != 0) {   /* jbr C102: uninstalled while this compile waited on the lock: do not compile, do not publish */
+                unlink(tmp_path);
+                _exit(0);
+            }
             pid_t c = fork();
             if (c == 0) {
                 jbr_drop_privs(uid);
@@ -66,8 +70,15 @@ else:
             int st = 0;
             waitpid(c, &st, 0);
             if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+                if (access(zip_path, F_OK) != 0) {   /* jbr C102: uninstalled during the compile (the PackageManager rmdex ran before the oat existed): this was the 2.8 GB of orphan oats */
+                    unlink(tmp_path);
+                    _exit(0);
+                }
                 utime(tmp_path, &ut);
                 rename(tmp_path, dex_path);
+                if (access(zip_path, F_OK) != 0) {   /* uninstalled between the check and the rename */
+                    unlink(dex_path);
+                }
             } else {
                 ALOGW("background dex2oat failed on '%s' status=0x%04x\n", zip_path, st);
                 unlink(tmp_path);

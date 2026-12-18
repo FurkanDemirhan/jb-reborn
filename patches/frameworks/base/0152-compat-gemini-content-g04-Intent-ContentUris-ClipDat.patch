@@ -1,0 +1,496 @@
+From 7932cdd94f9f046ad3263dbcbcbcf72dde8c9351 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Tue, 15 Dec 2026 13:41:43 +0300
+Subject: [PATCH] compat(gemini): content-g04 (Intent, ContentUris, ClipData,
+ ContentProvider/Resolver/Ops, Clipboard, deleteSharedPreferences)
+
+Change-Id: Ib5df6ebc1ad3e33158402e0b4136816358f6ffd9
+---
+ core/java/android/app/ContextImpl.java        | 13 +++++
+ core/java/android/content/ClipData.java       |  2 +-
+ .../java/android/content/ClipDescription.java | 14 ++++--
+ .../android/content/ClipboardManager.java     |  7 ++-
+ .../java/android/content/ContentProvider.java | 49 ++++++++++++-------
+ .../content/ContentProviderClient.java        | 28 +++++------
+ .../content/ContentProviderOperation.java     | 14 +++---
+ .../java/android/content/ContentResolver.java | 26 +++++-----
+ core/java/android/content/ContentUris.java    | 16 +++++-
+ core/java/android/content/ContextWrapper.java |  6 +++
+ core/java/android/content/Intent.java         | 12 +++--
+ .../com/android/server/ClipboardService.java  |  1 +
+ 12 files changed, 124 insertions(+), 64 deletions(-)
+
+diff --git a/core/java/android/app/ContextImpl.java b/core/java/android/app/ContextImpl.java
+index c2f40d78..2b4bbf61 100644
+--- a/core/java/android/app/ContextImpl.java
++++ b/core/java/android/app/ContextImpl.java
+@@ -721,6 +721,19 @@ class ContextImpl extends Context {
+         return makeFilename(getPreferencesDir(), name + ".xml");
+     }
+ 
++    /** @hide jbr [compat API 24] */
++    @Override
++    public boolean deleteSharedPreferences(String name) {
++        synchronized (sSharedPrefs) {
++            File prefs = getSharedPrefsFile(name);
++            File prefsBackup = new File(prefs.getPath() + ".bak");
++            sSharedPrefs.remove(name);
++            prefs.delete();
++            prefsBackup.delete();
++            return !(prefs.exists() || prefsBackup.exists());
++        }
++    }
++
+     @Override
+     public SharedPreferences getSharedPreferences(String name, int mode) {
+         SharedPreferencesImpl sp;
+diff --git a/core/java/android/content/ClipData.java b/core/java/android/content/ClipData.java
+index 081372ed..3fe53405 100644
+--- a/core/java/android/content/ClipData.java
++++ b/core/java/android/content/ClipData.java
+@@ -949,6 +949,6 @@ public class ClipData implements Parcelable {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void addItem(android.content.ContentResolver p0, android.content.ClipData.Item p1) {  }
++    public void addItem(android.content.ContentResolver resolver, android.content.ClipData.Item item) { addItem(item); }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/content/ClipDescription.java b/core/java/android/content/ClipDescription.java
+index 5f37831a..ffcb49f4 100644
+--- a/core/java/android/content/ClipDescription.java
++++ b/core/java/android/content/ClipDescription.java
+@@ -61,6 +61,8 @@ public class ClipDescription implements Parcelable {
+ 
+     final CharSequence mLabel;
+     final String[] mMimeTypes;
++    private android.os.PersistableBundle mExtras;
++    private long mTimeStamp;
+ 
+     /**
+      * Create a new clip.
+@@ -82,6 +84,8 @@ public class ClipDescription implements Parcelable {
+     public ClipDescription(ClipDescription o) {
+         mLabel = o.mLabel;
+         mMimeTypes = o.mMimeTypes;
++        mExtras = o.mExtras;
++        mTimeStamp = o.mTimeStamp;
+     }
+ 
+     /**
+@@ -303,16 +307,16 @@ public class ClipDescription implements Parcelable {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.os.PersistableBundle getExtras() { return null; }
++    public android.os.PersistableBundle getExtras() { return mExtras; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 26]: timestamp in ms.
+      * @hide
+      */
+-    public long getTimestamp() { return 0; }
++    public long getTimestamp() { return mTimeStamp; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 24]: store extras in ClipDescription.
+      * @hide
+      */
+-    public void setExtras(android.os.PersistableBundle p0) {  }
++    public void setExtras(android.os.PersistableBundle extras) { mExtras = extras; }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/content/ClipboardManager.java b/core/java/android/content/ClipboardManager.java
+index 3ae8930d..eb5c884a 100644
+--- a/core/java/android/content/ClipboardManager.java
++++ b/core/java/android/content/ClipboardManager.java
+@@ -285,6 +285,11 @@ public class ClipboardManager extends android.text.ClipboardManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void clearPrimaryClip() {  }
++    public void clearPrimaryClip() {
++        try {
++            getService().setPrimaryClip(null);
++        } catch (RemoteException e) {
++        }
++    }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/content/ContentProvider.java b/core/java/android/content/ContentProvider.java
+index f019476a..dc644ca7 100644
+--- a/core/java/android/content/ContentProvider.java
++++ b/core/java/android/content/ContentProvider.java
+@@ -1236,6 +1236,12 @@ public abstract class ContentProvider implements ComponentCallbacks2 {
+      * jbr [compat stub]. @hide
+      */
+     public final class CallingIdentity {
++        /** @hide */
++        public final long binderToken;
++        /** @hide */
++        public CallingIdentity(long binderToken) {
++            this.binderToken = binderToken;
++        }
+     }
+     // jbr-stubgen-classes end
+ 
+@@ -1244,61 +1250,70 @@ public abstract class ContentProvider implements ComponentCallbacks2 {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.content.ContentProviderResult[] applyBatch(String p0, java.util.ArrayList<android.content.ContentProviderOperation> p1) throws android.content.OperationApplicationException { return new android.content.ContentProviderResult[0]; }
++    public android.content.ContentProviderResult[] applyBatch(String authority, java.util.ArrayList<android.content.ContentProviderOperation> operations) throws android.content.OperationApplicationException { return applyBatch(operations); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 29]: delegate 4-arg call to 3-arg call.
+      * @hide
+      */
+-    public android.os.Bundle call(String p0, String p1, String p2, android.os.Bundle p3) { return null; }
++    public android.os.Bundle call(String authority, String method, String arg, android.os.Bundle extras) { return call(method, arg, extras); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+     public android.net.Uri canonicalize(android.net.Uri p0) { return null; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 29]: wrap Binder.clearCallingIdentity.
+      * @hide
+      */
+-    public android.content.ContentProvider.CallingIdentity clearCallingIdentity() { return null; }
++    public android.content.ContentProvider.CallingIdentity clearCallingIdentity() { return new CallingIdentity(android.os.Binder.clearCallingIdentity()); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+     public String getCallingPackage() { return null; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 19]: delegate to openAssetFile(uri, mode).
+      * @hide
+      */
+-    public android.content.res.AssetFileDescriptor openAssetFile(android.net.Uri p0, String p1, android.os.CancellationSignal p2) throws java.io.FileNotFoundException { return null; }
++    public android.content.res.AssetFileDescriptor openAssetFile(android.net.Uri uri, String mode, android.os.CancellationSignal signal) throws java.io.FileNotFoundException { return openAssetFile(uri, mode); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 19]: delegate to openFile(uri, mode).
+      * @hide
+      */
+-    public android.os.ParcelFileDescriptor openFile(android.net.Uri p0, String p1, android.os.CancellationSignal p2) throws java.io.FileNotFoundException { return null; }
++    public android.os.ParcelFileDescriptor openFile(android.net.Uri uri, String mode, android.os.CancellationSignal signal) throws java.io.FileNotFoundException { return openFile(uri, mode); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 19]: delegate to openTypedAssetFile(uri, mimeTypeFilter, opts).
+      * @hide
+      */
+-    public android.content.res.AssetFileDescriptor openTypedAssetFile(android.net.Uri p0, String p1, android.os.Bundle p2, android.os.CancellationSignal p3) throws java.io.FileNotFoundException { return null; }
++    public android.content.res.AssetFileDescriptor openTypedAssetFile(android.net.Uri uri, String mimeTypeFilter, android.os.Bundle opts, android.os.CancellationSignal signal) throws java.io.FileNotFoundException { return openTypedAssetFile(uri, mimeTypeFilter, opts); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 26]: translate Bundle queryArgs to SQL selection/args/sortOrder.
+      * @hide
+      */
+-    public android.database.Cursor query(android.net.Uri p0, String[] p1, android.os.Bundle p2, android.os.CancellationSignal p3) { return null; }
++    public android.database.Cursor query(android.net.Uri uri, String[] projection, android.os.Bundle queryArgs, android.os.CancellationSignal cancellationSignal) {
++        String sel = queryArgs == null ? null : queryArgs.getString("android:query-arg-sql-selection");
++        String[] args = queryArgs == null ? null : queryArgs.getStringArray("android:query-arg-sql-selection-args");
++        String sort = queryArgs == null ? null : queryArgs.getString("android:query-arg-sql-sort-order");
++        if (queryArgs != null && queryArgs.containsKey("android:query-arg-limit")) {
++            sort = (sort == null ? "" : sort) + " LIMIT " + queryArgs.getInt("android:query-arg-limit")
++                    + (queryArgs.containsKey("android:query-arg-offset") ? " OFFSET " + queryArgs.getInt("android:query-arg-offset") : "");
++        }
++        return query(uri, projection, sel, args, sort, cancellationSignal);
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+     public boolean refresh(android.net.Uri p0, android.os.Bundle p1, android.os.CancellationSignal p2) { return false; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 29]: restore Binder calling identity.
+      * @hide
+      */
+-    public void restoreCallingIdentity(android.content.ContentProvider.CallingIdentity p0) {  }
++    public void restoreCallingIdentity(android.content.ContentProvider.CallingIdentity identity) { if (identity != null) android.os.Binder.restoreCallingIdentity(identity.binderToken); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 19]: default uncanonicalize returns input url.
+      * @hide
+      */
+-    public android.net.Uri uncanonicalize(android.net.Uri p0) { return null; }
++    public android.net.Uri uncanonicalize(android.net.Uri url) { return url; }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/content/ContentProviderClient.java b/core/java/android/content/ContentProviderClient.java
+index 36eb3c5e..60744b99 100644
+--- a/core/java/android/content/ContentProviderClient.java
++++ b/core/java/android/content/ContentProviderClient.java
+@@ -343,42 +343,42 @@ public class ContentProviderClient {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.content.ContentProviderResult[] applyBatch(String p0, java.util.ArrayList<android.content.ContentProviderOperation> p1) throws android.content.OperationApplicationException, android.os.RemoteException { return new android.content.ContentProviderResult[0]; }
++    public android.content.ContentProviderResult[] applyBatch(String authority, java.util.ArrayList<android.content.ContentProviderOperation> operations) throws android.content.OperationApplicationException, android.os.RemoteException { return applyBatch(operations); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 29]: delegate 4-arg call to 3-arg call.
+      * @hide
+      */
+-    public android.os.Bundle call(String p0, String p1, String p2, android.os.Bundle p3) throws android.os.RemoteException { return null; }
++    public android.os.Bundle call(String authority, String method, String arg, android.os.Bundle extras) throws android.os.RemoteException { return call(method, arg, extras); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+     public android.net.Uri canonicalize(android.net.Uri p0) throws android.os.RemoteException { return null; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 24]: AutoCloseable close releases the provider.
+      * @hide
+      */
+-    public void close() {  }
++    public void close() { releaseQuietly(this); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 19]: delegate to openAssetFile(url, mode).
+      * @hide
+      */
+-    public android.content.res.AssetFileDescriptor openAssetFile(android.net.Uri p0, String p1, android.os.CancellationSignal p2) throws java.io.FileNotFoundException, android.os.RemoteException { return null; }
++    public android.content.res.AssetFileDescriptor openAssetFile(android.net.Uri url, String mode, android.os.CancellationSignal signal) throws java.io.FileNotFoundException, android.os.RemoteException { return openAssetFile(url, mode); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 19]: delegate to openFile(url, mode).
+      * @hide
+      */
+-    public android.os.ParcelFileDescriptor openFile(android.net.Uri p0, String p1, android.os.CancellationSignal p2) throws java.io.FileNotFoundException, android.os.RemoteException { return null; }
++    public android.os.ParcelFileDescriptor openFile(android.net.Uri url, String mode, android.os.CancellationSignal signal) throws java.io.FileNotFoundException, android.os.RemoteException { return openFile(url, mode); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 19]: delegate to openTypedAssetFileDescriptor(uri, mimeTypeFilter, opts).
+      * @hide
+      */
+-    public android.content.res.AssetFileDescriptor openTypedAssetFile(android.net.Uri p0, String p1, android.os.Bundle p2, android.os.CancellationSignal p3) throws java.io.FileNotFoundException, android.os.RemoteException { return null; }
++    public android.content.res.AssetFileDescriptor openTypedAssetFile(android.net.Uri uri, String mimeTypeFilter, android.os.Bundle opts, android.os.CancellationSignal signal) throws java.io.FileNotFoundException, android.os.RemoteException { return openTypedAssetFileDescriptor(uri, mimeTypeFilter, opts); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 19]: delegate to openTypedAssetFileDescriptor(uri, mimeTypeFilter, opts).
+      * @hide
+      */
+-    public android.content.res.AssetFileDescriptor openTypedAssetFileDescriptor(android.net.Uri p0, String p1, android.os.Bundle p2, android.os.CancellationSignal p3) throws java.io.FileNotFoundException, android.os.RemoteException { return null; }
++    public android.content.res.AssetFileDescriptor openTypedAssetFileDescriptor(android.net.Uri uri, String mimeTypeFilter, android.os.Bundle opts, android.os.CancellationSignal signal) throws java.io.FileNotFoundException, android.os.RemoteException { return openTypedAssetFileDescriptor(uri, mimeTypeFilter, opts); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -393,6 +393,6 @@ public class ContentProviderClient {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.net.Uri uncanonicalize(android.net.Uri p0) throws android.os.RemoteException { return null; }
++    public android.net.Uri uncanonicalize(android.net.Uri url) throws android.os.RemoteException { return url; }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/content/ContentProviderOperation.java b/core/java/android/content/ContentProviderOperation.java
+index f58dfb16..18999468 100644
+--- a/core/java/android/content/ContentProviderOperation.java
++++ b/core/java/android/content/ContentProviderOperation.java
+@@ -650,21 +650,21 @@ public class ContentProviderOperation implements Parcelable {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean isAssertQuery() { return false; }
++    public boolean isAssertQuery() { return mType == TYPE_ASSERT; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 23]: check operation type.
+      * @hide
+      */
+-    public boolean isDelete() { return false; }
++    public boolean isDelete() { return mType == TYPE_DELETE; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 23]: check operation type.
+      * @hide
+      */
+-    public boolean isInsert() { return false; }
++    public boolean isInsert() { return mType == TYPE_INSERT; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 23]: check operation type.
+      * @hide
+      */
+-    public boolean isUpdate() { return false; }
++    public boolean isUpdate() { return mType == TYPE_UPDATE; }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/content/ContentResolver.java b/core/java/android/content/ContentResolver.java
+index bc0e3c75..a79f6a00 100644
+--- a/core/java/android/content/ContentResolver.java
++++ b/core/java/android/content/ContentResolver.java
+@@ -2024,7 +2024,7 @@ public abstract class ContentResolver {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.os.Bundle call(String p0, String p1, String p2, android.os.Bundle p3) { return null; }
++    public android.os.Bundle call(String authority, String method, String arg, android.os.Bundle extras) { return call(new android.net.Uri.Builder().scheme(SCHEME_CONTENT).authority(authority).build(), method, arg, extras); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -2071,37 +2071,37 @@ public abstract class ContentResolver {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void notifyChange(android.net.Uri p0, android.database.ContentObserver p1, int p2) {  }
++    public void notifyChange(android.net.Uri uri, android.database.ContentObserver observer, int flags) { notifyChange(uri, observer, (flags & 1) != 0); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 29]: delegate to openAssetFileDescriptor(uri, mode, cancellationSignal).
+      * @hide
+      */
+-    public android.content.res.AssetFileDescriptor openAssetFile(android.net.Uri p0, String p1, android.os.CancellationSignal p2) throws java.io.FileNotFoundException { return null; }
++    public android.content.res.AssetFileDescriptor openAssetFile(android.net.Uri uri, String mode, android.os.CancellationSignal cancellationSignal) throws java.io.FileNotFoundException { return openAssetFileDescriptor(uri, mode, cancellationSignal); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 19]: delegate to openAssetFileDescriptor(uri, mode).
+      * @hide
+      */
+-    public android.content.res.AssetFileDescriptor openAssetFileDescriptor(android.net.Uri p0, String p1, android.os.CancellationSignal p2) throws java.io.FileNotFoundException { return null; }
++    public android.content.res.AssetFileDescriptor openAssetFileDescriptor(android.net.Uri uri, String mode, android.os.CancellationSignal cancellationSignal) throws java.io.FileNotFoundException { return openAssetFileDescriptor(uri, mode); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 29]: delegate to openFileDescriptor(uri, mode, cancellationSignal).
+      * @hide
+      */
+-    public android.os.ParcelFileDescriptor openFile(android.net.Uri p0, String p1, android.os.CancellationSignal p2) throws java.io.FileNotFoundException { return null; }
++    public android.os.ParcelFileDescriptor openFile(android.net.Uri uri, String mode, android.os.CancellationSignal cancellationSignal) throws java.io.FileNotFoundException { return openFileDescriptor(uri, mode, cancellationSignal); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+     public android.os.ParcelFileDescriptor openFileDescriptor(android.net.Uri p0, String p1, android.os.CancellationSignal p2) throws java.io.FileNotFoundException { return openFileDescriptor(p0, p1); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 29]: delegate to openTypedAssetFileDescriptor(uri, mimeTypeFilter, opts, signal).
+      * @hide
+      */
+-    public android.content.res.AssetFileDescriptor openTypedAssetFile(android.net.Uri p0, String p1, android.os.Bundle p2, android.os.CancellationSignal p3) throws java.io.FileNotFoundException { return null; }
++    public android.content.res.AssetFileDescriptor openTypedAssetFile(android.net.Uri uri, String mimeTypeFilter, android.os.Bundle opts, android.os.CancellationSignal signal) throws java.io.FileNotFoundException { return openTypedAssetFileDescriptor(uri, mimeTypeFilter, opts, signal); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 19]: delegate to openTypedAssetFileDescriptor(uri, mimeTypeFilter, opts).
+      * @hide
+      */
+-    public android.content.res.AssetFileDescriptor openTypedAssetFileDescriptor(android.net.Uri p0, String p1, android.os.Bundle p2, android.os.CancellationSignal p3) throws java.io.FileNotFoundException { return null; }
++    public android.content.res.AssetFileDescriptor openTypedAssetFileDescriptor(android.net.Uri uri, String mimeTypeFilter, android.os.Bundle opts, android.os.CancellationSignal signal) throws java.io.FileNotFoundException { return openTypedAssetFileDescriptor(uri, mimeTypeFilter, opts); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -2141,7 +2141,7 @@ public abstract class ContentResolver {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.net.Uri uncanonicalize(android.net.Uri p0) { return null; }
++    public android.net.Uri uncanonicalize(android.net.Uri url) { return url; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/content/ContentUris.java b/core/java/android/content/ContentUris.java
+index fe503d02..99cb63a4 100644
+--- a/core/java/android/content/ContentUris.java
++++ b/core/java/android/content/ContentUris.java
+@@ -164,6 +164,20 @@ public class ContentUris {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static android.net.Uri removeId(android.net.Uri p0) { return null; }
++    public static android.net.Uri removeId(android.net.Uri contentUri) {
++        final String last = contentUri.getLastPathSegment();
++        if (last == null) {
++            throw new IllegalArgumentException("No path segments to remove");
++        } else {
++            Long.parseLong(last);
++        }
++        final java.util.List<String> segments = contentUri.getPathSegments();
++        final Uri.Builder builder = contentUri.buildUpon();
++        builder.path(null);
++        for (int i = 0; i < segments.size() - 1; i++) {
++            builder.appendPath(segments.get(i));
++        }
++        return builder.build();
++    }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/content/ContextWrapper.java b/core/java/android/content/ContextWrapper.java
+index 27b33e47..3dc9c30d 100644
+--- a/core/java/android/content/ContextWrapper.java
++++ b/core/java/android/content/ContextWrapper.java
+@@ -620,6 +620,12 @@ public class ContextWrapper extends Context {
+         return mBase.getCompatibilityInfo(displayId);
+     }
+ 
++    /** @hide jbr [compat API 24] */
++    @Override
++    public boolean deleteSharedPreferences(String name) {
++        return mBase.deleteSharedPreferences(name);
++    }
++
+ 
+ 
+ 
+diff --git a/core/java/android/content/Intent.java b/core/java/android/content/Intent.java
+index 64a6aeb5..8f14d5c0 100644
+--- a/core/java/android/content/Intent.java
++++ b/core/java/android/content/Intent.java
+@@ -3386,6 +3386,7 @@ public class Intent implements Parcelable, Cloneable {
+     private String mPackage;
+     private ComponentName mComponent;
+     private int mFlags;
++    private String mIdentifier;
+     private HashSet<String> mCategories;
+     private Bundle mExtras;
+     private Rect mSourceBounds;
+@@ -3410,6 +3411,7 @@ public class Intent implements Parcelable, Cloneable {
+         this.mPackage = o.mPackage;
+         this.mComponent = o.mComponent;
+         this.mFlags = o.mFlags;
++        this.mIdentifier = o.mIdentifier;
+         if (o.mCategories != null) {
+             this.mCategories = new HashSet<String>(o.mCategories);
+         }
+@@ -6991,16 +6993,16 @@ public class Intent implements Parcelable, Cloneable {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public String getIdentifier() { return null; }
++    public String getIdentifier() { return mIdentifier; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 26]: clear flags from Intent.
+      * @hide
+      */
+-    public void removeFlags(int p0) {  }
++    public void removeFlags(int flags) { mFlags &= ~flags; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 29]: store Intent identifier.
+      * @hide
+      */
+-    public android.content.Intent setIdentifier(String p0) { return this; }
++    public android.content.Intent setIdentifier(String identifier) { mIdentifier = identifier; return this; }
+     // jbr-stubgen end
+ }
+diff --git a/services/java/com/android/server/ClipboardService.java b/services/java/com/android/server/ClipboardService.java
+index 74ec6e2f..530f67e4 100644
+--- a/services/java/com/android/server/ClipboardService.java
++++ b/services/java/com/android/server/ClipboardService.java
+@@ -228,6 +228,7 @@ public class ClipboardService extends IClipboard.Stub {
+     }
+ 
+     private final void checkDataOwnerLocked(ClipData data, int uid) {
++        if (data == null) return;
+         final int N = data.getItemCount();
+         for (int i=0; i<N; i++) {
+             checkItemOwnerLocked(data.getItemAt(i), uid);
+-- 
+2.56.1
+

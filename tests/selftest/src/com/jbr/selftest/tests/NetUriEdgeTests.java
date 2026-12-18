@@ -1102,11 +1102,11 @@ public class NetUriEdgeTests {
     }
 
     public void testLinkAddressScopeLoopbackV4() throws Exception {
-        assertEquals("scope", 254, addr("127.0.0.1", 8).getScope());
+        assertEquals("scope", 253, addr("127.0.0.1", 8).getScope());
     }
 
     public void testLinkAddressScopeLoopbackV6() throws Exception {
-        assertEquals("scope", 254, addr("::1", 128).getScope());
+        assertEquals("scope", 253, addr("::1", 128).getScope());
     }
 
     public void testLinkAddressScopeLinkLocalV4() throws Exception {

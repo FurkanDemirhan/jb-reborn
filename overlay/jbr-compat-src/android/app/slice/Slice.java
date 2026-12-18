@@ -5,8 +5,13 @@
 
 package android.app.slice;
 
+import android.app.PendingIntent;
+import android.app.RemoteInput;
 import android.graphics.drawable.Icon;
 import android.net.Uri;
+import android.os.Bundle;
+import android.os.Parcel;
+import android.os.Parcelable;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -18,7 +23,39 @@ import java.util.List;
  * is always empty.
  * @hide
  */
-public final class Slice {
+public final class Slice implements Parcelable {
+    public static final String HINT_ACTIONS = "actions";
+    public static final String HINT_CALLER_NEEDED = "caller_needed";
+    public static final String HINT_ERROR = "error";
+    public static final String HINT_HORIZONTAL = "horizontal";
+    public static final String HINT_KEYWORDS = "keywords";
+    public static final String HINT_LARGE = "large";
+    public static final String HINT_LAST_UPDATED = "last_updated";
+    public static final String HINT_LIST = "list";
+    public static final String HINT_LIST_ITEM = "list_item";
+    public static final String HINT_NO_TINT = "no_tint";
+    public static final String HINT_PARTIAL = "partial";
+    public static final String HINT_PERMISSION_REQUEST = "permission_request";
+    public static final String HINT_SEE_MORE = "see_more";
+    public static final String HINT_SELECTED = "selected";
+    public static final String HINT_SHORTCUT = "shortcut";
+    public static final String HINT_SUMMARY = "summary";
+    public static final String HINT_TITLE = "title";
+    public static final String HINT_TTL = "ttl";
+    public static final String SUBTYPE_COLOR = "color";
+    public static final String SUBTYPE_CONTENT_DESCRIPTION = "content_description";
+    public static final String SUBTYPE_LAYOUT_DIRECTION = "layout_direction";
+    public static final String SUBTYPE_MAX = "max";
+    public static final String SUBTYPE_MESSAGE = "message";
+    public static final String SUBTYPE_MILLIS = "millis";
+    public static final String SUBTYPE_PRIORITY = "priority";
+    public static final String SUBTYPE_RANGE = "range";
+    public static final String SUBTYPE_SOURCE = "source";
+    public static final String SUBTYPE_TOGGLE = "toggle";
+    public static final String SUBTYPE_VALUE = "value";
+    public static final String EXTRA_RANGE_VALUE = "android.app.slice.extra.RANGE_VALUE";
+    public static final String EXTRA_TOGGLE_STATE = "android.app.slice.extra.TOGGLE_STATE";
+
     private final Uri mUri;
     private final SliceSpec mSpec;
     private final List<String> mHints;
@@ -50,10 +87,30 @@ public final class Slice {
         return mHints.contains(hint);
     }
 
-    /** Always false on this ROM (no slice host asks for callers). */
     public boolean isCallerNeeded() {
-        return false;
+        return hasHint(HINT_CALLER_NEEDED);
     }
+
+    @Override
+    public int describeContents() {
+        return 0;
+    }
+
+    @Override
+    public void writeToParcel(Parcel out, int flags) {
+    }
+
+    public static final Parcelable.Creator<Slice> CREATOR = new Parcelable.Creator<Slice>() {
+        @Override
+        public Slice createFromParcel(Parcel in) {
+            return new Slice(null, null, Collections.<String>emptyList());
+        }
+
+        @Override
+        public Slice[] newArray(int size) {
+            return new Slice[size];
+        }
+    };
 
     /**
      * Builds a {@link Slice}.
@@ -80,6 +137,11 @@ public final class Slice {
         }
 
         public Builder setCallerNeeded(boolean callerNeeded) {
+            if (callerNeeded) {
+                mHints.add(HINT_CALLER_NEEDED);
+            } else {
+                mHints.remove(HINT_CALLER_NEEDED);
+            }
             return this;
         }
 
@@ -96,6 +158,22 @@ public final class Slice {
         }
 
         public Builder addSubSlice(Slice slice, String subType) {
+            return this;
+        }
+
+        public Builder addAction(PendingIntent action, Slice slice, String subType) {
+            return this;
+        }
+
+        public Builder addBundle(Bundle b, String subType, List<String> hints) {
+            return this;
+        }
+
+        public Builder addLong(long value, String subType, List<String> hints) {
+            return this;
+        }
+
+        public Builder addRemoteInput(RemoteInput input, String subType, List<String> hints) {
             return this;
         }
 

@@ -13,7 +13,7 @@ JB-Reborn takes the opposite route to a "port": keep the **original, known-good 
 
 **Why it matters**
 * **Less e-waste, longer hardware life.** A usable second life for a device that would otherwise be thrown away; the same recipe applies to other old devices (the memory tuner, ART fixes and compat layer are device agnostic; only a small device tree is per-device).
-* **Modern open-source apps on old phones.** F-Droid-style apps, messengers, a browser and even large apps run (the corpus has 375 apps, ~317 launch cleanly in the emulator), instead of "this app requires Android 5.0".
+* **Modern open-source apps on old phones.** F-Droid-style apps, messengers, a browser and even large apps run (the corpus has 375 apps, ~318 launch cleanly in the emulator), instead of "this app requires Android 5.0".
 * **Security basics for old devices.** Current CA roots, TLS 1.2, time-zone data, and kernel security fixes can be backported without waiting for a vendor that no longer exists.
 * **Access and affordability.** Cheap or hand-me-down hardware stays useful for students, schools and low-income users; no Google account or services are needed.
 * **Privacy and independence.** The whole system is open source and inspectable, with no vendor telemetry, and it does not depend on a company's support window.
@@ -24,7 +24,7 @@ JB-Reborn takes the opposite route to a "port": keep the **original, known-good 
 **What it is not:** it is not a modern Android (`SDK_INT` stays 17, apps that need a real GPU, Bluetooth LE or API 30+ features do not all work), and it is experimental — see the status below.
 
 ## Status (2026-12-14)
-* Latest image: **r61** (ART fixes A72-A86, Android 5-10 API gap batches, memory tuner, AOT compile policy). It boots on the phone and in QEMU.
+* Latest image: **r72** (ART fixes A72-A94 incl. profile-guided AOT: ChatGPT's compiled code 300 -> 95 MB and cold start 4.8 -> 3.4 s; Android 5-10 API gap batches, paged provider query, real `Font`/`FontFamily` API, memory tuner). It boots on the phone and in QEMU.
 * App corpus (375 open-source apps, run in QEMU): **~317 launch cleanly** (install + start + no crash + window in front); most of the rest need a real GPU (the emulator only has GLES 1), Bluetooth LE, or API 30+.
 * Self-test suite (`tests/selftest`, ~80K lines, runs on the ROM itself): ~10,100 checks pass; known failures are tracked in `docs/HANDOFF.md`.
 * **Known open bugs:** `StrictMath.*` natives return wrong values (`Math.*` is fine); a native crash in `OffsetDateTime`/`LocalDateTime.toInstant` after other java.time code ran; BLE stack missing; `android.icu` is only partly implemented.

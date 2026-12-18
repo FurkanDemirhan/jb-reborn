@@ -1,0 +1,590 @@
+From f71e34de668aa813ae3900746c6c38ef63b3dee6 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Tue, 15 Dec 2026 13:42:12 +0300
+Subject: [PATCH] compat(gemini): net-g08-g09 (SslCertificate, NdefRecord,
+ NsdServiceInfo, TrafficStats, ConnectivityManager, IpSecAlgorithm,
+ WifiNetworkSuggestion, Passpoint/Credential)
+
+Change-Id: Ie82c6177400fef1362aa2fd6c6510c9408465187
+---
+ .../java/android/net/ConnectivityManager.java |  13 +-
+ core/java/android/net/IpSecAlgorithm.java     |  35 +++-
+ core/java/android/net/TrafficStats.java       |  14 +-
+ .../java/android/net/http/SslCertificate.java |   2 +-
+ core/java/android/net/nsd/NsdServiceInfo.java |  27 ++-
+ .../net/wifi/WifiNetworkSuggestion.java       |  15 +-
+ .../wifi/hotspot2/PasspointConfiguration.java |  27 ++-
+ .../net/wifi/hotspot2/pps/Credential.java     | 157 +++++++++++++-----
+ core/java/android/nfc/NdefRecord.java         |  19 ++-
+ .../server/NetworkManagementSocketTagger.java |   5 +
+ 10 files changed, 230 insertions(+), 84 deletions(-)
+
+diff --git a/core/java/android/net/ConnectivityManager.java b/core/java/android/net/ConnectivityManager.java
+index 4600e337..5eb99127 100644
+--- a/core/java/android/net/ConnectivityManager.java
++++ b/core/java/android/net/ConnectivityManager.java
+@@ -1165,7 +1165,8 @@ public class ConnectivityManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean bindProcessToNetwork(android.net.Network p0) { return false; }
++    private static volatile android.net.Network sJbrBoundNetwork;
++    public boolean bindProcessToNetwork(android.net.Network p0) { sJbrBoundNetwork = p0; return true; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -1175,7 +1176,7 @@ public class ConnectivityManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.net.Network getBoundNetworkForProcess() { return null; }
++    public android.net.Network getBoundNetworkForProcess() { return sJbrBoundNetwork; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -1208,12 +1209,12 @@ public class ConnectivityManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static android.net.Network getProcessDefaultNetwork() { return null; }
++    public static android.net.Network getProcessDefaultNetwork() { return sJbrBoundNetwork; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, returns RESTRICT_BACKGROUND_STATUS_DISABLED (1).
+      * @hide
+      */
+-    public int getRestrictBackgroundStatus() { return 0; }
++    public int getRestrictBackgroundStatus() { return 1; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -1258,7 +1259,7 @@ public class ConnectivityManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static boolean setProcessDefaultNetwork(android.net.Network p0) { return false; }
++    public static boolean setProcessDefaultNetwork(android.net.Network p0) { sJbrBoundNetwork = p0; return true; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/net/IpSecAlgorithm.java b/core/java/android/net/IpSecAlgorithm.java
+index b19b810e..08d55333 100644
+--- a/core/java/android/net/IpSecAlgorithm.java
++++ b/core/java/android/net/IpSecAlgorithm.java
+@@ -3,7 +3,7 @@
+ package android.net;
+ 
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [compat stub]: Android API class added after 4.2.2, in-memory holder + Parcelable (see scripts/api-stubgen-classes.py).
+  * @hide
+  */
+ public final class IpSecAlgorithm implements android.os.Parcelable {
+@@ -15,15 +15,34 @@ public final class IpSecAlgorithm implements android.os.Parcelable {
+     public static final String AUTH_HMAC_SHA512 = "hmac(sha512)";
+     public static final android.os.Parcelable.Creator<android.net.IpSecAlgorithm> CREATOR =
+             new android.os.Parcelable.Creator<android.net.IpSecAlgorithm>() {
+-        public android.net.IpSecAlgorithm createFromParcel(android.os.Parcel in) { return new IpSecAlgorithm((String) null, (byte[]) null); }
++        public android.net.IpSecAlgorithm createFromParcel(android.os.Parcel in) { return new IpSecAlgorithm(in); }
+         public android.net.IpSecAlgorithm[] newArray(int size) { return new android.net.IpSecAlgorithm[size]; }
+     };
+     public static final String CRYPT_AES_CBC = "cbc(aes)";
+-    public IpSecAlgorithm(String p0, byte[] p1) { }
+-    public IpSecAlgorithm(String p0, byte[] p1, int p2) { }
++    private final String mName;
++    private final byte[] mKey;
++    private final int mTruncLenBits;
++
++    public IpSecAlgorithm(String p0, byte[] p1) { this(p0, p1, p1 != null ? p1.length * 8 : 0); }
++    public IpSecAlgorithm(String p0, byte[] p1, int p2) {
++        mName = p0 != null ? p0 : "";
++        mKey = p1 != null ? p1.clone() : new byte[0];
++        mTruncLenBits = p2;
++    }
++    private IpSecAlgorithm(android.os.Parcel in) {
++        String n = in.readString();
++        mName = n != null ? n : "";
++        byte[] k = in.createByteArray();
++        mKey = k != null ? k : new byte[0];
++        mTruncLenBits = in.readInt();
++    }
+     public int describeContents() { return 0; }
+-    public byte[] getKey() { return new byte[0]; }
+-    public String getName() { return ""; }
+-    public int getTruncationLengthBits() { return 0; }
+-    public void writeToParcel(android.os.Parcel p0, int p1) {  }
++    public byte[] getKey() { return mKey.clone(); }
++    public String getName() { return mName; }
++    public int getTruncationLengthBits() { return mTruncLenBits; }
++    public void writeToParcel(android.os.Parcel p0, int p1) {
++        p0.writeString(mName);
++        p0.writeByteArray(mKey);
++        p0.writeInt(mTruncLenBits);
++    }
+ }
+diff --git a/core/java/android/net/TrafficStats.java b/core/java/android/net/TrafficStats.java
+index 93d3f278..eb4b6f24 100644
+--- a/core/java/android/net/TrafficStats.java
++++ b/core/java/android/net/TrafficStats.java
+@@ -645,31 +645,31 @@ public class TrafficStats {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static int getAndSetThreadStatsTag(int p0) { return 0; }
++    public static int getAndSetThreadStatsTag(int p0) { int old = getThreadStatsTag(); setThreadStatsTag(p0); return old; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, delegates to NetworkManagementSocketTagger.
+      * @hide
+      */
+-    public static int getThreadStatsUid() { return 0; }
++    public static int getThreadStatsUid() { return NetworkManagementSocketTagger.getThreadSocketStatsUid(); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+     public static void tagDatagramSocket(java.net.DatagramSocket p0) throws java.net.SocketException {  }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, delegates to SocketTagger.
+      * @hide
+      */
+-    public static void tagFileDescriptor(java.io.FileDescriptor p0) throws java.io.IOException {  }
++    public static void tagFileDescriptor(java.io.FileDescriptor p0) throws java.io.IOException { if (p0 != null) SocketTagger.get().tag(p0); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+     public static void untagDatagramSocket(java.net.DatagramSocket p0) throws java.net.SocketException {  }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, delegates to SocketTagger.
+      * @hide
+      */
+-    public static void untagFileDescriptor(java.io.FileDescriptor p0) throws java.io.IOException {  }
++    public static void untagFileDescriptor(java.io.FileDescriptor p0) throws java.io.IOException { if (p0 != null) SocketTagger.get().untag(p0); }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/net/http/SslCertificate.java b/core/java/android/net/http/SslCertificate.java
+index fd6851f2..57bbfdd5 100644
+--- a/core/java/android/net/http/SslCertificate.java
++++ b/core/java/android/net/http/SslCertificate.java
+@@ -546,6 +546,6 @@ public class SslCertificate {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public java.security.cert.X509Certificate getX509Certificate() { return null; }
++    public java.security.cert.X509Certificate getX509Certificate() { return mX509Certificate; }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/net/nsd/NsdServiceInfo.java b/core/java/android/net/nsd/NsdServiceInfo.java
+index 40d7ed1e..75a2f650 100644
+--- a/core/java/android/net/nsd/NsdServiceInfo.java
++++ b/core/java/android/net/nsd/NsdServiceInfo.java
+@@ -36,6 +36,7 @@ public final class NsdServiceInfo implements Parcelable {
+     private InetAddress mHost;
+ 
+     private int mPort;
++    private java.util.Map<String, byte[]> mTxtAttributes = new java.util.HashMap<String, byte[]>();
+ 
+     public NsdServiceInfo() {
+     }
+@@ -125,6 +126,11 @@ public final class NsdServiceInfo implements Parcelable {
+             dest.writeByte((byte)0);
+         }
+         dest.writeInt(mPort);
++        dest.writeInt(mTxtAttributes.size());
++        for (java.util.Map.Entry<String, byte[]> e : mTxtAttributes.entrySet()) {
++            dest.writeString(e.getKey());
++            dest.writeByteArray(e.getValue());
++        }
+     }
+ 
+     /** Implement the Parcelable interface */
+@@ -143,6 +149,14 @@ public final class NsdServiceInfo implements Parcelable {
+                 }
+ 
+                 info.mPort = in.readInt();
++                if (in.dataAvail() > 0) {
++                    int n = in.readInt();
++                    for (int i = 0; i < n; i++) {
++                        String k = in.readString();
++                        byte[] v = in.createByteArray();
++                        if (k != null) info.mTxtAttributes.put(k, v);
++                    }
++                }
+                 return info;
+             }
+ 
+@@ -205,16 +219,19 @@ public final class NsdServiceInfo implements Parcelable {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public java.util.Map<java.lang.String,byte[]> getAttributes() { return java.util.Collections.emptyMap(); }
++    public java.util.Map<java.lang.String,byte[]> getAttributes() { return java.util.Collections.unmodifiableMap(mTxtAttributes); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, in-memory attribute map.
+      * @hide
+      */
+-    public void removeAttribute(String p0) {  }
++    public void removeAttribute(String p0) { mTxtAttributes.remove(p0); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat stub]: API 18-29 method, in-memory attribute map.
+      * @hide
+      */
+-    public void setAttribute(String p0, String p1) {  }
++    public void setAttribute(String p0, String p1) {
++        if (p0 == null) return;
++        mTxtAttributes.put(p0, p1 != null ? p1.getBytes(java.nio.charset.Charset.forName("UTF-8")) : null);
++    }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/net/wifi/WifiNetworkSuggestion.java b/core/java/android/net/wifi/WifiNetworkSuggestion.java
+index ff59778b..d28a34b3 100644
+--- a/core/java/android/net/wifi/WifiNetworkSuggestion.java
++++ b/core/java/android/net/wifi/WifiNetworkSuggestion.java
+@@ -3,23 +3,28 @@
+ package android.net.wifi;
+ 
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [compat stub]: Android API class added after 4.2.2, non-null Builder holder (see scripts/api-stubgen-classes.py).
+  * @hide
+  */
+ public final class WifiNetworkSuggestion implements android.os.Parcelable {
+     public static final android.os.Parcelable.Creator<android.net.wifi.WifiNetworkSuggestion> CREATOR =
+             new android.os.Parcelable.Creator<android.net.wifi.WifiNetworkSuggestion>() {
+-        public android.net.wifi.WifiNetworkSuggestion createFromParcel(android.os.Parcel in) { return new WifiNetworkSuggestion(); }
++        public android.net.wifi.WifiNetworkSuggestion createFromParcel(android.os.Parcel in) { return new WifiNetworkSuggestion(in); }
+         public android.net.wifi.WifiNetworkSuggestion[] newArray(int size) { return new android.net.wifi.WifiNetworkSuggestion[size]; }
+     };
++    private String mSsid;
++    private WifiNetworkSuggestion() { }
++    private WifiNetworkSuggestion(String ssid) { mSsid = ssid; }
++    private WifiNetworkSuggestion(android.os.Parcel in) { mSsid = in.readString(); }
+     public int describeContents() { return 0; }
+-    public void writeToParcel(android.os.Parcel p0, int p1) {  }
++    public void writeToParcel(android.os.Parcel p0, int p1) { p0.writeString(mSsid); }
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static final class Builder {
++        private String mSsid;
+         public Builder() { }
+-        public android.net.wifi.WifiNetworkSuggestion build() { return null; }
++        public android.net.wifi.WifiNetworkSuggestion build() { return new WifiNetworkSuggestion(mSsid); }
+         public android.net.wifi.WifiNetworkSuggestion.Builder setBssid(android.net.MacAddress p0) { return this; }
+         public android.net.wifi.WifiNetworkSuggestion.Builder setIsAppInteractionRequired(boolean p0) { return this; }
+         public android.net.wifi.WifiNetworkSuggestion.Builder setIsEnhancedOpen(boolean p0) { return this; }
+@@ -27,7 +32,7 @@ public final class WifiNetworkSuggestion implements android.os.Parcelable {
+         public android.net.wifi.WifiNetworkSuggestion.Builder setIsMetered(boolean p0) { return this; }
+         public android.net.wifi.WifiNetworkSuggestion.Builder setIsUserInteractionRequired(boolean p0) { return this; }
+         public android.net.wifi.WifiNetworkSuggestion.Builder setPriority(int p0) { return this; }
+-        public android.net.wifi.WifiNetworkSuggestion.Builder setSsid(String p0) { return this; }
++        public android.net.wifi.WifiNetworkSuggestion.Builder setSsid(String p0) { mSsid = p0; return this; }
+         public android.net.wifi.WifiNetworkSuggestion.Builder setWpa2EnterpriseConfig(android.net.wifi.WifiEnterpriseConfig p0) { return this; }
+         public android.net.wifi.WifiNetworkSuggestion.Builder setWpa2Passphrase(String p0) { return this; }
+         public android.net.wifi.WifiNetworkSuggestion.Builder setWpa3EnterpriseConfig(android.net.wifi.WifiEnterpriseConfig p0) { return this; }
+diff --git a/core/java/android/net/wifi/hotspot2/PasspointConfiguration.java b/core/java/android/net/wifi/hotspot2/PasspointConfiguration.java
+index d780ec6c..f159c3b0 100644
+--- a/core/java/android/net/wifi/hotspot2/PasspointConfiguration.java
++++ b/core/java/android/net/wifi/hotspot2/PasspointConfiguration.java
+@@ -3,21 +3,32 @@
+ package android.net.wifi.hotspot2;
+ 
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [compat stub]: Android API class added after 4.2.2, in-memory holder + Parcelable (see scripts/api-stubgen-classes.py).
+  * @hide
+  */
+ public final class PasspointConfiguration implements android.os.Parcelable {
+     public static final android.os.Parcelable.Creator<android.net.wifi.hotspot2.PasspointConfiguration> CREATOR =
+             new android.os.Parcelable.Creator<android.net.wifi.hotspot2.PasspointConfiguration>() {
+-        public android.net.wifi.hotspot2.PasspointConfiguration createFromParcel(android.os.Parcel in) { return new PasspointConfiguration(); }
++        public android.net.wifi.hotspot2.PasspointConfiguration createFromParcel(android.os.Parcel in) { return new PasspointConfiguration(in); }
+         public android.net.wifi.hotspot2.PasspointConfiguration[] newArray(int size) { return new android.net.wifi.hotspot2.PasspointConfiguration[size]; }
+     };
++    private android.net.wifi.hotspot2.pps.Credential mCredential;
++    private android.net.wifi.hotspot2.pps.HomeSp mHomeSp;
+     public PasspointConfiguration() { }
+-    public PasspointConfiguration(android.net.wifi.hotspot2.PasspointConfiguration p0) { }
++    public PasspointConfiguration(android.net.wifi.hotspot2.PasspointConfiguration p0) {
++        if (p0 != null) { mCredential = p0.mCredential; mHomeSp = p0.mHomeSp; }
++    }
++    private PasspointConfiguration(android.os.Parcel in) {
++        mCredential = in.readParcelable(android.net.wifi.hotspot2.pps.Credential.class.getClassLoader());
++        mHomeSp = in.readParcelable(android.net.wifi.hotspot2.pps.HomeSp.class.getClassLoader());
++    }
+     public int describeContents() { return 0; }
+-    public android.net.wifi.hotspot2.pps.Credential getCredential() { return null; }
+-    public android.net.wifi.hotspot2.pps.HomeSp getHomeSp() { return null; }
+-    public void setCredential(android.net.wifi.hotspot2.pps.Credential p0) {  }
+-    public void setHomeSp(android.net.wifi.hotspot2.pps.HomeSp p0) {  }
+-    public void writeToParcel(android.os.Parcel p0, int p1) {  }
++    public android.net.wifi.hotspot2.pps.Credential getCredential() { return mCredential; }
++    public android.net.wifi.hotspot2.pps.HomeSp getHomeSp() { return mHomeSp; }
++    public void setCredential(android.net.wifi.hotspot2.pps.Credential p0) { mCredential = p0; }
++    public void setHomeSp(android.net.wifi.hotspot2.pps.HomeSp p0) { mHomeSp = p0; }
++    public void writeToParcel(android.os.Parcel p0, int p1) {
++        p0.writeParcelable(mCredential, p1);
++        p0.writeParcelable(mHomeSp, p1);
++    }
+ }
+diff --git a/core/java/android/net/wifi/hotspot2/pps/Credential.java b/core/java/android/net/wifi/hotspot2/pps/Credential.java
+index 38c84d53..36b695e4 100644
+--- a/core/java/android/net/wifi/hotspot2/pps/Credential.java
++++ b/core/java/android/net/wifi/hotspot2/pps/Credential.java
+@@ -3,50 +3,90 @@
+ package android.net.wifi.hotspot2.pps;
+ 
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [compat stub]: Android API class added after 4.2.2, in-memory holder + Parcelable (see scripts/api-stubgen-classes.py).
+  * @hide
+  */
+ public final class Credential implements android.os.Parcelable {
+     public static final android.os.Parcelable.Creator<android.net.wifi.hotspot2.pps.Credential> CREATOR =
+             new android.os.Parcelable.Creator<android.net.wifi.hotspot2.pps.Credential>() {
+-        public android.net.wifi.hotspot2.pps.Credential createFromParcel(android.os.Parcel in) { return new Credential(); }
++        public android.net.wifi.hotspot2.pps.Credential createFromParcel(android.os.Parcel in) { return new Credential(in); }
+         public android.net.wifi.hotspot2.pps.Credential[] newArray(int size) { return new android.net.wifi.hotspot2.pps.Credential[size]; }
+     };
++    private java.security.cert.X509Certificate mCaCertificate;
++    private CertificateCredential mCertCredential;
++    private java.security.cert.X509Certificate[] mClientCertChain;
++    private java.security.PrivateKey mClientPrivateKey;
++    private String mRealm;
++    private SimCredential mSimCredential;
++    private UserCredential mUserCredential;
++
+     public Credential() { }
+-    public Credential(android.net.wifi.hotspot2.pps.Credential p0) { }
++    public Credential(android.net.wifi.hotspot2.pps.Credential p0) {
++        if (p0 != null) {
++            mCaCertificate = p0.mCaCertificate;
++            mCertCredential = p0.mCertCredential != null ? new CertificateCredential(p0.mCertCredential) : null;
++            mClientCertChain = p0.mClientCertChain;
++            mClientPrivateKey = p0.mClientPrivateKey;
++            mRealm = p0.mRealm;
++            mSimCredential = p0.mSimCredential != null ? new SimCredential(p0.mSimCredential) : null;
++            mUserCredential = p0.mUserCredential != null ? new UserCredential(p0.mUserCredential) : null;
++        }
++    }
++    private Credential(android.os.Parcel in) {
++        mRealm = in.readString();
++        mCertCredential = in.readParcelable(CertificateCredential.class.getClassLoader());
++        mSimCredential = in.readParcelable(SimCredential.class.getClassLoader());
++        mUserCredential = in.readParcelable(UserCredential.class.getClassLoader());
++    }
+     public int describeContents() { return 0; }
+-    public java.security.cert.X509Certificate getCaCertificate() { return null; }
+-    public android.net.wifi.hotspot2.pps.Credential.CertificateCredential getCertCredential() { return null; }
+-    public java.security.cert.X509Certificate[] getClientCertificateChain() { return new java.security.cert.X509Certificate[0]; }
+-    public java.security.PrivateKey getClientPrivateKey() { return null; }
+-    public String getRealm() { return null; }
+-    public android.net.wifi.hotspot2.pps.Credential.SimCredential getSimCredential() { return null; }
+-    public android.net.wifi.hotspot2.pps.Credential.UserCredential getUserCredential() { return null; }
+-    public void setCaCertificate(java.security.cert.X509Certificate p0) {  }
+-    public void setCertCredential(android.net.wifi.hotspot2.pps.Credential.CertificateCredential p0) {  }
+-    public void setClientCertificateChain(java.security.cert.X509Certificate[] p0) {  }
+-    public void setClientPrivateKey(java.security.PrivateKey p0) {  }
+-    public void setRealm(String p0) {  }
+-    public void setSimCredential(android.net.wifi.hotspot2.pps.Credential.SimCredential p0) {  }
+-    public void setUserCredential(android.net.wifi.hotspot2.pps.Credential.UserCredential p0) {  }
+-    public void writeToParcel(android.os.Parcel p0, int p1) {  }
++    public java.security.cert.X509Certificate getCaCertificate() { return mCaCertificate; }
++    public android.net.wifi.hotspot2.pps.Credential.CertificateCredential getCertCredential() { return mCertCredential; }
++    public java.security.cert.X509Certificate[] getClientCertificateChain() { return mClientCertChain != null ? mClientCertChain : new java.security.cert.X509Certificate[0]; }
++    public java.security.PrivateKey getClientPrivateKey() { return mClientPrivateKey; }
++    public String getRealm() { return mRealm; }
++    public android.net.wifi.hotspot2.pps.Credential.SimCredential getSimCredential() { return mSimCredential; }
++    public android.net.wifi.hotspot2.pps.Credential.UserCredential getUserCredential() { return mUserCredential; }
++    public void setCaCertificate(java.security.cert.X509Certificate p0) { mCaCertificate = p0; }
++    public void setCertCredential(android.net.wifi.hotspot2.pps.Credential.CertificateCredential p0) { mCertCredential = p0; }
++    public void setClientCertificateChain(java.security.cert.X509Certificate[] p0) { mClientCertChain = p0; }
++    public void setClientPrivateKey(java.security.PrivateKey p0) { mClientPrivateKey = p0; }
++    public void setRealm(String p0) { mRealm = p0; }
++    public void setSimCredential(android.net.wifi.hotspot2.pps.Credential.SimCredential p0) { mSimCredential = p0; }
++    public void setUserCredential(android.net.wifi.hotspot2.pps.Credential.UserCredential p0) { mUserCredential = p0; }
++    public void writeToParcel(android.os.Parcel p0, int p1) {
++        p0.writeString(mRealm);
++        p0.writeParcelable(mCertCredential, p1);
++        p0.writeParcelable(mSimCredential, p1);
++        p0.writeParcelable(mUserCredential, p1);
++    }
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static final class CertificateCredential implements android.os.Parcelable {
+         public static final android.os.Parcelable.Creator<android.net.wifi.hotspot2.pps.Credential.CertificateCredential> CREATOR =
+                 new android.os.Parcelable.Creator<android.net.wifi.hotspot2.pps.Credential.CertificateCredential>() {
+-            public android.net.wifi.hotspot2.pps.Credential.CertificateCredential createFromParcel(android.os.Parcel in) { return new CertificateCredential(); }
++            public android.net.wifi.hotspot2.pps.Credential.CertificateCredential createFromParcel(android.os.Parcel in) { return new CertificateCredential(in); }
+             public android.net.wifi.hotspot2.pps.Credential.CertificateCredential[] newArray(int size) { return new android.net.wifi.hotspot2.pps.Credential.CertificateCredential[size]; }
+         };
++        private byte[] mCertSha256Fingerprint;
++        private String mCertType;
+         public CertificateCredential() { }
+-        public CertificateCredential(android.net.wifi.hotspot2.pps.Credential.CertificateCredential p0) { }
++        public CertificateCredential(android.net.wifi.hotspot2.pps.Credential.CertificateCredential p0) {
++            if (p0 != null) { mCertSha256Fingerprint = p0.mCertSha256Fingerprint; mCertType = p0.mCertType; }
++        }
++        private CertificateCredential(android.os.Parcel in) {
++            mCertSha256Fingerprint = in.createByteArray();
++            mCertType = in.readString();
++        }
+         public int describeContents() { return 0; }
+-        public byte[] getCertSha256Fingerprint() { return new byte[0]; }
+-        public String getCertType() { return null; }
+-        public void setCertSha256Fingerprint(byte[] p0) {  }
+-        public void setCertType(String p0) {  }
+-        public void writeToParcel(android.os.Parcel p0, int p1) {  }
++        public byte[] getCertSha256Fingerprint() { return mCertSha256Fingerprint != null ? mCertSha256Fingerprint : new byte[0]; }
++        public String getCertType() { return mCertType; }
++        public void setCertSha256Fingerprint(byte[] p0) { mCertSha256Fingerprint = p0; }
++        public void setCertType(String p0) { mCertType = p0; }
++        public void writeToParcel(android.os.Parcel p0, int p1) {
++            p0.writeByteArray(mCertSha256Fingerprint);
++            p0.writeString(mCertType);
++        }
+     }
+     /**
+      * jbr [compat stub]. @hide
+@@ -54,17 +94,28 @@ public final class Credential implements android.os.Parcelable {
+     public static final class SimCredential implements android.os.Parcelable {
+         public static final android.os.Parcelable.Creator<android.net.wifi.hotspot2.pps.Credential.SimCredential> CREATOR =
+                 new android.os.Parcelable.Creator<android.net.wifi.hotspot2.pps.Credential.SimCredential>() {
+-            public android.net.wifi.hotspot2.pps.Credential.SimCredential createFromParcel(android.os.Parcel in) { return new SimCredential(); }
++            public android.net.wifi.hotspot2.pps.Credential.SimCredential createFromParcel(android.os.Parcel in) { return new SimCredential(in); }
+             public android.net.wifi.hotspot2.pps.Credential.SimCredential[] newArray(int size) { return new android.net.wifi.hotspot2.pps.Credential.SimCredential[size]; }
+         };
++        private int mEapType;
++        private String mImsi;
+         public SimCredential() { }
+-        public SimCredential(android.net.wifi.hotspot2.pps.Credential.SimCredential p0) { }
++        public SimCredential(android.net.wifi.hotspot2.pps.Credential.SimCredential p0) {
++            if (p0 != null) { mEapType = p0.mEapType; mImsi = p0.mImsi; }
++        }
++        private SimCredential(android.os.Parcel in) {
++            mEapType = in.readInt();
++            mImsi = in.readString();
++        }
+         public int describeContents() { return 0; }
+-        public int getEapType() { return 0; }
+-        public String getImsi() { return null; }
+-        public void setEapType(int p0) {  }
+-        public void setImsi(String p0) {  }
+-        public void writeToParcel(android.os.Parcel p0, int p1) {  }
++        public int getEapType() { return mEapType; }
++        public String getImsi() { return mImsi; }
++        public void setEapType(int p0) { mEapType = p0; }
++        public void setImsi(String p0) { mImsi = p0; }
++        public void writeToParcel(android.os.Parcel p0, int p1) {
++            p0.writeInt(mEapType);
++            p0.writeString(mImsi);
++        }
+     }
+     /**
+      * jbr [compat stub]. @hide
+@@ -72,20 +123,40 @@ public final class Credential implements android.os.Parcelable {
+     public static final class UserCredential implements android.os.Parcelable {
+         public static final android.os.Parcelable.Creator<android.net.wifi.hotspot2.pps.Credential.UserCredential> CREATOR =
+                 new android.os.Parcelable.Creator<android.net.wifi.hotspot2.pps.Credential.UserCredential>() {
+-            public android.net.wifi.hotspot2.pps.Credential.UserCredential createFromParcel(android.os.Parcel in) { return new UserCredential(); }
++            public android.net.wifi.hotspot2.pps.Credential.UserCredential createFromParcel(android.os.Parcel in) { return new UserCredential(in); }
+             public android.net.wifi.hotspot2.pps.Credential.UserCredential[] newArray(int size) { return new android.net.wifi.hotspot2.pps.Credential.UserCredential[size]; }
+         };
++        private int mEapType;
++        private String mNonEapInnerMethod;
++        private String mPassword;
++        private String mUsername;
+         public UserCredential() { }
+-        public UserCredential(android.net.wifi.hotspot2.pps.Credential.UserCredential p0) { }
++        public UserCredential(android.net.wifi.hotspot2.pps.Credential.UserCredential p0) {
++            if (p0 != null) {
++                mEapType = p0.mEapType; mNonEapInnerMethod = p0.mNonEapInnerMethod;
++                mPassword = p0.mPassword; mUsername = p0.mUsername;
++            }
++        }
++        private UserCredential(android.os.Parcel in) {
++            mEapType = in.readInt();
++            mNonEapInnerMethod = in.readString();
++            mPassword = in.readString();
++            mUsername = in.readString();
++        }
+         public int describeContents() { return 0; }
+-        public int getEapType() { return 0; }
+-        public String getNonEapInnerMethod() { return null; }
+-        public String getPassword() { return null; }
+-        public String getUsername() { return null; }
+-        public void setEapType(int p0) {  }
+-        public void setNonEapInnerMethod(String p0) {  }
+-        public void setPassword(String p0) {  }
+-        public void setUsername(String p0) {  }
+-        public void writeToParcel(android.os.Parcel p0, int p1) {  }
++        public int getEapType() { return mEapType; }
++        public String getNonEapInnerMethod() { return mNonEapInnerMethod; }
++        public String getPassword() { return mPassword; }
++        public String getUsername() { return mUsername; }
++        public void setEapType(int p0) { mEapType = p0; }
++        public void setNonEapInnerMethod(String p0) { mNonEapInnerMethod = p0; }
++        public void setPassword(String p0) { mPassword = p0; }
++        public void setUsername(String p0) { mUsername = p0; }
++        public void writeToParcel(android.os.Parcel p0, int p1) {
++            p0.writeInt(mEapType);
++            p0.writeString(mNonEapInnerMethod);
++            p0.writeString(mPassword);
++            p0.writeString(mUsername);
++        }
+     }
+ }
+diff --git a/core/java/android/nfc/NdefRecord.java b/core/java/android/nfc/NdefRecord.java
+index 253d78ca..dbf320f3 100644
+--- a/core/java/android/nfc/NdefRecord.java
++++ b/core/java/android/nfc/NdefRecord.java
+@@ -1067,6 +1067,23 @@ public final class NdefRecord implements Parcelable {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static android.nfc.NdefRecord createTextRecord(String p0, String p1) { return null; }
++    public static android.nfc.NdefRecord createTextRecord(String p0, String p1) {
++        if (p1 == null) throw new NullPointerException("text is null");
++        byte[] textBytes = p1.getBytes(java.nio.charset.Charset.forName("UTF-8"));
++        byte[] langBytes;
++        if (p0 != null && !p0.isEmpty()) {
++            langBytes = p0.getBytes(java.nio.charset.Charset.forName("US-ASCII"));
++        } else {
++            langBytes = java.util.Locale.getDefault().getLanguage().getBytes(java.nio.charset.Charset.forName("US-ASCII"));
++        }
++        if (langBytes.length >= 64) {
++            throw new IllegalArgumentException("language code is too long, must be <64 bytes.");
++        }
++        java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate(1 + langBytes.length + textBytes.length);
++        buf.put((byte) (langBytes.length & 0xFF));
++        buf.put(langBytes);
++        buf.put(textBytes);
++        return new NdefRecord(TNF_WELL_KNOWN, RTD_TEXT, null, buf.array());
++    }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/com/android/server/NetworkManagementSocketTagger.java b/core/java/com/android/server/NetworkManagementSocketTagger.java
+index 06ef4c9d..e3829221 100644
+--- a/core/java/com/android/server/NetworkManagementSocketTagger.java
++++ b/core/java/com/android/server/NetworkManagementSocketTagger.java
+@@ -62,6 +62,11 @@ public final class NetworkManagementSocketTagger extends SocketTagger {
+         threadSocketTags.get().statsUid = uid;
+     }
+ 
++    /** @hide */
++    public static int getThreadSocketStatsUid() {
++        return threadSocketTags.get().statsUid;
++    }
++
+     @Override
+     public void tag(FileDescriptor fd) throws SocketException {
+         final SocketTags options = threadSocketTags.get();
+-- 
+2.56.1
+

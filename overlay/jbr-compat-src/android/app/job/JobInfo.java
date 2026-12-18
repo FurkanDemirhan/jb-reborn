@@ -53,6 +53,9 @@ public class JobInfo implements Parcelable {
     private final int backoffPolicy;
     private final boolean importantWhileForeground;
     private final boolean prefetch;
+    private final android.net.NetworkRequest requiredNetwork;
+    private final android.content.ClipData clipData;
+    private final int clipGrantFlags;
 
     private JobInfo(Builder b) {
         jobId = b.mJobId; extras = b.mExtras; transientExtras = b.mTransientExtras; service = b.mService;
@@ -62,6 +65,7 @@ public class JobInfo implements Parcelable {
         isPeriodic = b.mIsPeriodic; isPersisted = b.mIsPersisted; intervalMillis = b.mIntervalMillis; flexMillis = b.mFlexMillis;
         initialBackoffMillis = b.mInitialBackoffMillis; backoffPolicy = b.mBackoffPolicy;
         importantWhileForeground = b.mImportantWhileForeground; prefetch = b.mIsPrefetch;
+        requiredNetwork = b.mRequiredNetwork; clipData = b.mClipData; clipGrantFlags = b.mClipGrantFlags;
     }
 
     public int getId() { return jobId; }
@@ -77,7 +81,7 @@ public class JobInfo implements Parcelable {
     public long getMaxExecutionDelayMillis() { return maxExecutionDelayMillis; }
     public boolean isPeriodic() { return isPeriodic; }
     public boolean isPersisted() { return isPersisted; }
-    public long getIntervalMillis() { return intervalMillis < MIN_PERIOD_MILLIS ? MIN_PERIOD_MILLIS : intervalMillis; }
+    public long getIntervalMillis() { return intervalMillis; }   // raw value as Android 10; the 15 min floor is applied in Builder.setPeriodic
     public long getFlexMillis() { return flexMillis; }
     public long getInitialBackoffMillis() { return initialBackoffMillis; }
     public int getBackoffPolicy() { return backoffPolicy; }
@@ -85,6 +89,11 @@ public class JobInfo implements Parcelable {
     public boolean isPrefetch() { return prefetch; }
     public long getEstimatedNetworkDownloadBytes() { return NETWORK_BYTES_UNKNOWN; }
     public long getEstimatedNetworkUploadBytes() { return NETWORK_BYTES_UNKNOWN; }
+    public static final long getMinPeriodMillis() { return MIN_PERIOD_MILLIS; }
+    public static final long getMinFlexMillis() { return MIN_FLEX_MILLIS; }
+    public android.net.NetworkRequest getRequiredNetwork() { return requiredNetwork; }
+    public android.content.ClipData getClipData() { return clipData; }
+    public int getClipGrantFlags() { return clipGrantFlags; }
 
     @Override
     public String toString() {
@@ -174,6 +183,9 @@ public class JobInfo implements Parcelable {
         private long mIntervalMillis, mFlexMillis;
         private long mInitialBackoffMillis = DEFAULT_INITIAL_BACKOFF_MILLIS;
         private int mBackoffPolicy = BACKOFF_POLICY_EXPONENTIAL;
+        private android.net.NetworkRequest mRequiredNetwork;
+        private android.content.ClipData mClipData;
+        private int mClipGrantFlags;
 
         public Builder(int jobId, ComponentName jobService) {
             mJobId = jobId;
@@ -185,7 +197,11 @@ public class JobInfo implements Parcelable {
         public Builder setRequiredNetworkType(int networkType) { mNetworkType = networkType; return this; }
         /** jbr [compat API 24]: null requires no network; any other NetworkRequest maps to NETWORK_TYPE_ANY (shortcut: no transport matching). */
         public Builder setRequiredNetwork(android.net.NetworkRequest networkRequest) {
+            mRequiredNetwork = networkRequest;
             mNetworkType = networkRequest == null ? NETWORK_TYPE_NONE : NETWORK_TYPE_ANY; return this;
+        }
+        public Builder setClipData(android.content.ClipData clip, int grantFlags) {
+            mClipData = clip; mClipGrantFlags = grantFlags; return this;
         }
         public Builder setRequiresCharging(boolean b) { mRequiresCharging = b; return this; }
         public Builder setRequiresDeviceIdle(boolean b) { mRequiresDeviceIdle = b; return this; }
@@ -193,7 +209,7 @@ public class JobInfo implements Parcelable {
         public Builder setRequiresStorageNotLow(boolean b) { mRequiresStorageNotLow = b; return this; }
         public Builder setPeriodic(long intervalMillis) { return setPeriodic(intervalMillis, intervalMillis); }
         public Builder setPeriodic(long intervalMillis, long flexMillis) {
-            mIsPeriodic = true; mIntervalMillis = intervalMillis; mFlexMillis = flexMillis; return this;
+            mIsPeriodic = true; mIntervalMillis = Math.max(intervalMillis, MIN_PERIOD_MILLIS); mFlexMillis = flexMillis; return this;
         }
         public Builder setMinimumLatency(long minLatencyMillis) { mMinLatencyMillis = minLatencyMillis; return this; }
         public Builder setOverrideDeadline(long maxExecutionDelayMillis) { mMaxExecutionDelayMillis = maxExecutionDelayMillis; return this; }

@@ -1,0 +1,756 @@
+From b4928583eed91484731941812805469217481dcd Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 16 Dec 2026 19:26:36 +0300
+Subject: [PATCH] behaviour fixes round 4 (ColorSpace maths, Color, BlendMode
+ order, accessibility importance, Path, LocaleList)
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Change-Id: I5e3019c57a8957ae3441fd6b3fc20c881d262deb
+---
+ .../android/app/admin/SystemUpdatePolicy.java |   3 +
+ .../android/content/res/Configuration.java    |   4 +-
+ core/java/android/graphics/BlendMode.java     |   3 +-
+ core/java/android/graphics/ColorSpace.java    | 302 +++++++++++++-----
+ core/java/android/os/LocaleList.java          |  13 +
+ core/java/android/view/View.java              |   1 +
+ .../accessibility/AccessibilityNodeInfo.java  |   6 +-
+ graphics/java/android/graphics/Color.java     |  89 ++++--
+ graphics/java/android/graphics/Path.java      |   4 +-
+ 9 files changed, 312 insertions(+), 113 deletions(-)
+
+diff --git a/core/java/android/app/admin/SystemUpdatePolicy.java b/core/java/android/app/admin/SystemUpdatePolicy.java
+index 0a0f4f24..1c4b4b9f 100644
+--- a/core/java/android/app/admin/SystemUpdatePolicy.java
++++ b/core/java/android/app/admin/SystemUpdatePolicy.java
+@@ -26,6 +26,9 @@ public final class SystemUpdatePolicy implements android.os.Parcelable {
+     private int mMaintenanceWindowStart = 0;
+     private int mMaintenanceWindowEnd = 0;
+     private final java.util.ArrayList<android.app.admin.FreezePeriod> mFreezePeriods = new java.util.ArrayList<android.app.admin.FreezePeriod>();
++    // Android 10 has no public constructor; callers use the createXxxPolicy factories.
++    private SystemUpdatePolicy() {
++    }
+     public static android.app.admin.SystemUpdatePolicy createAutomaticInstallPolicy() {
+         android.app.admin.SystemUpdatePolicy policy = new SystemUpdatePolicy();
+         policy.mPolicyType = TYPE_INSTALL_AUTOMATIC;
+diff --git a/core/java/android/content/res/Configuration.java b/core/java/android/content/res/Configuration.java
+index 8266dda7..6687c7dd 100644
+--- a/core/java/android/content/res/Configuration.java
++++ b/core/java/android/content/res/Configuration.java
+@@ -1209,9 +1209,9 @@ public final class Configuration implements Parcelable, Comparable<Configuration
+      *
+      * @param loc The locale. Can be null.
+      */
+-    /** jbr [compat API 24]: the 4.2 configuration carries a single locale. */
++    /** jbr [compat API 24]: the 4.2 configuration carries a single locale; unset gives an empty list as on Android 10. */
+     public android.os.LocaleList getLocales() {
+-        return new android.os.LocaleList(locale != null ? locale : Locale.getDefault());
++        return locale != null ? new android.os.LocaleList(locale) : android.os.LocaleList.getEmptyLocaleList();
+     }
+ 
+     /** jbr [compat API 24] */
+diff --git a/core/java/android/graphics/BlendMode.java b/core/java/android/graphics/BlendMode.java
+index 88cfb3d7..e98e098c 100644
+--- a/core/java/android/graphics/BlendMode.java
++++ b/core/java/android/graphics/BlendMode.java
+@@ -7,5 +7,6 @@ package android.graphics;
+  * @hide
+  */
+ public enum BlendMode {
+-    CLEAR, COLOR, COLOR_BURN, COLOR_DODGE, DARKEN, DIFFERENCE, DST, DST_ATOP, DST_IN, DST_OUT, DST_OVER, EXCLUSION, HARD_LIGHT, HUE, LIGHTEN, LUMINOSITY, MODULATE, MULTIPLY, OVERLAY, PLUS, SATURATION, SCREEN, SOFT_LIGHT, SRC, SRC_ATOP, SRC_IN, SRC_OUT, SRC_OVER, XOR;
++    // jbr: Android 10 order (ordinal() and values() follow it); users map by name, see Paint.setBlendMode
++    CLEAR, SRC, DST, SRC_OVER, DST_OVER, SRC_IN, DST_IN, SRC_OUT, DST_OUT, SRC_ATOP, DST_ATOP, XOR, PLUS, MODULATE, SCREEN, OVERLAY, DARKEN, LIGHTEN, COLOR_DODGE, COLOR_BURN, HARD_LIGHT, SOFT_LIGHT, DIFFERENCE, EXCLUSION, MULTIPLY, HUE, SATURATION, COLOR, LUMINOSITY;
+ }
+diff --git a/core/java/android/graphics/ColorSpace.java b/core/java/android/graphics/ColorSpace.java
+index afad8e82..4d63daa6 100644
+--- a/core/java/android/graphics/ColorSpace.java
++++ b/core/java/android/graphics/ColorSpace.java
+@@ -4,6 +4,7 @@ package android.graphics;
+ 
+ /**
+  * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr: the named RGB spaces, adapt, toXyz/fromXyz and connect are real maths; CIE XYZ and L*a*b* are stand-ins.
+  * @hide
+  */
+ public abstract class ColorSpace {
+@@ -18,17 +19,43 @@ public abstract class ColorSpace {
+     public static final float[] ILLUMINANT_E = { 0.33333f, 0.33333f };
+     public static final int MAX_ID = 63;
+     public static final int MIN_ID = -1;
+-    public static android.graphics.ColorSpace adapt(android.graphics.ColorSpace p0, float[] p1) { return null; }
+-    public static android.graphics.ColorSpace adapt(android.graphics.ColorSpace p0, float[] p1, android.graphics.ColorSpace.Adaptation p2) { return null; }
+-    public static android.graphics.ColorSpace.Connector connect(android.graphics.ColorSpace p0, android.graphics.ColorSpace p1) { return null; }
+-    public static android.graphics.ColorSpace.Connector connect(android.graphics.ColorSpace p0, android.graphics.ColorSpace p1, android.graphics.ColorSpace.RenderIntent p2) { return null; }
+-    public static android.graphics.ColorSpace.Connector connect(android.graphics.ColorSpace p0) { return null; }
+-    public static android.graphics.ColorSpace.Connector connect(android.graphics.ColorSpace p0, android.graphics.ColorSpace.RenderIntent p1) { return null; }
+-    public float[] fromXyz(float p0, float p1, float p2) { return new float[0]; }
+-    public abstract float[] fromXyz(float[] p0);
++    // jbr: sRGB primaries as xy (R, G, B), used by the wide-gamut test
++    private static final float[] SRGB_PRIMARIES = { 0.640f, 0.330f, 0.300f, 0.600f, 0.150f, 0.060f };
++    // jbr: Named spaces in Named order. Columns: primaries xy (6), white xy (2), transfer a b c d e f g, min, max.
++    // Rows 14 and 15 (CIE XYZ, CIE L*a*b*) are stand-ins with sRGB data.
++    private static final double[][] NAMED = {
++        { 0.640, 0.330, 0.300, 0.600, 0.150, 0.060, 0.31271, 0.32902, 1 / 1.055, 0.055 / 1.055, 1 / 12.92, 0.04045, 0, 0, 2.4, 0, 1 },
++        { 0.640, 0.330, 0.300, 0.600, 0.150, 0.060, 0.31271, 0.32902, 1, 0, 0, 0, 0, 0, 1, 0, 1 },
++        { 0.640, 0.330, 0.300, 0.600, 0.150, 0.060, 0.31271, 0.32902, 1 / 1.055, 0.055 / 1.055, 1 / 12.92, 0.04045, 0, 0, 2.4, -0.799, 2.399 },
++        { 0.640, 0.330, 0.300, 0.600, 0.150, 0.060, 0.31271, 0.32902, 1, 0, 0, 0, 0, 0, 1, -0.5, 7.499 },
++        { 0.640, 0.330, 0.300, 0.600, 0.150, 0.060, 0.31271, 0.32902, 1 / 1.099, 0.099 / 1.099, 1 / 4.5, 0.081, 0, 0, 1 / 0.45, 0, 1 },
++        { 0.708, 0.292, 0.170, 0.797, 0.131, 0.046, 0.31271, 0.32902, 1 / 1.0993, 0.0993 / 1.0993, 1 / 4.5, 0.08145, 0, 0, 1 / 0.45, 0, 1 },
++        { 0.680, 0.320, 0.265, 0.690, 0.150, 0.060, 0.314, 0.351, 1, 0, 0, 0, 0, 0, 2.6, 0, 1 },
++        { 0.680, 0.320, 0.265, 0.690, 0.150, 0.060, 0.31271, 0.32902, 1 / 1.055, 0.055 / 1.055, 1 / 12.92, 0.04045, 0, 0, 2.4, 0, 1 },
++        { 0.67, 0.33, 0.21, 0.71, 0.14, 0.08, 0.31006, 0.31616, 1 / 1.099, 0.099 / 1.099, 1 / 4.5, 0.081, 0, 0, 1 / 0.45, 0, 1 },
++        { 0.630, 0.340, 0.310, 0.595, 0.155, 0.070, 0.31271, 0.32902, 1 / 1.099, 0.099 / 1.099, 1 / 4.5, 0.081, 0, 0, 1 / 0.45, 0, 1 },
++        { 0.64, 0.33, 0.21, 0.71, 0.15, 0.06, 0.31271, 0.32902, 1, 0, 0, 0, 0, 0, 2.2, 0, 1 },
++        { 0.7347, 0.2653, 0.1596, 0.8404, 0.0366, 0.0001, 0.34567, 0.35850, 1, 0, 1 / 16.0, 0.031248, 0, 0, 1.8, 0, 1 },
++        { 0.73470, 0.26530, 0.0, 1.0, 0.00010, -0.0770, 0.32168, 0.33767, 1, 0, 0, 0, 0, 0, 1, -65504, 65504 },
++        { 0.713, 0.293, 0.165, 0.830, 0.128, 0.044, 0.32168, 0.33767, 1, 0, 0, 0, 0, 0, 1, -65504, 65504 },
++        { 0.640, 0.330, 0.300, 0.600, 0.150, 0.060, 0.31271, 0.32902, 1 / 1.055, 0.055 / 1.055, 1 / 12.92, 0.04045, 0, 0, 2.4, 0, 1 },
++        { 0.640, 0.330, 0.300, 0.600, 0.150, 0.060, 0.31271, 0.32902, 1 / 1.055, 0.055 / 1.055, 1 / 12.92, 0.04045, 0, 0, 2.4, 0, 1 },
++    };
++    private static final String[] NAMED_NAMES = {
++        "sRGB IEC61966-2.1", "sRGB IEC61966-2.1 (Linear)", "scRGB-nl IEC 61966-2-2:2003", "scRGB IEC 61966-2-2:2003",
++        "Rec. ITU-R BT.709-5", "Rec. ITU-R BT.2020-1", "SMPTE RP 431-2-2007 DCI (P3)", "Display P3", "NTSC (1953)",
++        "SMPTE-C RGB", "Adobe RGB (1998)", "ROMM RGB ISO 22028-2:2013", "SMPTE ST 2065-1:2012 ACES",
++        "Academy S-2014-004 ACEScg", "Generic XYZ", "Generic L*a*b*",
++    };
++    // jbr: Bradford, Von Kries, CIECAT02 in Adaptation order; column-major like Rgb.mToXyz
++    private static final float[][] ADAPTATION = {
++        { 0.8951f, -0.7502f, 0.0389f, 0.2664f, 1.7135f, -0.0685f, -0.1614f, 0.0367f, 1.0296f },
++        { 0.40024f, -0.22630f, 0.00000f, 0.70760f, 1.16532f, 0.00000f, -0.08081f, 0.04570f, 0.91822f },
++        { 0.7328f, -0.7036f, 0.0030f, 0.4296f, 1.6975f, 0.0136f, -0.1624f, 0.0061f, 0.9834f },
++    };
+     // jbr: stored metadata for Rgb & ColorSpace.get(Named) instances
+     String mName = "";
+-    int mId = 0;
++    int mId = -1;
+     boolean mIsSrgb = false;
+     private static final android.graphics.ColorSpace[] sNamedSpaces =
+             new android.graphics.ColorSpace[android.graphics.ColorSpace.Named.values().length];
+@@ -38,51 +65,20 @@ public abstract class ColorSpace {
+         synchronized (sNamedSpaces) {
+             android.graphics.ColorSpace cs = sNamedSpaces[idx];
+             if (cs == null) {
+-                boolean isSrgb = (p0 == android.graphics.ColorSpace.Named.SRGB);
+-                String nm = jbrName(p0);
+-                android.graphics.ColorSpace.Rgb.TransferParameters tp;
+-                if (isSrgb || p0 == android.graphics.ColorSpace.Named.DISPLAY_P3) {
+-                    tp = new android.graphics.ColorSpace.Rgb.TransferParameters(
+-                            1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045, 2.4);
+-                } else if (p0 == android.graphics.ColorSpace.Named.LINEAR_SRGB
+-                        || p0 == android.graphics.ColorSpace.Named.LINEAR_EXTENDED_SRGB) {
+-                    tp = new android.graphics.ColorSpace.Rgb.TransferParameters(1.0, 0.0, 0.0, 0.0, 1.0);
+-                } else {
+-                    tp = new android.graphics.ColorSpace.Rgb.TransferParameters(1.0, 0.0, 0.0, 0.0, 2.2);
+-                }
+-                android.graphics.ColorSpace.Rgb rgb = new android.graphics.ColorSpace.Rgb(nm, new float[0], tp);
++                double[] r = NAMED[idx];
++                float[] xy = new float[8];
++                for (int i = 0; i < 8; i++) xy[i] = (float) r[i];
++                android.graphics.ColorSpace.Rgb rgb = new android.graphics.ColorSpace.Rgb(NAMED_NAMES[idx], xy, null,
++                        new android.graphics.ColorSpace.Rgb.TransferParameters(r[8], r[9], r[10], r[11], r[12], r[13], r[14]),
++                        (float) r[15], (float) r[16]);
+                 rgb.mId = idx;
+-                rgb.mIsSrgb = isSrgb;
+-                if (p0 == android.graphics.ColorSpace.Named.EXTENDED_SRGB) { rgb.mMin = -0.799f; rgb.mMax = 2.399f; }
+-                else if (p0 == android.graphics.ColorSpace.Named.LINEAR_EXTENDED_SRGB) { rgb.mMin = -0.5f; rgb.mMax = 7.499f; }
++                rgb.mIsSrgb = idx == 0;
+                 sNamedSpaces[idx] = rgb;
+                 cs = rgb;
+             }
+             return cs;
+         }
+     }
+-    // Android 10 display names of the Named spaces
+-    private static String jbrName(android.graphics.ColorSpace.Named n) {
+-        switch (n) {
+-            case SRGB: return "sRGB IEC61966-2.1";
+-            case LINEAR_SRGB: return "sRGB IEC61966-2.1 (Linear)";
+-            case EXTENDED_SRGB: return "scRGB-nl IEC 61966-2-2:2003";
+-            case LINEAR_EXTENDED_SRGB: return "scRGB IEC 61966-2-2:2003";
+-            case BT709: return "Rec. ITU-R BT.709-5";
+-            case BT2020: return "Rec. ITU-R BT.2020-1";
+-            case DCI_P3: return "SMPTE RP 431-2-2007 DCI (P3)";
+-            case DISPLAY_P3: return "Display P3";
+-            case NTSC_1953: return "NTSC (1953)";
+-            case SMPTE_C: return "SMPTE-C RGB";
+-            case ADOBE_RGB: return "Adobe RGB (1998)";
+-            case PRO_PHOTO_RGB: return "ROMM RGB ISO 22028-2:2013";
+-            case ACES: return "SMPTE ST 2065-1:2012 ACES";
+-            case ACESCG: return "Academy S-2014-004 ACEScg";
+-            case CIE_XYZ: return "Generic XYZ";
+-            case CIE_LAB: return "Generic L*a*b*";
+-            default: return n.name();
+-        }
+-    }
+     public int getComponentCount() { return 3; }
+     public int getId() { return mId; }
+     public abstract float getMaxValue(int p0);
+@@ -92,29 +88,42 @@ public abstract class ColorSpace {
+     public boolean isSrgb() { return mIsSrgb; }
+     public abstract boolean isWideGamut();
+     public static android.graphics.ColorSpace match(float[] p0, android.graphics.ColorSpace.Rgb.TransferParameters p1) { return null; }
+-    public float[] toXyz(float p0, float p1, float p2) { return new float[0]; }
++    public float[] toXyz(float p0, float p1, float p2) { return toXyz(new float[] { p0, p1, p2 }); }
+     public abstract float[] toXyz(float[] p0);
++    public float[] fromXyz(float p0, float p1, float p2) { return fromXyz(new float[] { p0, p1, p2 }); }
++    public abstract float[] fromXyz(float[] p0);
++    @Override
++    public String toString() { return mName + " (id=" + mId + ", model=" + getModel() + ")"; }
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public enum Adaptation {
+-        BRADFORD, CIECAT02, VON_KRIES;
++        BRADFORD, VON_KRIES, CIECAT02;
+     }
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static class Connector {
+-        public android.graphics.ColorSpace getDestination() { return null; }
+-        public android.graphics.ColorSpace.RenderIntent getRenderIntent() { return android.graphics.ColorSpace.RenderIntent.PERCEPTUAL; }
+-        public android.graphics.ColorSpace getSource() { return null; }
+-        public float[] transform(float p0, float p1, float p2) { return new float[0]; }
+-        public float[] transform(float[] p0) { return new float[0]; }
++        private final android.graphics.ColorSpace mSource;
++        private final android.graphics.ColorSpace mDestination;
++        private final android.graphics.ColorSpace.RenderIntent mIntent;
++        private Connector(android.graphics.ColorSpace p0, android.graphics.ColorSpace p1, android.graphics.ColorSpace.RenderIntent p2) {
++            mSource = p0;
++            mDestination = p1;
++            mIntent = p2;
++        }
++        public android.graphics.ColorSpace getDestination() { return mDestination; }
++        public android.graphics.ColorSpace.RenderIntent getRenderIntent() { return mIntent; }
++        public android.graphics.ColorSpace getSource() { return mSource; }
++        // shortcut: no chromatic adaptation between spaces with different white points (Android 10 routes through D50), upgrade when a D50 space must be connected
++        public float[] transform(float p0, float p1, float p2) { return transform(new float[] { p0, p1, p2 }); }
++        public float[] transform(float[] p0) { return mDestination.fromXyz(mSource.toXyz(p0)); }
+     }
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public enum Model {
+-        CMYK, LAB, RGB, XYZ;
++        RGB, XYZ, LAB, CMYK;
+     }
+     /**
+      * jbr [compat stub]. @hide
+@@ -127,58 +136,76 @@ public abstract class ColorSpace {
+      * jbr [compat stub]. @hide
+      */
+     public enum RenderIntent {
+-        ABSOLUTE, PERCEPTUAL, RELATIVE, SATURATION;
++        PERCEPTUAL, RELATIVE, SATURATION, ABSOLUTE;
+     }
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static class Rgb extends android.graphics.ColorSpace {
+-        // jbr: transfer function of this space (set by the constructors; primaries and white point are not kept)
++        // jbr: transfer function, component range, xy primaries and white (8 floats), column-major RGB->XYZ matrix and its inverse
+         private android.graphics.ColorSpace.Rgb.TransferParameters mTransfer;
+         private float mMin = 0.0f, mMax = 1.0f;   // jbr: component range, as Android 10 Rgb (0..1 unless an extended space)
+-        public Rgb(String p0, float[] p1, android.graphics.ColorSpace.Rgb.TransferParameters p2) { if (p0 != null) mName = p0; mTransfer = p2; }
+-        public Rgb(String p0, float[] p1, float[] p2, android.graphics.ColorSpace.Rgb.TransferParameters p3) { if (p0 != null) mName = p0; mTransfer = p3; }
+-        public Rgb(String p0, float[] p1, double p2) { if (p0 != null) mName = p0; mTransfer = new android.graphics.ColorSpace.Rgb.TransferParameters(1.0, 0.0, 0.0, 0.0, p2); }
+-        public Rgb(String p0, float[] p1, float[] p2, double p3) { if (p0 != null) mName = p0; mTransfer = new android.graphics.ColorSpace.Rgb.TransferParameters(1.0, 0.0, 0.0, 0.0, p3); }
+-        // jbr: Android 10 parametric curves (response / rcpResponse). Java 7: anonymous classes, no lambdas.
+-        private static double jbrClamp(double x) { return x < 0.0 ? 0.0 : x > 1.0 ? 1.0 : x; }
+-        private static double jbrEotf(double x, android.graphics.ColorSpace.Rgb.TransferParameters t) {
+-            x = jbrClamp(x);
+-            return x >= t.d ? Math.pow(t.a * x + t.b, t.g) + t.e : t.c * x + t.f;
++        private final float[] mXy;
++        private final float[] mToXyz;
++        private final float[] mFromXyz;
++        private final boolean mWide;
++        public Rgb(String p0, float[] p1, android.graphics.ColorSpace.Rgb.TransferParameters p2) { this(p0, null, p1, p2, 0.0f, 1.0f); }
++        // shortcut: XYZ white points and XYZ primaries are read as xy, upgrade when a caller passes them
++        public Rgb(String p0, float[] p1, float[] p2, android.graphics.ColorSpace.Rgb.TransferParameters p3) {
++            this(p0, new float[] { p1[0], p1[1], p1[2], p1[3], p1[4], p1[5], p2[0], p2[1] }, null, p3, 0.0f, 1.0f);
++        }
++        public Rgb(String p0, float[] p1, double p2) { this(p0, null, p1, new android.graphics.ColorSpace.Rgb.TransferParameters(1.0, 0.0, 0.0, 0.0, p2), 0.0f, 1.0f); }
++        public Rgb(String p0, float[] p1, float[] p2, double p3) {
++            this(p0, new float[] { p1[0], p1[1], p1[2], p1[3], p1[4], p1[5], p2[0], p2[1] }, null,
++                    new android.graphics.ColorSpace.Rgb.TransferParameters(1.0, 0.0, 0.0, 0.0, p3), 0.0f, 1.0f);
+         }
+-        private static double jbrOetf(double x, android.graphics.ColorSpace.Rgb.TransferParameters t) {
+-            return jbrClamp(x >= t.d * t.c ? (Math.pow(x - t.e, 1.0 / t.g) - t.b) / t.a : (x - t.f) / t.c);
++        // jbr: core constructor. Give xy (primaries + white) or toXyz; the other one is derived.
++        private Rgb(String name, float[] xy, float[] toXyz, android.graphics.ColorSpace.Rgb.TransferParameters tp, float min, float max) {
++            if (name != null) mName = name;
++            mTransfer = tp;
++            mMin = min;
++            mMax = max;
++            mXy = xy != null ? xy : jbrXy(toXyz);
++            mToXyz = toXyz != null ? toXyz : jbrMatrix(xy);
++            mFromXyz = jbrInverse(mToXyz);
++            mWide = jbrWide(mXy, min, max);
+         }
+         public java.util.function.DoubleUnaryOperator getEotf() {
+             final android.graphics.ColorSpace.Rgb.TransferParameters t = mTransfer;
+             return new java.util.function.DoubleUnaryOperator() {
+-                public double applyAsDouble(double x) { return jbrEotf(x, t); }
++                public double applyAsDouble(double x) { return jbrTransfer(x, t, false); }
+             };
+         }
+         public java.util.function.DoubleUnaryOperator getOetf() {
+             final android.graphics.ColorSpace.Rgb.TransferParameters t = mTransfer;
+             return new java.util.function.DoubleUnaryOperator() {
+-                public double applyAsDouble(double x) { return jbrOetf(x, t); }
++                public double applyAsDouble(double x) { return jbrTransfer(x, t, true); }
+             };
+         }
+-        public float[] fromLinear(float p0, float p1, float p2) { return new float[0]; }
+-        public float[] fromLinear(float[] p0) { return new float[0]; }
+-        public float[] fromXyz(float[] p0) { return new float[0]; }
+-        public float[] getInverseTransform(float[] p0) { return new float[0]; }
+-        public float[] getInverseTransform() { return new float[0]; }
++        public float[] fromLinear(float p0, float p1, float p2) { return fromLinear(new float[] { p0, p1, p2 }); }
++        public float[] fromLinear(float[] p0) {
++            for (int i = 0; i < 3; i++) p0[i] = Math.max(mMin, Math.min(mMax, (float) jbrTransfer(p0[i], mTransfer, true)));
++            return p0;
++        }
++        public float[] fromXyz(float[] p0) { return fromLinear(jbrApply(mFromXyz, p0)); }
++        public float[] getInverseTransform(float[] p0) { System.arraycopy(mFromXyz, 0, p0, 0, 9); return p0; }
++        public float[] getInverseTransform() { return getInverseTransform(new float[9]); }
+         public float getMaxValue(int p0) { return mMax; }
+         public float getMinValue(int p0) { return mMin; }
+-        public float[] getPrimaries(float[] p0) { return new float[0]; }
+-        public float[] getPrimaries() { return new float[0]; }
++        public float[] getPrimaries(float[] p0) { System.arraycopy(mXy, 0, p0, 0, 6); return p0; }
++        public float[] getPrimaries() { return new float[] { mXy[0], mXy[1], mXy[2], mXy[3], mXy[4], mXy[5] }; }
+         public android.graphics.ColorSpace.Rgb.TransferParameters getTransferParameters() { return mTransfer; }
+-        public float[] getTransform(float[] p0) { return new float[0]; }
+-        public float[] getTransform() { return new float[0]; }
+-        public float[] getWhitePoint(float[] p0) { return new float[0]; }
+-        public float[] getWhitePoint() { return new float[0]; }
+-        public boolean isWideGamut() { return false; }
+-        public float[] toLinear(float p0, float p1, float p2) { return new float[0]; }
+-        public float[] toLinear(float[] p0) { return new float[0]; }
+-        public float[] toXyz(float[] p0) { return new float[0]; }
++        public float[] getTransform(float[] p0) { System.arraycopy(mToXyz, 0, p0, 0, 9); return p0; }
++        public float[] getTransform() { return getTransform(new float[9]); }
++        public float[] getWhitePoint(float[] p0) { System.arraycopy(mXy, 6, p0, 0, 2); return p0; }
++        public float[] getWhitePoint() { return new float[] { mXy[6], mXy[7] }; }
++        public boolean isWideGamut() { return mWide; }
++        public float[] toLinear(float p0, float p1, float p2) { return toLinear(new float[] { p0, p1, p2 }); }
++        public float[] toLinear(float[] p0) {
++            for (int i = 0; i < 3; i++) p0[i] = (float) jbrTransfer(Math.max(mMin, Math.min(mMax, p0[i])), mTransfer, false);
++            return p0;
++        }
++        public float[] toXyz(float[] p0) { return jbrApply(mToXyz, toLinear(p0)); }
+         /**
+          * jbr [compat stub]. @hide
+          */
+@@ -194,4 +221,109 @@ public abstract class ColorSpace {
+             public TransferParameters(double p0, double p1, double p2, double p3, double p4, double p5, double p6) { a = p0; b = p1; c = p2; d = p3; e = p4; f = p5; g = p6; }
+         }
+     }
++    /**
++     * jbr [compat stub]. Real maths for the Rgb spaces above; the connector is a direct XYZ path.
++     */
++    public static android.graphics.ColorSpace.Connector connect(android.graphics.ColorSpace p0, android.graphics.ColorSpace p1) { return new android.graphics.ColorSpace.Connector(p0, p1, android.graphics.ColorSpace.RenderIntent.PERCEPTUAL); }
++    public static android.graphics.ColorSpace.Connector connect(android.graphics.ColorSpace p0, android.graphics.ColorSpace p1, android.graphics.ColorSpace.RenderIntent p2) { return new android.graphics.ColorSpace.Connector(p0, p1, p2); }
++    public static android.graphics.ColorSpace.Connector connect(android.graphics.ColorSpace p0) { return connect(p0, get(android.graphics.ColorSpace.Named.SRGB), android.graphics.ColorSpace.RenderIntent.PERCEPTUAL); }
++    public static android.graphics.ColorSpace.Connector connect(android.graphics.ColorSpace p0, android.graphics.ColorSpace.RenderIntent p1) { return connect(p0, get(android.graphics.ColorSpace.Named.SRGB), p1); }
++    /**
++     * jbr [compat stub]: Bradford adaptation of an RGB space to a new white point (xy, or XYZ with 3 entries).
++     */
++    public static android.graphics.ColorSpace adapt(android.graphics.ColorSpace p0, float[] p1) {
++        return adapt(p0, p1, android.graphics.ColorSpace.Adaptation.BRADFORD);
++    }
++    public static android.graphics.ColorSpace adapt(android.graphics.ColorSpace p0, float[] p1, android.graphics.ColorSpace.Adaptation p2) {
++        if (p0.getModel() != android.graphics.ColorSpace.Model.RGB) return p0;
++        android.graphics.ColorSpace.Rgb rgb = (android.graphics.ColorSpace.Rgb) p0;
++        float[] w = rgb.mXy;
++        // same white point (within 1e-3, as Android 10 compare): unchanged space
++        if (Math.abs(w[6] - p1[0]) <= 1e-3f && Math.abs(w[7] - p1[1]) <= 1e-3f) return p0;
++        float[] dst = p1.length == 3 ? new float[] { p1[0], p1[1], p1[2] }
++                : new float[] { p1[0] / p1[1], 1.0f, (1 - p1[0] - p1[1]) / p1[1] };
++        float[] src = { w[6] / w[7], 1.0f, (1 - w[6] - w[7]) / w[7] };
++        float sum = dst[0] + dst[1] + dst[2];
++        float[] xy = { w[0], w[1], w[2], w[3], w[4], w[5], dst[0] / sum, dst[1] / sum };
++        // chromatic adaptation = inv(M) * diag(LMS_dst / LMS_src) * M, applied before the RGB->XYZ matrix
++        float[] m = ADAPTATION[p2.ordinal()];
++        float[] sl = jbrApply(m, src);
++        float[] dl = jbrApply(m, dst);
++        float[] d = new float[9];
++        for (int i = 0; i < 9; i++) d[i] = m[i] * (dl[i % 3] / sl[i % 3]);
++        float[] t = jbrMul(jbrMul(jbrInverse(m), d), rgb.mToXyz);
++        return new android.graphics.ColorSpace.Rgb(rgb.mName, xy, t, rgb.mTransfer, rgb.mMin, rgb.mMax);
++    }
++    // jbr: 3x3 helpers in Android 10's column-major layout: element (row i, column c) is m[3 * c + i]
++    private static float[] jbrApply(float[] m, float[] v) {
++        float x = v[0], y = v[1], z = v[2];
++        v[0] = m[0] * x + m[3] * y + m[6] * z;
++        v[1] = m[1] * x + m[4] * y + m[7] * z;
++        v[2] = m[2] * x + m[5] * y + m[8] * z;
++        return v;
++    }
++    private static float[] jbrMul(float[] a, float[] b) {
++        float[] r = new float[9];
++        for (int c = 0; c < 3; c++) {
++            for (int i = 0; i < 3; i++) {
++                r[3 * c + i] = a[i] * b[3 * c] + a[i + 3] * b[3 * c + 1] + a[i + 6] * b[3 * c + 2];
++            }
++        }
++        return r;
++    }
++    private static float[] jbrInverse(float[] m) {
++        float a = m[0], b = m[3], c = m[6], d = m[1], e = m[4], f = m[7], g = m[2], h = m[5], i = m[8];
++        float cofA = e * i - f * h, cofB = f * g - d * i, cofC = d * h - e * g;
++        float det = a * cofA + b * cofB + c * cofC;
++        return new float[] {
++            cofA / det, cofB / det, cofC / det,
++            (c * h - b * i) / det, (a * i - c * g) / det, (b * g - a * h) / det,
++            (b * f - c * e) / det, (c * d - a * f) / det, (a * e - b * d) / det
++        };
++    }
++    // jbr: RGB->XYZ matrix from xy primaries and white (Android 10 computeXYZMatrix)
++    private static float[] jbrMatrix(float[] xy) {
++        float rx = xy[0], ry = xy[1], gx = xy[2], gy = xy[3], bx = xy[4], by = xy[5], wx = xy[6], wy = xy[7];
++        float oneRxRy = (1 - rx) / ry, oneGxGy = (1 - gx) / gy, oneBxBy = (1 - bx) / by, oneWxWy = (1 - wx) / wy;
++        float rxRy = rx / ry, gxGy = gx / gy, bxBy = bx / by, wxWy = wx / wy;
++        float bY = ((oneWxWy - oneRxRy) * (gxGy - rxRy) - (wxWy - rxRy) * (oneGxGy - oneRxRy))
++                / ((oneBxBy - oneRxRy) * (gxGy - rxRy) - (bxBy - rxRy) * (oneGxGy - oneRxRy));
++        float gY = (wxWy - rxRy - bY * (bxBy - rxRy)) / (gxGy - rxRy);
++        float rY = 1 - gY - bY;
++        float rYRy = rY / ry, gYGy = gY / gy, bYBy = bY / by;
++        return new float[] {
++            rYRy * rx, rY, rYRy * (1 - rx - ry),
++            gYGy * gx, gY, gYGy * (1 - gx - gy),
++            bYBy * bx, bY, bYBy * (1 - bx - by)
++        };
++    }
++    // jbr: xy primaries (R, G, B) and white of a matrix, the inverse of jbrMatrix
++    private static float[] jbrXy(float[] m) {
++        float rs = m[0] + m[1] + m[2], gs = m[3] + m[4] + m[5], bs = m[6] + m[7] + m[8];
++        float wx = m[0] + m[3] + m[6], wy = m[1] + m[4] + m[7], wz = m[2] + m[5] + m[8];
++        float ws = wx + wy + wz;
++        return new float[] { m[0] / rs, m[1] / rs, m[3] / gs, m[4] / gs, m[6] / bs, m[7] / bs, wx / ws, wy / ws };
++    }
++    // jbr: Android 10 rule (isWideGamut): extended range, or primaries of at least 0.9 of NTSC 1953 area that enclose sRGB.
++    // 0.3164 is twice the NTSC 1953 area. shortcut: the containment test checks the three sRGB corners only
++    private static boolean jbrWide(float[] p, float min, float max) {
++        if (min < 0.0f && max > 1.0f) return true;
++        float det = p[0] * p[3] + p[1] * p[4] + p[2] * p[5] - p[3] * p[4] - p[1] * p[2] - p[0] * p[5];
++        if (Math.abs(det) <= 0.9f * 0.3164f) return false;
++        for (int i = 0; i < 6; i += 2) {
++            float x = SRGB_PRIMARIES[i], y = SRGB_PRIMARIES[i + 1];
++            float c1 = (p[2] - p[0]) * (y - p[1]) - (p[3] - p[1]) * (x - p[0]);
++            float c2 = (p[4] - p[2]) * (y - p[3]) - (p[5] - p[3]) * (x - p[2]);
++            float c3 = (p[0] - p[4]) * (y - p[5]) - (p[1] - p[5]) * (x - p[4]);
++            if (!(c1 >= 0.0f && c2 >= 0.0f && c3 >= 0.0f || c1 <= 0.0f && c2 <= 0.0f && c3 <= 0.0f)) return false;
++        }
++        return true;
++    }
++    // jbr: parametric transfer function (Android 10 response / rcpResponse), mirrored for negative values
++    private static double jbrTransfer(double x, Rgb.TransferParameters t, boolean inverse) {
++        double s = x < 0.0 ? -1.0 : 1.0;
++        x = Math.abs(x);
++        if (!inverse) return s * (x >= t.d ? Math.pow(t.a * x + t.b, t.g) + t.e : t.c * x + t.f);
++        return s * (x >= t.d * t.c ? (Math.pow(x - t.e, 1.0 / t.g) - t.b) / t.a : (x - t.f) / t.c);
++    }
+ }
+diff --git a/core/java/android/os/LocaleList.java b/core/java/android/os/LocaleList.java
+index 6b031274..a0cb745b 100644
+--- a/core/java/android/os/LocaleList.java
++++ b/core/java/android/os/LocaleList.java
+@@ -23,6 +23,19 @@ public final class LocaleList implements Parcelable {
+         }
+     }
+ 
++    /** @hide Android 10 constructor: topLocale first, then otherLocales without its repeats. */
++    public LocaleList(Locale topLocale, LocaleList otherLocales) {
++        if (topLocale == null) throw new NullPointerException("topLocale is null");
++        java.util.ArrayList<Locale> out = new java.util.ArrayList<Locale>();
++        out.add(topLocale);
++        if (otherLocales != null) {
++            for (Locale l : otherLocales.mList) {
++                if (!topLocale.equals(l)) out.add(l);
++            }
++        }
++        mList = out.toArray(new Locale[out.size()]);
++    }
++
+     public Locale get(int index) {
+         return (0 <= index && index < mList.length) ? mList[index] : null;
+     }
+diff --git a/core/java/android/view/View.java b/core/java/android/view/View.java
+index f04695d3..68c1385c 100644
+--- a/core/java/android/view/View.java
++++ b/core/java/android/view/View.java
+@@ -5001,6 +5001,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+ 
+         info.setVisibleToUser(isVisibleToUser());
+ 
++        info.setImportantForAccessibility(isImportantForAccessibility());
+         info.setPackageName(mContext.getPackageName());
+         info.setClassName(View.class.getName());
+         info.setContentDescription(getContentDescription());
+diff --git a/core/java/android/view/accessibility/AccessibilityNodeInfo.java b/core/java/android/view/accessibility/AccessibilityNodeInfo.java
+index 0760cd57..413f0d9e 100644
+--- a/core/java/android/view/accessibility/AccessibilityNodeInfo.java
++++ b/core/java/android/view/accessibility/AccessibilityNodeInfo.java
+@@ -422,7 +422,7 @@ public class AccessibilityNodeInfo implements Parcelable {
+     private boolean mJbrContextClickable;
+     private boolean mJbrDismissable;
+     private boolean mJbrEditable;
+-    private boolean mJbrImportantForAccessibility = true;
++    private boolean mJbrImportantForAccessibility;
+     private boolean mJbrMultiLine;
+     private boolean mJbrScreenReaderFocusable;
+     private boolean mJbrShowingHintText;
+@@ -1649,6 +1649,7 @@ public class AccessibilityNodeInfo implements Parcelable {
+         parcel.writeInt(mMovementGranularities);
+ 
+         parcel.writeInt(mBooleanProperties);
++        parcel.writeInt(mJbrImportantForAccessibility ? 1 : 0);
+ 
+         parcel.writeCharSequence(mPackageName);
+         parcel.writeCharSequence(mClassName);
+@@ -1753,6 +1754,7 @@ public class AccessibilityNodeInfo implements Parcelable {
+         mMovementGranularities = parcel.readInt();
+ 
+         mBooleanProperties = parcel.readInt();
++        mJbrImportantForAccessibility = parcel.readInt() == 1;
+ 
+         mPackageName = parcel.readCharSequence();
+         mClassName = parcel.readCharSequence();
+@@ -1787,7 +1789,7 @@ public class AccessibilityNodeInfo implements Parcelable {
+         mJbrContextClickable = false;
+         mJbrDismissable = false;
+         mJbrEditable = false;
+-        mJbrImportantForAccessibility = true;
++        mJbrImportantForAccessibility = false;
+         mJbrMultiLine = false;
+         mJbrScreenReaderFocusable = false;
+         mJbrShowingHintText = false;
+diff --git a/graphics/java/android/graphics/Color.java b/graphics/java/android/graphics/Color.java
+index f60d46c0..23174129 100644
+--- a/graphics/java/android/graphics/Color.java
++++ b/graphics/java/android/graphics/Color.java
+@@ -436,12 +436,21 @@ public class Color {
+     private final float mGreen;
+     private final float mBlue;
+     private final float mAlpha;
++    private final android.graphics.ColorSpace mSpace;
++
++    /** jbr: Android 10 public constructor, opaque black in sRGB. */
++    public Color() { this(0.0f, 0.0f, 0.0f, 1.0f); }
+ 
+     private Color(float red, float green, float blue, float alpha) {
++        this(red, green, blue, alpha, android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB));
++    }
++
++    private Color(float red, float green, float blue, float alpha, android.graphics.ColorSpace space) {
+         mRed = red;
+         mGreen = green;
+         mBlue = blue;
+         mAlpha = alpha;
++        mSpace = space;
+     }
+ 
+     // jbr-stubgen begin
+@@ -474,42 +483,59 @@ public class Color {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static android.graphics.ColorSpace colorSpace(long p0) { return android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB); }
++    public static android.graphics.ColorSpace colorSpace(long p0) {
++        android.graphics.ColorSpace.Named[] named = android.graphics.ColorSpace.Named.values();
++        int id = (int) (p0 & 0x3fL);
++        if (id >= named.length) throw new IllegalArgumentException("Invalid ID, must be in the range [0.." + named.length + ")");
++        return android.graphics.ColorSpace.get(named[id]);
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.graphics.Color convert(android.graphics.ColorSpace p0) { return this; }
++    public android.graphics.Color convert(android.graphics.ColorSpace p0) {
++        float[] c = android.graphics.ColorSpace.connect(mSpace, p0).transform(mRed, mGreen, mBlue);
++        return new Color(c[0], c[1], c[2], mAlpha, p0);
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static long convert(int p0, android.graphics.ColorSpace p1) { return 0; }
++    public static long convert(int p0, android.graphics.ColorSpace p1) {
++        return jbrConvert(((p0 >> 16) & 0xff) / 255.0f, ((p0 >> 8) & 0xff) / 255.0f, (p0 & 0xff) / 255.0f, (p0 >>> 24) / 255.0f,
++                android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB), p1);
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static long convert(long p0, android.graphics.ColorSpace p1) { return 0; }
++    public static long convert(long p0, android.graphics.ColorSpace p1) { return jbrConvert(red(p0), green(p0), blue(p0), alpha(p0), colorSpace(p0), p1); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static long convert(float p0, float p1, float p2, float p3, android.graphics.ColorSpace p4, android.graphics.ColorSpace p5) { return 0; }
++    public static long convert(float p0, float p1, float p2, float p3, android.graphics.ColorSpace p4, android.graphics.ColorSpace p5) { return jbrConvert(p0, p1, p2, p3, p4, p5); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static long convert(long p0, android.graphics.ColorSpace.Connector p1) { return 0; }
++    public static long convert(long p0, android.graphics.ColorSpace.Connector p1) {
++        float[] c = p1.transform(red(p0), green(p0), blue(p0));
++        return pack(c[0], c[1], c[2], alpha(p0), p1.getDestination());
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static long convert(float p0, float p1, float p2, float p3, android.graphics.ColorSpace.Connector p4) { return 0; }
++    public static long convert(float p0, float p1, float p2, float p3, android.graphics.ColorSpace.Connector p4) {
++        float[] c = p4.transform(p0, p1, p2);
++        return pack(c[0], c[1], c[2], p3, p4.getDestination());
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.graphics.ColorSpace getColorSpace() { return android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB); }
++    public android.graphics.ColorSpace getColorSpace() { return mSpace; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -566,12 +592,12 @@ public class Color {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static boolean isInColorSpace(long p0, android.graphics.ColorSpace p1) { return false; }
++    public static boolean isInColorSpace(long p0, android.graphics.ColorSpace p1) { return (int) (p0 & 0x3fL) == p1.getId(); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean isSrgb() { return true; }
++    public boolean isSrgb() { return mSpace.isSrgb(); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -581,12 +607,12 @@ public class Color {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean isWideGamut() { return false; }
++    public boolean isWideGamut() { return mSpace.isWideGamut(); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static boolean isWideGamut(long p0) { return false; }
++    public static boolean isWideGamut(long p0) { return colorSpace(p0).isWideGamut(); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -606,7 +632,7 @@ public class Color {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public long pack() { return pack(toArgb()); }
++    public long pack() { return pack(mRed, mGreen, mBlue, mAlpha, mSpace); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -626,7 +652,16 @@ public class Color {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static long pack(float p0, float p1, float p2, float p3, android.graphics.ColorSpace p4) { return pack(p0, p1, p2, p3); }
++    public static long pack(float p0, float p1, float p2, float p3, android.graphics.ColorSpace p4) {
++        if (p4.isSrgb()) return pack(p0, p1, p2, p3);
++        if (p4.getId() == android.graphics.ColorSpace.MIN_ID) {
++            throw new IllegalArgumentException("Unknown color space, please use a color space returned by ColorSpace.get()");
++        }
++        // Android 10 layout: half-float r, g, b; 10-bit alpha; 6-bit space id
++        int a = (int) (Math.max(0.0f, Math.min(p3, 1.0f)) * 1023.0f + 0.5f);
++        return ((android.util.Half.toHalf(p0) & 0xffffL) << 48) | ((android.util.Half.toHalf(p1) & 0xffffL) << 32)
++                | ((android.util.Half.toHalf(p2) & 0xffffL) << 16) | ((a & 0x3ffL) << 6) | (p4.getId() & 0x3fL);
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -646,7 +681,12 @@ public class Color {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int toArgb() { return argb(mAlpha, mRed, mGreen, mBlue); }
++    public int toArgb() {
++        if (mSpace.isSrgb()) return argb(mAlpha, mRed, mGreen, mBlue);
++        float[] c = android.graphics.ColorSpace.connect(mSpace, android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB))
++                .transform(mRed, mGreen, mBlue);
++        return argb(mAlpha, c[0], c[1], c[2]);
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -665,10 +705,9 @@ public class Color {
+      * @hide
+      */
+     public static android.graphics.Color valueOf(long p0) {
+-        if (!isSrgb(p0)) {
+-            throw new IllegalArgumentException("Unsupported color space");
+-        }
+-        return valueOf((int) (p0 >> 32));
++        if (isSrgb(p0)) return valueOf((int) (p0 >> 32));
++        // shortcut: components of other spaces are read through the 8-bit toArgb(long) path, not as exact half floats
++        return new Color(red(p0), green(p0), blue(p0), alpha(p0), colorSpace(p0));
+     }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+@@ -688,21 +727,27 @@ public class Color {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static android.graphics.Color valueOf(float p0, float p1, float p2, float p3, android.graphics.ColorSpace p4) { return valueOf(p0, p1, p2, p3); }
++    public static android.graphics.Color valueOf(float p0, float p1, float p2, float p3, android.graphics.ColorSpace p4) { return new Color(p0, p1, p2, p3, p4); }
+     /**
+      * jbr [compat stub]: API 18-29 method, returns sRGB Color.
+      * @hide
+      */
+     public static android.graphics.Color valueOf(float[] p0, android.graphics.ColorSpace p1) {
+         if (p0 == null || p0.length < 3) throw new IllegalArgumentException("Need >=3 components");
+-        return valueOf(p0[0], p0[1], p0[2], p0.length >= 4 ? p0[3] : 1.0f);
++        return valueOf(p0[0], p0[1], p0[2], p0.length >= 4 ? p0[3] : 1.0f, p1);
+     }
+     // jbr-stubgen end
+ 
+     // Android 10 format for colours in sRGB (the only space this tree models)
+     @Override
+     public String toString() {
+-        return "Color(" + mRed + ", " + mGreen + ", " + mBlue + ", " + mAlpha + ", sRGB IEC61966-2.1)";
++        return "Color(" + mRed + ", " + mGreen + ", " + mBlue + ", " + mAlpha + ", " + mSpace.getName() + ")";
++    }
++
++    // jbr: convert from src to dst (Android 10 convert(r, g, b, a, src, dst)), packed in dst
++    private static long jbrConvert(float r, float g, float b, float a, android.graphics.ColorSpace src, android.graphics.ColorSpace dst) {
++        float[] c = android.graphics.ColorSpace.connect(src, dst).transform(r, g, b);
++        return pack(c[0], c[1], c[2], a, dst);
+     }
+ }
+ 
+diff --git a/graphics/java/android/graphics/Path.java b/graphics/java/android/graphics/Path.java
+index d3ecf5c4..648f556f 100644
+--- a/graphics/java/android/graphics/Path.java
++++ b/graphics/java/android/graphics/Path.java
+@@ -904,7 +904,9 @@ public class Path {
+             total += measure.getLength();
+         } while (measure.nextContour());
+         if (total <= 0) {
+-            return new float[0];
++            // Android 10 always returns at least two points (@Size(min = 6)): fraction 0 and 1.
++            // shortcut: zero-length paths get the origin pair, not a moveTo point; upgrade if a probe row shows it.
++            return new float[] {0f, 0f, 0f, 1f, 0f, 0f};
+         }
+         float step = acceptableError > 0 ? acceptableError : total / 256f;
+         java.util.ArrayList<Float> out = new java.util.ArrayList<Float>();
+-- 
+2.56.1
+

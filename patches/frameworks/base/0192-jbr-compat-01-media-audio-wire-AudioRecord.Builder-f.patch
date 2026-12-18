@@ -1,0 +1,162 @@
+From 2002f1709f3e82dc2a09bb6bc1f2fd5f84e3b497 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Tue, 15 Dec 2026 19:55:07 +0300
+Subject: [PATCH] jbr [compat]: 01-media-audio: wire
+ AudioRecord.Builder/float/frames, AudioTrack frames, AudioManager sessionId,
+ MediaPlayer cookie headers
+
+Change-Id: Ib99176906b93eba5cccd0f1497eb0b76f8b7d467
+---
+ media/java/android/media/AudioManager.java |  5 ++-
+ media/java/android/media/AudioRecord.java  | 52 +++++++++++++++++++---
+ media/java/android/media/AudioTrack.java   |  2 +-
+ media/java/android/media/MediaPlayer.java  | 18 +++++++-
+ 4 files changed, 66 insertions(+), 11 deletions(-)
+
+diff --git a/media/java/android/media/AudioManager.java b/media/java/android/media/AudioManager.java
+index 82ac6826..b819c1a8 100644
+--- a/media/java/android/media/AudioManager.java
++++ b/media/java/android/media/AudioManager.java
+@@ -2600,11 +2600,12 @@ public class AudioManager {
+      * @hide
+      */
+     public void dispatchMediaKeyEvent(android.view.KeyEvent p0) {  }
++    private static final java.util.concurrent.atomic.AtomicInteger sJbrNextSessionId = new java.util.concurrent.atomic.AtomicInteger(1000);
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat]: unique positive audio session ID.
+      * @hide
+      */
+-    public int generateAudioSessionId() { return 0; }
++    public int generateAudioSessionId() { return sJbrNextSessionId.getAndIncrement(); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/media/java/android/media/AudioRecord.java b/media/java/android/media/AudioRecord.java
+index 8ec0a6e7..da0b73d4 100644
+--- a/media/java/android/media/AudioRecord.java
++++ b/media/java/android/media/AudioRecord.java
+@@ -931,12 +931,41 @@ public class AudioRecord
+      * jbr [compat stub]. @hide
+      */
+     public static class Builder {
++        private int mAudioSource = MediaRecorder.AudioSource.DEFAULT;
++        private android.media.AudioFormat mFormat;
++        private int mBufferSizeInBytes;
+         public Builder() { }
+-        public android.media.AudioRecord build() throws java.lang.UnsupportedOperationException { return null; }
+-        public android.media.AudioRecord.Builder setAudioFormat(android.media.AudioFormat p0) throws java.lang.IllegalArgumentException { return this; }
++        public android.media.AudioRecord build() throws java.lang.UnsupportedOperationException {
++            int rate = (mFormat != null && mFormat.getSampleRate() > 0) ? mFormat.getSampleRate() : 44100;
++            int enc = (mFormat != null && mFormat.getEncoding() != AudioFormat.ENCODING_INVALID && mFormat.getEncoding() != AudioFormat.ENCODING_DEFAULT) ? mFormat.getEncoding() : AudioFormat.ENCODING_PCM_16BIT;
++            if (enc == 4 /* ENCODING_PCM_FLOAT */) enc = AudioFormat.ENCODING_PCM_16BIT;
++            int chMask = (mFormat != null && mFormat.getChannelMask() != 0) ? mFormat.getChannelMask() : AudioFormat.CHANNEL_IN_MONO;
++            int chCount = (mFormat != null && mFormat.getChannelIndexMask() != 0) ? Integer.bitCount(mFormat.getChannelIndexMask()) : 0;
++            if (chCount == 2) chMask = AudioFormat.CHANNEL_IN_STEREO;
++            else if (chCount == 1) chMask = AudioFormat.CHANNEL_IN_MONO;
++            int minBuf = AudioRecord.getMinBufferSize(rate, chMask, enc);
++            int bufSize = mBufferSizeInBytes > 0 ? mBufferSizeInBytes : (minBuf > 0 ? minBuf : 4096);
++            try {
++                return new AudioRecord(mAudioSource, rate, chMask, enc, bufSize);
++            } catch (IllegalArgumentException e) {
++                throw new UnsupportedOperationException(e.getMessage());
++            }
++        }
++        public android.media.AudioRecord.Builder setAudioFormat(android.media.AudioFormat p0) throws java.lang.IllegalArgumentException {
++            if (p0 == null) throw new IllegalArgumentException("Illegal null AudioFormat argument");
++            mFormat = p0;
++            return this;
++        }
+         public android.media.AudioRecord.Builder setAudioPlaybackCaptureConfig(android.media.AudioPlaybackCaptureConfiguration p0) { return this; }
+-        public android.media.AudioRecord.Builder setAudioSource(int p0) throws java.lang.IllegalArgumentException { return this; }
+-        public android.media.AudioRecord.Builder setBufferSizeInBytes(int p0) throws java.lang.IllegalArgumentException { return this; }
++        public android.media.AudioRecord.Builder setAudioSource(int p0) throws java.lang.IllegalArgumentException {
++            mAudioSource = p0;
++            return this;
++        }
++        public android.media.AudioRecord.Builder setBufferSizeInBytes(int p0) throws java.lang.IllegalArgumentException {
++            if (p0 <= 0) throw new IllegalArgumentException("Invalid buffer size " + p0);
++            mBufferSizeInBytes = p0;
++            return this;
++        }
+     }
+     /**
+      * jbr [compat stub]. @hide
+@@ -976,12 +1005,12 @@ public class AudioRecord
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int getBufferSizeInFrames() { return 0; }
++    public int getBufferSizeInFrames() { int fb = mChannelCount * (mAudioFormat == AudioFormat.ENCODING_PCM_8BIT ? 1 : 2); return fb > 0 ? mNativeBufferSizeInBytes / fb : 0; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.media.AudioFormat getFormat() { return null; }
++    public android.media.AudioFormat getFormat() { return new AudioFormat.Builder().setSampleRate(mSampleRate).setChannelMask(mChannelConfiguration).setEncoding(mAudioFormat).build(); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -1016,7 +1045,16 @@ public class AudioRecord
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int read(float[] p0, int p1, int p2, int p3) { return 0; }
++    public int read(float[] p0, int p1, int p2, int p3) {
++        if (p0 == null || p1 < 0 || p2 < 0 || p1 + p2 > p0.length) return ERROR_BAD_VALUE;
++        if (p2 == 0) return 0;
++        short[] tmp = new short[p2];
++        int n = read(tmp, 0, p2);
++        if (n > 0) {
++            for (int i = 0; i < n; i++) p0[p1 + i] = tmp[i] / 32768.0f;
++        }
++        return n;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/media/java/android/media/AudioTrack.java b/media/java/android/media/AudioTrack.java
+index e3b8f172..e4dca316 100644
+--- a/media/java/android/media/AudioTrack.java
++++ b/media/java/android/media/AudioTrack.java
+@@ -1337,7 +1337,7 @@ public class AudioTrack
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int getBufferSizeInFrames() { return 0; }
++    public int getBufferSizeInFrames() { int fb = mChannelCount * (mAudioFormat == AudioFormat.ENCODING_PCM_8BIT ? 1 : 2); return fb > 0 ? mNativeBufferSizeInBytes / fb : 0; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/media/java/android/media/MediaPlayer.java b/media/java/android/media/MediaPlayer.java
+index d860de79..655859a7 100644
+--- a/media/java/android/media/MediaPlayer.java
++++ b/media/java/android/media/MediaPlayer.java
+@@ -2753,7 +2753,23 @@ public class MediaPlayer implements AudioRouting
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setDataSource(android.content.Context p0, android.net.Uri p1, java.util.Map<java.lang.String,java.lang.String> p2, java.util.List<java.net.HttpCookie> p3) throws java.io.IOException {  }
++    public void setDataSource(android.content.Context p0, android.net.Uri p1, java.util.Map<java.lang.String,java.lang.String> p2, java.util.List<java.net.HttpCookie> p3) throws java.io.IOException {
++        java.util.Map<java.lang.String, String> hdrs = p2;
++        if (p3 != null && !p3.isEmpty()) {
++            hdrs = p2 != null ? new java.util.HashMap<String, String>(p2) : new java.util.HashMap<String, String>();
++            if (!hdrs.containsKey("Cookie") && !hdrs.containsKey("cookie")) {
++                StringBuilder sb = new StringBuilder();
++                for (int i = 0; i < p3.size(); i++) {
++                    java.net.HttpCookie c = p3.get(i);
++                    if (c == null) continue;
++                    if (sb.length() > 0) sb.append("; ");
++                    sb.append(c.getName()).append('=').append(c.getValue());
++                }
++                if (sb.length() > 0) hdrs.put("Cookie", sb.toString());
++            }
++        }
++        setDataSource(p0, p1, hdrs);
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+-- 
+2.56.1
+

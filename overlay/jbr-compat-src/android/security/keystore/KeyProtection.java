@@ -20,8 +20,13 @@ public final class KeyProtection implements ProtectionParameter {
     private final boolean mRandomizedEncryptionRequired, mUserAuthenticationRequired;
     private final int mUserAuthenticationValidityDurationSeconds;
     private final Date mKeyValidityStart, mKeyValidityForOriginationEnd, mKeyValidityForConsumptionEnd;
+    private final boolean mInvalidatedByBiometricEnrollment, mUserAuthenticationValidWhileOnBody, mUnlockedDeviceRequired;
+    private final boolean mUserPresenceRequired, mUserConfirmationRequired;
 
     private KeyProtection(Builder b) {
+        mInvalidatedByBiometricEnrollment = b.mInvalidatedByBiometricEnrollment;
+        mUserAuthenticationValidWhileOnBody = b.mUserAuthenticationValidWhileOnBody; mUnlockedDeviceRequired = b.mUnlockedDeviceRequired;
+        mUserPresenceRequired = b.mUserPresenceRequired; mUserConfirmationRequired = b.mUserConfirmationRequired;
         mPurposes = b.mPurposes; mBlockModes = b.mBlockModes; mEncryptionPaddings = b.mEncryptionPaddings; mSignaturePaddings = b.mSignaturePaddings;
         mDigests = b.mDigests; mRandomizedEncryptionRequired = b.mRandomizedEncryptionRequired; mUserAuthenticationRequired = b.mUserAuthenticationRequired;
         mUserAuthenticationValidityDurationSeconds = b.mUserAuthenticationValidityDurationSeconds; mKeyValidityStart = b.mKeyValidityStart;
@@ -40,11 +45,11 @@ public final class KeyProtection implements ProtectionParameter {
     public Date getKeyValidityStart() { return mKeyValidityStart; }
     public Date getKeyValidityForOriginationEnd() { return mKeyValidityForOriginationEnd; }
     public Date getKeyValidityForConsumptionEnd() { return mKeyValidityForConsumptionEnd; }
-    public boolean isInvalidatedByBiometricEnrollment() { return true; }
-    public boolean isUserAuthenticationValidWhileOnBody() { return false; }
-    public boolean isUnlockedDeviceRequired() { return false; }
-    public boolean isUserPresenceRequired() { return false; }
-    public boolean isUserConfirmationRequired() { return false; }
+    public boolean isInvalidatedByBiometricEnrollment() { return mInvalidatedByBiometricEnrollment; }
+    public boolean isUserAuthenticationValidWhileOnBody() { return mUserAuthenticationValidWhileOnBody; }
+    public boolean isUnlockedDeviceRequired() { return mUnlockedDeviceRequired; }
+    public boolean isUserPresenceRequired() { return mUserPresenceRequired; }
+    public boolean isUserConfirmationRequired() { return mUserConfirmationRequired; }
 
     public static final class Builder {
         private final int mPurposes;
@@ -52,6 +57,8 @@ public final class KeyProtection implements ProtectionParameter {
         private boolean mRandomizedEncryptionRequired = true, mUserAuthenticationRequired;
         private int mUserAuthenticationValidityDurationSeconds = -1;
         private Date mKeyValidityStart, mKeyValidityForOriginationEnd, mKeyValidityForConsumptionEnd;
+        private boolean mInvalidatedByBiometricEnrollment = true, mUserAuthenticationValidWhileOnBody, mUnlockedDeviceRequired;
+        private boolean mUserPresenceRequired, mUserConfirmationRequired;
 
         public Builder(int purposes) { mPurposes = purposes; }
         public Builder setKeyValidityStart(Date d) { mKeyValidityStart = d; return this; }
@@ -64,13 +71,16 @@ public final class KeyProtection implements ProtectionParameter {
         public Builder setBlockModes(String... m) { mBlockModes = m == null ? new String[0] : m.clone(); return this; }
         public Builder setRandomizedEncryptionRequired(boolean r) { mRandomizedEncryptionRequired = r; return this; }
         public Builder setUserAuthenticationRequired(boolean r) { mUserAuthenticationRequired = r; return this; }
-        public Builder setUserAuthenticationValidityDurationSeconds(int s) { mUserAuthenticationValidityDurationSeconds = s; return this; }
+        public Builder setUserAuthenticationValidityDurationSeconds(int s) {
+            if (s < -1) throw new IllegalArgumentException("seconds must be -1 or larger");   // Android 10
+            mUserAuthenticationValidityDurationSeconds = s; return this;
+        }
         public Builder setUserAuthenticationParameters(int timeout, int type) { mUserAuthenticationValidityDurationSeconds = timeout; return this; }
-        public Builder setUserAuthenticationValidWhileOnBody(boolean b) { return this; }
-        public Builder setInvalidatedByBiometricEnrollment(boolean b) { return this; }
-        public Builder setUnlockedDeviceRequired(boolean b) { return this; }
-        public Builder setUserPresenceRequired(boolean b) { return this; }
-        public Builder setUserConfirmationRequired(boolean b) { return this; }
+        public Builder setUserAuthenticationValidWhileOnBody(boolean b) { mUserAuthenticationValidWhileOnBody = b; return this; }
+        public Builder setInvalidatedByBiometricEnrollment(boolean b) { mInvalidatedByBiometricEnrollment = b; return this; }
+        public Builder setUnlockedDeviceRequired(boolean b) { mUnlockedDeviceRequired = b; return this; }
+        public Builder setUserPresenceRequired(boolean b) { mUserPresenceRequired = b; return this; }
+        public Builder setUserConfirmationRequired(boolean b) { mUserConfirmationRequired = b; return this; }
         public Builder setIsStrongBoxBacked(boolean b) { return this; }
         public KeyProtection build() { return new KeyProtection(this); }
     }

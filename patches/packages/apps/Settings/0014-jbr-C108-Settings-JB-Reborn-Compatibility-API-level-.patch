@@ -1,0 +1,120 @@
+From 4145a6e95654cab14dff8a030109d1756a4d9d3a Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 17 Dec 2026 17:53:56 +0300
+Subject: [PATCH] jbr [C108]: Settings > JB-Reborn > Compatibility: API level
+ shown to apps (system-wide and per app)
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Change-Id: Iba9c8abce72539b553b293d01fcaeafaf90fdde8
+---
+ src/com/android/settings/JbrSettings.java | 71 +++++++++++++++++++++++
+ 1 file changed, 71 insertions(+)
+
+diff --git a/src/com/android/settings/JbrSettings.java b/src/com/android/settings/JbrSettings.java
+index 01112e5..527dead 100644
+--- a/src/com/android/settings/JbrSettings.java
++++ b/src/com/android/settings/JbrSettings.java
+@@ -73,6 +73,15 @@ public class JbrSettings extends PreferenceFragment implements Preference.OnPref
+     private CheckBoxPreference mBatterySaver;
+     private ListPreference mBatterySaverTrigger;
+ 
++    /** jbr [C108]: Compatibility: API level (Build.VERSION.SDK_INT) that apps see, system-wide and per app. */
++    private static final CharSequence[] SDK_VALUES = { "0", "17", "19", "21", "23", "24", "26", "28", "29" };
++    private static final CharSequence[] SDK_LABELS_ALL = { "Off (real: API 17)", "API 17", "API 19 (4.4)", "API 21 (5.0)", "API 23 (6.0)", "API 24 (7.0)",
++            "API 26 (8.0)", "API 28 (9)", "API 29 (10)" };
++    private static final CharSequence[] SDK_LABELS_APP = { "Follow the system setting", "API 17 (real)", "API 19 (4.4)", "API 21 (5.0)", "API 23 (6.0)",
++            "API 24 (7.0)", "API 26 (8.0)", "API 28 (9)", "API 29 (10)" };
++    private ListPreference mSdkAll;
++    private PreferenceCategory mSdkApps;
++
+     @Override
+     public void onCreate(Bundle savedInstanceState) {
+         super.onCreate(savedInstanceState);
+@@ -169,6 +178,39 @@ public class JbrSettings extends PreferenceFragment implements Preference.OnPref
+         mBatterySaverTrigger.setOnPreferenceChangeListener(this);
+         power.addPreference(mBatterySaverTrigger);
+ 
++        PreferenceCategory compat = new PreferenceCategory(getActivity());   // jbr [C108]
++        compat.setTitle("Compatibility");
++        screen.addPreference(compat);
++        mSdkAll = new ListPreference(getActivity());
++        mSdkAll.setKey(android.os.Build.VERSION.JBR_SDK_PROP_ALL);
++        mSdkAll.setTitle("API level shown to apps");
++        mSdkAll.setDialogTitle("API level shown to apps");
++        mSdkAll.setEntries(SDK_LABELS_ALL);
++        mSdkAll.setEntryValues(SDK_VALUES);
++        mSdkAll.setPersistent(false);
++        mSdkAll.setOnPreferenceChangeListener(this);
++        compat.addPreference(mSdkAll);
++        mSdkApps = new PreferenceCategory(getActivity());
++        mSdkApps.setTitle("API level per app");
++        screen.addPreference(mSdkApps);
++        // one entry per installed app (not system apps); a per-app level wins over the system-wide one. Apps pick a change up when they restart.
++        // shortcut: loaded on the UI thread; fine for a few hundred apps, move to a loader if it ever lags.
++        android.content.pm.PackageManager pm = getActivity().getPackageManager();
++        java.util.List<android.content.pm.ApplicationInfo> apps = pm.getInstalledApplications(0);
++        java.util.Collections.sort(apps, new android.content.pm.ApplicationInfo.DisplayNameComparator(pm));
++        for (android.content.pm.ApplicationInfo ai : apps) {
++            if ((ai.flags & android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0) continue;
++            ListPreference p = new ListPreference(getActivity());
++            p.setKey("jbr_sdk_app:" + ai.packageName);
++            p.setTitle(ai.loadLabel(pm));
++            p.setDialogTitle(ai.loadLabel(pm));
++            p.setEntries(SDK_LABELS_APP);
++            p.setEntryValues(SDK_VALUES);
++            p.setPersistent(false);
++            p.setOnPreferenceChangeListener(this);
++            mSdkApps.addPreference(p);
++        }
++
+         PreferenceCategory dev = new PreferenceCategory(getActivity());
+         dev.setTitle("Developer");
+         screen.addPreference(dev);
+@@ -218,15 +260,44 @@ public class JbrSettings extends PreferenceFragment implements Preference.OnPref
+         String trig = Integer.toString(Settings.System.getInt(getActivity().getContentResolver(), KEY_BATTERY_SAVER_TRIGGER, 0));
+         mBatterySaverTrigger.setValue(trig);
+         mBatterySaverTrigger.setSummary("0".equals(trig) ? "Never" : "At " + trig + "% battery");
++        // jbr [C108]
++        String all = Integer.toString(android.os.SystemProperties.getInt(android.os.Build.VERSION.JBR_SDK_PROP_ALL, 0));
++        mSdkAll.setValue(all);
++        mSdkAll.setSummary(sdkSummary(all, SDK_LABELS_ALL) + ". For apps that check Build.VERSION.SDK_INT themselves (libGDX games, ...). "
++                + "System apps are not affected. Apps pick the change up when they restart.");
++        for (int i = 0; i < mSdkApps.getPreferenceCount(); i++) {
++            ListPreference p = (ListPreference) mSdkApps.getPreference(i);
++            String v = Integer.toString(android.os.SystemProperties.getInt(
++                    android.os.Build.VERSION.jbrSdkPropFor(p.getKey().substring("jbr_sdk_app:".length())), 0));
++            p.setValue(v);
++            p.setSummary(sdkSummary(v, SDK_LABELS_APP));
++        }
+         mMemOverlay.setChecked(Settings.System.getInt(getActivity().getContentResolver(), KEY_MEM_OVERLAY, 0) == 1);
+         mVolumeExpand.setChecked(Settings.System.getInt(getActivity().getContentResolver(), KEY_VOLUME_EXPAND, 0) == 1);
+         String tiles = Settings.System.getString(getActivity().getContentResolver(), KEY_QS_TILES);
+         mQsTiles.setValues(new HashSet<String>(Arrays.asList(tiles == null || tiles.trim().length() == 0 ? QS_IDS : tiles.split(","))));
+     }
+ 
++    private static CharSequence sdkSummary(String value, CharSequence[] labels) {
++        for (int i = 0; i < SDK_VALUES.length; i++) if (SDK_VALUES[i].equals(value)) return labels[i];
++        return value;
++    }
++
+     @Override
+     public boolean onPreferenceChange(Preference preference, Object newValue) {
+         ContentResolver cr = getActivity().getContentResolver();
++        if (preference == mSdkAll) {   // jbr [C108]
++            android.os.SystemProperties.set(android.os.Build.VERSION.JBR_SDK_PROP_ALL, String.valueOf(newValue));
++            mSdkAll.setSummary(sdkSummary(String.valueOf(newValue), SDK_LABELS_ALL) + ". For apps that check Build.VERSION.SDK_INT themselves (libGDX games, ...). "
++                    + "System apps are not affected. Apps pick the change up when they restart.");
++            return true;
++        }
++        if (preference.getKey() != null && preference.getKey().startsWith("jbr_sdk_app:")) {   // jbr [C108]
++            String pkg = preference.getKey().substring("jbr_sdk_app:".length());
++            android.os.SystemProperties.set(android.os.Build.VERSION.jbrSdkPropFor(pkg), String.valueOf(newValue));
++            preference.setSummary(sdkSummary(String.valueOf(newValue), SDK_LABELS_APP));
++            return true;
++        }
+         if (preference == mMenuRecents) {
+             Settings.System.putInt(cr, KEY_MENU_KEY_RECENTS, Boolean.TRUE.equals(newValue) ? 1 : 0);
+             return true;
+-- 
+2.56.1
+

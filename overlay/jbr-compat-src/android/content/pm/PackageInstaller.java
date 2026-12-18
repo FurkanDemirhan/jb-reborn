@@ -190,13 +190,22 @@ public class PackageInstaller {
         File[] files = s.dir.listFiles();
         List<File> apks = new ArrayList<File>();
         if (files != null) for (File f : files) if (f.length() > 0) apks.add(f);
-        if (apks.size() != 1) {
-            String msg = apks.isEmpty() ? "Session contains no APK" : "Split APKs (" + apks.size() + " files) cannot be installed on this platform";
-            sendStatus(statusReceiver, s.id, s.params.mAppPackageName, apks.isEmpty() ? STATUS_FAILURE_INVALID : STATUS_FAILURE_INCOMPATIBLE, msg, null);
+        if (apks.isEmpty()) {
+            sendStatus(statusReceiver, s.id, s.params.mAppPackageName, STATUS_FAILURE_INVALID, "Session contains no APK", null);
             notifyCallbacks(s.id, 3, false, 0f);
             return;
         }
-        File apk = apks.get(0);
+        // jbr [C60]: split APKs -- base = "base.apk" (else the largest); the others ride along in the install URI
+        File apk = null;
+        for (File f : apks) if (f.getName().equals("base.apk")) apk = f;
+        if (apk == null) for (File f : apks) if (apk == null || f.length() > apk.length()) apk = f;
+        StringBuilder splits = new StringBuilder();
+        for (File f : apks) {
+            if (f == apk) continue;
+            f.setReadable(true, false);
+            if (splits.length() > 0) splits.append(':');
+            splits.append(f.getAbsolutePath());
+        }
         // the platform installer runs as another uid: make the staged APK readable through the whole path
         apk.setReadable(true, false);
         for (File d = apk.getParentFile(); d != null && !d.equals(mContext.getFilesDir().getParentFile()); d = d.getParentFile()) {
@@ -205,7 +214,9 @@ public class PackageInstaller {
         mContext.getCacheDir().setExecutable(true, false);
         mContext.getCacheDir().getParentFile().setExecutable(true, false);
         final String pkg = s.params.mAppPackageName != null ? s.params.mAppPackageName : packageNameOf(apk);
-        Intent confirm = new Intent(Intent.ACTION_INSTALL_PACKAGE).setDataAndType(Uri.fromFile(apk), "application/vnd.android.package-archive")
+        Uri apkUri = Uri.fromFile(apk);
+        if (splits.length() > 0) apkUri = apkUri.buildUpon().appendQueryParameter("jbr_splits", splits.toString()).build();   // jbr [C60]
+        Intent confirm = new Intent(Intent.ACTION_INSTALL_PACKAGE).setDataAndType(apkUri, "application/vnd.android.package-archive")
                 .putExtra(Intent.EXTRA_RETURN_RESULT, false).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         if (pkg != null) {   // report success when the package (re)appears
             IntentFilter f = new IntentFilter(Intent.ACTION_PACKAGE_ADDED);
@@ -348,7 +359,8 @@ public class PackageInstaller {
 
     public static class SessionInfo implements Parcelable {
         public static final int INVALID_ID = -1;
-        int sessionId = INVALID_ID, mode, installLocation, installReason;
+        int sessionId, mode, installLocation, installReason;   // Android 10 defaults: plain int fields (0)
+        int originatingUid;
         String installerPackageName, appPackageName;
         float progress;
         boolean sealed, active;
@@ -365,6 +377,11 @@ public class PackageInstaller {
         public float getProgress() { return progress; }
         public boolean isActive() { return active; }
         public boolean isSealed() { return sealed; }
+        // jbr C97 (API 26/29): committed == sealed here; no staged (APEX) sessions on this platform
+        public boolean isCommitted() { return sealed; }
+        public boolean isStagedSessionApplied() { return false; }
+        public boolean isStagedSessionFailed() { return false; }
+        public boolean isStagedSessionReady() { return false; }
         public int getInstallReason() { return installReason; }
         public String getAppPackageName() { return appPackageName; }
         public Bitmap getAppIcon() { return appIcon; }
@@ -373,7 +390,7 @@ public class PackageInstaller {
         public int getInstallLocation() { return installLocation; }
         public long getSize() { return sizeBytes; }
         public Uri getOriginatingUri() { return originatingUri; }
-        public int getOriginatingUid() { return SessionParams.UID_UNKNOWN; }
+        public int getOriginatingUid() { return originatingUid; }
         public Uri getReferrerUri() { return referrerUri; }
         public UserHandle getUser() { return android.os.Process.myUserHandle(); }
         public long getUpdatedMillis() { return updatedMillis; }

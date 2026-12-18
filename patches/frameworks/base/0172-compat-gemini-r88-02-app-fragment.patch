@@ -1,0 +1,325 @@
+From 5324a52f89ff97869be5f2ec48d5e6bd952965fe Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Tue, 15 Dec 2026 18:38:21 +0300
+Subject: [PATCH] compat(gemini): r88 02-app-fragment
+
+Change-Id: Iac71abddc7a458418d1b91d038baf4c6c3ac0d9e
+---
+ core/java/android/app/Activity.java        |  4 +-
+ core/java/android/app/BackStackRecord.java | 21 +++++++
+ core/java/android/app/Fragment.java        | 25 +++++---
+ core/java/android/app/FragmentManager.java | 68 ++++++++++++++++++++++
+ 4 files changed, 109 insertions(+), 9 deletions(-)
+
+diff --git a/core/java/android/app/Activity.java b/core/java/android/app/Activity.java
+index 7f475d2b..4563b8b1 100644
+--- a/core/java/android/app/Activity.java
++++ b/core/java/android/app/Activity.java
+@@ -4742,7 +4742,7 @@ public class Activity extends ContextThemeWrapper
+             fragment.mTag = tag;
+             fragment.mInLayout = true;
+             fragment.mFragmentManager = mFragments;
+-            fragment.onInflate(this, attrs, fragment.mSavedFragmentState);
++            fragment.onInflate((android.content.Context) this, attrs, fragment.mSavedFragmentState);
+             mFragments.addFragment(fragment, true);
+ 
+         } else if (fragment.mInLayout) {
+@@ -4760,7 +4760,7 @@ public class Activity extends ContextThemeWrapper
+             // from last saved state), then give it the attributes to
+             // initialize itself.
+             if (!fragment.mRetaining) {
+-                fragment.onInflate(this, attrs, fragment.mSavedFragmentState);
++                fragment.onInflate((android.content.Context) this, attrs, fragment.mSavedFragmentState);
+             }
+             mFragments.moveToState(fragment);
+         }
+diff --git a/core/java/android/app/BackStackRecord.java b/core/java/android/app/BackStackRecord.java
+index 8d68775a..0f595c86 100644
+--- a/core/java/android/app/BackStackRecord.java
++++ b/core/java/android/app/BackStackRecord.java
+@@ -578,6 +578,21 @@ final class BackStackRecord extends FragmentTransaction implements
+         return commitInternal(true);
+     }
+     
++    private java.util.ArrayList<Runnable> mJbrCommitRunnables;
++    private Fragment mJbrPrimaryNav;
++    @Override public FragmentTransaction runOnCommit(Runnable p0) {
++        if (p0 != null) {
++            disallowAddToBackStack();
++            if (mJbrCommitRunnables == null) mJbrCommitRunnables = new java.util.ArrayList<Runnable>();
++            mJbrCommitRunnables.add(p0);
++        }
++        return this;
++    }
++    @Override public FragmentTransaction setPrimaryNavigationFragment(Fragment p0) {
++        mJbrPrimaryNav = p0;
++        return this;
++    }
++
+     // jbr C97 (API 24): synchronous commit
+     @Override public void commitNow() { commitInternal(false); mManager.execPendingActions(); }
+     @Override public void commitNowAllowingStateLoss() { commitInternal(true); mManager.execPendingActions(); }
+@@ -597,6 +612,11 @@ final class BackStackRecord extends FragmentTransaction implements
+             mIndex = -1;
+         }
+         mManager.enqueueAction(this, allowStateLoss);
++        if (mJbrCommitRunnables != null) {
++            for (int i = 0; i < mJbrCommitRunnables.size(); i++) {
++                mManager.enqueueAction(mJbrCommitRunnables.get(i), allowStateLoss);
++            }
++        }
+         return mIndex;
+     }
+     
+@@ -610,6 +630,7 @@ final class BackStackRecord extends FragmentTransaction implements
+         }
+ 
+         bumpBackStackNesting(1);
++        if (mJbrPrimaryNav != null) mManager.mJbrPrimaryNav = mJbrPrimaryNav;
+ 
+         Op op = mHead;
+         while (op != null) {
+diff --git a/core/java/android/app/Fragment.java b/core/java/android/app/Fragment.java
+index b062f5ed..f32e274f 100644
+--- a/core/java/android/app/Fragment.java
++++ b/core/java/android/app/Fragment.java
+@@ -1969,12 +1969,14 @@ public class Fragment implements ComponentCallbacks2, OnCreateContextMenuListene
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean getAllowEnterTransitionOverlap() { return false; }
++    private boolean mJbrAllowEnterOverlap = true;
++    private boolean mJbrAllowReturnOverlap = true;
++    public boolean getAllowEnterTransitionOverlap() { return mJbrAllowEnterOverlap; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean getAllowReturnTransitionOverlap() { return false; }
++    public boolean getAllowReturnTransitionOverlap() { return mJbrAllowReturnOverlap; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -1989,7 +1991,7 @@ public class Fragment implements ComponentCallbacks2, OnCreateContextMenuListene
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public Object getHost() { return null; }
++    public Object getHost() { return mActivity; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -2032,12 +2034,21 @@ public class Fragment implements ComponentCallbacks2, OnCreateContextMenuListene
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.view.LayoutInflater onGetLayoutInflater(android.os.Bundle p0) { return null; }
++    public android.view.LayoutInflater onGetLayoutInflater(android.os.Bundle p0) { return mActivity == null ? null : mActivity.getLayoutInflater(); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void onInflate(android.content.Context p0, android.util.AttributeSet p1, android.os.Bundle p2) {  }
++    public void onInflate(android.content.Context p0, android.util.AttributeSet p1, android.os.Bundle p2) {
++        mCalled = true;
++        if (p0 instanceof Activity) {
++            mCalled = false;
++            onInflate((Activity) p0, p1, p2);
++        } else {
++            onInflate(p1, p2);
++            mCalled = true;
++        }
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -2082,12 +2093,12 @@ public class Fragment implements ComponentCallbacks2, OnCreateContextMenuListene
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setAllowEnterTransitionOverlap(boolean p0) {  }
++    public void setAllowEnterTransitionOverlap(boolean p0) { mJbrAllowEnterOverlap = p0; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setAllowReturnTransitionOverlap(boolean p0) {  }
++    public void setAllowReturnTransitionOverlap(boolean p0) { mJbrAllowReturnOverlap = p0; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/app/FragmentManager.java b/core/java/android/app/FragmentManager.java
+index 168c3cd4..e516610a 100644
+--- a/core/java/android/app/FragmentManager.java
++++ b/core/java/android/app/FragmentManager.java
+@@ -530,10 +530,63 @@ final class FragmentManagerImpl extends FragmentManager {
+     boolean mNeedMenuInvalidate;
+     boolean mStateSaved;
+ 
++    Fragment mJbrPrimaryNav;
+     @Override public boolean isStateSaved() { return mStateSaved; }   // jbr C97
++    @Override public Fragment getPrimaryNavigationFragment() { return mJbrPrimaryNav; }
+     @Override public java.util.List<Fragment> getFragments() {
+         return mAdded == null ? java.util.Collections.<Fragment>emptyList() : new ArrayList<Fragment>(mAdded);
+     }
++    private final java.util.concurrent.CopyOnWriteArrayList<android.util.Pair<FragmentLifecycleCallbacks, Boolean>> mJbrLifecycleCallbacks =
++            new java.util.concurrent.CopyOnWriteArrayList<android.util.Pair<FragmentLifecycleCallbacks, Boolean>>();
++
++    @Override
++    public void registerFragmentLifecycleCallbacks(FragmentLifecycleCallbacks cb, boolean recursive) {
++        if (cb != null) {
++            mJbrLifecycleCallbacks.add(new android.util.Pair<FragmentLifecycleCallbacks, Boolean>(cb, recursive));
++        }
++    }
++
++    @Override
++    public void unregisterFragmentLifecycleCallbacks(FragmentLifecycleCallbacks cb) {
++        if (cb == null) return;
++        for (int i = 0; i < mJbrLifecycleCallbacks.size(); i++) {
++            android.util.Pair<FragmentLifecycleCallbacks, Boolean> p = mJbrLifecycleCallbacks.get(i);
++            if (p.first == cb) {
++                mJbrLifecycleCallbacks.remove(p);
++                break;
++            }
++        }
++    }
++
++    private void dispatchLifecycle(int event, Fragment f, android.content.Context ctx, View v, Bundle b, boolean onlyRecursive) {
++        if (mParent != null) {
++            FragmentManager pm = mParent.getFragmentManager();
++            if (pm instanceof FragmentManagerImpl) {
++                ((FragmentManagerImpl) pm).dispatchLifecycle(event, f, ctx, v, b, true);
++            }
++        }
++        if (mJbrLifecycleCallbacks.isEmpty()) return;
++        for (android.util.Pair<FragmentLifecycleCallbacks, Boolean> p : mJbrLifecycleCallbacks) {
++            if (onlyRecursive && !p.second.booleanValue()) continue;
++            FragmentLifecycleCallbacks cb = p.first;
++            switch (event) {
++                case 0: cb.onFragmentPreAttached(this, f, ctx); break;
++                case 1: cb.onFragmentAttached(this, f, ctx); break;
++                case 2: cb.onFragmentPreCreated(this, f, b); break;
++                case 3: cb.onFragmentCreated(this, f, b); break;
++                case 4: cb.onFragmentActivityCreated(this, f, b); break;
++                case 5: cb.onFragmentViewCreated(this, f, v, b); break;
++                case 6: cb.onFragmentStarted(this, f); break;
++                case 7: cb.onFragmentResumed(this, f); break;
++                case 8: cb.onFragmentPaused(this, f); break;
++                case 9: cb.onFragmentStopped(this, f); break;
++                case 10: cb.onFragmentSaveInstanceState(this, f, b); break;
++                case 11: cb.onFragmentViewDestroyed(this, f); break;
++                case 12: cb.onFragmentDestroyed(this, f); break;
++                case 13: cb.onFragmentDetached(this, f); break;
++            }
++        }
++    }
+     boolean mDestroyed;
+     String mNoTransactionsBecause;
+     boolean mHavePendingDeferredStart;
+@@ -947,6 +1000,7 @@ final class FragmentManagerImpl extends FragmentManager {
+                     f.mParentFragment = mParent;
+                     f.mFragmentManager = mParent != null
+                             ? mParent.mChildFragmentManager : mActivity.mFragments;
++                    dispatchLifecycle(0, f, mActivity, null, null, false);
+                     f.mCalled = false;
+                     f.onAttach((android.content.Context) mActivity);   // jbr C97: API 23 overload first
+                     if (!f.mCalled) {
+@@ -956,9 +1010,12 @@ final class FragmentManagerImpl extends FragmentManager {
+                     if (f.mParentFragment == null) {
+                         mActivity.onAttachFragment(f);
+                     }
++                    dispatchLifecycle(1, f, mActivity, null, null, false);
+ 
+                     if (!f.mRetaining) {
++                        dispatchLifecycle(2, f, null, null, f.mSavedFragmentState, false);
+                         f.performCreate(f.mSavedFragmentState);
++                        dispatchLifecycle(3, f, null, null, f.mSavedFragmentState, false);
+                     }
+                     f.mRetaining = false;
+                     if (f.mFromLayout) {
+@@ -971,6 +1028,7 @@ final class FragmentManagerImpl extends FragmentManager {
+                             f.mView.setSaveFromParentEnabled(false);
+                             if (f.mHidden) f.mView.setVisibility(View.GONE);
+                             f.onViewCreated(f.mView, f.mSavedFragmentState);
++                            dispatchLifecycle(5, f, null, f.mView, f.mSavedFragmentState, false);
+                         }
+                     }
+                 case Fragment.CREATED:
+@@ -1004,10 +1062,12 @@ final class FragmentManagerImpl extends FragmentManager {
+                                 }
+                                 if (f.mHidden) f.mView.setVisibility(View.GONE);
+                                 f.onViewCreated(f.mView, f.mSavedFragmentState);
++                                dispatchLifecycle(5, f, null, f.mView, f.mSavedFragmentState, false);
+                             }
+                         }
+ 
+                         f.performActivityCreated(f.mSavedFragmentState);
++                        dispatchLifecycle(4, f, null, null, f.mSavedFragmentState, false);
+                         if (f.mView != null) {
+                             f.restoreViewState(f.mSavedFragmentState);
+                         }
+@@ -1018,12 +1078,14 @@ final class FragmentManagerImpl extends FragmentManager {
+                     if (newState > Fragment.STOPPED) {
+                         if (DEBUG) Log.v(TAG, "moveto STARTED: " + f);
+                         f.performStart();
++                        dispatchLifecycle(6, f, null, null, null, false);
+                     }
+                 case Fragment.STARTED:
+                     if (newState > Fragment.STARTED) {
+                         if (DEBUG) Log.v(TAG, "moveto RESUMED: " + f);
+                         f.mResumed = true;
+                         f.performResume();
++                        dispatchLifecycle(7, f, null, null, null, false);
+                         // Get rid of this in case we saved it and never needed it.
+                         f.mSavedFragmentState = null;
+                         f.mSavedViewState = null;
+@@ -1035,12 +1097,14 @@ final class FragmentManagerImpl extends FragmentManager {
+                     if (newState < Fragment.RESUMED) {
+                         if (DEBUG) Log.v(TAG, "movefrom RESUMED: " + f);
+                         f.performPause();
++                        dispatchLifecycle(8, f, null, null, null, false);
+                         f.mResumed = false;
+                     }
+                 case Fragment.STARTED:
+                     if (newState < Fragment.STARTED) {
+                         if (DEBUG) Log.v(TAG, "movefrom STARTED: " + f);
+                         f.performStop();
++                        dispatchLifecycle(9, f, null, null, null, false);
+                     }
+                 case Fragment.STOPPED:
+                 case Fragment.ACTIVITY_CREATED:
+@@ -1054,6 +1118,7 @@ final class FragmentManagerImpl extends FragmentManager {
+                             }
+                         }
+                         f.performDestroyView();
++                        dispatchLifecycle(11, f, null, null, null, false);
+                         if (f.mView != null && f.mContainer != null) {
+                             Animator anim = null;
+                             if (mCurState > Fragment.INITIALIZING && !mDestroyed) {
+@@ -1113,6 +1178,7 @@ final class FragmentManagerImpl extends FragmentManager {
+                             if (DEBUG) Log.v(TAG, "movefrom CREATED: " + f);
+                             if (!f.mRetaining) {
+                                 f.performDestroy();
++                                dispatchLifecycle(12, f, null, null, null, false);
+                             }
+ 
+                             f.mCalled = false;
+@@ -1121,6 +1187,7 @@ final class FragmentManagerImpl extends FragmentManager {
+                                 throw new SuperNotCalledException("Fragment " + f
+                                         + " did not call through to super.onDetach()");
+                             }
++                            dispatchLifecycle(13, f, null, null, null, false);
+                             if (!keepActive) {
+                                 if (!f.mRetaining) {
+                                     makeInactive(f);
+@@ -1683,6 +1750,7 @@ final class FragmentManagerImpl extends FragmentManager {
+             mStateBundle = new Bundle();
+         }
+         f.performSaveInstanceState(mStateBundle);
++        dispatchLifecycle(10, f, null, null, mStateBundle, false);
+         if (!mStateBundle.isEmpty()) {
+             result = mStateBundle;
+             mStateBundle = null;
+-- 
+2.56.1
+

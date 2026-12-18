@@ -1,0 +1,150 @@
+From ae173f35a8c63efabcd34c22229a0b261212d72e Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Tue, 15 Dec 2026 18:38:23 +0300
+Subject: [PATCH] compat(gemini): r88 10-media
+
+Change-Id: I033ad05638f7735141aac8ec3df2fa18e1886162
+---
+ core/java/android/media/ImageReader.java    |  3 +++
+ media/java/android/media/AudioTrack.java    | 17 +++++++++++++----
+ media/java/android/media/MediaPlayer.java   | 16 ++++++++++++----
+ media/java/android/media/MediaRecorder.java |  6 +++++-
+ 4 files changed, 33 insertions(+), 9 deletions(-)
+
+diff --git a/core/java/android/media/ImageReader.java b/core/java/android/media/ImageReader.java
+index 63d9cc5f..8c179a60 100644
+--- a/core/java/android/media/ImageReader.java
++++ b/core/java/android/media/ImageReader.java
+@@ -465,6 +465,9 @@ public class ImageReader implements AutoCloseable {
+ 
+     private synchronized native void nativeInit(Object weakSelf, int w, int h,
+                                                     int fmt, int maxImgs);
++    /** @hide */
++    public void discardFreeBuffers() { }
++
+     private synchronized native void nativeClose();
+     private synchronized native void nativeReleaseImage(Image i);
+     private synchronized native Surface nativeGetSurface();
+diff --git a/media/java/android/media/AudioTrack.java b/media/java/android/media/AudioTrack.java
+index 62e21708..e3b8f172 100644
+--- a/media/java/android/media/AudioTrack.java
++++ b/media/java/android/media/AudioTrack.java
+@@ -1327,7 +1327,7 @@ public class AudioTrack
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.media.AudioAttributes getAudioAttributes() { return null; }
++    public android.media.AudioAttributes getAudioAttributes() { return new AudioAttributes.Builder().setLegacyStreamType(mStreamType).build(); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -1342,7 +1342,7 @@ public class AudioTrack
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.media.AudioFormat getFormat() { return null; }
++    public android.media.AudioFormat getFormat() { return new AudioFormat.Builder().setSampleRate(mSampleRate).setChannelMask(mChannelConfiguration).setEncoding(mAudioFormat).build(); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -1432,7 +1432,7 @@ public class AudioTrack
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int setVolume(float p0) { return 0; }
++    public int setVolume(float p0) { return setStereoVolume(p0, p0); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -1447,7 +1447,16 @@ public class AudioTrack
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int write(float[] p0, int p1, int p2, int p3) { return 0; }
++    public int write(float[] p0, int p1, int p2, int p3) {
++        if (p0 == null || p1 < 0 || p2 < 0 || p1 + p2 > p0.length) return ERROR_BAD_VALUE;
++        short[] buf = new short[p2];
++        for (int i = 0; i < p2; i++) {
++            float s = p0[p1 + i];
++            if (s > 1.0f) s = 1.0f; else if (s < -1.0f) s = -1.0f;
++            buf[i] = (short) (s * 32767.0f);
++        }
++        return write(buf, 0, p2);
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/media/java/android/media/MediaPlayer.java b/media/java/android/media/MediaPlayer.java
+index 43f7c90c..d860de79 100644
+--- a/media/java/android/media/MediaPlayer.java
++++ b/media/java/android/media/MediaPlayer.java
+@@ -510,7 +510,7 @@ import java.lang.ref.WeakReference;
+  * thread by default has a Looper running).
+  *
+  */
+-public class MediaPlayer
++public class MediaPlayer implements AudioRouting
+ {
+     /**
+        Constant to retrieve only the new metadata since the last
+@@ -2708,7 +2708,7 @@ public class MediaPlayer
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int getSelectedTrack(int p0) throws java.lang.IllegalStateException { return 0; }
++    public int getSelectedTrack(int p0) throws java.lang.IllegalStateException { return -1; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -2743,7 +2743,7 @@ public class MediaPlayer
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void seekTo(long p0, int p1) {  }
++    public void seekTo(long p0, int p1) { seekTo((int) p0); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -2758,7 +2758,15 @@ public class MediaPlayer
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setDataSource(android.content.res.AssetFileDescriptor p0) throws java.io.IOException, java.lang.IllegalArgumentException, java.lang.IllegalStateException {  }
++    public void setDataSource(android.content.res.AssetFileDescriptor p0) throws java.io.IOException, java.lang.IllegalArgumentException, java.lang.IllegalStateException {
++        if (p0 == null) throw new IllegalArgumentException("afd must not be null");
++        if (p0.getDeclaredLength() < 0) setDataSource(p0.getFileDescriptor());
++        else setDataSource(p0.getFileDescriptor(), p0.getStartOffset(), p0.getDeclaredLength());
++    }
++    /** @hide */
++    public void addOnRoutingChangedListener(AudioRouting.OnRoutingChangedListener listener, android.os.Handler handler) { }
++    /** @hide */
++    public void removeOnRoutingChangedListener(AudioRouting.OnRoutingChangedListener listener) { }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/media/java/android/media/MediaRecorder.java b/media/java/android/media/MediaRecorder.java
+index c53098da..b8e0379f 100644
+--- a/media/java/android/media/MediaRecorder.java
++++ b/media/java/android/media/MediaRecorder.java
+@@ -70,7 +70,7 @@ import java.lang.ref.WeakReference;
+  * <a href="{@docRoot}guide/topics/media/audio-capture.html">Audio Capture</a> developer guide.</p>
+  * </div>
+  */
+-public class MediaRecorder
++public class MediaRecorder implements AudioRouting
+ {
+     static {
+         System.loadLibrary("media_jni");
+@@ -1185,5 +1185,9 @@ public class MediaRecorder
+      * @hide
+      */
+     public void unregisterAudioRecordingCallback(android.media.AudioManager.AudioRecordingCallback p0) {  }
++    /** @hide */
++    public void addOnRoutingChangedListener(AudioRouting.OnRoutingChangedListener listener, android.os.Handler handler) { }
++    /** @hide */
++    public void removeOnRoutingChangedListener(AudioRouting.OnRoutingChangedListener listener) { }
+     // jbr-stubgen end
+ }
+-- 
+2.56.1
+

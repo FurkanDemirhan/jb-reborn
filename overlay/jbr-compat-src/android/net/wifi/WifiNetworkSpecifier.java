@@ -7,7 +7,11 @@ package android.net.wifi;
  * @hide
  */
 public class WifiNetworkSpecifier extends android.net.NetworkSpecifier implements android.os.Parcelable {
-    public static final android.os.Parcelable.Creator<android.net.wifi.WifiNetworkSpecifier> CREATOR = null;
+    public static final android.os.Parcelable.Creator<android.net.wifi.WifiNetworkSpecifier> CREATOR =
+            new android.os.Parcelable.Creator<android.net.wifi.WifiNetworkSpecifier>() {
+        public android.net.wifi.WifiNetworkSpecifier createFromParcel(android.os.Parcel in) { return new WifiNetworkSpecifier(); }
+        public android.net.wifi.WifiNetworkSpecifier[] newArray(int size) { return new android.net.wifi.WifiNetworkSpecifier[size]; }
+    };
     public int describeContents() { return 0; }
     public void writeToParcel(android.os.Parcel p0, int p1) {  }
     /**

@@ -7,7 +7,11 @@ package android.telephony;
  * @hide
  */
 public class CellSignalStrengthNr extends android.telephony.CellSignalStrength implements android.os.Parcelable {
-    public static final android.os.Parcelable.Creator<android.telephony.CellSignalStrengthNr> CREATOR = null;
+    public static final android.os.Parcelable.Creator<android.telephony.CellSignalStrengthNr> CREATOR =
+            new android.os.Parcelable.Creator<android.telephony.CellSignalStrengthNr>() {
+        public android.telephony.CellSignalStrengthNr createFromParcel(android.os.Parcel in) { return new CellSignalStrengthNr(); }
+        public android.telephony.CellSignalStrengthNr[] newArray(int size) { return new android.telephony.CellSignalStrengthNr[size]; }
+    };
     public int describeContents() { return 0; }
     public int getAsuLevel() { return 0; }
     public int getCsiRsrp() { return 0; }

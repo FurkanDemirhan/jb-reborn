@@ -7,7 +7,7 @@ T = os.environ.get("JBR_ART", "/Volumes/Android-Source/aosp-art")
 SRC = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 OLD = SRC + "/aosp-4.2.2/libcore/luni/src/main/java/"
 files = """java/nio/file/FileSystem.java java/nio/file/FileSystems.java java/nio/file/Path.java java/time/Instant.java java/time/ZoneId.java java/util/JbrArrays.java java/util/Spliterator.java
-java/util/function/IntFunction.java java/util/function/IntToDoubleFunction.java java/util/function/IntToLongFunction.java java/util/function/IntUnaryOperator.java java/util/function/Supplier.java
+java/util/function/IntFunction.java java/util/function/IntToDoubleFunction.java java/util/function/IntToLongFunction.java java/util/function/IntUnaryOperator.java java/util/function/Supplier.java java/util/function/Function.java
 java/util/stream/DoubleStream.java java/util/stream/IntStream.java java/util/stream/LongStream.java java/util/stream/Stream.java""".split()
 for f in files:
     d = T + "/libcore/luni/src/main/java/" + f

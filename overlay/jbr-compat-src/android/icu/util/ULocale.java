@@ -28,6 +28,8 @@ public final class ULocale implements java.io.Serializable, Comparable<ULocale> 
     }
 
     public static ULocale forLocale(Locale loc) { return loc == null ? null : new ULocale(loc); }
+    /** Android 10 public: the locale for a BCP-47 language tag, parsed like java.util.Locale.forLanguageTag. */
+    public static ULocale forLanguageTag(String languageTag) { return new ULocale(Locale.forLanguageTag(languageTag)); }
     public static ULocale getDefault() { return new ULocale(Locale.getDefault()); }
     public Locale toLocale() { return mLocale; }
     public String getLanguage() { return mLocale.getLanguage(); }

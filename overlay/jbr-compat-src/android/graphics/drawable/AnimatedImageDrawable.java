@@ -11,7 +11,7 @@ public class AnimatedImageDrawable extends android.graphics.drawable.Drawable im
     public AnimatedImageDrawable() { }
     public void clearAnimationCallbacks() {  }
     public void draw(android.graphics.Canvas p0) {  }
-    public int getOpacity() { return 0; }
+    public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
     public int getRepeatCount() { return 0; }
     public boolean isAutoMirrored() { return false; }
     public boolean isRunning() { return false; }

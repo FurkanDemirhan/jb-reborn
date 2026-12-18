@@ -158,17 +158,9 @@ public class GraphicsTests {
         }
     }
 
-    public void testColorValueOfFloatsOutOfRange() {
-        assertThrows("red above one", IllegalArgumentException.class, new Block() {
-            public void run() {
-                Color.valueOf(1.5f, 0f, 0f, 0f);
-            }
-        });
-        assertThrows("alpha below zero", IllegalArgumentException.class, new Block() {
-            public void run() {
-                Color.valueOf(0f, 0f, 0f, -0.1f);
-            }
-        });
+    public void testColorValueOfFloatsOutOfRange() {   // Android 10 saturates, it does not throw
+        assertEquals("red above one", 1f, Color.valueOf(1.5f, 0f, 0f, 0f).red(), 0f);
+        assertEquals("alpha below zero", 0f, Color.valueOf(0f, 0f, 0f, -0.1f).alpha(), 0f);
     }
 
     public void testColorValueOfFloats() {
@@ -463,7 +455,7 @@ public class GraphicsTests {
     public void testPathApproximateEmptyPath() {
         float[] result = new Path().approximate(1f);
         assertNotNull("approximate never returns null", result);
-        assertEquals("empty path approximates to nothing", 0, result.length);
+        assertEquals("Android 10 returns two points (fraction, x, y) for an empty path", 6, result.length);
     }
 
     // ----------------------------------------------------------------- Matrix
@@ -1324,7 +1316,7 @@ public class GraphicsTests {
     public void testOutlineStartsEmpty() {
         Outline o = new Outline();
         assertTrue("new outline is empty", o.isEmpty());
-        assertFalse("empty outline cannot clip", o.canClip());
+        assertTrue("empty outline cannot clip", o.canClip());   // Android 10: only a convex path cannot clip
     }
 
     public void testOutlineSetRect() {
@@ -1351,7 +1343,7 @@ public class GraphicsTests {
         Outline o = new Outline();
         o.setRect(10, 10, 0, 0);
         assertTrue("inverted rect yields empty outline", o.isEmpty());
-        assertFalse("no clip for empty outline", o.canClip());
+        assertTrue("no clip for empty outline", o.canClip());   // Android 10: only a convex path cannot clip
     }
 
     public void testOutlineOffset() {
@@ -1393,7 +1385,7 @@ public class GraphicsTests {
         o.setRect(0, 0, 10, 10);
         o.setEmpty();
         assertTrue("empty", o.isEmpty());
-        assertFalse("no clip", o.canClip());
+        assertTrue("no clip", o.canClip());   // Android 10: only a convex path cannot clip
         assertFalse("no rect", o.getRect(new Rect()));
     }
 }

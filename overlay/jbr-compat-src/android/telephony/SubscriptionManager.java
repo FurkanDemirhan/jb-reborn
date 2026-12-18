@@ -28,7 +28,7 @@ public class SubscriptionManager {
     public java.util.List<android.telephony.SubscriptionInfo> getAccessibleSubscriptionInfoList() { return java.util.Collections.emptyList(); }
     public android.telephony.SubscriptionInfo getActiveSubscriptionInfo(int p0) { return null; }
     public int getActiveSubscriptionInfoCount() { return 0; }
-    public int getActiveSubscriptionInfoCountMax() { return 0; }
+    public int getActiveSubscriptionInfoCountMax() { return 1; }
     public android.telephony.SubscriptionInfo getActiveSubscriptionInfoForSimSlotIndex(int p0) { return null; }
     public java.util.List<android.telephony.SubscriptionInfo> getActiveSubscriptionInfoList() { return java.util.Collections.emptyList(); }
     public static int getDefaultDataSubscriptionId() { return 0; }
@@ -36,14 +36,14 @@ public class SubscriptionManager {
     public static int getDefaultSubscriptionId() { return 0; }
     public static int getDefaultVoiceSubscriptionId() { return 0; }
     public java.util.List<android.telephony.SubscriptionInfo> getOpportunisticSubscriptions() { return java.util.Collections.emptyList(); }
-    public static int getSlotIndex(int p0) { return 0; }
-    public int[] getSubscriptionIds(int p0) { return new int[0]; }
+    public static int getSlotIndex(int p0) { return isValidSubscriptionId(p0) ? 0 : INVALID_SIM_SLOT_INDEX; }
+    public int[] getSubscriptionIds(int p0) { return p0 == 0 ? new int[] { 0 } : new int[0]; }
     public java.util.List<android.telephony.SubscriptionPlan> getSubscriptionPlans(int p0) { return java.util.Collections.emptyList(); }
     public java.util.List<android.telephony.SubscriptionInfo> getSubscriptionsInGroup(android.os.ParcelUuid p0) { return java.util.Collections.emptyList(); }
-    public boolean isActiveSubscriptionId(int p0) { return false; }
+    public boolean isActiveSubscriptionId(int p0) { return p0 == 0; }
     public boolean isNetworkRoaming(int p0) { return false; }
-    public static boolean isUsableSubscriptionId(int p0) { return false; }
-    public static boolean isValidSubscriptionId(int p0) { return false; }
+    public static boolean isUsableSubscriptionId(int p0) { return isValidSubscriptionId(p0); }
+    public static boolean isValidSubscriptionId(int p0) { return p0 > INVALID_SUBSCRIPTION_ID && p0 != DEFAULT_SUBSCRIPTION_ID; }
     public void removeOnOpportunisticSubscriptionsChangedListener(android.telephony.SubscriptionManager.OnOpportunisticSubscriptionsChangedListener p0) {  }
     public void removeOnSubscriptionsChangedListener(android.telephony.SubscriptionManager.OnSubscriptionsChangedListener p0) {  }
     public void removeSubscriptionsFromGroup(java.util.List<java.lang.Integer> p0, android.os.ParcelUuid p1) {  }

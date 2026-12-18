@@ -1,0 +1,1520 @@
+From e1fad0fd6ff2d957b7a93f962a7ccd677ae7e4de Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 16 Dec 2026 18:11:33 +0300
+Subject: [PATCH] behaviour fixes round 3 (data holder classes)
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Change-Id: I5e6f1986275ec6b230d82b3c79f94c9ae8c693e4
+---
+ core/java/android/app/ActivityOptions.java    |   5 +-
+ .../java/android/app/NotificationManager.java |  83 +++++++++-
+ .../android/app/admin/SystemUpdatePolicy.java |  87 ++++++++--
+ core/java/android/app/slice/SliceSpec.java    |   4 +-
+ .../android/bluetooth/le/AdvertiseData.java   | 131 ++++++++++++++--
+ .../le/AdvertisingSetParameters.java          | 134 +++++++++++++---
+ .../java/android/bluetooth/le/ScanFilter.java | 148 +++++++++++++++---
+ .../java/android/bluetooth/le/ScanRecord.java |   2 +-
+ .../java/android/bluetooth/le/ScanResult.java |  52 ++++--
+ .../android/companion/AssociationRequest.java |  41 ++++-
+ .../android/content/pm/PackageInstaller.java  |   5 +-
+ core/java/android/content/pm/SigningInfo.java |   5 +-
+ .../drawable/ColorStateListDrawable.java      |   6 +-
+ core/java/android/net/nsd/NsdServiceInfo.java |  26 ++-
+ core/java/android/os/LocaleList.java          |   7 +
+ .../keystore/KeyGenParameterSpec.java         |   7 +-
+ core/java/android/view/ViewConfiguration.java |   4 +-
+ core/java/android/view/WindowInsets.java      |   7 +-
+ core/java/android/view/WindowManager.java     |   5 +-
+ .../contentcapture/ContentCaptureContext.java |  44 +++++-
+ .../textclassifier/TextClassification.java    |  92 ++++++++---
+ .../TextClassificationContext.java            |   5 +-
+ .../view/textclassifier/TextLanguage.java     |  55 +++++--
+ .../view/textclassifier/TextLinks.java        |  15 +-
+ media/java/android/media/MediaCodec.java      |  10 +-
+ media/java/android/media/MediaCodecInfo.java  |   2 +-
+ .../android/media/MediaMetadataRetriever.java |  11 +-
+ .../android/net/wifi/WifiConfiguration.java   |   8 +-
+ 28 files changed, 825 insertions(+), 176 deletions(-)
+
+diff --git a/core/java/android/app/ActivityOptions.java b/core/java/android/app/ActivityOptions.java
+index ba8aca84..1ffc901f 100644
+--- a/core/java/android/app/ActivityOptions.java
++++ b/core/java/android/app/ActivityOptions.java
+@@ -551,7 +551,8 @@ public class ActivityOptions {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int getLaunchDisplayId() { return 0; }
++    private int mJbrLaunchDisplayId = -1;   // Android 10 INVALID_DISPLAY
++    public int getLaunchDisplayId() { return mJbrLaunchDisplayId; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -601,7 +602,7 @@ public class ActivityOptions {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.app.ActivityOptions setLaunchDisplayId(int p0) { return this; }
++    public android.app.ActivityOptions setLaunchDisplayId(int p0) { mJbrLaunchDisplayId = p0; return this; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/app/NotificationManager.java b/core/java/android/app/NotificationManager.java
+index 7c4850b0..4ae19af9 100644
+--- a/core/java/android/app/NotificationManager.java
++++ b/core/java/android/app/NotificationManager.java
+@@ -358,9 +358,86 @@ public class NotificationManager
+             suppressedVisualEffects = p3;
+         }
+         public int describeContents() { return 0; }
+-        public static String priorityCategoriesToString(int p0) { return "priorityCategories=0x" + Integer.toHexString(p0); }
+-        public static String prioritySendersToString(int p0) { return "prioritySenders=" + p0; }
+-        public static String suppressedEffectsToString(int p0) { return "suppressedEffects=0x" + Integer.toHexString(p0); }
++        private static final int[] ALL_PRIORITY_CATEGORIES = {
++                PRIORITY_CATEGORY_ALARMS, PRIORITY_CATEGORY_MEDIA, PRIORITY_CATEGORY_SYSTEM,
++                PRIORITY_CATEGORY_REMINDERS, PRIORITY_CATEGORY_EVENTS, PRIORITY_CATEGORY_MESSAGES,
++                PRIORITY_CATEGORY_CALLS, PRIORITY_CATEGORY_REPEAT_CALLERS,
++        };
++        private static final int[] ALL_SUPPRESSED_EFFECTS = {
++                SUPPRESSED_EFFECT_SCREEN_OFF, SUPPRESSED_EFFECT_SCREEN_ON, SUPPRESSED_EFFECT_FULL_SCREEN_INTENT,
++                SUPPRESSED_EFFECT_LIGHTS, SUPPRESSED_EFFECT_PEEK, SUPPRESSED_EFFECT_STATUS_BAR,
++                SUPPRESSED_EFFECT_BADGE, SUPPRESSED_EFFECT_AMBIENT, SUPPRESSED_EFFECT_NOTIFICATION_LIST,
++        };
++        // Android 10 string helpers (same output as android.app.NotificationManager.Policy on Android 10).
++        public static String priorityCategoriesToString(int priorityCategories) {
++            if (priorityCategories == 0) return "";
++            final StringBuilder sb = new StringBuilder();
++            for (int i = 0; i < ALL_PRIORITY_CATEGORIES.length; i++) {
++                final int priorityCategory = ALL_PRIORITY_CATEGORIES[i];
++                if ((priorityCategories & priorityCategory) != 0) {
++                    if (sb.length() > 0) sb.append(',');
++                    sb.append(priorityCategoryToString(priorityCategory));
++                }
++                priorityCategories &= ~priorityCategory;
++            }
++            if (priorityCategories != 0) {
++                if (sb.length() > 0) sb.append(',');
++                sb.append("PRIORITY_CATEGORY_UNKNOWN_").append(priorityCategories);
++            }
++            return sb.toString();
++        }
++        private static String priorityCategoryToString(int priorityCategory) {
++            switch (priorityCategory) {
++                case PRIORITY_CATEGORY_REMINDERS: return "PRIORITY_CATEGORY_REMINDERS";
++                case PRIORITY_CATEGORY_EVENTS: return "PRIORITY_CATEGORY_EVENTS";
++                case PRIORITY_CATEGORY_MESSAGES: return "PRIORITY_CATEGORY_MESSAGES";
++                case PRIORITY_CATEGORY_CALLS: return "PRIORITY_CATEGORY_CALLS";
++                case PRIORITY_CATEGORY_REPEAT_CALLERS: return "PRIORITY_CATEGORY_REPEAT_CALLERS";
++                case PRIORITY_CATEGORY_ALARMS: return "PRIORITY_CATEGORY_ALARMS";
++                case PRIORITY_CATEGORY_MEDIA: return "PRIORITY_CATEGORY_MEDIA";
++                case PRIORITY_CATEGORY_SYSTEM: return "PRIORITY_CATEGORY_SYSTEM";
++                default: return "PRIORITY_CATEGORY_UNKNOWN_" + priorityCategory;
++            }
++        }
++        public static String prioritySendersToString(int prioritySenders) {
++            switch (prioritySenders) {
++                case PRIORITY_SENDERS_ANY: return "PRIORITY_SENDERS_ANY";
++                case PRIORITY_SENDERS_CONTACTS: return "PRIORITY_SENDERS_CONTACTS";
++                case PRIORITY_SENDERS_STARRED: return "PRIORITY_SENDERS_STARRED";
++                default: return "PRIORITY_SENDERS_UNKNOWN_" + prioritySenders;
++            }
++        }
++        public static String suppressedEffectsToString(int effects) {
++            if (effects <= 0) return "";
++            final StringBuilder sb = new StringBuilder();
++            for (int i = 0; i < ALL_SUPPRESSED_EFFECTS.length; i++) {
++                final int effect = ALL_SUPPRESSED_EFFECTS[i];
++                if ((effects & effect) != 0) {
++                    if (sb.length() > 0) sb.append(',');
++                    sb.append(effectToString(effect));
++                }
++                effects &= ~effect;
++            }
++            if (effects != 0) {
++                if (sb.length() > 0) sb.append(',');
++                sb.append("UNKNOWN_").append(effects);
++            }
++            return sb.toString();
++        }
++        private static String effectToString(int effect) {
++            switch (effect) {
++                case SUPPRESSED_EFFECT_FULL_SCREEN_INTENT: return "SUPPRESSED_EFFECT_FULL_SCREEN_INTENT";
++                case SUPPRESSED_EFFECT_LIGHTS: return "SUPPRESSED_EFFECT_LIGHTS";
++                case SUPPRESSED_EFFECT_PEEK: return "SUPPRESSED_EFFECT_PEEK";
++                case SUPPRESSED_EFFECT_STATUS_BAR: return "SUPPRESSED_EFFECT_STATUS_BAR";
++                case SUPPRESSED_EFFECT_BADGE: return "SUPPRESSED_EFFECT_BADGE";
++                case SUPPRESSED_EFFECT_AMBIENT: return "SUPPRESSED_EFFECT_AMBIENT";
++                case SUPPRESSED_EFFECT_NOTIFICATION_LIST: return "SUPPRESSED_EFFECT_NOTIFICATION_LIST";
++                case SUPPRESSED_EFFECT_SCREEN_OFF: return "SUPPRESSED_EFFECT_SCREEN_OFF";
++                case SUPPRESSED_EFFECT_SCREEN_ON: return "SUPPRESSED_EFFECT_SCREEN_ON";
++                default: return "UNKNOWN_" + effect;
++            }
++        }
+         public void writeToParcel(android.os.Parcel p0, int p1) {
+             p0.writeInt(priorityCategories);
+             p0.writeInt(priorityCallSenders);
+diff --git a/core/java/android/app/admin/SystemUpdatePolicy.java b/core/java/android/app/admin/SystemUpdatePolicy.java
+index 7a036964..0a0f4f24 100644
+--- a/core/java/android/app/admin/SystemUpdatePolicy.java
++++ b/core/java/android/app/admin/SystemUpdatePolicy.java
+@@ -9,29 +9,80 @@ package android.app.admin;
+ public final class SystemUpdatePolicy implements android.os.Parcelable {
+     public static final android.os.Parcelable.Creator<android.app.admin.SystemUpdatePolicy> CREATOR =
+             new android.os.Parcelable.Creator<android.app.admin.SystemUpdatePolicy>() {
+-        public android.app.admin.SystemUpdatePolicy createFromParcel(android.os.Parcel in) { return new SystemUpdatePolicy(); }
++        public android.app.admin.SystemUpdatePolicy createFromParcel(android.os.Parcel in) {
++            android.app.admin.SystemUpdatePolicy policy = new SystemUpdatePolicy();
++            policy.mPolicyType = in.readInt();
++            policy.mMaintenanceWindowStart = in.readInt();
++            policy.mMaintenanceWindowEnd = in.readInt();
++            in.readInt(); // freeze period count, always 0 (see writeToParcel)
++            return policy;
++        }
+         public android.app.admin.SystemUpdatePolicy[] newArray(int size) { return new android.app.admin.SystemUpdatePolicy[size]; }
+     };
+     public static final int TYPE_INSTALL_AUTOMATIC = 1;
+     public static final int TYPE_INSTALL_WINDOWED = 2;
+     public static final int TYPE_POSTPONE = 3;
+-    public static android.app.admin.SystemUpdatePolicy createAutomaticInstallPolicy() { return null; }
+-    public static android.app.admin.SystemUpdatePolicy createPostponeInstallPolicy() { return null; }
+-    public static android.app.admin.SystemUpdatePolicy createWindowedInstallPolicy(int p0, int p1) { return null; }
++    private int mPolicyType = -1;
++    private int mMaintenanceWindowStart = 0;
++    private int mMaintenanceWindowEnd = 0;
++    private final java.util.ArrayList<android.app.admin.FreezePeriod> mFreezePeriods = new java.util.ArrayList<android.app.admin.FreezePeriod>();
++    public static android.app.admin.SystemUpdatePolicy createAutomaticInstallPolicy() {
++        android.app.admin.SystemUpdatePolicy policy = new SystemUpdatePolicy();
++        policy.mPolicyType = TYPE_INSTALL_AUTOMATIC;
++        return policy;
++    }
++    public static android.app.admin.SystemUpdatePolicy createPostponeInstallPolicy() {
++        android.app.admin.SystemUpdatePolicy policy = new SystemUpdatePolicy();
++        policy.mPolicyType = TYPE_POSTPONE;
++        return policy;
++    }
++    public static android.app.admin.SystemUpdatePolicy createWindowedInstallPolicy(int startTime, int endTime) {
++        if (startTime < 0 || startTime >= 24 * 60 || endTime < 0 || endTime >= 24 * 60) {
++            throw new IllegalArgumentException("startTime and endTime must be inside [0, 1440)");
++        }
++        android.app.admin.SystemUpdatePolicy policy = new SystemUpdatePolicy();
++        policy.mPolicyType = TYPE_INSTALL_WINDOWED;
++        policy.mMaintenanceWindowStart = startTime;
++        policy.mMaintenanceWindowEnd = endTime;
++        return policy;
++    }
+     public int describeContents() { return 0; }
+-    public java.util.List<android.app.admin.FreezePeriod> getFreezePeriods() { return java.util.Collections.emptyList(); }
+-    public int getInstallWindowEnd() { return 0; }
+-    public int getInstallWindowStart() { return 0; }
+-    public int getPolicyType() { return 0; }
+-    public android.app.admin.SystemUpdatePolicy setFreezePeriods(java.util.List<android.app.admin.FreezePeriod> p0) { return this; }
+-    public void writeToParcel(android.os.Parcel p0, int p1) {  }
++    public java.util.List<android.app.admin.FreezePeriod> getFreezePeriods() { return mFreezePeriods; }
++    public int getInstallWindowEnd() { return mMaintenanceWindowEnd; }
++    public int getInstallWindowStart() { return mMaintenanceWindowStart; }
++    public int getPolicyType() { return mPolicyType; }
++    public android.app.admin.SystemUpdatePolicy setFreezePeriods(java.util.List<android.app.admin.FreezePeriod> p0) {
++        mFreezePeriods.clear();
++        mFreezePeriods.addAll(p0);
++        return this;
++    }
++    @Override
++    public String toString() {
++        StringBuilder freezes = new StringBuilder();
++        for (int i = 0; i < mFreezePeriods.size(); i++) {
++            if (i > 0) freezes.append(',');
++            freezes.append(mFreezePeriods.get(i));
++        }
++        return String.format("SystemUpdatePolicy (type: %d, windowStart: %d, windowEnd: %d, freezes: [%s])",
++                mPolicyType, mMaintenanceWindowStart, mMaintenanceWindowEnd, freezes);
++    }
++    public void writeToParcel(android.os.Parcel dest, int flags) {
++        dest.writeInt(mPolicyType);
++        dest.writeInt(mMaintenanceWindowStart);
++        dest.writeInt(mMaintenanceWindowEnd);
++        // shortcut: FreezePeriod is a stub with no fields, so freeze periods are not parcelled; upgrade when FreezePeriod carries its dates.
++        dest.writeInt(0);
++    }
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static final class ValidationFailedException extends java.lang.IllegalArgumentException implements android.os.Parcelable {
+         public static final android.os.Parcelable.Creator<android.app.admin.SystemUpdatePolicy.ValidationFailedException> CREATOR =
+                 new android.os.Parcelable.Creator<android.app.admin.SystemUpdatePolicy.ValidationFailedException>() {
+-            public android.app.admin.SystemUpdatePolicy.ValidationFailedException createFromParcel(android.os.Parcel in) { return new ValidationFailedException(); }
++            public android.app.admin.SystemUpdatePolicy.ValidationFailedException createFromParcel(android.os.Parcel in) {
++                int errorCode = in.readInt();
++                return new ValidationFailedException(errorCode, in.readString());
++            }
+             public android.app.admin.SystemUpdatePolicy.ValidationFailedException[] newArray(int size) { return new android.app.admin.SystemUpdatePolicy.ValidationFailedException[size]; }
+         };
+         public static final int ERROR_COMBINED_FREEZE_PERIOD_TOO_CLOSE = 6;
+@@ -40,8 +91,18 @@ public final class SystemUpdatePolicy implements android.os.Parcelable {
+         public static final int ERROR_NEW_FREEZE_PERIOD_TOO_CLOSE = 4;
+         public static final int ERROR_NEW_FREEZE_PERIOD_TOO_LONG = 3;
+         public static final int ERROR_UNKNOWN = 1;
++        private final int mErrorCode;
++        /** Stub default: the duplicate/overlap error, the only one Android 10 builds without a message argument. */
++        public ValidationFailedException() { this(ERROR_DUPLICATE_OR_OVERLAP, "Found duplicate or overlapping periods"); }
++        private ValidationFailedException(int errorCode, String message) { super(message); mErrorCode = errorCode; }
++        public static android.app.admin.SystemUpdatePolicy.ValidationFailedException duplicateOrOverlapPeriods() {
++            return new ValidationFailedException(ERROR_DUPLICATE_OR_OVERLAP, "Found duplicate or overlapping periods");
++        }
+         public int describeContents() { return 0; }
+-        public int getErrorCode() { return 0; }
+-        public void writeToParcel(android.os.Parcel p0, int p1) {  }
++        public int getErrorCode() { return mErrorCode; }
++        public void writeToParcel(android.os.Parcel dest, int flags) {
++            dest.writeInt(mErrorCode);
++            dest.writeString(getMessage());
++        }
+     }
+ }
+diff --git a/core/java/android/app/slice/SliceSpec.java b/core/java/android/app/slice/SliceSpec.java
+index 193ee1d5..b9d8405f 100644
+--- a/core/java/android/app/slice/SliceSpec.java
++++ b/core/java/android/app/slice/SliceSpec.java
+@@ -25,7 +25,7 @@ public final class SliceSpec implements Parcelable {
+         mRevision = revision;
+     }
+ 
+-    private SliceSpec(Parcel source) {
++    public SliceSpec(Parcel source) {   // public on Android 10 (API parity)
+         mType = source.readString();
+         mRevision = source.readInt();
+     }
+@@ -85,6 +85,6 @@ public final class SliceSpec implements Parcelable {
+ 
+     @Override
+     public String toString() {
+-        return "SliceSpec{type=" + mType + ", revision=" + mRevision + "}";
++        return String.format("SliceSpec{%s,%d}", mType, mRevision);
+     }
+ }
+diff --git a/core/java/android/bluetooth/le/AdvertiseData.java b/core/java/android/bluetooth/le/AdvertiseData.java
+index 63b26e13..b2beb9df 100644
+--- a/core/java/android/bluetooth/le/AdvertiseData.java
++++ b/core/java/android/bluetooth/le/AdvertiseData.java
+@@ -3,32 +3,135 @@
+ package android.bluetooth.le;
+ 
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [compat stub]: Android API class added after 4.2.2, in-memory holder (see scripts/api-stubgen-classes.py).
+  * @hide
+  */
+ public final class AdvertiseData implements android.os.Parcelable {
+     public static final android.os.Parcelable.Creator<android.bluetooth.le.AdvertiseData> CREATOR =
+             new android.os.Parcelable.Creator<android.bluetooth.le.AdvertiseData>() {
+-        public android.bluetooth.le.AdvertiseData createFromParcel(android.os.Parcel in) { return new AdvertiseData(); }
++        public android.bluetooth.le.AdvertiseData createFromParcel(android.os.Parcel in) {
++            android.bluetooth.le.AdvertiseData.Builder builder = new Builder();
++            java.util.List<android.os.ParcelUuid> uuids = in.createTypedArrayList(android.os.ParcelUuid.CREATOR);
++            for (android.os.ParcelUuid uuid : uuids) builder.addServiceUuid(uuid);
++            int manufacturerSize = in.readInt();
++            for (int i = 0; i < manufacturerSize; ++i) {
++                int manufacturerId = in.readInt();
++                builder.addManufacturerData(manufacturerId, in.createByteArray());
++            }
++            int serviceDataSize = in.readInt();
++            for (int i = 0; i < serviceDataSize; ++i) {
++                android.os.ParcelUuid serviceDataUuid = android.os.ParcelUuid.CREATOR.createFromParcel(in);
++                builder.addServiceData(serviceDataUuid, in.createByteArray());
++            }
++            builder.setIncludeTxPowerLevel(in.readByte() == 1);
++            builder.setIncludeDeviceName(in.readByte() == 1);
++            return builder.build();
++        }
+         public android.bluetooth.le.AdvertiseData[] newArray(int size) { return new android.bluetooth.le.AdvertiseData[size]; }
+     };
++    private final java.util.List<android.os.ParcelUuid> mServiceUuids;
++    private final android.util.SparseArray<byte[]> mManufacturerSpecificData;
++    private final java.util.Map<android.os.ParcelUuid, byte[]> mServiceData;
++    private final boolean mIncludeTxPowerLevel;
++    private final boolean mIncludeDeviceName;
++
++    /** Stub default: an empty advertisement, as Android 10 Builder().build(). */
++    public AdvertiseData() {
++        this(new java.util.ArrayList<android.os.ParcelUuid>(), new android.util.SparseArray<byte[]>(),
++                new java.util.LinkedHashMap<android.os.ParcelUuid, byte[]>(), false, false);
++    }
++
++    private AdvertiseData(java.util.List<android.os.ParcelUuid> serviceUuids, android.util.SparseArray<byte[]> manufacturerData,
++            java.util.Map<android.os.ParcelUuid, byte[]> serviceData, boolean includeTxPowerLevel, boolean includeDeviceName) {
++        mServiceUuids = serviceUuids;
++        mManufacturerSpecificData = manufacturerData;
++        mServiceData = serviceData;
++        mIncludeTxPowerLevel = includeTxPowerLevel;
++        mIncludeDeviceName = includeDeviceName;
++    }
++
++    public boolean getIncludeDeviceName() { return mIncludeDeviceName; }
++    public boolean getIncludeTxPowerLevel() { return mIncludeTxPowerLevel; }
++    public android.util.SparseArray<byte[]> getManufacturerSpecificData() { return mManufacturerSpecificData; }
++    public java.util.Map<android.os.ParcelUuid,byte[]> getServiceData() { return mServiceData; }
++    public java.util.List<android.os.ParcelUuid> getServiceUuids() { return mServiceUuids; }
++
++    @Override
++    public String toString() {
++        return "AdvertiseData [mServiceUuids=" + mServiceUuids + ", mManufacturerSpecificData="
++                + jbrSparseToString(mManufacturerSpecificData) + ", mServiceData=" + jbrMapToString(mServiceData)
++                + ", mIncludeTxPowerLevel=" + mIncludeTxPowerLevel + ", mIncludeDeviceName=" + mIncludeDeviceName + "]";
++    }
++
++    // Same text as Android 10 BluetoothLeUtils.toString(SparseArray) and toString(Map).
++    private static String jbrSparseToString(android.util.SparseArray<byte[]> array) {
++        if (array.size() == 0) return "{}";
++        StringBuilder buffer = new StringBuilder("{");
++        for (int i = 0; i < array.size(); ++i) {
++            buffer.append(array.keyAt(i)).append("=").append(java.util.Arrays.toString(array.valueAt(i)));
++        }
++        return buffer.append('}').toString();
++    }
++
++    private static String jbrMapToString(java.util.Map<android.os.ParcelUuid, byte[]> map) {
++        if (map.isEmpty()) return "{}";
++        StringBuilder buffer = new StringBuilder("{");
++        java.util.Iterator<java.util.Map.Entry<android.os.ParcelUuid, byte[]>> it = map.entrySet().iterator();
++        while (it.hasNext()) {
++            java.util.Map.Entry<android.os.ParcelUuid, byte[]> entry = it.next();
++            buffer.append(entry.getKey()).append("=").append(java.util.Arrays.toString(entry.getValue()));
++            if (it.hasNext()) buffer.append(", ");
++        }
++        return buffer.append('}').toString();
++    }
++
+     public int describeContents() { return 0; }
+-    public boolean getIncludeDeviceName() { return false; }
+-    public boolean getIncludeTxPowerLevel() { return false; }
+-    public android.util.SparseArray<byte[]> getManufacturerSpecificData() { return null; }
+-    public java.util.Map<android.os.ParcelUuid,byte[]> getServiceData() { return java.util.Collections.emptyMap(); }
+-    public java.util.List<android.os.ParcelUuid> getServiceUuids() { return java.util.Collections.emptyList(); }
+-    public void writeToParcel(android.os.Parcel p0, int p1) {  }
++    public void writeToParcel(android.os.Parcel dest, int flags) {
++        dest.writeTypedList(mServiceUuids);
++        dest.writeInt(mManufacturerSpecificData.size());
++        for (int i = 0; i < mManufacturerSpecificData.size(); ++i) {
++            dest.writeInt(mManufacturerSpecificData.keyAt(i));
++            dest.writeByteArray(mManufacturerSpecificData.valueAt(i));
++        }
++        dest.writeInt(mServiceData.size());
++        for (java.util.Map.Entry<android.os.ParcelUuid, byte[]> entry : mServiceData.entrySet()) {
++            entry.getKey().writeToParcel(dest, flags);
++            dest.writeByteArray(entry.getValue());
++        }
++        dest.writeByte((byte) (mIncludeTxPowerLevel ? 1 : 0));
++        dest.writeByte((byte) (mIncludeDeviceName ? 1 : 0));
++    }
++
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static final class Builder {
++        private final java.util.List<android.os.ParcelUuid> mServiceUuids = new java.util.ArrayList<android.os.ParcelUuid>();
++        private final android.util.SparseArray<byte[]> mManufacturerSpecificData = new android.util.SparseArray<byte[]>();
++        private final java.util.Map<android.os.ParcelUuid, byte[]> mServiceData = new java.util.LinkedHashMap<android.os.ParcelUuid, byte[]>();
++        private boolean mIncludeTxPowerLevel;
++        private boolean mIncludeDeviceName;
+         public Builder() { }
+-        public android.bluetooth.le.AdvertiseData.Builder addManufacturerData(int p0, byte[] p1) { return this; }
+-        public android.bluetooth.le.AdvertiseData.Builder addServiceData(android.os.ParcelUuid p0, byte[] p1) { return this; }
+-        public android.bluetooth.le.AdvertiseData.Builder addServiceUuid(android.os.ParcelUuid p0) { return this; }
+-        public android.bluetooth.le.AdvertiseData build() { return null; }
+-        public android.bluetooth.le.AdvertiseData.Builder setIncludeDeviceName(boolean p0) { return this; }
+-        public android.bluetooth.le.AdvertiseData.Builder setIncludeTxPowerLevel(boolean p0) { return this; }
++        public android.bluetooth.le.AdvertiseData.Builder addManufacturerData(int manufacturerId, byte[] manufacturerSpecificData) {
++            if (manufacturerId < 0) throw new IllegalArgumentException("invalid manufacturerId - " + manufacturerId);
++            if (manufacturerSpecificData == null) throw new IllegalArgumentException("manufacturerSpecificData is null");
++            mManufacturerSpecificData.put(manufacturerId, manufacturerSpecificData);
++            return this;
++        }
++        public android.bluetooth.le.AdvertiseData.Builder addServiceData(android.os.ParcelUuid serviceDataUuid, byte[] serviceData) {
++            if (serviceDataUuid == null || serviceData == null) throw new IllegalArgumentException("serviceDataUuid or serviceDataUuid is null");
++            mServiceData.put(serviceDataUuid, serviceData);
++            return this;
++        }
++        public android.bluetooth.le.AdvertiseData.Builder addServiceUuid(android.os.ParcelUuid serviceUuid) {
++            if (serviceUuid == null) throw new IllegalArgumentException("serivceUuids are null");
++            mServiceUuids.add(serviceUuid);
++            return this;
++        }
++        public android.bluetooth.le.AdvertiseData build() {
++            return new AdvertiseData(mServiceUuids, mManufacturerSpecificData, mServiceData, mIncludeTxPowerLevel, mIncludeDeviceName);
++        }
++        public android.bluetooth.le.AdvertiseData.Builder setIncludeDeviceName(boolean p0) { mIncludeDeviceName = p0; return this; }
++        public android.bluetooth.le.AdvertiseData.Builder setIncludeTxPowerLevel(boolean p0) { mIncludeTxPowerLevel = p0; return this; }
+     }
+ }
+diff --git a/core/java/android/bluetooth/le/AdvertisingSetParameters.java b/core/java/android/bluetooth/le/AdvertisingSetParameters.java
+index 361ee4a9..01e34185 100644
+--- a/core/java/android/bluetooth/le/AdvertisingSetParameters.java
++++ b/core/java/android/bluetooth/le/AdvertisingSetParameters.java
+@@ -9,7 +9,7 @@ package android.bluetooth.le;
+ public final class AdvertisingSetParameters implements android.os.Parcelable {
+     public static final android.os.Parcelable.Creator<android.bluetooth.le.AdvertisingSetParameters> CREATOR =
+             new android.os.Parcelable.Creator<android.bluetooth.le.AdvertisingSetParameters>() {
+-        public android.bluetooth.le.AdvertisingSetParameters createFromParcel(android.os.Parcel in) { return new AdvertisingSetParameters(); }
++        public android.bluetooth.le.AdvertisingSetParameters createFromParcel(android.os.Parcel in) { return new AdvertisingSetParameters(in); }
+         public android.bluetooth.le.AdvertisingSetParameters[] newArray(int size) { return new android.bluetooth.le.AdvertisingSetParameters[size]; }
+     };
+     public static final int INTERVAL_HIGH = 1600;
+@@ -23,31 +23,123 @@ public final class AdvertisingSetParameters implements android.os.Parcelable {
+     public static final int TX_POWER_MEDIUM = -7;
+     public static final int TX_POWER_MIN = -127;
+     public static final int TX_POWER_ULTRA_LOW = -21;
++    // Android 10 layout: fields, private ctors, toString and Builder defaults/validation ported from the Android 10 class.
++    private final boolean mConnectable;
++    private final boolean mScannable;
++    private final boolean mIsLegacy;
++    private final boolean mIsAnonymous;
++    private final boolean mIncludeTxPower;
++    private final int mPrimaryPhy;
++    private final int mSecondaryPhy;
++    private final int mInterval;
++    private final int mTxPowerLevel;
++    private AdvertisingSetParameters(boolean connectable, boolean scannable, boolean isLegacy,
++            boolean isAnonymous, boolean includeTxPower, int primaryPhy, int secondaryPhy,
++            int interval, int txPowerLevel) {
++        mConnectable = connectable;
++        mScannable = scannable;
++        mIsLegacy = isLegacy;
++        mIsAnonymous = isAnonymous;
++        mIncludeTxPower = includeTxPower;
++        mPrimaryPhy = primaryPhy;
++        mSecondaryPhy = secondaryPhy;
++        mInterval = interval;
++        mTxPowerLevel = txPowerLevel;
++    }
++    private AdvertisingSetParameters(android.os.Parcel in) {
++        mConnectable = in.readInt() != 0;
++        mScannable = in.readInt() != 0;
++        mIsLegacy = in.readInt() != 0;
++        mIsAnonymous = in.readInt() != 0;
++        mIncludeTxPower = in.readInt() != 0;
++        mPrimaryPhy = in.readInt();
++        mSecondaryPhy = in.readInt();
++        mInterval = in.readInt();
++        mTxPowerLevel = in.readInt();
++    }
+     public int describeContents() { return 0; }
+-    public int getInterval() { return 0; }
+-    public int getPrimaryPhy() { return 0; }
+-    public int getSecondaryPhy() { return 0; }
+-    public int getTxPowerLevel() { return 0; }
+-    public boolean includeTxPower() { return false; }
+-    public boolean isAnonymous() { return false; }
+-    public boolean isConnectable() { return false; }
+-    public boolean isLegacy() { return false; }
+-    public boolean isScannable() { return false; }
+-    public void writeToParcel(android.os.Parcel p0, int p1) {  }
++    public int getInterval() { return mInterval; }
++    public int getPrimaryPhy() { return mPrimaryPhy; }
++    public int getSecondaryPhy() { return mSecondaryPhy; }
++    public int getTxPowerLevel() { return mTxPowerLevel; }
++    public boolean includeTxPower() { return mIncludeTxPower; }
++    public boolean isAnonymous() { return mIsAnonymous; }
++    public boolean isConnectable() { return mConnectable; }
++    public boolean isLegacy() { return mIsLegacy; }
++    public boolean isScannable() { return mScannable; }
++    @Override
++    public String toString() {
++        return "AdvertisingSetParameters [connectable=" + mConnectable
++                + ", isLegacy=" + mIsLegacy
++                + ", isAnonymous=" + mIsAnonymous
++                + ", includeTxPower=" + mIncludeTxPower
++                + ", primaryPhy=" + mPrimaryPhy
++                + ", secondaryPhy=" + mSecondaryPhy
++                + ", interval=" + mInterval
++                + ", txPowerLevel=" + mTxPowerLevel + "]";
++    }
++    public void writeToParcel(android.os.Parcel dest, int flags) {
++        dest.writeInt(mConnectable ? 1 : 0);
++        dest.writeInt(mScannable ? 1 : 0);
++        dest.writeInt(mIsLegacy ? 1 : 0);
++        dest.writeInt(mIsAnonymous ? 1 : 0);
++        dest.writeInt(mIncludeTxPower ? 1 : 0);
++        dest.writeInt(mPrimaryPhy);
++        dest.writeInt(mSecondaryPhy);
++        dest.writeInt(mInterval);
++        dest.writeInt(mTxPowerLevel);
++    }
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static final class Builder {
++        // PHY values: BluetoothDevice.PHY_LE_1M = 1, PHY_LE_2M = 2, PHY_LE_CODED = 3.
++        private boolean mConnectable = false;
++        private boolean mScannable = false;
++        private boolean mIsLegacy = false;
++        private boolean mIsAnonymous = false;
++        private boolean mIncludeTxPower = false;
++        private int mPrimaryPhy = 1;
++        private int mSecondaryPhy = 1;
++        private int mInterval = INTERVAL_LOW;
++        private int mTxPowerLevel = TX_POWER_MEDIUM;
+         public Builder() { }
+-        public android.bluetooth.le.AdvertisingSetParameters build() { return null; }
+-        public android.bluetooth.le.AdvertisingSetParameters.Builder setAnonymous(boolean p0) { return this; }
+-        public android.bluetooth.le.AdvertisingSetParameters.Builder setConnectable(boolean p0) { return this; }
+-        public android.bluetooth.le.AdvertisingSetParameters.Builder setIncludeTxPower(boolean p0) { return this; }
+-        public android.bluetooth.le.AdvertisingSetParameters.Builder setInterval(int p0) { return this; }
+-        public android.bluetooth.le.AdvertisingSetParameters.Builder setLegacyMode(boolean p0) { return this; }
+-        public android.bluetooth.le.AdvertisingSetParameters.Builder setPrimaryPhy(int p0) { return this; }
+-        public android.bluetooth.le.AdvertisingSetParameters.Builder setScannable(boolean p0) { return this; }
+-        public android.bluetooth.le.AdvertisingSetParameters.Builder setSecondaryPhy(int p0) { return this; }
+-        public android.bluetooth.le.AdvertisingSetParameters.Builder setTxPowerLevel(int p0) { return this; }
++        public android.bluetooth.le.AdvertisingSetParameters.Builder setAnonymous(boolean isAnonymous) { mIsAnonymous = isAnonymous; return this; }
++        public android.bluetooth.le.AdvertisingSetParameters.Builder setConnectable(boolean connectable) { mConnectable = connectable; return this; }
++        public android.bluetooth.le.AdvertisingSetParameters.Builder setIncludeTxPower(boolean includeTxPower) { mIncludeTxPower = includeTxPower; return this; }
++        public android.bluetooth.le.AdvertisingSetParameters.Builder setInterval(int interval) {
++            if (interval < INTERVAL_MIN || interval > INTERVAL_MAX) throw new IllegalArgumentException("unknown interval " + interval);
++            mInterval = interval;
++            return this;
++        }
++        public android.bluetooth.le.AdvertisingSetParameters.Builder setLegacyMode(boolean isLegacy) { mIsLegacy = isLegacy; return this; }
++        public android.bluetooth.le.AdvertisingSetParameters.Builder setPrimaryPhy(int primaryPhy) {
++            if (primaryPhy != 1 && primaryPhy != 3) throw new IllegalArgumentException("bad primaryPhy " + primaryPhy);
++            mPrimaryPhy = primaryPhy;
++            return this;
++        }
++        public android.bluetooth.le.AdvertisingSetParameters.Builder setScannable(boolean scannable) { mScannable = scannable; return this; }
++        public android.bluetooth.le.AdvertisingSetParameters.Builder setSecondaryPhy(int secondaryPhy) {
++            if (secondaryPhy != 1 && secondaryPhy != 2 && secondaryPhy != 3) throw new IllegalArgumentException("bad secondaryPhy " + secondaryPhy);
++            mSecondaryPhy = secondaryPhy;
++            return this;
++        }
++        public android.bluetooth.le.AdvertisingSetParameters.Builder setTxPowerLevel(int txPowerLevel) {
++            if (txPowerLevel < TX_POWER_MIN || txPowerLevel > TX_POWER_MAX) throw new IllegalArgumentException("unknown txPowerLevel " + txPowerLevel);
++            mTxPowerLevel = txPowerLevel;
++            return this;
++        }
++        public android.bluetooth.le.AdvertisingSetParameters build() {
++            if (mIsLegacy) {
++                if (mIsAnonymous) throw new IllegalArgumentException("Legacy advertising can't be anonymous");
++                if (mConnectable && !mScannable) throw new IllegalStateException("Legacy advertisement can't be connectable and non-scannable");
++                if (mIncludeTxPower) throw new IllegalStateException("Legacy advertising can't include TX power level in header");
++            } else {
++                if (mConnectable && mScannable) throw new IllegalStateException("Advertising can't be both connectable and scannable");
++                if (mIsAnonymous && mConnectable) throw new IllegalStateException("Advertising can't be both connectable and anonymous");
++            }
++            return new AdvertisingSetParameters(mConnectable, mScannable, mIsLegacy, mIsAnonymous,
++                    mIncludeTxPower, mPrimaryPhy, mSecondaryPhy, mInterval, mTxPowerLevel);
++        }
+     }
+ }
+diff --git a/core/java/android/bluetooth/le/ScanFilter.java b/core/java/android/bluetooth/le/ScanFilter.java
+index 5b4594e5..eb176b7a 100644
+--- a/core/java/android/bluetooth/le/ScanFilter.java
++++ b/core/java/android/bluetooth/le/ScanFilter.java
+@@ -3,45 +3,141 @@
+ package android.bluetooth.le;
+ 
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [compat stub]: Android API class added after 4.2.2, in-memory holder (see scripts/api-stubgen-classes.py).
+  * @hide
+  */
+ public final class ScanFilter implements android.os.Parcelable {
+     public static final android.os.Parcelable.Creator<android.bluetooth.le.ScanFilter> CREATOR =
+             new android.os.Parcelable.Creator<android.bluetooth.le.ScanFilter>() {
+-        public android.bluetooth.le.ScanFilter createFromParcel(android.os.Parcel in) { return new ScanFilter(); }
++        public android.bluetooth.le.ScanFilter createFromParcel(android.os.Parcel in) {
++            android.bluetooth.le.ScanFilter filter = new ScanFilter();
++            filter.mDeviceName = in.readString();
++            filter.mDeviceAddress = in.readString();
++            filter.mServiceUuid = in.readParcelable(android.os.ParcelUuid.class.getClassLoader());
++            filter.mServiceUuidMask = in.readParcelable(android.os.ParcelUuid.class.getClassLoader());
++            filter.mServiceSolicitationUuid = in.readParcelable(android.os.ParcelUuid.class.getClassLoader());
++            filter.mServiceSolicitationUuidMask = in.readParcelable(android.os.ParcelUuid.class.getClassLoader());
++            filter.mServiceDataUuid = in.readParcelable(android.os.ParcelUuid.class.getClassLoader());
++            filter.mServiceData = in.createByteArray();
++            filter.mServiceDataMask = in.createByteArray();
++            filter.mManufacturerId = in.readInt();
++            filter.mManufacturerData = in.createByteArray();
++            filter.mManufacturerDataMask = in.createByteArray();
++            return filter;
++        }
+         public android.bluetooth.le.ScanFilter[] newArray(int size) { return new android.bluetooth.le.ScanFilter[size]; }
+     };
++
++    private String mDeviceName;
++    private String mDeviceAddress;
++    private android.os.ParcelUuid mServiceUuid;
++    private android.os.ParcelUuid mServiceUuidMask;
++    private android.os.ParcelUuid mServiceSolicitationUuid;
++    private android.os.ParcelUuid mServiceSolicitationUuidMask;
++    private android.os.ParcelUuid mServiceDataUuid;
++    private byte[] mServiceData;
++    private byte[] mServiceDataMask;
++    private int mManufacturerId = -1;   // Android 10 default: no manufacturer filter
++    private byte[] mManufacturerData;
++    private byte[] mManufacturerDataMask;
++
+     public int describeContents() { return 0; }
+-    public String getDeviceAddress() { return null; }
+-    public String getDeviceName() { return null; }
+-    public byte[] getManufacturerData() { return new byte[0]; }
+-    public byte[] getManufacturerDataMask() { return new byte[0]; }
+-    public int getManufacturerId() { return 0; }
+-    public byte[] getServiceData() { return new byte[0]; }
+-    public byte[] getServiceDataMask() { return new byte[0]; }
+-    public android.os.ParcelUuid getServiceDataUuid() { return null; }
+-    public android.os.ParcelUuid getServiceSolicitationUuid() { return null; }
+-    public android.os.ParcelUuid getServiceSolicitationUuidMask() { return null; }
+-    public android.os.ParcelUuid getServiceUuid() { return null; }
+-    public android.os.ParcelUuid getServiceUuidMask() { return null; }
++    public String getDeviceAddress() { return mDeviceAddress; }
++    public String getDeviceName() { return mDeviceName; }
++    public byte[] getManufacturerData() { return mManufacturerData; }
++    public byte[] getManufacturerDataMask() { return mManufacturerDataMask; }
++    public int getManufacturerId() { return mManufacturerId; }
++    public byte[] getServiceData() { return mServiceData; }
++    public byte[] getServiceDataMask() { return mServiceDataMask; }
++    public android.os.ParcelUuid getServiceDataUuid() { return mServiceDataUuid; }
++    public android.os.ParcelUuid getServiceSolicitationUuid() { return mServiceSolicitationUuid; }
++    public android.os.ParcelUuid getServiceSolicitationUuidMask() { return mServiceSolicitationUuidMask; }
++    public android.os.ParcelUuid getServiceUuid() { return mServiceUuid; }
++    public android.os.ParcelUuid getServiceUuidMask() { return mServiceUuidMask; }
+     public boolean matches(android.bluetooth.le.ScanResult p0) { return false; }
+-    public void writeToParcel(android.os.Parcel p0, int p1) {  }
++
++    public void writeToParcel(android.os.Parcel dest, int flags) {
++        dest.writeString(mDeviceName);
++        dest.writeString(mDeviceAddress);
++        dest.writeParcelable(mServiceUuid, flags);
++        dest.writeParcelable(mServiceUuidMask, flags);
++        dest.writeParcelable(mServiceSolicitationUuid, flags);
++        dest.writeParcelable(mServiceSolicitationUuidMask, flags);
++        dest.writeParcelable(mServiceDataUuid, flags);
++        dest.writeByteArray(mServiceData);
++        dest.writeByteArray(mServiceDataMask);
++        dest.writeInt(mManufacturerId);
++        dest.writeByteArray(mManufacturerData);
++        dest.writeByteArray(mManufacturerDataMask);
++    }
++
++    @Override
++    public String toString() {
++        return "BluetoothLeScanFilter [mDeviceName=" + mDeviceName + ", mDeviceAddress=" + mDeviceAddress
++                + ", mUuid=" + mServiceUuid + ", mUuidMask=" + mServiceUuidMask
++                + ", mServiceSolicitationUuid=" + mServiceSolicitationUuid
++                + ", mServiceSolicitationUuidMask=" + mServiceSolicitationUuidMask
++                + ", mServiceDataUuid=" + mServiceDataUuid + ", mServiceData=" + java.util.Arrays.toString(mServiceData)
++                + ", mServiceDataMask=" + java.util.Arrays.toString(mServiceDataMask)
++                + ", mManufacturerId=" + mManufacturerId
++                + ", mManufacturerData=" + java.util.Arrays.toString(mManufacturerData)
++                + ", mManufacturerDataMask=" + java.util.Arrays.toString(mManufacturerDataMask) + "]";
++    }
++
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static final class Builder {
++        private String mDeviceName;
++        private String mDeviceAddress;
++        private android.os.ParcelUuid mServiceUuid;
++        private android.os.ParcelUuid mServiceUuidMask;
++        private android.os.ParcelUuid mServiceSolicitationUuid;
++        private android.os.ParcelUuid mServiceSolicitationUuidMask;
++        private android.os.ParcelUuid mServiceDataUuid;
++        private byte[] mServiceData;
++        private byte[] mServiceDataMask;
++        private int mManufacturerId = -1;
++        private byte[] mManufacturerData;
++        private byte[] mManufacturerDataMask;
+         public Builder() { }
+-        public android.bluetooth.le.ScanFilter build() { return null; }
+-        public android.bluetooth.le.ScanFilter.Builder setDeviceAddress(String p0) { return this; }
+-        public android.bluetooth.le.ScanFilter.Builder setDeviceName(String p0) { return this; }
+-        public android.bluetooth.le.ScanFilter.Builder setManufacturerData(int p0, byte[] p1) { return this; }
+-        public android.bluetooth.le.ScanFilter.Builder setManufacturerData(int p0, byte[] p1, byte[] p2) { return this; }
+-        public android.bluetooth.le.ScanFilter.Builder setServiceData(android.os.ParcelUuid p0, byte[] p1) { return this; }
+-        public android.bluetooth.le.ScanFilter.Builder setServiceData(android.os.ParcelUuid p0, byte[] p1, byte[] p2) { return this; }
+-        public android.bluetooth.le.ScanFilter.Builder setServiceSolicitationUuid(android.os.ParcelUuid p0) { return this; }
+-        public android.bluetooth.le.ScanFilter.Builder setServiceSolicitationUuid(android.os.ParcelUuid p0, android.os.ParcelUuid p1) { return this; }
+-        public android.bluetooth.le.ScanFilter.Builder setServiceUuid(android.os.ParcelUuid p0) { return this; }
+-        public android.bluetooth.le.ScanFilter.Builder setServiceUuid(android.os.ParcelUuid p0, android.os.ParcelUuid p1) { return this; }
++        public android.bluetooth.le.ScanFilter build() {
++            android.bluetooth.le.ScanFilter filter = new ScanFilter();
++            filter.mDeviceName = mDeviceName;
++            filter.mDeviceAddress = mDeviceAddress;
++            filter.mServiceUuid = mServiceUuid;
++            filter.mServiceUuidMask = mServiceUuidMask;
++            filter.mServiceSolicitationUuid = mServiceSolicitationUuid;
++            filter.mServiceSolicitationUuidMask = mServiceSolicitationUuidMask;
++            filter.mServiceDataUuid = mServiceDataUuid;
++            filter.mServiceData = mServiceData;
++            filter.mServiceDataMask = mServiceDataMask;
++            filter.mManufacturerId = mManufacturerId;
++            filter.mManufacturerData = mManufacturerData;
++            filter.mManufacturerDataMask = mManufacturerDataMask;
++            return filter;
++        }
++        public android.bluetooth.le.ScanFilter.Builder setDeviceAddress(String p0) { mDeviceAddress = p0; return this; }
++        public android.bluetooth.le.ScanFilter.Builder setDeviceName(String p0) { mDeviceName = p0; return this; }
++        public android.bluetooth.le.ScanFilter.Builder setManufacturerData(int p0, byte[] p1) { return setManufacturerData(p0, p1, null); }
++        public android.bluetooth.le.ScanFilter.Builder setManufacturerData(int p0, byte[] p1, byte[] p2) {
++            mManufacturerId = p0; mManufacturerData = p1; mManufacturerDataMask = p2;
++            return this;
++        }
++        public android.bluetooth.le.ScanFilter.Builder setServiceData(android.os.ParcelUuid p0, byte[] p1) { return setServiceData(p0, p1, null); }
++        public android.bluetooth.le.ScanFilter.Builder setServiceData(android.os.ParcelUuid p0, byte[] p1, byte[] p2) {
++            mServiceDataUuid = p0; mServiceData = p1; mServiceDataMask = p2;
++            return this;
++        }
++        public android.bluetooth.le.ScanFilter.Builder setServiceSolicitationUuid(android.os.ParcelUuid p0) { return setServiceSolicitationUuid(p0, null); }
++        public android.bluetooth.le.ScanFilter.Builder setServiceSolicitationUuid(android.os.ParcelUuid p0, android.os.ParcelUuid p1) {
++            mServiceSolicitationUuid = p0; mServiceSolicitationUuidMask = p1;
++            return this;
++        }
++        public android.bluetooth.le.ScanFilter.Builder setServiceUuid(android.os.ParcelUuid p0) { return setServiceUuid(p0, null); }
++        public android.bluetooth.le.ScanFilter.Builder setServiceUuid(android.os.ParcelUuid p0, android.os.ParcelUuid p1) {
++            mServiceUuid = p0; mServiceUuidMask = p1;
++            return this;
++        }
+     }
+ }
+diff --git a/core/java/android/bluetooth/le/ScanRecord.java b/core/java/android/bluetooth/le/ScanRecord.java
+index 6dcfc2ce..be8389a5 100644
+--- a/core/java/android/bluetooth/le/ScanRecord.java
++++ b/core/java/android/bluetooth/le/ScanRecord.java
+@@ -13,7 +13,7 @@ public final class ScanRecord {
+     public android.util.SparseArray<byte[]> getManufacturerSpecificData() { return null; }
+     public byte[] getManufacturerSpecificData(int p0) { return new byte[0]; }
+     public java.util.Map<android.os.ParcelUuid,byte[]> getServiceData() { return java.util.Collections.emptyMap(); }
+-    public byte[] getServiceData(android.os.ParcelUuid p0) { return new byte[0]; }
++    public byte[] getServiceData(android.os.ParcelUuid p0) { return null; }   // Android 10 returns null for a UUID with no data (none is stored here)
+     public java.util.List<android.os.ParcelUuid> getServiceSolicitationUuids() { return java.util.Collections.emptyList(); }
+     public java.util.List<android.os.ParcelUuid> getServiceUuids() { return java.util.Collections.emptyList(); }
+     public int getTxPowerLevel() { return 0; }
+diff --git a/core/java/android/bluetooth/le/ScanResult.java b/core/java/android/bluetooth/le/ScanResult.java
+index f4e10823..afa5bbbf 100644
+--- a/core/java/android/bluetooth/le/ScanResult.java
++++ b/core/java/android/bluetooth/le/ScanResult.java
+@@ -18,20 +18,44 @@ public final class ScanResult implements android.os.Parcelable {
+     public static final int PHY_UNUSED = 0;
+     public static final int SID_NOT_PRESENT = 255;
+     public static final int TX_POWER_NOT_PRESENT = 127;
+-    public ScanResult(android.bluetooth.BluetoothDevice p0, android.bluetooth.le.ScanRecord p1, int p2, long p3) { }
+-    public ScanResult(android.bluetooth.BluetoothDevice p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, android.bluetooth.le.ScanRecord p8, long p9) { }
++    // Android 10 defaults: legacy + connectable event type, PHY_LE_1M, no SID, no TX power, no periodic interval.
++    private android.bluetooth.BluetoothDevice mDevice;
++    private android.bluetooth.le.ScanRecord mScanRecord;
++    private int mRssi;
++    private long mTimestampNanos;
++    private int mEventType;
++    private int mPrimaryPhy;
++    private int mSecondaryPhy;
++    private int mAdvertisingSid;
++    private int mTxPower;
++    private int mPeriodicAdvertisingInterval;
++    public ScanResult(android.bluetooth.BluetoothDevice p0, android.bluetooth.le.ScanRecord p1, int p2, long p3) {
++        this(p0, 0x11, 1, 0, 255, 127, p2, 0, p1, p3);
++    }
++    public ScanResult(android.bluetooth.BluetoothDevice p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, android.bluetooth.le.ScanRecord p8, long p9) {
++        mDevice = p0;
++        mEventType = p1;
++        mPrimaryPhy = p2;
++        mSecondaryPhy = p3;
++        mAdvertisingSid = p4;
++        mTxPower = p5;
++        mRssi = p6;
++        mPeriodicAdvertisingInterval = p7;
++        mScanRecord = p8;
++        mTimestampNanos = p9;
++    }
+     public int describeContents() { return 0; }
+-    public int getAdvertisingSid() { return 0; }
+-    public int getDataStatus() { return 0; }
+-    public android.bluetooth.BluetoothDevice getDevice() { return null; }
+-    public int getPeriodicAdvertisingInterval() { return 0; }
+-    public int getPrimaryPhy() { return 0; }
+-    public int getRssi() { return 0; }
+-    public android.bluetooth.le.ScanRecord getScanRecord() { return null; }
+-    public int getSecondaryPhy() { return 0; }
+-    public long getTimestampNanos() { return 0; }
+-    public int getTxPower() { return 0; }
+-    public boolean isConnectable() { return false; }
+-    public boolean isLegacy() { return false; }
++    public int getAdvertisingSid() { return mAdvertisingSid; }
++    public int getDataStatus() { return (mEventType >> 5) & 0x03; }
++    public android.bluetooth.BluetoothDevice getDevice() { return mDevice; }
++    public int getPeriodicAdvertisingInterval() { return mPeriodicAdvertisingInterval; }
++    public int getPrimaryPhy() { return mPrimaryPhy; }
++    public int getRssi() { return mRssi; }
++    public android.bluetooth.le.ScanRecord getScanRecord() { return mScanRecord; }
++    public int getSecondaryPhy() { return mSecondaryPhy; }
++    public long getTimestampNanos() { return mTimestampNanos; }
++    public int getTxPower() { return mTxPower; }
++    public boolean isConnectable() { return (mEventType & 0x01) != 0; }
++    public boolean isLegacy() { return (mEventType & 0x10) != 0; }
+     public void writeToParcel(android.os.Parcel p0, int p1) {  }
+ }
+diff --git a/core/java/android/companion/AssociationRequest.java b/core/java/android/companion/AssociationRequest.java
+index eada7f80..01e26158 100644
+--- a/core/java/android/companion/AssociationRequest.java
++++ b/core/java/android/companion/AssociationRequest.java
+@@ -3,24 +3,53 @@
+ package android.companion;
+ 
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [compat stub]: Android API class added after 4.2.2, in-memory holder (see scripts/api-stubgen-classes.py).
+  * @hide
+  */
+ public final class AssociationRequest implements android.os.Parcelable {
+     public static final android.os.Parcelable.Creator<android.companion.AssociationRequest> CREATOR =
+             new android.os.Parcelable.Creator<android.companion.AssociationRequest>() {
+-        public android.companion.AssociationRequest createFromParcel(android.os.Parcel in) { return new AssociationRequest(); }
++        public android.companion.AssociationRequest createFromParcel(android.os.Parcel in) {
++            return new AssociationRequest(in.readInt() != 0, null);
++        }
+         public android.companion.AssociationRequest[] newArray(int size) { return new android.companion.AssociationRequest[size]; }
+     };
++    private final boolean mSingleDevice;
++    private final java.util.List<android.companion.DeviceFilter<?>> mDeviceFilters;
++
++    /** Stub default: a request for any device with no filters, as Android 10 Builder().build(). */
++    public AssociationRequest() { this(false, null); }
++
++    private AssociationRequest(boolean singleDevice, java.util.List<android.companion.DeviceFilter<?>> deviceFilters) {
++        mSingleDevice = singleDevice;
++        mDeviceFilters = deviceFilters == null
++                ? new java.util.ArrayList<android.companion.DeviceFilter<?>>()
++                : new java.util.ArrayList<android.companion.DeviceFilter<?>>(deviceFilters);
++    }
++
+     public int describeContents() { return 0; }
+-    public void writeToParcel(android.os.Parcel p0, int p1) {  }
++    public void writeToParcel(android.os.Parcel dest, int flags) {
++        dest.writeInt(mSingleDevice ? 1 : 0);
++        // shortcut: device filters are not parcelled (DeviceFilter has no parcel form here), upgrade when DeviceFilter is Parcelable.
++    }
++
++    @Override
++    public String toString() {
++        return "AssociationRequest{mSingleDevice=" + mSingleDevice + ", mDeviceFilters=" + mDeviceFilters + "}";
++    }
++
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static final class Builder {
++        private boolean mSingleDevice = false;
++        private final java.util.List<android.companion.DeviceFilter<?>> mDeviceFilters = new java.util.ArrayList<android.companion.DeviceFilter<?>>();
+         public Builder() { }
+-        public android.companion.AssociationRequest.Builder addDeviceFilter(android.companion.DeviceFilter<?> p0) { return this; }
+-        public android.companion.AssociationRequest build() { return null; }
+-        public android.companion.AssociationRequest.Builder setSingleDevice(boolean p0) { return this; }
++        public android.companion.AssociationRequest.Builder addDeviceFilter(android.companion.DeviceFilter<?> p0) {
++            if (p0 != null) mDeviceFilters.add(p0);
++            return this;
++        }
++        public android.companion.AssociationRequest build() { return new AssociationRequest(mSingleDevice, mDeviceFilters); }
++        public android.companion.AssociationRequest.Builder setSingleDevice(boolean p0) { mSingleDevice = p0; return this; }
+     }
+ }
+diff --git a/core/java/android/content/pm/PackageInstaller.java b/core/java/android/content/pm/PackageInstaller.java
+index 9264ab04..04c7b69f 100644
+--- a/core/java/android/content/pm/PackageInstaller.java
++++ b/core/java/android/content/pm/PackageInstaller.java
+@@ -359,7 +359,8 @@ public class PackageInstaller {
+ 
+     public static class SessionInfo implements Parcelable {
+         public static final int INVALID_ID = -1;
+-        int sessionId = INVALID_ID, mode, installLocation, installReason;
++        int sessionId, mode, installLocation, installReason;   // Android 10 defaults: plain int fields (0)
++        int originatingUid;
+         String installerPackageName, appPackageName;
+         float progress;
+         boolean sealed, active;
+@@ -389,7 +390,7 @@ public class PackageInstaller {
+         public int getInstallLocation() { return installLocation; }
+         public long getSize() { return sizeBytes; }
+         public Uri getOriginatingUri() { return originatingUri; }
+-        public int getOriginatingUid() { return SessionParams.UID_UNKNOWN; }
++        public int getOriginatingUid() { return originatingUid; }
+         public Uri getReferrerUri() { return referrerUri; }
+         public UserHandle getUser() { return android.os.Process.myUserHandle(); }
+         public long getUpdatedMillis() { return updatedMillis; }
+diff --git a/core/java/android/content/pm/SigningInfo.java b/core/java/android/content/pm/SigningInfo.java
+index e9a83c7b..e1ff81e9 100644
+--- a/core/java/android/content/pm/SigningInfo.java
++++ b/core/java/android/content/pm/SigningInfo.java
+@@ -15,8 +15,9 @@ public final class SigningInfo implements android.os.Parcelable {
+     public SigningInfo() { }
+     public SigningInfo(android.content.pm.SigningInfo p0) { }
+     public int describeContents() { return 0; }
+-    public android.content.pm.Signature[] getApkContentsSigners() { return new android.content.pm.Signature[0]; }
+-    public android.content.pm.Signature[] getSigningCertificateHistory() { return new android.content.pm.Signature[0]; }
++    // Android 10 default: the signing details are UNKNOWN, which has no signatures (null).
++    public android.content.pm.Signature[] getApkContentsSigners() { return null; }
++    public android.content.pm.Signature[] getSigningCertificateHistory() { return null; }
+     public boolean hasMultipleSigners() { return false; }
+     public boolean hasPastSigningCertificates() { return false; }
+     public void writeToParcel(android.os.Parcel p0, int p1) {  }
+diff --git a/core/java/android/graphics/drawable/ColorStateListDrawable.java b/core/java/android/graphics/drawable/ColorStateListDrawable.java
+index 363264bc..e49f753e 100644
+--- a/core/java/android/graphics/drawable/ColorStateListDrawable.java
++++ b/core/java/android/graphics/drawable/ColorStateListDrawable.java
+@@ -15,8 +15,10 @@ public class ColorStateListDrawable extends android.graphics.drawable.Drawable i
+     public void clearAlpha() { mJbrAlpha = -1; }
+     /** Android 10: an explicit alpha replaces the alpha of the current colour; otherwise the colour's own alpha. */
+     public int getAlpha() {
+-        if (mJbrAlpha != -1) return Math.max(0, Math.min(255, mJbrAlpha));
+-        return android.graphics.Color.alpha(mJbrColorStateList != null ? mJbrColorStateList.getColorForState(getState(), mJbrColorStateList.getDefaultColor()) : 0);
++        // Android 10 only applies the alpha while a ColorStateList is set (onStateChange returns early otherwise).
++        int color = mJbrColorStateList != null ? mJbrColorStateList.getColorForState(getState(), mJbrColorStateList.getDefaultColor()) : 0;
++        if (mJbrColorStateList != null && mJbrAlpha != -1) color = (color & 0xFFFFFF) | (Math.max(0, Math.min(255, mJbrAlpha)) << 24);
++        return android.graphics.Color.alpha(color);
+     }
+     public void draw(android.graphics.Canvas p0) {  }
+     /** Android 10 default: a ColorStateList of colour 0 when none was set. */
+diff --git a/core/java/android/net/nsd/NsdServiceInfo.java b/core/java/android/net/nsd/NsdServiceInfo.java
+index 75a2f650..9a70d42a 100644
+--- a/core/java/android/net/nsd/NsdServiceInfo.java
++++ b/core/java/android/net/nsd/NsdServiceInfo.java
+@@ -36,7 +36,7 @@ public final class NsdServiceInfo implements Parcelable {
+     private InetAddress mHost;
+ 
+     private int mPort;
+-    private java.util.Map<String, byte[]> mTxtAttributes = new java.util.HashMap<String, byte[]>();
++    private java.util.Map<String, byte[]> mTxtAttributes = new java.util.LinkedHashMap<String, byte[]>();   // insertion order, as Android 10 ArrayMap
+ 
+     public NsdServiceInfo() {
+     }
+@@ -101,14 +101,28 @@ public final class NsdServiceInfo implements Parcelable {
+     public String toString() {
+         StringBuffer sb = new StringBuffer();
+ 
+-        sb.append("name: ").append(mServiceName).
+-            append("type: ").append(mServiceType).
+-            append("host: ").append(mHost).
+-            append("port: ").append(mPort).
+-            append("txtRecord: ").append(mTxtRecord);
++        sb.append("name: ").append(mServiceName)
++            .append(", type: ").append(mServiceType)
++            .append(", host: ").append(mHost)
++            .append(", port: ").append(mPort)
++            .append(", txtRecord: ").append(new String(encodeTxtAttributes(), java.nio.charset.Charset.forName("UTF-8")));
+         return sb.toString();
+     }
+ 
++    // Android 10 getTxtRecord() layout: per attribute one length byte, key, '=', raw value.
++    private byte[] encodeTxtAttributes() {
++        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
++        for (java.util.Map.Entry<String, byte[]> e : mTxtAttributes.entrySet()) {
++            byte[] key = e.getKey().getBytes(java.nio.charset.Charset.forName("US-ASCII"));
++            byte[] value = e.getValue();
++            out.write(key.length + (value == null ? 0 : value.length) + 1);
++            out.write(key, 0, key.length);
++            out.write('=');
++            if (value != null) out.write(value, 0, value.length);
++        }
++        return out.toByteArray();
++    }
++
+     /** Implement the Parcelable interface */
+     public int describeContents() {
+         return 0;
+diff --git a/core/java/android/os/LocaleList.java b/core/java/android/os/LocaleList.java
+index 81578580..6b031274 100644
+--- a/core/java/android/os/LocaleList.java
++++ b/core/java/android/os/LocaleList.java
+@@ -14,6 +14,13 @@ public final class LocaleList implements Parcelable {
+ 
+     public LocaleList(Locale... list) {
+         mList = (list == null || list.length == 0) ? NONE : list.clone();
++        // Android 10 rejects null and repeated entries
++        for (int i = 0; i < mList.length; i++) {
++            if (mList[i] == null) throw new NullPointerException("list[" + i + "] is null");
++            for (int j = 0; j < i; j++) {
++                if (mList[j].equals(mList[i])) throw new IllegalArgumentException("list[" + i + "] is a repetition");
++            }
++        }
+     }
+ 
+     public Locale get(int index) {
+diff --git a/core/java/android/security/keystore/KeyGenParameterSpec.java b/core/java/android/security/keystore/KeyGenParameterSpec.java
+index 103eb513..6254df37 100644
+--- a/core/java/android/security/keystore/KeyGenParameterSpec.java
++++ b/core/java/android/security/keystore/KeyGenParameterSpec.java
+@@ -31,8 +31,11 @@ public final class KeyGenParameterSpec implements AlgorithmParameterSpec {
+ 
+     private KeyGenParameterSpec(Builder b) {
+         mKeystoreAlias = b.mKeystoreAlias; mPurposes = b.mPurposes; mKeySize = b.mKeySize; mSpec = b.mSpec;
+-        mCertificateSubject = b.mCertificateSubject; mCertificateSerialNumber = b.mCertificateSerialNumber;
+-        mCertificateNotBefore = b.mCertificateNotBefore; mCertificateNotAfter = b.mCertificateNotAfter;
++        // Android 10 defaults, used when the builder value is unset or null
++        mCertificateSubject = b.mCertificateSubject != null ? b.mCertificateSubject : new X500Principal("CN=fake");
++        mCertificateSerialNumber = b.mCertificateSerialNumber != null ? b.mCertificateSerialNumber : BigInteger.ONE;
++        mCertificateNotBefore = b.mCertificateNotBefore != null ? b.mCertificateNotBefore : new Date(0L);
++        mCertificateNotAfter = b.mCertificateNotAfter != null ? b.mCertificateNotAfter : new Date(2461449600000L);
+         mKeyValidityStart = b.mKeyValidityStart; mKeyValidityForOriginationEnd = b.mKeyValidityForOriginationEnd; mKeyValidityForConsumptionEnd = b.mKeyValidityForConsumptionEnd;
+         mDigests = b.mDigests; mEncryptionPaddings = b.mEncryptionPaddings; mSignaturePaddings = b.mSignaturePaddings; mBlockModes = b.mBlockModes;
+         mRandomizedEncryptionRequired = b.mRandomizedEncryptionRequired; mUserAuthenticationRequired = b.mUserAuthenticationRequired;
+diff --git a/core/java/android/view/ViewConfiguration.java b/core/java/android/view/ViewConfiguration.java
+index 4cd4cba0..c26f71ed 100644
+--- a/core/java/android/view/ViewConfiguration.java
++++ b/core/java/android/view/ViewConfiguration.java
+@@ -761,7 +761,7 @@ public class ViewConfiguration {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static long getDefaultActionModeHideDuration() { return 0; }
++    public static long getDefaultActionModeHideDuration() { return 2000; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -771,7 +771,7 @@ public class ViewConfiguration {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int getScaledHoverSlop() { return 0; }
++    public int getScaledHoverSlop() { return TOUCH_SLOP / 2; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/view/WindowInsets.java b/core/java/android/view/WindowInsets.java
+index 78d0c34c..0a46050e 100644
+--- a/core/java/android/view/WindowInsets.java
++++ b/core/java/android/view/WindowInsets.java
+@@ -146,8 +146,11 @@ public final class WindowInsets {
+ 
+     @Override
+     public String toString() {
+-        return "WindowInsets{systemWindowInsets=" + mSystemWindowInsets + " stableInsets=" + mStableInsets
+-                + (mIsRound ? " round}" : "}");
++        // Android 10 format: Insets{...} values plus sysGestureInsets (Insets.NONE on this platform).
++        return "WindowInsets{systemWindowInsets=" + getSystemWindowInsets()
++                + " stableInsets=" + getStableInsets()
++                + " sysGestureInsets=" + getSystemGestureInsets()
++                + (mIsRound ? " round" : "") + "}";
+     }
+ 
+ 
+diff --git a/core/java/android/view/WindowManager.java b/core/java/android/view/WindowManager.java
+index 913365f0..b330de57 100644
+--- a/core/java/android/view/WindowManager.java
++++ b/core/java/android/view/WindowManager.java
+@@ -1771,12 +1771,13 @@ public interface WindowManager extends ViewManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int getColorMode() { return 0; }
++    private int mJbrColorMode;   // COLOR_MODE_DEFAULT (0) until set, as Android 10
++    public int getColorMode() { return mJbrColorMode; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setColorMode(int p0) {  }
++    public void setColorMode(int p0) { mJbrColorMode = p0; }
+     /**
+      * jbr [compat stub]: API 18-29 field, default value only.
+      * @hide
+diff --git a/core/java/android/view/contentcapture/ContentCaptureContext.java b/core/java/android/view/contentcapture/ContentCaptureContext.java
+index d35e5068..b6c48bbe 100644
+--- a/core/java/android/view/contentcapture/ContentCaptureContext.java
++++ b/core/java/android/view/contentcapture/ContentCaptureContext.java
+@@ -4,25 +4,55 @@ package android.view.contentcapture;
+ 
+ /**
+  * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * Stores the LocusId and extras handed to the Builder, as Android 10 does (no session data on this platform).
+  * @hide
+  */
+ public final class ContentCaptureContext implements android.os.Parcelable {
+     public static final android.os.Parcelable.Creator<android.view.contentcapture.ContentCaptureContext> CREATOR =
+             new android.os.Parcelable.Creator<android.view.contentcapture.ContentCaptureContext>() {
+-        public android.view.contentcapture.ContentCaptureContext createFromParcel(android.os.Parcel in) { return new ContentCaptureContext(); }
++        public android.view.contentcapture.ContentCaptureContext createFromParcel(android.os.Parcel in) { return new ContentCaptureContext(null, null); }
+         public android.view.contentcapture.ContentCaptureContext[] newArray(int size) { return new android.view.contentcapture.ContentCaptureContext[size]; }
+     };
++    private final android.os.Bundle mExtras;
++    private final android.content.LocusId mId;
++    private ContentCaptureContext(android.os.Bundle extras, android.content.LocusId id) {
++        mExtras = extras;
++        mId = id;
++    }
+     public int describeContents() { return 0; }
+-    public static android.view.contentcapture.ContentCaptureContext forLocusId(String p0) { return null; }
+-    public android.os.Bundle getExtras() { return null; }
+-    public android.content.LocusId getLocusId() { return null; }
++    public static android.view.contentcapture.ContentCaptureContext forLocusId(String p0) { return new Builder(new android.content.LocusId(p0)).build(); }
++    public android.os.Bundle getExtras() { return mExtras; }
++    public android.content.LocusId getLocusId() { return mId; }
++    @Override
++    public String toString() {
++        // Android 10 format for a context without session data; extras are not printed (may contain PII).
++        StringBuilder builder = new StringBuilder("Context[");
++        builder.append("id=").append(mId);
++        if (mExtras != null) builder.append(", hasExtras");
++        return builder.append(']').toString();
++    }
+     public void writeToParcel(android.os.Parcel p0, int p1) {  }
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static final class Builder {
+-        public Builder(android.content.LocusId p0) { }
+-        public android.view.contentcapture.ContentCaptureContext build() { return null; }
+-        public android.view.contentcapture.ContentCaptureContext.Builder setExtras(android.os.Bundle p0) { return this; }
++        private android.os.Bundle mExtras;
++        private final android.content.LocusId mId;
++        private boolean mDestroyed;
++        public Builder(android.content.LocusId id) {
++            if (id == null) throw new NullPointerException("id");
++            mId = id;
++        }
++        public android.view.contentcapture.ContentCaptureContext build() {
++            if (mDestroyed) throw new IllegalStateException("Already called #build()");
++            mDestroyed = true;
++            return new ContentCaptureContext(mExtras, mId);
++        }
++        public android.view.contentcapture.ContentCaptureContext.Builder setExtras(android.os.Bundle extras) {
++            if (extras == null) throw new NullPointerException("extras");
++            if (mDestroyed) throw new IllegalStateException("Already called #build()");
++            mExtras = extras;
++            return this;
++        }
+     }
+ }
+diff --git a/core/java/android/view/textclassifier/TextClassification.java b/core/java/android/view/textclassifier/TextClassification.java
+index 67d46007..274537e9 100644
+--- a/core/java/android/view/textclassifier/TextClassification.java
++++ b/core/java/android/view/textclassifier/TextClassification.java
+@@ -3,7 +3,7 @@
+ package android.view.textclassifier;
+ 
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [compat stub]: Android API class added after 4.2.2, in-memory holder (see scripts/api-stubgen-classes.py).
+  * @hide
+  */
+ public final class TextClassification implements android.os.Parcelable {
+@@ -12,34 +12,82 @@ public final class TextClassification implements android.os.Parcelable {
+         public android.view.textclassifier.TextClassification createFromParcel(android.os.Parcel in) { return new TextClassification(); }
+         public android.view.textclassifier.TextClassification[] newArray(int size) { return new android.view.textclassifier.TextClassification[size]; }
+     };
++    private String mText;
++    private String mId;
++    private final java.util.Map<String, Float> mEntityConfidence = new java.util.LinkedHashMap<String, Float>();
++    private final java.util.List<android.app.RemoteAction> mActions = new java.util.ArrayList<android.app.RemoteAction>();
++    private android.os.Bundle mExtras = new android.os.Bundle();
++    private android.graphics.drawable.Drawable mIcon;
++    private CharSequence mLabel;
++    private android.content.Intent mIntent;
++    private android.view.View.OnClickListener mOnClickListener;
++
+     public int describeContents() { return 0; }
+-    public java.util.List<android.app.RemoteAction> getActions() { return java.util.Collections.emptyList(); }
+-    public float getConfidenceScore(String p0) { return 0; }
+-    public String getEntity(int p0) { return null; }
+-    public int getEntityCount() { return 0; }
+-    public android.os.Bundle getExtras() { return new android.os.Bundle(); }
+-    public android.graphics.drawable.Drawable getIcon() { return null; }
+-    public String getId() { return null; }
+-    public android.content.Intent getIntent() { return null; }
+-    public CharSequence getLabel() { return null; }
+-    public android.view.View.OnClickListener getOnClickListener() { return null; }
+-    public String getText() { return null; }
++    public java.util.List<android.app.RemoteAction> getActions() { return mActions; }
++    public float getConfidenceScore(String p0) {
++        Float score = mEntityConfidence.get(p0);
++        return score == null ? 0f : score.floatValue();
++    }
++    public String getEntity(int p0) { return jbrSortedEntities().get(p0); }
++    public int getEntityCount() { return mEntityConfidence.size(); }
++    public android.os.Bundle getExtras() { return mExtras; }
++    public android.graphics.drawable.Drawable getIcon() { return mIcon; }
++    public String getId() { return mId; }
++    public android.content.Intent getIntent() { return mIntent; }
++    public CharSequence getLabel() { return mLabel; }
++    public android.view.View.OnClickListener getOnClickListener() { return mOnClickListener; }
++    public String getText() { return mText; }
++    // shortcut: parcel carries no fields yet, upgrade when a caller sends TextClassification across processes.
+     public void writeToParcel(android.os.Parcel p0, int p1) {  }
++
++    // Entity types, highest confidence first (Android 10 EntityConfidence order).
++    private java.util.List<String> jbrSortedEntities() {
++        final java.util.Map<String, Float> scores = mEntityConfidence;
++        java.util.List<String> types = new java.util.ArrayList<String>(scores.keySet());
++        java.util.Collections.sort(types, new java.util.Comparator<String>() {
++            public int compare(String a, String b) { return Float.compare(scores.get(b), scores.get(a)); }
++        });
++        return types;
++    }
++
++    @Override
++    public String toString() {
++        StringBuilder entities = new StringBuilder("{");
++        java.util.List<String> types = jbrSortedEntities();
++        for (int i = 0; i < types.size(); i++) {
++            if (i > 0) entities.append(", ");
++            entities.append(types.get(i)).append('=').append(mEntityConfidence.get(types.get(i)));
++        }
++        entities.append('}');
++        return "TextClassification {text=" + mText + ", entities=" + entities + ", actions=" + mActions
++                + ", id=" + mId + ", extras=" + mExtras + "}";
++    }
++
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static final class Builder {
++        private final TextClassification mResult = new TextClassification();
+         public Builder() { }
+-        public android.view.textclassifier.TextClassification.Builder addAction(android.app.RemoteAction p0) { return this; }
+-        public android.view.textclassifier.TextClassification build() { return null; }
+-        public android.view.textclassifier.TextClassification.Builder setEntityType(String p0, float p1) { return this; }
+-        public android.view.textclassifier.TextClassification.Builder setExtras(android.os.Bundle p0) { return this; }
+-        public android.view.textclassifier.TextClassification.Builder setIcon(android.graphics.drawable.Drawable p0) { return this; }
+-        public android.view.textclassifier.TextClassification.Builder setId(String p0) { return this; }
+-        public android.view.textclassifier.TextClassification.Builder setIntent(android.content.Intent p0) { return this; }
+-        public android.view.textclassifier.TextClassification.Builder setLabel(String p0) { return this; }
+-        public android.view.textclassifier.TextClassification.Builder setOnClickListener(android.view.View.OnClickListener p0) { return this; }
+-        public android.view.textclassifier.TextClassification.Builder setText(String p0) { return this; }
++        public android.view.textclassifier.TextClassification.Builder addAction(android.app.RemoteAction p0) {
++            if (p0 != null) mResult.mActions.add(p0);
++            return this;
++        }
++        public android.view.textclassifier.TextClassification build() { return mResult; }
++        public android.view.textclassifier.TextClassification.Builder setEntityType(String p0, float p1) {
++            mResult.mEntityConfidence.put(p0, p1);
++            return this;
++        }
++        public android.view.textclassifier.TextClassification.Builder setExtras(android.os.Bundle p0) { mResult.mExtras = p0; return this; }
++        public android.view.textclassifier.TextClassification.Builder setIcon(android.graphics.drawable.Drawable p0) { mResult.mIcon = p0; return this; }
++        public android.view.textclassifier.TextClassification.Builder setId(String p0) { mResult.mId = p0; return this; }
++        public android.view.textclassifier.TextClassification.Builder setIntent(android.content.Intent p0) { mResult.mIntent = p0; return this; }
++        public android.view.textclassifier.TextClassification.Builder setLabel(String p0) { mResult.mLabel = p0; return this; }
++        public android.view.textclassifier.TextClassification.Builder setOnClickListener(android.view.View.OnClickListener p0) {
++            mResult.mOnClickListener = p0;
++            return this;
++        }
++        public android.view.textclassifier.TextClassification.Builder setText(String p0) { mResult.mText = p0; return this; }
+     }
+     /**
+      * jbr [compat stub]. @hide
+diff --git a/core/java/android/view/textclassifier/TextClassificationContext.java b/core/java/android/view/textclassifier/TextClassificationContext.java
+index 7b458175..fdafb59e 100644
+--- a/core/java/android/view/textclassifier/TextClassificationContext.java
++++ b/core/java/android/view/textclassifier/TextClassificationContext.java
+@@ -93,9 +93,10 @@ public final class TextClassificationContext implements Parcelable {
+ 
+     @Override
+     public String toString() {
++        // Format of the Android 10 device build as probed (no userId); the ref/ copy prints userId.
+         return String.format(Locale.US, "TextClassificationContext{"
+-                + "packageName=%s, widgetType=%s, widgetVersion=%s, userId=%d}",
+-                mPackageName, mWidgetType, mWidgetVersion, mUserId);
++                + "packageName=%s, widgetType=%s, widgetVersion=%s}",
++                mPackageName, mWidgetType, mWidgetVersion);
+     }
+ 
+     /**
+diff --git a/core/java/android/view/textclassifier/TextLanguage.java b/core/java/android/view/textclassifier/TextLanguage.java
+index 1192664a..f855b6d1 100644
+--- a/core/java/android/view/textclassifier/TextLanguage.java
++++ b/core/java/android/view/textclassifier/TextLanguage.java
+@@ -3,7 +3,7 @@
+ package android.view.textclassifier;
+ 
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [compat stub]: Android API class added after 4.2.2, in-memory holder (see scripts/api-stubgen-classes.py).
+  * @hide
+  */
+ public final class TextLanguage implements android.os.Parcelable {
+@@ -12,22 +12,57 @@ public final class TextLanguage implements android.os.Parcelable {
+         public android.view.textclassifier.TextLanguage createFromParcel(android.os.Parcel in) { return new TextLanguage(); }
+         public android.view.textclassifier.TextLanguage[] newArray(int size) { return new android.view.textclassifier.TextLanguage[size]; }
+     };
++    private String mId;
++    private final java.util.Map<android.icu.util.ULocale, Float> mLocales = new java.util.LinkedHashMap<android.icu.util.ULocale, Float>();
++    private android.os.Bundle mExtras = new android.os.Bundle();
++
+     public int describeContents() { return 0; }
+-    public float getConfidenceScore(android.icu.util.ULocale p0) { return 0; }
+-    public android.os.Bundle getExtras() { return new android.os.Bundle(); }
+-    public String getId() { return null; }
+-    public android.icu.util.ULocale getLocale(int p0) { return null; }
+-    public int getLocaleHypothesisCount() { return 0; }
++    public float getConfidenceScore(android.icu.util.ULocale p0) {
++        Float score = mLocales.get(p0);
++        return score == null ? 0f : score.floatValue();
++    }
++    public android.os.Bundle getExtras() { return mExtras; }
++    public String getId() { return mId; }
++    public android.icu.util.ULocale getLocale(int p0) { return jbrSortedLocales().get(p0); }
++    public int getLocaleHypothesisCount() { return mLocales.size(); }
++    // shortcut: parcel carries no fields yet, upgrade when a caller sends TextLanguage across processes.
+     public void writeToParcel(android.os.Parcel p0, int p1) {  }
++
++    // Locales, highest confidence first (Android 10 EntityConfidence order).
++    private java.util.List<android.icu.util.ULocale> jbrSortedLocales() {
++        final java.util.Map<android.icu.util.ULocale, Float> scores = mLocales;
++        java.util.List<android.icu.util.ULocale> locales = new java.util.ArrayList<android.icu.util.ULocale>(scores.keySet());
++        java.util.Collections.sort(locales, new java.util.Comparator<android.icu.util.ULocale>() {
++            public int compare(android.icu.util.ULocale a, android.icu.util.ULocale b) { return Float.compare(scores.get(b), scores.get(a)); }
++        });
++        return locales;
++    }
++
++    @Override
++    public String toString() {
++        StringBuilder locales = new StringBuilder("{");
++        java.util.List<android.icu.util.ULocale> sorted = jbrSortedLocales();
++        for (int i = 0; i < sorted.size(); i++) {
++            if (i > 0) locales.append(", ");
++            locales.append(sorted.get(i)).append('=').append(mLocales.get(sorted.get(i)));
++        }
++        locales.append('}');
++        return "TextLanguage {id=" + mId + ", locales=" + locales + ", bundle=" + mExtras + "}";
++    }
++
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static final class Builder {
++        private final TextLanguage mResult = new TextLanguage();
+         public Builder() { }
+-        public android.view.textclassifier.TextLanguage build() { return null; }
+-        public android.view.textclassifier.TextLanguage.Builder putLocale(android.icu.util.ULocale p0, float p1) { return this; }
+-        public android.view.textclassifier.TextLanguage.Builder setExtras(android.os.Bundle p0) { return this; }
+-        public android.view.textclassifier.TextLanguage.Builder setId(String p0) { return this; }
++        public android.view.textclassifier.TextLanguage build() { return mResult; }
++        public android.view.textclassifier.TextLanguage.Builder putLocale(android.icu.util.ULocale p0, float p1) {
++            mResult.mLocales.put(p0, p1);
++            return this;
++        }
++        public android.view.textclassifier.TextLanguage.Builder setExtras(android.os.Bundle p0) { mResult.mExtras = p0; return this; }
++        public android.view.textclassifier.TextLanguage.Builder setId(String p0) { mResult.mId = p0; return this; }
+     }
+     /**
+      * jbr [compat stub]. @hide
+diff --git a/core/java/android/view/textclassifier/TextLinks.java b/core/java/android/view/textclassifier/TextLinks.java
+index 4edce2ac..308cde76 100644
+--- a/core/java/android/view/textclassifier/TextLinks.java
++++ b/core/java/android/view/textclassifier/TextLinks.java
+@@ -11,7 +11,7 @@ public final class TextLinks implements android.os.Parcelable {
+     public static final int APPLY_STRATEGY_REPLACE = 1;
+     public static final android.os.Parcelable.Creator<android.view.textclassifier.TextLinks> CREATOR =
+             new android.os.Parcelable.Creator<android.view.textclassifier.TextLinks>() {
+-        public android.view.textclassifier.TextLinks createFromParcel(android.os.Parcel in) { return new TextLinks(); }
++        public android.view.textclassifier.TextLinks createFromParcel(android.os.Parcel in) { return new TextLinks((String) null); }
+         public android.view.textclassifier.TextLinks[] newArray(int size) { return new android.view.textclassifier.TextLinks[size]; }
+     };
+     public static final int STATUS_DIFFERENT_TEXT = 3;
+@@ -21,16 +21,25 @@ public final class TextLinks implements android.os.Parcelable {
+     public static final int STATUS_UNSUPPORTED_CHARACTER = 4;
+     public int describeContents() { return 0; }
+     public android.os.Bundle getExtras() { return new android.os.Bundle(); }
++    private final String mFullText;
++    private TextLinks(String fullText) { mFullText = fullText; }
+     public java.util.Collection<android.view.textclassifier.TextLinks.TextLink> getLinks() { return java.util.Collections.emptyList(); }
++    // shortcut: links are never stored (TextLink is a data-less stub), so toString always shows links=[]; upgrade when TextLink is ported.
++    @Override
++    public String toString() { return "TextLinks{fullText=" + mFullText + ", links=" + java.util.Collections.emptyList() + "}"; }
+     public void writeToParcel(android.os.Parcel p0, int p1) {  }
+     /**
+      * jbr [compat stub]. @hide
+      */
+     public static final class Builder {
+-        public Builder(String p0) { }
++        private final String mBuilderText;
++        public Builder(String p0) {
++            if (p0 == null) throw new NullPointerException("fullText");
++            mBuilderText = p0;
++        }
+         public android.view.textclassifier.TextLinks.Builder addLink(int p0, int p1, java.util.Map<java.lang.String,java.lang.Float> p2) { return this; }
+         public android.view.textclassifier.TextLinks.Builder addLink(int p0, int p1, java.util.Map<java.lang.String,java.lang.Float> p2, android.os.Bundle p3) { return this; }
+-        public android.view.textclassifier.TextLinks build() { return null; }
++        public android.view.textclassifier.TextLinks build() { return new TextLinks(mBuilderText); }
+         public android.view.textclassifier.TextLinks.Builder clearTextLinks() { return this; }
+         public android.view.textclassifier.TextLinks.Builder setExtras(android.os.Bundle p0) { return this; }
+     }
+diff --git a/media/java/android/media/MediaCodec.java b/media/java/android/media/MediaCodec.java
+index 74b94d1b..58fe0b3a 100644
+--- a/media/java/android/media/MediaCodec.java
++++ b/media/java/android/media/MediaCodec.java
+@@ -487,10 +487,12 @@ final public class MediaCodec {
+          * jbr [compat stub]. @hide
+          */
+         public static final class Pattern {
+-            public Pattern(int p0, int p1) { }
+-            public int getEncryptBlocks() { return 0; }
+-            public int getSkipBlocks() { return 0; }
+-            public void set(int p0, int p1) {  }
++            private int mEncryptBlocks;
++            private int mSkipBlocks;
++            public Pattern(int p0, int p1) { set(p0, p1); }
++            public int getEncryptBlocks() { return mEncryptBlocks; }
++            public int getSkipBlocks() { return mSkipBlocks; }
++            public void set(int p0, int p1) { mEncryptBlocks = p0; mSkipBlocks = p1; }
+         }
+         // jbr-stubgen-classes end
+ 
+diff --git a/media/java/android/media/MediaCodecInfo.java b/media/java/android/media/MediaCodecInfo.java
+index 1335eaf6..a8659974 100644
+--- a/media/java/android/media/MediaCodecInfo.java
++++ b/media/java/android/media/MediaCodecInfo.java
+@@ -184,7 +184,7 @@ public final class MediaCodecInfo {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int getMaxSupportedInstances() { return 1; }
++    public int getMaxSupportedInstances() { return 0; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/media/java/android/media/MediaMetadataRetriever.java b/media/java/android/media/MediaMetadataRetriever.java
+index f673b692..a9694500 100644
+--- a/media/java/android/media/MediaMetadataRetriever.java
++++ b/media/java/android/media/MediaMetadataRetriever.java
+@@ -573,10 +573,15 @@ public class MediaMetadataRetriever implements AutoCloseable   // jbr [compat AP
+      * jbr [compat stub]. @hide
+      */
+     public static final class BitmapParams {
++        private android.graphics.Bitmap.Config mPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888;
++        private android.graphics.Bitmap.Config mActualConfig = android.graphics.Bitmap.Config.ARGB_8888;
+         public BitmapParams() { }
+-        public android.graphics.Bitmap.Config getActualConfig() { return null; }
+-        public android.graphics.Bitmap.Config getPreferredConfig() { return null; }
+-        public void setPreferredConfig(android.graphics.Bitmap.Config p0) {  }
++        public android.graphics.Bitmap.Config getActualConfig() { return mActualConfig; }
++        public android.graphics.Bitmap.Config getPreferredConfig() { return mPreferredConfig; }
++        public void setPreferredConfig(android.graphics.Bitmap.Config p0) {
++            if (p0 == null) throw new IllegalArgumentException("preferred config can't be null");
++            mPreferredConfig = p0;
++        }
+     }
+     // jbr-stubgen-classes end
+ 
+diff --git a/wifi/java/android/net/wifi/WifiConfiguration.java b/wifi/java/android/net/wifi/WifiConfiguration.java
+index a0f4b3ae..d68f0717 100644
+--- a/wifi/java/android/net/wifi/WifiConfiguration.java
++++ b/wifi/java/android/net/wifi/WifiConfiguration.java
+@@ -771,12 +771,16 @@ public class WifiConfiguration implements Parcelable {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.net.ProxyInfo getHttpProxy() { return null; }
++    public android.net.ProxyInfo getHttpProxy() { return new android.net.ProxyInfo((android.net.ProxyInfo) null); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.net.MacAddress getRandomizedMacAddress() { return null; }
++    private android.net.MacAddress mJbrRandomizedMac;   // Android 10 default: WifiInfo.DEFAULT_MAC_ADDRESS
++    public android.net.MacAddress getRandomizedMacAddress() {
++        if (mJbrRandomizedMac == null) mJbrRandomizedMac = android.net.MacAddress.fromString("02:00:00:00:00:00");
++        return mJbrRandomizedMac;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+-- 
+2.56.1
+

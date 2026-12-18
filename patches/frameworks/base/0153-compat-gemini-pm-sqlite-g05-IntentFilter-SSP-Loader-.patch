@@ -1,0 +1,492 @@
+From 9934c2e1143e86ed350fd813cdd19b5067727976 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Tue, 15 Dec 2026 13:41:50 +0300
+Subject: [PATCH] compat(gemini): pm-sqlite-g05 (IntentFilter SSP, Loader,
+ PackageInfo/ItemInfo/Manager, SQLite OpenParams)
+
+Change-Id: I7240ab8ed354c7c2bcf2293e1b65c757aaffe128
+---
+ core/java/android/content/IntentFilter.java   |  48 ++++++--
+ core/java/android/content/Loader.java         |   9 +-
+ core/java/android/content/pm/PackageInfo.java |  17 ++-
+ .../android/content/pm/PackageItemInfo.java   |  14 ++-
+ .../android/content/pm/PackageManager.java    |  72 +++++++++---
+ .../database/sqlite/SQLiteDatabase.java       | 104 +++++++++++++-----
+ .../database/sqlite/SQLiteOpenHelper.java     |   6 +-
+ 7 files changed, 209 insertions(+), 61 deletions(-)
+
+diff --git a/core/java/android/content/IntentFilter.java b/core/java/android/content/IntentFilter.java
+index f44822bd..d4831b18 100644
+--- a/core/java/android/content/IntentFilter.java
++++ b/core/java/android/content/IntentFilter.java
+@@ -208,6 +208,8 @@ public class IntentFilter implements Parcelable {
+      * authority, and path.
+      */
+     public static final int MATCH_CATEGORY_PATH = 0x0500000;
++    /** @hide jbr [compat API 19] */
++    public static final int MATCH_CATEGORY_SCHEME_SPECIFIC_PART = 0x0580000;
+     /**
+      * The filter matched an intent with the same data MIME type.
+      */
+@@ -237,6 +239,7 @@ public class IntentFilter implements Parcelable {
+     private ArrayList<String> mDataSchemes = null;
+     private ArrayList<AuthorityEntry> mDataAuthorities = null;
+     private ArrayList<PatternMatcher> mDataPaths = null;
++    private ArrayList<PatternMatcher> mDataSchemeSpecificParts = null;
+     private ArrayList<String> mDataTypes = null;
+     private boolean mHasPartialTypes = false;
+ 
+@@ -400,6 +403,9 @@ public class IntentFilter implements Parcelable {
+         if (o.mDataPaths != null) {
+             mDataPaths = new ArrayList<PatternMatcher>(o.mDataPaths);
+         }
++        if (o.mDataSchemeSpecificParts != null) {
++            mDataSchemeSpecificParts = new ArrayList<PatternMatcher>(o.mDataSchemeSpecificParts);
++        }
+         mHasPartialTypes = o.mHasPartialTypes;
+     }
+ 
+@@ -901,6 +907,7 @@ public class IntentFilter implements Parcelable {
+         final ArrayList<String> schemes = mDataSchemes;
+         final ArrayList<AuthorityEntry> authorities = mDataAuthorities;
+         final ArrayList<PatternMatcher> paths = mDataPaths;
++        final ArrayList<PatternMatcher> schemeSpecificParts = mDataSchemeSpecificParts;
+ 
+         int match = MATCH_CATEGORY_EMPTY;
+ 
+@@ -916,7 +923,11 @@ public class IntentFilter implements Parcelable {
+                 return NO_MATCH_DATA;
+             }
+ 
+-            if (authorities != null) {
++            if (schemeSpecificParts != null) {
++                match = hasDataSchemeSpecificPart(data != null ? data.getSchemeSpecificPart() : null)
++                        ? MATCH_CATEGORY_SCHEME_SPECIFIC_PART : NO_MATCH_DATA;
++            }
++            if (match != MATCH_CATEGORY_SCHEME_SPECIFIC_PART && authorities != null) {
+                 int authMatch = matchDataAuthority(data);
+                 if (authMatch >= 0) {
+                     if (paths == null) {
+@@ -1540,26 +1551,43 @@ public class IntentFilter implements Parcelable {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void addDataSchemeSpecificPart(String p0, int p1) {  }
++    public void addDataSchemeSpecificPart(String ssp, int type) {
++        if (ssp == null) return;
++        if (mDataSchemeSpecificParts == null) mDataSchemeSpecificParts = new ArrayList<PatternMatcher>();
++        mDataSchemeSpecificParts.add(new PatternMatcher(ssp.intern(), type));
++    }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 19]: count scheme-specific parts.
+      * @hide
+      */
+-    public int countDataSchemeSpecificParts() { return 0; }
++    public int countDataSchemeSpecificParts() {
++        return mDataSchemeSpecificParts != null ? mDataSchemeSpecificParts.size() : 0;
++    }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 19]: get scheme-specific part at index.
+      * @hide
+      */
+-    public android.os.PatternMatcher getDataSchemeSpecificPart(int p0) { return null; }
++    public android.os.PatternMatcher getDataSchemeSpecificPart(int index) {
++        return mDataSchemeSpecificParts.get(index);
++    }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 19]: match scheme-specific part.
+      * @hide
+      */
+-    public boolean hasDataSchemeSpecificPart(String p0) { return false; }
++    public boolean hasDataSchemeSpecificPart(String data) {
++        if (mDataSchemeSpecificParts == null || data == null) return false;
++        final int n = mDataSchemeSpecificParts.size();
++        for (int i = 0; i < n; i++) {
++            if (mDataSchemeSpecificParts.get(i).match(data)) return true;
++        }
++        return false;
++    }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 19]: iterate scheme-specific parts.
+      * @hide
+      */
+-    public java.util.Iterator<android.os.PatternMatcher> schemeSpecificPartsIterator() { return null; }
++    public java.util.Iterator<android.os.PatternMatcher> schemeSpecificPartsIterator() {
++        return mDataSchemeSpecificParts != null ? mDataSchemeSpecificParts.iterator() : null;
++    }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/content/Loader.java b/core/java/android/content/Loader.java
+index 35de569b..65ff769f 100644
+--- a/core/java/android/content/Loader.java
++++ b/core/java/android/content/Loader.java
+@@ -58,6 +58,7 @@ public class Loader<D> {
+     boolean mAbandoned = false;
+     boolean mReset = true;
+     boolean mContentChanged = false;
++    boolean mProcessingChange = false;
+ 
+     /**
+      * An implementation of a ContentObserver that takes care of connecting
+@@ -439,6 +440,7 @@ public class Loader<D> {
+         mStarted = false;
+         mAbandoned = false;
+         mContentChanged = false;
++        mProcessingChange = false;
+     }
+ 
+     /**
+@@ -458,6 +460,7 @@ public class Loader<D> {
+     public boolean takeContentChanged() {
+         boolean res = mContentChanged;
+         mContentChanged = false;
++        mProcessingChange |= res;
+         return res;
+     }
+     
+@@ -572,11 +575,11 @@ public class Loader<D> {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void commitContentChanged() {  }
++    public void commitContentChanged() { mProcessingChange = false; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 18]: replay pending content change if load cancelled.
+      * @hide
+      */
+-    public void rollbackContentChanged() {  }
++    public void rollbackContentChanged() { if (mProcessingChange) onContentChanged(); }
+     // jbr-stubgen end
+ }
+\ No newline at end of file
+diff --git a/core/java/android/content/pm/PackageInfo.java b/core/java/android/content/pm/PackageInfo.java
+index da163fbb..4a71a15d 100644
+--- a/core/java/android/content/pm/PackageInfo.java
++++ b/core/java/android/content/pm/PackageInfo.java
+@@ -352,12 +352,23 @@ public class PackageInfo implements Parcelable {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public long getLongVersionCode() { return 0; }
++    /** @hide jbr [compat API 28] */
++    public int versionCodeMajor;
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 28]: combine versionCodeMajor and versionCode.
++     * @hide
++     */
++    public long getLongVersionCode() {
++        return (((long) versionCodeMajor) << 32) | (((long) versionCode) & 0xffffffffL);
++    }
++    /**
++     * jbr [compat API 28]: split long version code into versionCodeMajor and versionCode.
+      * @hide
+      */
+-    public void setLongVersionCode(long p0) {  }
++    public void setLongVersionCode(long longVersionCode) {
++        versionCodeMajor = (int) (longVersionCode >> 32);
++        versionCode = (int) longVersionCode;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 field, default value only.
+      * @hide
+diff --git a/core/java/android/content/pm/PackageItemInfo.java b/core/java/android/content/pm/PackageItemInfo.java
+index e9bb6c4c..b18e7565 100644
+--- a/core/java/android/content/pm/PackageItemInfo.java
++++ b/core/java/android/content/pm/PackageItemInfo.java
+@@ -340,12 +340,20 @@ public class PackageItemInfo {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.graphics.drawable.Drawable loadBanner(android.content.pm.PackageManager p0) { return null; }
++    public android.graphics.drawable.Drawable loadBanner(android.content.pm.PackageManager pm) {
++        if (banner != 0) {
++            android.graphics.drawable.Drawable dr = pm.getDrawable(packageName, banner, getApplicationInfo());
++            if (dr != null) return dr;
++        }
++        return null;
++    }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 22]: 4.2.2 loadIcon is unbadged.
+      * @hide
+      */
+-    public android.graphics.drawable.Drawable loadUnbadgedIcon(android.content.pm.PackageManager p0) { return null; }
++    public android.graphics.drawable.Drawable loadUnbadgedIcon(android.content.pm.PackageManager pm) {
++        return loadIcon(pm);
++    }
+     /**
+      * jbr [compat stub]: API 18-29 field, default value only.
+      * @hide
+diff --git a/core/java/android/content/pm/PackageManager.java b/core/java/android/content/pm/PackageManager.java
+index 11811f3a..94cc4fac 100644
+--- a/core/java/android/content/pm/PackageManager.java
++++ b/core/java/android/content/pm/PackageManager.java
+@@ -3082,7 +3082,7 @@ public abstract class PackageManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int[] getPackageGids(String p0, int p1) throws android.content.pm.PackageManager.NameNotFoundException { return new int[0]; }
++    public int[] getPackageGids(String packageName, int flags) throws android.content.pm.PackageManager.NameNotFoundException { return getPackageGids(packageName); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -3094,15 +3094,33 @@ public abstract class PackageManager {
+      */
+     public android.content.pm.PackageInstaller getPackageInstaller() { return null; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 24]: delegate to getApplicationInfo(packageName, flags).uid.
+      * @hide
+      */
+-    public int getPackageUid(String p0, int p1) throws android.content.pm.PackageManager.NameNotFoundException { return 0; }
++    public int getPackageUid(String packageName, int flags) throws android.content.pm.PackageManager.NameNotFoundException { return getApplicationInfo(packageName, flags).uid; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 18]: filter installed packages holding any requested permission.
+      * @hide
+      */
+-    public java.util.List<android.content.pm.PackageInfo> getPackagesHoldingPermissions(String[] p0, int p1) { return java.util.Collections.emptyList(); }
++    public java.util.List<android.content.pm.PackageInfo> getPackagesHoldingPermissions(String[] permissions, int flags) {
++        java.util.ArrayList<android.content.pm.PackageInfo> out = new java.util.ArrayList<android.content.pm.PackageInfo>();
++        if (permissions == null || permissions.length == 0) return out;
++        java.util.List<android.content.pm.PackageInfo> all = getInstalledPackages(GET_PERMISSIONS | flags);
++        for (int i = 0; i < all.size(); i++) {
++            android.content.pm.PackageInfo pi = all.get(i);
++            if (pi.requestedPermissions == null || pi.requestedPermissionsFlags == null) continue;
++            boolean matched = false;
++            for (int j = 0; j < pi.requestedPermissions.length && !matched; j++) {
++                if ((pi.requestedPermissionsFlags[j] & android.content.pm.PackageInfo.REQUESTED_PERMISSION_GRANTED) == 0) continue;
++                String rp = pi.requestedPermissions[j];
++                for (int k = 0; k < permissions.length; k++) {
++                    if (permissions[k] != null && permissions[k].equals(rp)) { matched = true; break; }
++                }
++            }
++            if (matched) out.add(pi);
++        }
++        return out;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -3122,32 +3140,54 @@ public abstract class PackageManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.graphics.drawable.Drawable getUserBadgedDrawableForDensity(android.graphics.drawable.Drawable p0, android.os.UserHandle p1, android.graphics.Rect p2, int p3) { return null; }
++    public android.graphics.drawable.Drawable getUserBadgedDrawableForDensity(android.graphics.drawable.Drawable drawable, android.os.UserHandle user, android.graphics.Rect badgeLocation, int badgeDensity) { return drawable; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 21]: single user on 4.2.2; return unbadged icon.
+      * @hide
+      */
+-    public android.graphics.drawable.Drawable getUserBadgedIcon(android.graphics.drawable.Drawable p0, android.os.UserHandle p1) { return null; }
++    public android.graphics.drawable.Drawable getUserBadgedIcon(android.graphics.drawable.Drawable icon, android.os.UserHandle user) { return icon; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 21]: single user on 4.2.2; return unbadged label.
+      * @hide
+      */
+-    public CharSequence getUserBadgedLabel(CharSequence p0, android.os.UserHandle p1) { return null; }
++    public CharSequence getUserBadgedLabel(CharSequence label, android.os.UserHandle user) { return label; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+     public java.util.Set<java.lang.String> getWhitelistedRestrictedPermissions(String p0, int p1) { return java.util.Collections.emptySet(); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public boolean hasSigningCertificate(String p0, byte[] p1, int p2) { return false; }
++     * jbr [compat API 28]: check raw X.509 (0) or SHA-256 (1) signing certificate.
++     * @hide
++     */
++    public boolean hasSigningCertificate(String packageName, byte[] certificate, int type) {
++        if (packageName == null || certificate == null) return false;
++        try {
++            android.content.pm.PackageInfo pi = getPackageInfo(packageName, GET_SIGNATURES);
++            if (pi == null || pi.signatures == null) return false;
++            for (int i = 0; i < pi.signatures.length; i++) {
++                byte[] raw = pi.signatures[i].toByteArray();
++                if (type == 0) {
++                    if (java.util.Arrays.equals(raw, certificate)) return true;
++                } else if (type == 1) {
++                    byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(raw);
++                    if (java.util.Arrays.equals(digest, certificate)) return true;
++                }
++            }
++        } catch (android.content.pm.PackageManager.NameNotFoundException e) {
++        } catch (java.security.NoSuchAlgorithmException e) {
++        }
++        return false;
++    }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 28]: check signing certificate by uid.
+      * @hide
+      */
+-    public boolean hasSigningCertificate(int p0, byte[] p1, int p2) { return false; }
++    public boolean hasSigningCertificate(int uid, byte[] certificate, int type) {
++        String[] pkgs = getPackagesForUid(uid);
++        if (pkgs == null || pkgs.length == 0) return false;
++        return hasSigningCertificate(pkgs[0], certificate, type);
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/database/sqlite/SQLiteDatabase.java b/core/java/android/database/sqlite/SQLiteDatabase.java
+index ac0da7f9..2c3ead63 100644
+--- a/core/java/android/database/sqlite/SQLiteDatabase.java
++++ b/core/java/android/database/sqlite/SQLiteDatabase.java
+@@ -2262,30 +2262,72 @@ public final class SQLiteDatabase extends SQLiteClosable {
+      * jbr [compat stub]. @hide
+      */
+     public static final class OpenParams {
+-        public android.database.sqlite.SQLiteDatabase.CursorFactory getCursorFactory() { return null; }
+-        public android.database.DatabaseErrorHandler getErrorHandler() { return null; }
+-        public long getIdleConnectionTimeout() { return 0; }
+-        public String getJournalMode() { return null; }
+-        public int getLookasideSlotCount() { return 0; }
+-        public int getLookasideSlotSize() { return 0; }
+-        public int getOpenFlags() { return 0; }
+-        public String getSynchronousMode() { return null; }
++        private final int mOpenFlags;
++        private final CursorFactory mCursorFactory;
++        private final DatabaseErrorHandler mErrorHandler;
++        private final int mLookasideSlotSize;
++        private final int mLookasideSlotCount;
++        private final long mIdleConnectionTimeout;
++        private final String mJournalMode;
++        private final String mSynchronousMode;
++        private OpenParams(int openFlags, CursorFactory cursorFactory, DatabaseErrorHandler errorHandler,
++                int lookasideSlotSize, int lookasideSlotCount, long idleConnectionTimeout,
++                String journalMode, String synchronousMode) {
++            mOpenFlags = openFlags;
++            mCursorFactory = cursorFactory;
++            mErrorHandler = errorHandler;
++            mLookasideSlotSize = lookasideSlotSize;
++            mLookasideSlotCount = lookasideSlotCount;
++            mIdleConnectionTimeout = idleConnectionTimeout;
++            mJournalMode = journalMode;
++            mSynchronousMode = synchronousMode;
++        }
++        public android.database.sqlite.SQLiteDatabase.CursorFactory getCursorFactory() { return mCursorFactory; }
++        public android.database.DatabaseErrorHandler getErrorHandler() { return mErrorHandler; }
++        public long getIdleConnectionTimeout() { return mIdleConnectionTimeout; }
++        public String getJournalMode() { return mJournalMode; }
++        public int getLookasideSlotCount() { return mLookasideSlotCount; }
++        public int getLookasideSlotSize() { return mLookasideSlotSize; }
++        public int getOpenFlags() { return mOpenFlags; }
++        public String getSynchronousMode() { return mSynchronousMode; }
+         /**
+-         * jbr [compat stub]. @hide
++         * jbr [compat API 27]. @hide
+          */
+         public static final class Builder {
++            private int mOpenFlags;
++            private CursorFactory mCursorFactory;
++            private DatabaseErrorHandler mErrorHandler;
++            private int mLookasideSlotSize = -1;
++            private int mLookasideSlotCount = -1;
++            private long mIdleConnectionTimeout = -1;
++            private String mJournalMode;
++            private String mSynchronousMode;
+             public Builder() { }
+-            public Builder(android.database.sqlite.SQLiteDatabase.OpenParams p0) { }
+-            public android.database.sqlite.SQLiteDatabase.OpenParams.Builder addOpenFlags(int p0) { return this; }
+-            public android.database.sqlite.SQLiteDatabase.OpenParams build() { return null; }
+-            public android.database.sqlite.SQLiteDatabase.OpenParams.Builder removeOpenFlags(int p0) { return this; }
+-            public android.database.sqlite.SQLiteDatabase.OpenParams.Builder setCursorFactory(android.database.sqlite.SQLiteDatabase.CursorFactory p0) { return this; }
+-            public android.database.sqlite.SQLiteDatabase.OpenParams.Builder setErrorHandler(android.database.DatabaseErrorHandler p0) { return this; }
+-            public android.database.sqlite.SQLiteDatabase.OpenParams.Builder setIdleConnectionTimeout(long p0) { return this; }
+-            public android.database.sqlite.SQLiteDatabase.OpenParams.Builder setJournalMode(String p0) { return this; }
+-            public android.database.sqlite.SQLiteDatabase.OpenParams.Builder setLookasideConfig(int p0, int p1) { return this; }
+-            public android.database.sqlite.SQLiteDatabase.OpenParams.Builder setOpenFlags(int p0) { return this; }
+-            public android.database.sqlite.SQLiteDatabase.OpenParams.Builder setSynchronousMode(String p0) { return this; }
++            public Builder(android.database.sqlite.SQLiteDatabase.OpenParams params) {
++                if (params == null) return;
++                mLookasideSlotSize = params.mLookasideSlotSize;
++                mLookasideSlotCount = params.mLookasideSlotCount;
++                mOpenFlags = params.mOpenFlags;
++                mCursorFactory = params.mCursorFactory;
++                mErrorHandler = params.mErrorHandler;
++                mJournalMode = params.mJournalMode;
++                mSynchronousMode = params.mSynchronousMode;
++                mIdleConnectionTimeout = params.mIdleConnectionTimeout;
++            }
++            public android.database.sqlite.SQLiteDatabase.OpenParams.Builder addOpenFlags(int openFlags) { mOpenFlags |= openFlags; return this; }
++            public android.database.sqlite.SQLiteDatabase.OpenParams build() {
++                return new OpenParams(mOpenFlags, mCursorFactory, mErrorHandler,
++                        mLookasideSlotSize, mLookasideSlotCount, mIdleConnectionTimeout,
++                        mJournalMode, mSynchronousMode);
++            }
++            public android.database.sqlite.SQLiteDatabase.OpenParams.Builder removeOpenFlags(int openFlags) { mOpenFlags &= ~openFlags; return this; }
++            public android.database.sqlite.SQLiteDatabase.OpenParams.Builder setCursorFactory(android.database.sqlite.SQLiteDatabase.CursorFactory cursorFactory) { mCursorFactory = cursorFactory; return this; }
++            public android.database.sqlite.SQLiteDatabase.OpenParams.Builder setErrorHandler(android.database.DatabaseErrorHandler errorHandler) { mErrorHandler = errorHandler; return this; }
++            public android.database.sqlite.SQLiteDatabase.OpenParams.Builder setIdleConnectionTimeout(long idleConnectionTimeoutMs) { mIdleConnectionTimeout = idleConnectionTimeoutMs; return this; }
++            public android.database.sqlite.SQLiteDatabase.OpenParams.Builder setJournalMode(String journalMode) { mJournalMode = journalMode; return this; }
++            public android.database.sqlite.SQLiteDatabase.OpenParams.Builder setLookasideConfig(int slotSize, int slotCount) { mLookasideSlotSize = slotSize; mLookasideSlotCount = slotCount; return this; }
++            public android.database.sqlite.SQLiteDatabase.OpenParams.Builder setOpenFlags(int openFlags) { mOpenFlags = openFlags; return this; }
++            public android.database.sqlite.SQLiteDatabase.OpenParams.Builder setSynchronousMode(String syncMode) { mSynchronousMode = syncMode; return this; }
+         }
+     }
+     // jbr-stubgen-classes end
+@@ -2295,16 +2337,28 @@ public final class SQLiteDatabase extends SQLiteClosable {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static android.database.sqlite.SQLiteDatabase createInMemory(android.database.sqlite.SQLiteDatabase.OpenParams p0) { return null; }
++    public static android.database.sqlite.SQLiteDatabase createInMemory(android.database.sqlite.SQLiteDatabase.OpenParams openParams) {
++        return openDatabase(SQLiteDatabaseConfiguration.MEMORY_DB_PATH,
++                openParams != null ? openParams.getCursorFactory() : null,
++                (openParams != null ? openParams.getOpenFlags() : 0) | CREATE_IF_NECESSARY,
++                openParams != null ? openParams.getErrorHandler() : null);
++    }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 27]: open database with OpenParams.
+      * @hide
+      */
+-    public static android.database.sqlite.SQLiteDatabase openDatabase(java.io.File p0, android.database.sqlite.SQLiteDatabase.OpenParams p1) { return null; }
++    public static android.database.sqlite.SQLiteDatabase openDatabase(java.io.File path, android.database.sqlite.SQLiteDatabase.OpenParams openParams) {
++        return openDatabase(path.getPath(),
++                openParams != null ? openParams.getCursorFactory() : null,
++                openParams != null ? openParams.getOpenFlags() : 0,
++                openParams != null ? openParams.getErrorHandler() : null);
++    }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat API 24]: validate SQL by compiling statement.
+      * @hide
+      */
+-    public void validateSql(String p0, android.os.CancellationSignal p1) {  }
++    public void validateSql(String sql, android.os.CancellationSignal cancellationSignal) {
++        compileStatement(sql).close();
++    }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/database/sqlite/SQLiteOpenHelper.java b/core/java/android/database/sqlite/SQLiteOpenHelper.java
+index 308fbcee..ef38387a 100644
+--- a/core/java/android/database/sqlite/SQLiteOpenHelper.java
++++ b/core/java/android/database/sqlite/SQLiteOpenHelper.java
+@@ -441,6 +441,10 @@ public abstract class SQLiteOpenHelper {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setOpenParams(android.database.sqlite.SQLiteDatabase.OpenParams p0) {  }
++    public void setOpenParams(android.database.sqlite.SQLiteDatabase.OpenParams openParams) {
++        if (openParams != null) {
++            setWriteAheadLoggingEnabled((openParams.getOpenFlags() & SQLiteDatabase.ENABLE_WRITE_AHEAD_LOGGING) != 0);
++        }
++    }
+     // jbr-stubgen end
+ }
+-- 
+2.56.1
+
