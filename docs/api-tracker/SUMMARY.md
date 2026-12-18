@@ -1,26 +1,26 @@
 # API tracker summary
 
-Generated 2026-12-17 by scripts/api-tracker.py from the built jars (newest: 2026-12-16).
+Generated 2026-12-18 by scripts/api-tracker.py from the built jars (newest: 2026-12-16).
 Percentages are of members (methods, constructors, fields, constants); absent constants are counted apart.
 'implemented' means the code exists, not that it was verified against Android 10 behaviour. Overloads share one row.
-Behaviour check (BEHAVIOUR.md): match 5015, ran 658, untested 479, tostring 208, lenient 117, differs 70, crash 3, timeout 1.
+Behaviour check (BEHAVIOUR.md): match 5029, ran 658, untested 479, tostring 208, lenient 102, differs 70, crash 3, timeout 1.
 
 | area | members | base | done | partial | stub | missing | % implemented | % stubbed | % missing | missing constants (harmless) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| ALL Android 10 public API | 52697 | 30653 | 13445 | 268 | 5426 | 2905 | 83.7 | 10.8 | 5.5 | 4608 |
-| IN SCOPE only | 43374 | 27057 | 11198 | 266 | 4477 | 376 | 88.2 | 10.9 | 0.9 | 2192 |
-| in scope, used by a corpus app | 16331 | 11109 | 3319 | 194 | 1699 | 10 | 88.3 | 11.6 | 0.1 | 0 |
+| ALL Android 10 public API | 52697 | 30654 | 13498 | 266 | 5374 | 2905 | 83.8 | 10.7 | 5.5 | 4608 |
+| IN SCOPE only | 43374 | 27058 | 11251 | 264 | 4425 | 376 | 88.3 | 10.8 | 0.9 | 2192 |
+| in scope, used by a corpus app | 16331 | 11110 | 3335 | 193 | 1683 | 10 | 88.5 | 11.5 | 0.1 | 0 |
 | decision needed (resource ids) | 2169 | 1805 | 364 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 375 |
 | out of scope | 7154 | 1791 | 1883 | 2 | 949 | 2529 | 51.4 | 13.3 | 35.4 | 2041 |
-| added after 4.2.2 (in scope) | 16317 | 0 | 11198 | 266 | 4477 | 376 | 68.6 | 29.1 | 2.3 | 2192 |
+| added after 4.2.2 (in scope) | 16316 | 0 | 11251 | 264 | 4425 | 376 | 69.0 | 28.7 | 2.3 | 2192 |
 
 ## In scope, by package (most work left first)
 
 | area | members | base | done | partial | stub | missing | % implemented | % stubbed | % missing | missing constants (harmless) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| android.media | 2070 | 1037 | 606 | 24 | 402 | 1 | 79.4 | 20.6 | 0.0 | 482 |
+| android.media | 2070 | 1037 | 616 | 23 | 393 | 1 | 79.9 | 20.1 | 0.0 | 482 |
 | android.app | 2186 | 1260 | 526 | 22 | 357 | 21 | 81.7 | 17.3 | 1.0 | 90 |
-| android.view | 2635 | 1983 | 304 | 15 | 325 | 8 | 86.8 | 12.9 | 0.3 | 204 |
+| android.view | 2635 | 1983 | 305 | 15 | 324 | 8 | 86.8 | 12.9 | 0.3 | 204 |
 | android.widget | 1976 | 1549 | 106 | 49 | 269 | 3 | 83.8 | 16.1 | 0.2 | 4 |
 | android.opengl | 2602 | 1396 | 938 | 0 | 268 | 0 | 89.7 | 10.3 | 0.0 | 0 |
 | android.telephony | 964 | 303 | 422 | 3 | 224 | 12 | 75.2 | 23.5 | 1.2 | 117 |
@@ -34,7 +34,6 @@ Behaviour check (BEHAVIOUR.md): match 5015, ran 658, untested 479, tostring 208,
 | android.content.pm | 811 | 433 | 274 | 3 | 100 | 1 | 87.2 | 12.7 | 0.1 | 155 |
 | android.text.style | 371 | 188 | 95 | 1 | 87 | 0 | 76.3 | 23.7 | 0.0 | 3 |
 | android.bluetooth.le | 212 | 0 | 129 | 6 | 77 | 0 | 60.8 | 39.2 | 0.0 | 0 |
-| android.print | 238 | 0 | 155 | 1 | 82 | 0 | 65.1 | 34.9 | 0.0 | 0 |
 | android.view.textclassifier | 253 | 0 | 170 | 0 | 78 | 5 | 67.2 | 30.8 | 2.0 | 0 |
 | android.bluetooth | 603 | 335 | 186 | 0 | 82 | 0 | 86.4 | 13.6 | 0.0 | 151 |
 | android.content | 1294 | 1064 | 150 | 14 | 64 | 2 | 93.8 | 6.0 | 0.2 | 121 |
@@ -47,6 +46,7 @@ Behaviour check (BEHAVIOUR.md): match 5015, ran 658, untested 479, tostring 208,
 | android.app.admin | 163 | 40 | 70 | 4 | 47 | 2 | 67.5 | 31.3 | 1.2 | 9 |
 | android.app.usage | 146 | 0 | 93 | 0 | 53 | 0 | 63.7 | 36.3 | 0.0 | 0 |
 | android.net.wifi | 301 | 152 | 96 | 2 | 51 | 0 | 82.4 | 17.6 | 0.0 | 23 |
+| android.print | 238 | 0 | 194 | 1 | 43 | 0 | 81.5 | 18.5 | 0.0 | 0 |
 | android.telephony.data | 69 | 0 | 26 | 0 | 43 | 0 | 37.7 | 62.3 | 0.0 | 0 |
 | android.media.midi | 73 | 0 | 33 | 0 | 40 | 0 | 45.2 | 54.8 | 0.0 | 0 |
 | android.view.contentcapture | 50 | 0 | 10 | 0 | 40 | 0 | 20.0 | 80.0 | 0.0 | 0 |
@@ -54,7 +54,7 @@ Behaviour check (BEHAVIOUR.md): match 5015, ran 658, untested 479, tostring 208,
 | android.printservice | 55 | 0 | 16 | 0 | 39 | 0 | 29.1 | 70.9 | 0.0 | 0 |
 | android.net.wifi.hotspot2.pps | 56 | 0 | 18 | 4 | 34 | 0 | 32.1 | 67.9 | 0.0 | 0 |
 | android.preference | 284 | 243 | 4 | 9 | 16 | 12 | 87.0 | 8.8 | 4.2 | 0 |
-| android.text | 421 | 342 | 42 | 5 | 32 | 0 | 91.2 | 8.8 | 0.0 | 24 |
+| android.text | 421 | 343 | 42 | 4 | 32 | 0 | 91.4 | 8.6 | 0.0 | 24 |
 | java.awt.font | 121 | 85 | 0 | 0 | 0 | 36 | 70.2 | 0.0 | 29.8 | 0 |
 | android.accessibilityservice | 130 | 60 | 35 | 0 | 35 | 0 | 73.1 | 26.9 | 0.0 | 15 |
 | android.graphics.text | 41 | 0 | 8 | 0 | 33 | 0 | 19.5 | 80.5 | 0.0 | 0 |
@@ -63,10 +63,10 @@ Behaviour check (BEHAVIOUR.md): match 5015, ran 658, untested 479, tostring 208,
 | android.app.slice | 110 | 0 | 82 | 0 | 28 | 0 | 74.5 | 25.5 | 0.0 | 0 |
 | android.service.quicksettings | 34 | 0 | 8 | 0 | 26 | 0 | 23.5 | 76.5 | 0.0 | 0 |
 | android.speech.tts | 132 | 83 | 24 | 5 | 20 | 0 | 81.1 | 18.9 | 0.0 | 13 |
-| android.companion | 41 | 0 | 17 | 0 | 24 | 0 | 41.5 | 58.5 | 0.0 | 0 |
 | android.se.omapi | 25 | 0 | 1 | 0 | 24 | 0 | 4.0 | 96.0 | 0.0 | 0 |
 | android.view.inputmethod | 325 | 253 | 49 | 1 | 21 | 1 | 92.9 | 6.8 | 0.3 | 4 |
 | android.location | 368 | 188 | 158 | 2 | 18 | 2 | 94.0 | 5.4 | 0.5 | 2 |
+| android.companion | 41 | 0 | 20 | 0 | 21 | 0 | 48.8 | 51.2 | 0.0 | 0 |
 | android.accounts | 121 | 100 | 3 | 2 | 16 | 0 | 85.1 | 14.9 | 0.0 | 13 |
 | android.animation | 203 | 158 | 27 | 2 | 15 | 1 | 91.1 | 8.4 | 0.5 | 1 |
 | android.os.storage | 42 | 14 | 11 | 1 | 16 | 0 | 59.5 | 40.5 | 0.0 | 3 |

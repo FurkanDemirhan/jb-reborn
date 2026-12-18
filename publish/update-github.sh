@@ -13,7 +13,8 @@ DRY=0; [ "${1:-}" = "--dry-run" ] && DRY=1
 W=$(mktemp -d /tmp/jbr-publish.XXXXXX); trap 'rm -rf "$W"' EXIT
 
 echo "1/4 archive + scrub"
-mkdir "$W/src"; git archive HEAD | tar -x -C "$W/src"
+SHA=$(git rev-parse HEAD)   # pinned once: archive and commit message must describe the same commit
+mkdir "$W/src"; git archive "$SHA" | tar -x -C "$W/src"
 # serial, local macOS user name, personal e-mail -> placeholders (same as the earlier publications)
 { find "$W/src" -type f -size -80000k -print0 | xargs -0 grep -IlE '<DEVICE_SERIAL>|user|furkan\.demirhan\.dev@gmail\.com' 2>/dev/null || true; } | while read -r f; do
   perl -pi -e 's/<DEVICE_SERIAL>/<DEVICE_SERIAL>/g; s/user/user/g; s/furkan\.demirhan\.dev\@gmail\.com/noreply\@users.noreply.github.com/g' "$f"
@@ -41,7 +42,7 @@ AN=$(git -C "$W/repo" log -1 --format=%an); AE=$(git -C "$W/repo" log -1 --forma
 rsync -a --delete --exclude=.git "$W/src/" "$W/repo/"
 cd "$W/repo"; git add -A
 if git diff --cached --quiet; then echo "   nothing changed"; else
-  MSG="Sync to $(git -C "$OLDPWD" rev-parse --short HEAD): $(git -C "$OLDPWD" log -1 --format=%s | cut -c1-70)"
+  MSG="Sync to $(git -C "$OLDPWD" rev-parse --short "$SHA"): $(git -C "$OLDPWD" log -1 --format=%s "$SHA" | cut -c1-70)"
   GIT_AUTHOR_NAME="$AN" GIT_AUTHOR_EMAIL="$AE" GIT_COMMITTER_NAME="$AN" GIT_COMMITTER_EMAIL="$AE" git commit -q -m "$MSG"
   git_gh push -q origin HEAD; echo "   pushed: $MSG"
 fi

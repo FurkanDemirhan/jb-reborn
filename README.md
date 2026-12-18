@@ -23,11 +23,28 @@ JB-Reborn takes the opposite route to a "port": keep the **original, known-good 
 
 **What it is not:** it is not a modern Android (`SDK_INT` stays 17, apps that need a real GPU, Bluetooth LE or API 30+ features do not all work), and it is experimental — see the status below.
 
-## Status (2026-12-14)
-* Latest image: **r72** (ART fixes A72-A94 incl. profile-guided AOT: ChatGPT's compiled code 300 -> 95 MB and cold start 4.8 -> 3.4 s; Android 5-10 API gap batches, paged provider query, real `Font`/`FontFamily` API, memory tuner). It boots on the phone and in QEMU.
-* App corpus (375 open-source apps, run in QEMU): **~317 launch cleanly** (install + start + no crash + window in front); most of the rest need a real GPU (the emulator only has GLES 1), Bluetooth LE, or API 30+.
-* Self-test suite (`tests/selftest`, ~80K lines, runs on the ROM itself): ~10,100 checks pass; known failures are tracked in `docs/HANDOFF.md`.
-* **Known open bugs:** `StrictMath.*` natives return wrong values (`Math.*` is fine); a native crash in `OffsetDateTime`/`LocalDateTime.toInstant` after other java.time code ran; BLE stack missing; `android.icu` is only partly implemented.
+## Status (2026-12-18)
+* Latest image: **r101** (phone: Samsung GT-I8200). Highlights since r72: Android 5-10 API batches checked against a real Android 10 emulator, argument validation and value types made real (print, audio, keystore, text classifier, companion, Bluetooth LE scan records, ...), profile-guided AOT, memory tuner, and **Settings > JB-Reborn > Compatibility**: choose the API level apps see (system-wide or per app) for apps that check `Build.VERSION.SDK_INT` themselves (off by default; `SDK_INT` is still 17 otherwise).
+* App corpus (375 open-source apps, run in QEMU): **319 launch cleanly** (install + start + no crash + window in front). Of the 55 that do not, 21 run fine on the real phone (the emulator only has GLES 1), 3 need `java.lang.invoke` (not available on ART 5.1), 2 test the API level themselves (see the new setting), the rest are service-like apps, apps needing a real GPU / Bluetooth LE / API 30+, or network-only apps.
+* Self-test suite (`tests/selftest`, ~80K lines, runs on the ROM itself): **10,306 checks pass, 1 known failure fixed in the source after the r101 build**.
+* **Known open gaps:** no BLE GATT / HID stack, `android.icu` only partly implemented, MediaBrowser binder protocol, no `java.lang.invoke`, no GPU acceleration for GLES 2 apps (software rendering).
+
+### How much of Android 10 is there? (measured, not claimed)
+
+![API and behaviour tracker](docs/img/api-tracker.svg)
+
+*The picture is generated from the tracker data (`scripts/refresh-readme-tracker.sh`, then `publish/update-github.sh`); hover a bar segment on GitHub for the exact count.*
+Numbers come from `scripts/api-tracker.py` (member lists of the Android 10 public API vs the built jars; full tables in `docs/api-tracker/SUMMARY.md`) and `scripts/api-diff.py` (the same call run on real Android 10 in the emulator and on the phone, results compared; details in `docs/api-tracker/BEHAVIOUR.md`).
+
+| What | Result |
+|---|---|
+| Android 10 public API members that exist in the ROM (methods, constructors, fields) | **83.8 %** of 52,697 (88.3 % of the 43,374 that make sense on this hardware; 88.5 % of those that corpus apps call) |
+| ... of which only a placeholder (compiles, returns a default value) | 10.7 % overall (10.8 % in scope); real behaviour for the rest |
+| Missing members | 5.5 % overall (0.9 % in scope); the rest are TV, eSIM, Wi-Fi Aware/RTT, MBMS, autofill, ICU4J, `invoke-polymorphic` and similar out-of-scope areas |
+| Behaviour compared with real Android 10 (6,550 members called with the same arguments on both systems) | **5,029 give the same result**, 70 differ, 102 are lenient (we accept input that Android 10 rejects, on purpose), 208 differ only in how an object prints, 479 could not be tested, 658 ran without a comparable result |
+| Public API methods/constructors whose exact parameter list is missing | 80 (down from 199 on 2026-12-17) |
+| What the 70 differences are | text formats, time-zone/ICU data, CPU count, missing system services (statsd), kept-on-purpose behaviour; the list is in `docs/HANDOFF.md` |
+
 * **Experimental. Flashing can brick your phone. You do it at your own risk.** Back up EFS/NVM/modem first.
 
 ## What is in this repository (and what is not)
