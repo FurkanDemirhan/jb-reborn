@@ -1,0 +1,306 @@
+From aed7fe6545b90e285905856a9b4c5cca8eef13cb Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 00:11:28 +0300
+Subject: [PATCH] jbr: HEIF (AC201), media hardening (AC205), storage and
+ location privacy (AC206)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I4abcaaba11e2c52165335270f8d42319aef2b2d7
+---
+ sdcard/sdcard.c | 196 ++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 196 insertions(+)
+
+diff --git a/sdcard/sdcard.c b/sdcard/sdcard.c
+index 8d87ee9..8a05f54 100644
+--- a/sdcard/sdcard.c
++++ b/sdcard/sdcard.c
+@@ -14,6 +14,7 @@
+  * limitations under the License.
+  */
+ 
++#include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -28,6 +29,7 @@
+ #include <limits.h>
+ #include <ctype.h>
+ #include <pthread.h>
++#include <sys/inotify.h>
+ 
+ #include <private/android_filesystem_config.h>
+ 
+@@ -509,6 +511,176 @@ static int fuse_reply_attr(struct fuse* fuse, __u64 unique, __u64 nid,
+     return NO_STATUS;
+ }
+ 
++/* jbr [AC206]: apps whose storage permission is not granted reach only their own folders under Android/data, obb and
++ * media. system_server lists them in JBR_DENIED_FILE, one "<uid> <package>..." per line. They keep the sdcard groups
++ * (needed to reach those folders), so a later grant works in the running process. Checked where content, names in a
++ * directory or the tree change hands: open, opendir, mknod, mkdir, unlink, rmdir, rename, setattr. Reads and writes on
++ * a descriptor from a content provider are not checked. shortcut: stat() of a known path still answers.
++ */
++#define JBR_DIR "/data/system/jbr-storage"
++#define JBR_DENIED_FILE JBR_DIR "/denied"
++#define JBR_MAX_LIST (64 * 1024)   /* shortcut: about 1500 lines, the rest is not restricted */
++
++enum { JBR_USE, JBR_CREATE, JBR_MKDIR };
++
++static pthread_mutex_t jbr_lock = PTHREAD_MUTEX_INITIALIZER;
++static char* jbr_list;          /* file content, NULL when nobody is restricted */
++static int jbr_watching;
++
++static void jbr_load(void)
++{
++    char* list = NULL;
++    size_t len = 0;
++    ssize_t n = 0;
++    int fd;
++
++    pthread_mutex_lock(&jbr_lock);
++    fd = open(JBR_DENIED_FILE, O_RDONLY);
++    if (fd < 0 && errno != ENOENT) goto keep;
++    if (fd >= 0) {
++        list = malloc(JBR_MAX_LIST + 1);
++        if (!list) goto keep;
++        while (len < JBR_MAX_LIST && (n = read(fd, list + len, JBR_MAX_LIST - len)) > 0) len += n;
++        if (n < 0) goto keep;
++        list[len] = 0;
++        if (!len) {
++            free(list);
++            list = NULL;
++        }
++    }
++    free(jbr_list);
++    jbr_list = list;
++    list = NULL;
++keep:
++    free(list);
++    if (fd >= 0) close(fd);
++    pthread_mutex_unlock(&jbr_lock);
++}
++
++/* Blocks until the directory changes; no wakeups otherwise. */
++static void* jbr_watch(void* data)
++{
++    int fd = (int) (intptr_t) data;
++    char events[512];
++
++    for (;;) {
++        ssize_t n = read(fd, events, sizeof(events));
++        if (n <= 0 && errno != EINTR) break;
++        jbr_load();
++    }
++    jbr_watching = 0;
++    close(fd);
++    return NULL;
++}
++
++/* Called as root. */
++static void jbr_init_dir(void)
++{
++    if (!mkdir(JBR_DIR, 0755) || errno == EEXIST) {
++        chown(JBR_DIR, AID_SYSTEM, AID_SYSTEM);
++        chmod(JBR_DIR, 0755);
++    }
++}
++
++static void jbr_start(void)
++{
++    pthread_t thread;
++    int fd = inotify_init();
++
++    if (fd >= 0) {
++        if (inotify_add_watch(fd, JBR_DIR, IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE) >= 0) {
++            jbr_watching = 1;
++            if (pthread_create(&thread, NULL, jbr_watch, (void*) (intptr_t) fd)) {
++                jbr_watching = 0;
++            }
++        }
++        if (!jbr_watching) close(fd);
++    }
++    if (!jbr_watching) ERROR("jbr: cannot watch %s, reading it on every check\n", JBR_DIR);
++    jbr_load();
++}
++
++/* The next path component in [*p], its length returned; 0 at the end. */
++static size_t jbr_next(const char** p, const char** part)
++{
++    const char* s = *p;
++    size_t len;
++
++    while (*s == '/') s++;
++    len = strcspn(s, "/");
++    *part = s;
++    *p = s + len;
++    return len;
++}
++
++static int jbr_is(const char* part, size_t len, const char* name)
++{
++    return strlen(name) == len && !strncasecmp(part, name, len);
++}
++
++/* Whether [part] is one of the space separated packages before the end of the line. */
++static int jbr_own(const char* pkgs, const char* part, size_t len)
++{
++    while (*pkgs == ' ') {
++        size_t n = strcspn(++pkgs, " \n");
++        if (n == len && !strncasecmp(pkgs, part, len)) return 1;
++        pkgs += n;
++    }
++    return 0;
++}
++
++/* [rel] is the path below the source directory. */
++static int jbr_path_ok(const char* rel, const char* pkgs, int what)
++{
++    const char* part;
++    size_t len = jbr_next(&rel, &part);
++    int android;
++
++    if (len && strspn(part, "0123456789") >= len) len = jbr_next(&rel, &part);   /* user */
++    if (!len) return what == JBR_MKDIR;
++    android = jbr_is(part, len, "Android");
++    if (!android && !jbr_is(part, len, "obb")) return 0;
++    len = jbr_next(&rel, &part);
++    if (!len) return what == JBR_MKDIR;
++    if (android) {
++        /* getExternalFilesDir() creates .nomedia here */
++        if (jbr_is(part, len, ".nomedia")) return what == JBR_CREATE && !jbr_next(&rel, &part);
++        if (!jbr_is(part, len, "data") && !jbr_is(part, len, "obb") && !jbr_is(part, len, "media")) return 0;
++        len = jbr_next(&rel, &part);
++        if (!len) return what == JBR_MKDIR;
++        if (jbr_is(part, len, ".nomedia")) return what == JBR_CREATE && !jbr_next(&rel, &part);
++    }
++    return jbr_own(pkgs, part, len);
++}
++
++static int jbr_check(__u32 uid, const char* rel, int what)
++{
++    int ok = 1;
++    const char* line;
++
++    pthread_mutex_lock(&jbr_lock);
++    for (line = jbr_list; line && *line; line = strchr(line, '\n'), line = line ? line + 1 : NULL) {
++        char* end;
++        if (strtoul(line, &end, 10) == uid) {
++            ok = jbr_path_ok(rel, end, what);
++            break;
++        }
++    }
++    pthread_mutex_unlock(&jbr_lock);
++    return ok;
++}
++
++static int jbr_allowed(struct fuse* fuse, const struct fuse_in_header* hdr, const char* path, int what)
++{
++    const char* rel = path + fuse->root.namelen;   /* the root node is named after the source directory */
++
++    if (hdr->uid % 100000 < AID_APP) return 1;
++    if (!jbr_watching) jbr_load();
++    if (jbr_check(hdr->uid, rel, what)) return 1;
++    jbr_load();   /* a grant is in the file before the app hears of it */
++    return jbr_check(hdr->uid, rel, what);
++}
++
+ static int handle_lookup(struct fuse* fuse, struct fuse_handler* handler,
+         const struct fuse_in_header *hdr, const char* name)
+ {
+@@ -585,6 +757,10 @@ static int handle_setattr(struct fuse* fuse, struct fuse_handler* handler,
+         return -ENOENT;
+     }
+ 
++    if (!(req->valid & FATTR_FH) && !jbr_allowed(fuse, hdr, path, JBR_USE)) {   /* jbr [AC206] */
++        return -EACCES;
++    }
++
+     /* XXX: incomplete implementation on purpose.
+      * chmod/chown should NEVER be implemented.*/
+ 
+@@ -646,6 +822,7 @@ static int handle_mknod(struct fuse* fuse, struct fuse_handler* handler,
+         return -ENOENT;
+     }
+     __u32 mode = (req->mode & (~0777)) | 0664;
++    if (!jbr_allowed(fuse, hdr, child_path, JBR_CREATE)) return -EACCES;   /* jbr [AC206] */
+     if (mknod(child_path, mode, req->rdev) < 0) {
+         return -errno;
+     }
+@@ -672,6 +849,7 @@ static int handle_mkdir(struct fuse* fuse, struct fuse_handler* handler,
+         return -ENOENT;
+     }
+     __u32 mode = (req->mode & (~0777)) | 0775;
++    if (!jbr_allowed(fuse, hdr, child_path, JBR_MKDIR)) return -EACCES;   /* jbr [AC206] */
+     if (mkdir(child_path, mode) < 0) {
+         return -errno;
+     }
+@@ -696,6 +874,7 @@ static int handle_unlink(struct fuse* fuse, struct fuse_handler* handler,
+             child_path, sizeof(child_path), 1)) {
+         return -ENOENT;
+     }
++    if (!jbr_allowed(fuse, hdr, child_path, JBR_USE)) return -EACCES;   /* jbr [AC206] */
+     if (unlink(child_path) < 0) {
+         return -errno;
+     }
+@@ -720,6 +899,7 @@ static int handle_rmdir(struct fuse* fuse, struct fuse_handler* handler,
+             child_path, sizeof(child_path), 1)) {
+         return -ENOENT;
+     }
++    if (!jbr_allowed(fuse, hdr, child_path, JBR_USE)) return -EACCES;   /* jbr [AC206] */
+     if (rmdir(child_path) < 0) {
+         return -errno;
+     }
+@@ -775,6 +955,11 @@ static int handle_rename(struct fuse* fuse, struct fuse_handler* handler,
+     }
+ 
+     TRACE("[%d] RENAME %s->%s\n", handler->token, old_child_path, new_child_path);
++    if (!jbr_allowed(fuse, hdr, old_child_path, JBR_USE)
++            || !jbr_allowed(fuse, hdr, new_child_path, JBR_USE)) {   /* jbr [AC206] */
++        res = -EACCES;
++        goto io_error;
++    }
+     res = rename(old_child_path, new_child_path);
+     if (res < 0) {
+         res = -errno;
+@@ -820,6 +1005,10 @@ static int handle_open(struct fuse* fuse, struct fuse_handler* handler,
+         return -ENOMEM;
+     }
+     TRACE("[%d] OPEN %s\n", handler->token, path);
++    if (!jbr_allowed(fuse, hdr, path, JBR_CREATE)) {   /* jbr [AC206] */
++        free(h);
++        return -EACCES;
++    }
+     h->fd = open(path, req->flags);
+     if (h->fd < 0) {
+         free(h);
+@@ -964,6 +1153,10 @@ static int handle_opendir(struct fuse* fuse, struct fuse_handler* handler,
+         return -ENOMEM;
+     }
+     TRACE("[%d] OPENDIR %s\n", handler->token, path);
++    if (!jbr_allowed(fuse, hdr, path, JBR_USE)) {   /* jbr [AC206] */
++        free(h);
++        return -EACCES;
++    }
+     h->d = opendir(path);
+     if (!h->d) {
+         free(h);
+@@ -1265,6 +1458,8 @@ static int run(const char* source_path, const char* dest_path, uid_t uid, gid_t
+             "fd=%i,rootmode=40000,default_permissions,allow_other,user_id=%d,group_id=%d",
+             fd, uid, gid);
+ 
++    jbr_init_dir();   /* jbr [AC206] */
++
+     res = mount("/dev/fuse", dest_path, "fuse", MS_NOSUID | MS_NODEV, opts);
+     if (res < 0) {
+         ERROR("cannot mount fuse filesystem (error %d)\n", errno);
+@@ -1286,6 +1481,7 @@ static int run(const char* source_path, const char* dest_path, uid_t uid, gid_t
+     fuse_init(&fuse, fd, source_path);
+ 
+     umask(0);
++    jbr_start();   /* jbr [AC206] */
+     res = ignite_fuse(&fuse, num_threads);
+ 
+     /* we do not attempt to umount the file system here because we are no longer
+-- 
+2.56.1
+

@@ -3,7 +3,7 @@
 Unlike gap-scan-built.py this does not depend on what the corpus apps happen to call, so it finds hand-written classes that are only partly implemented
 (e.g. NetworkCapabilities.getLinkUpstreamBandwidthKbps).
 usage: scripts/api-gap-full.py [--refresh [VOLUME=jbr-out-art]] [--out docs/API-GAP-FULL.md]
---refresh copies the framework jars of a docker volume into artifacts/fwjars-art (the ART build's jars, product qemu_arm)."""
+--refresh copies the framework jars of a docker volume into artifacts/fwjars-art (the ART build's jars, of the product built last)."""
 import collections, importlib.util, json, os, re, struct, subprocess, sys, zipfile
 R = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _s = importlib.util.spec_from_file_location("gapscan", os.path.join(R, "scripts/gap-scan.py")); G = importlib.util.module_from_spec(_s); _s.loader.exec_module(G)
@@ -12,7 +12,7 @@ if "--refresh" in sys.argv:
     i = sys.argv.index("--refresh"); vol = sys.argv[i + 1] if i + 1 < len(sys.argv) and not sys.argv[i + 1].startswith("--") else "jbr-out-art"
     os.makedirs(JARS, exist_ok=True)
     subprocess.run(["docker", "run", "--rm", "-v", vol + ":/out", "-v", JARS + ":/dst", "alpine", "sh", "-c",
-                    "cd /out/target/product/qemu_arm/system/framework && cp core.jar framework.jar framework-compat.jar ext.jar bouncycastle.jar apache-xml.jar android.policy.jar telephony-common.jar jbr-legacy-net.jar mms-common.jar javax.obex.jar com.android.location.provider.jar core-junit.jar android.test.runner.jar /dst/ 2>/dev/null; ls /dst"], check=True)
+                    "cd $(dirname $(ls -t /out/target/product/*/system/framework/framework.jar | head -n 1)) && pwd && cp core.jar framework.jar framework-compat.jar ext.jar bouncycastle.jar apache-xml.jar android.policy.jar telephony-common.jar jbr-legacy-net.jar mms-common.jar javax.obex.jar com.android.location.provider.jar core-junit.jar android.test.runner.jar /dst/ 2>/dev/null; ls /dst"], check=True)
 def uleb(d, o):
     v = s = 0
     while True:

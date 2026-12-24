@@ -1,56 +1,51 @@
 # API tracker summary
 
-Generated 2026-12-24 by scripts/api-tracker.py from the built jars (newest: 2026-12-24).
+Generated 2026-12-25 by scripts/api-tracker.py from the built jars (newest: 2026-12-25).
 Percentages are of members (methods, constructors, fields, constants); absent constants are counted apart.
 'implemented' means the code exists, not that it was verified against Android 10 behaviour. Overloads share one row.
 Behaviour check (BEHAVIOUR.md): match 12092, untested 1225, ran 797, differs 416, lenient 173, tostring 139, timeout 4.
 
 | area | members | base | done | partial | stub | missing | % implemented | % stubbed | % missing | missing constants (harmless) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| ALL Android 10 public API | 54260 | 30746 | 22818 | 7 | 489 | 200 | 98.7 | 0.9 | 0.4 | 3045 |
-| IN SCOPE only | 43451 | 27150 | 15866 | 7 | 398 | 30 | 99.0 | 0.9 | 0.1 | 2115 |
-| in scope, used by a corpus app | 16331 | 11175 | 5046 | 2 | 106 | 2 | 99.3 | 0.7 | 0.0 | 0 |
-| decision needed (resource ids) | 2169 | 1805 | 364 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 375 |
+| ALL Android 10 public API | 54270 | 30748 | 22977 | 6 | 339 | 200 | 99.0 | 0.6 | 0.4 | 3035 |
+| IN SCOPE only | 43458 | 27152 | 16022 | 6 | 248 | 30 | 99.3 | 0.6 | 0.1 | 2108 |
+| in scope, used by a corpus app | 16331 | 11176 | 5070 | 2 | 81 | 2 | 99.5 | 0.5 | 0.0 | 0 |
+| decision needed (resource ids) | 2172 | 1805 | 367 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 372 |
 | out of scope | 8640 | 1791 | 6588 | 0 | 91 | 170 | 97.0 | 1.1 | 2.0 | 555 |
-| added after 4.2.2 (in scope) | 16301 | 0 | 15866 | 7 | 398 | 30 | 97.3 | 2.5 | 0.2 | 2115 |
+| added after 4.2.2 (in scope) | 16306 | 0 | 16022 | 6 | 248 | 30 | 98.3 | 1.6 | 0.2 | 2108 |
 
 ## In scope, by package (most work left first)
 
 | area | members | base | done | partial | stub | missing | % implemented | % stubbed | % missing | missing constants (harmless) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| android.media | 2076 | 1041 | 927 | 0 | 107 | 1 | 94.8 | 5.2 | 0.0 | 476 |
-| android.view | 2648 | 1989 | 621 | 0 | 30 | 8 | 98.6 | 1.1 | 0.3 | 191 |
-| android.app | 2189 | 1267 | 888 | 1 | 31 | 2 | 98.4 | 1.5 | 0.1 | 87 |
-| android.printservice | 55 | 0 | 26 | 0 | 29 | 0 | 47.3 | 52.7 | 0.0 | 0 |
-| android.telephony | 969 | 303 | 641 | 0 | 20 | 5 | 97.4 | 2.1 | 0.5 | 112 |
-| android.content.pm | 815 | 433 | 360 | 0 | 22 | 0 | 97.3 | 2.7 | 0.0 | 151 |
-| android.graphics | 1026 | 622 | 388 | 1 | 15 | 0 | 98.4 | 1.6 | 0.0 | 25 |
+| android.media | 2077 | 1042 | 987 | 0 | 47 | 1 | 97.7 | 2.3 | 0.0 | 475 |
+| android.view | 2648 | 1989 | 625 | 0 | 26 | 8 | 98.7 | 1.0 | 0.3 | 191 |
+| android.app | 2191 | 1267 | 894 | 1 | 27 | 2 | 98.6 | 1.3 | 0.1 | 85 |
+| android.content.pm | 816 | 433 | 364 | 0 | 19 | 0 | 97.7 | 2.3 | 0.0 | 150 |
+| android.telephony | 969 | 303 | 649 | 0 | 12 | 5 | 98.2 | 1.2 | 0.5 | 112 |
 | android.text.style | 371 | 188 | 170 | 1 | 12 | 0 | 96.5 | 3.5 | 0.0 | 3 |
-| android.mtp | 175 | 107 | 58 | 1 | 9 | 0 | 94.3 | 5.7 | 0.0 | 38 |
-| android.os | 990 | 722 | 258 | 0 | 9 | 1 | 99.0 | 0.9 | 0.1 | 107 |
-| android.graphics.pdf | 27 | 0 | 18 | 0 | 9 | 0 | 66.7 | 33.3 | 0.0 | 0 |
-| android.os.storage | 42 | 14 | 20 | 0 | 8 | 0 | 81.0 | 19.0 | 0.0 | 3 |
+| android.graphics | 1026 | 622 | 395 | 1 | 8 | 0 | 99.1 | 0.9 | 0.0 | 25 |
 | android.service.voice | 22 | 0 | 14 | 0 | 8 | 0 | 63.6 | 36.4 | 0.0 | 0 |
 | android.hardware.usb | 124 | 104 | 13 | 0 | 7 | 0 | 94.4 | 5.6 | 0.0 | 0 |
 | android.webkit | 546 | 378 | 161 | 1 | 6 | 0 | 98.7 | 1.3 | 0.0 | 19 |
 | java.nio.file.spi | 29 | 0 | 23 | 1 | 5 | 0 | 79.3 | 20.7 | 0.0 | 0 |
 | android.app.slice | 110 | 0 | 105 | 0 | 5 | 0 | 95.5 | 4.5 | 0.0 | 0 |
 | android.app.usage | 146 | 0 | 141 | 0 | 5 | 0 | 96.6 | 3.4 | 0.0 | 0 |
+| android.hardware | 413 | 314 | 94 | 0 | 5 | 0 | 98.8 | 1.2 | 0.0 | 48 |
 | android.net | 556 | 298 | 253 | 0 | 5 | 0 | 99.1 | 0.9 | 0.0 | 17 |
 | android.net.wifi | 301 | 152 | 144 | 0 | 5 | 0 | 98.3 | 1.7 | 0.0 | 23 |
 | android.content | 1295 | 1068 | 223 | 0 | 2 | 2 | 99.7 | 0.2 | 0.2 | 120 |
 | android.content.res | 235 | 212 | 19 | 0 | 4 | 0 | 98.3 | 1.7 | 0.0 | 18 |
-| android.hardware | 413 | 314 | 95 | 0 | 4 | 0 | 99.0 | 1.0 | 0.0 | 48 |
 | android.provider | 1973 | 1507 | 462 | 0 | 4 | 0 | 99.8 | 0.2 | 0.0 | 299 |
 | android.service.notification | 196 | 0 | 192 | 0 | 4 | 0 | 98.0 | 2.0 | 0.0 | 0 |
-| android.system | 650 | 0 | 646 | 0 | 4 | 0 | 99.4 | 0.6 | 0.0 | 0 |
 | android.widget | 1976 | 1595 | 377 | 0 | 2 | 2 | 99.8 | 0.1 | 0.1 | 4 |
 | android.media.session | 189 | 0 | 186 | 0 | 3 | 0 | 98.4 | 1.6 | 0.0 | 0 |
+| android.os | 990 | 722 | 265 | 0 | 2 | 1 | 99.7 | 0.2 | 0.1 | 107 |
+| android.os.storage | 42 | 14 | 25 | 0 | 3 | 0 | 92.9 | 7.1 | 0.0 | 3 |
 | android.print | 238 | 0 | 235 | 1 | 2 | 0 | 98.7 | 1.3 | 0.0 | 0 |
 | android.view.accessibility | 406 | 187 | 216 | 0 | 3 | 0 | 99.3 | 0.7 | 0.0 | 33 |
 | java.lang.reflect | 169 | 134 | 32 | 0 | 0 | 3 | 98.2 | 0.0 | 1.8 | 0 |
 | android.app.admin | 163 | 40 | 121 | 0 | 0 | 2 | 98.8 | 0.0 | 1.2 | 9 |
-| android.graphics.drawable | 431 | 226 | 203 | 0 | 2 | 0 | 99.5 | 0.5 | 0.0 | 1 |
 | android.os.health | 110 | 0 | 108 | 0 | 2 | 0 | 98.2 | 1.8 | 0.0 | 0 |
 | android.security | 56 | 11 | 43 | 0 | 2 | 0 | 96.4 | 3.6 | 0.0 | 5 |
 | java.security | 391 | 356 | 33 | 0 | 0 | 2 | 99.5 | 0.0 | 0.5 | 0 |
@@ -58,18 +53,18 @@ Behaviour check (BEHAVIOUR.md): match 12092, untested 1225, ran 797, differs 416
 | android.animation | 203 | 158 | 44 | 0 | 0 | 1 | 99.5 | 0.0 | 0.5 | 1 |
 | android.appwidget | 102 | 87 | 14 | 0 | 1 | 0 | 99.0 | 1.0 | 0.0 | 9 |
 | android.bluetooth | 603 | 335 | 267 | 0 | 1 | 0 | 99.8 | 0.2 | 0.0 | 151 |
+| android.graphics.drawable | 431 | 226 | 204 | 0 | 1 | 0 | 99.8 | 0.2 | 0.0 | 1 |
 | android.graphics.text | 41 | 0 | 40 | 0 | 1 | 0 | 97.6 | 2.4 | 0.0 | 0 |
+| android.mtp | 175 | 108 | 66 | 0 | 1 | 0 | 99.4 | 0.6 | 0.0 | 38 |
 | android.net.http | 44 | 41 | 2 | 0 | 1 | 0 | 97.7 | 2.3 | 0.0 | 0 |
-| android.net.ssl | 4 | 0 | 3 | 0 | 1 | 0 | 75.0 | 25.0 | 0.0 | 0 |
 | android.net.wifi.hotspot2.omadm | 1 | 0 | 0 | 0 | 1 | 0 | 0.0 | 100.0 | 0.0 | 0 |
 | android.net.wifi.p2p | 118 | 96 | 21 | 0 | 1 | 0 | 99.2 | 0.8 | 0.0 | 2 |
-| android.opengl | 2602 | 1396 | 1205 | 0 | 1 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | android.renderscript | 682 | 462 | 219 | 0 | 1 | 0 | 99.9 | 0.1 | 0.0 | 0 |
 | android.text | 432 | 343 | 88 | 0 | 1 | 0 | 99.8 | 0.2 | 0.0 | 13 |
 | java.lang | 1236 | 909 | 326 | 0 | 0 | 1 | 99.9 | 0.0 | 0.1 | 7 |
 | java.net | 566 | 539 | 26 | 0 | 1 | 0 | 99.8 | 0.2 | 0.0 | 0 |
 | java.util | 1123 | 820 | 302 | 0 | 1 | 0 | 99.9 | 0.1 | 0.0 | 0 |
-| android | 116 | 109 | 7 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 56 |
+| android | 119 | 109 | 10 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 53 |
 | android.accessibilityservice | 135 | 60 | 75 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 10 |
 | android.app.assist | 94 | 0 | 94 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | android.app.backup | 49 | 41 | 8 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 2 |
@@ -83,6 +78,7 @@ Behaviour check (BEHAVIOUR.md): match 12092, untested 1225, ran 797, differs 416
 | android.gesture | 127 | 127 | 0 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | android.graphics.drawable.shapes | 24 | 21 | 3 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | android.graphics.fonts | 39 | 0 | 39 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
+| android.graphics.pdf | 27 | 0 | 27 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | android.hardware.display | 18 | 8 | 10 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 5 |
 | android.hardware.fingerprint | 30 | 0 | 30 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | android.hardware.input | 9 | 9 | 0 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
@@ -96,14 +92,17 @@ Behaviour check (BEHAVIOUR.md): match 12092, untested 1225, ran 797, differs 416
 | android.net.nsd | 40 | 37 | 3 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | android.net.rtp | 40 | 40 | 0 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | android.net.sip | 133 | 133 | 0 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
+| android.net.ssl | 4 | 0 | 4 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | android.net.wifi.hotspot2 | 9 | 0 | 9 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | android.net.wifi.hotspot2.pps | 56 | 0 | 56 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | android.net.wifi.p2p.nsd | 13 | 13 | 0 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | android.nfc | 83 | 66 | 17 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 12 |
 | android.nfc.tech | 141 | 101 | 40 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
+| android.opengl | 2602 | 1396 | 1206 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | android.os.strictmode | 1 | 0 | 1 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | android.preference | 284 | 252 | 32 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | android.print.pdf | 5 | 0 | 5 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
+| android.printservice | 55 | 0 | 55 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | android.sax | 12 | 12 | 0 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | android.se.omapi | 25 | 0 | 25 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | android.security.keystore | 153 | 0 | 153 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
@@ -117,6 +116,7 @@ Behaviour check (BEHAVIOUR.md): match 12092, untested 1225, ran 797, differs 416
 | android.service.wallpaper | 29 | 25 | 4 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | android.speech | 82 | 81 | 1 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 1 |
 | android.speech.tts | 132 | 83 | 49 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 13 |
+| android.system | 650 | 0 | 650 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | android.telephony.cdma | 10 | 10 | 0 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | android.telephony.data | 69 | 0 | 69 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | android.telephony.emergency | 29 | 0 | 29 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |

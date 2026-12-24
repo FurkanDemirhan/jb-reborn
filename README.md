@@ -23,11 +23,11 @@ JB-Reborn takes the opposite route to a "port": keep the **original, known-good 
 
 **What it is not:** it is not a modern Android (`SDK_INT` stays 17, apps that need a real GPU, Bluetooth LE or API 30+ features do not all work), and it is experimental — see the status below.
 
-## Status (2026-12-24)
-* Latest image: **r131** (phone: Samsung GT-I8200). New since r102: TLS 1.3 (Conscrypt + BoringSSL) for apps, PDF rendering, autofill, notification channels, reply suggestions, media seek bar, VP9 / HEVC / Opus codecs, ordered language list, smart text selection, colour correction and greyscale, print services, an own recovery and an installer. **Settings > JB-Reborn > Compatibility** chooses the API level apps see, off by default (`SDK_INT` stays 17).
-* **Known problem in r131:** on the first start after an update some apps crash ("Messaging has stopped"); restart the phone once. A fix is in work.
+## Status (2026-12-25)
+* Latest image: **r133** (phone: Samsung GT-I8200). New since r102: TLS 1.3 (Conscrypt + BoringSSL) for apps, PDF rendering, autofill, notification channels, reply suggestions, media seek bar, VP9 / HEVC / Opus codecs, ordered language list, smart text selection, colour correction and greyscale, print services, runtime permissions as on Android 6 (opt-in), Smart Lock with a trusted Bluetooth device (opt-in), an own recovery and an installer. **Settings > JB-Reborn > Compatibility** chooses the API level apps see, off by default (`SDK_INT` stays 17). In test (r134): HEIF photos, hardened media parsers (223 of 1,158 damaged samples made the old ones fail, none the new ones), files and location better protected by the permissions.
+* Fixed in r132: apps crashing on the first start after an update ("Messaging has stopped").
 * App corpus (375 open-source apps, last full run in QEMU with an older image): **319 launch cleanly** (install + start + no crash + window in front). Of the 55 that do not, 21 run fine on the real phone (the emulator only has GLES 1), 3 need `java.lang.invoke` (not available on ART 5.1), 2 test the API level themselves (see the new setting), the rest are service-like apps, apps needing a real GPU / Bluetooth LE / API 30+, or network-only apps.
-* Self-test suite (`tests/selftest`, ~80K lines, runs on the ROM itself): **10,661 checks pass, 1 failed** (r131; the failed one was an outdated test, since corrected).
+* Self-test suite (`tests/selftest`, ~80K lines, runs on the ROM itself): **10,682 checks pass** (r133); of the 11 that fail, 8 are outdated tests, 1 is recording from a surface (fix in r134).
 * **Known open gaps:** no BLE GATT / HID stack, `android.icu` only partly implemented, MediaBrowser binder protocol, no `java.lang.invoke`, no GPU acceleration for GLES 2 apps (software rendering).
 
 ### How much of Android 10 is there? (measured, not claimed)
@@ -39,8 +39,8 @@ Numbers come from `scripts/api-tracker.py` (member lists of the Android 10 publi
 
 | What | Result |
 |---|---|
-| Android 10 public API members with real code (methods, constructors, fields) | **98.7 %** of 54,258 (99.0 % of the 43,451 in scope for this phone; 99.3 % of those that corpus apps call; compile-checked, not all device-tested) |
-| ... still a placeholder (compiles, returns a default value) | 0.9 % overall (1.0 % in scope); judged from the compiled bytecode and a member-by-member check against the Android 10 source |
+| Android 10 public API members with real code (methods, constructors, fields) | **99.0 %** of 54,270 (99.3 % of the 43,458 in scope for this phone; 99.5 % of those that corpus apps call; compile-checked, not all device-tested) |
+| ... still a placeholder (compiles, returns a default value) | 0.6 % overall (0.6 % in scope); judged from the compiled bytecode and a member-by-member check against the Android 10 source |
 | Missing members | 0.4 % overall (0.1 % in scope); almost all are in areas this phone has no hardware or service for |
 | Behaviour compared with real Android 10 (14,847 members called with the same arguments on both systems) | **12,093 give the same result**, 416 differ, 173 are lenient (we accept input that Android 10 rejects, on purpose), 139 differ only in how an object prints, 1,225 could not be tested, 797 ran without a comparable result, 4 timed out |
 | Public API methods/constructors whose exact parameter list is missing | 4 in 4 classes (down from 199 on 2026-12-17) |

@@ -1,0 +1,534 @@
+From 60b06484d33bce0a15dbbc470c08f3a10c9167e3 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 24 Dec 2026 23:06:55 +0300
+Subject: [PATCH] jbr: native API round 1 (AC199), runtime permissions (AC200),
+ Smart Lock and AVRCP 1.3 (AC202)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I5740654989c91ca247cb8563e237133f286374bc
+---
+ AndroidManifest.xml                           |   5 +
+ src/com/android/settings/JbrAppControl.java   |   5 +
+ .../android/settings/JbrAppPermissions.java   | 240 ++++++++++++++++++
+ src/com/android/settings/JbrFeaturePrefs.java |  29 +++
+ src/com/android/settings/JbrSmartLock.java    | 139 ++++++++++
+ .../android/settings/SecuritySettings.java    |  10 +
+ .../applications/InstalledAppDetails.java     |   2 +
+ 7 files changed, 430 insertions(+)
+ create mode 100644 src/com/android/settings/JbrAppPermissions.java
+ create mode 100644 src/com/android/settings/JbrSmartLock.java
+
+diff --git a/AndroidManifest.xml b/AndroidManifest.xml
+index 11eea55..a092bda 100644
+--- a/AndroidManifest.xml
++++ b/AndroidManifest.xml
+@@ -1529,6 +1529,11 @@
+         </activity>
+ 
+         <!-- jbr [r12]: per-app permissions and device idle exemptions -->
++        <!-- jbr [AC200]: App info > Permissions, only reachable from Settings -->
++        <activity android:name="JbrAppPermissions" android:label="Permissions"
++                android:theme="@android:style/Theme.Holo"
++                android:exported="false" />
++
+         <activity android:name="JbrAppControl" android:label="App permissions"
+             android:theme="@android:style/Theme.Holo">
+             <intent-filter>
+diff --git a/src/com/android/settings/JbrAppControl.java b/src/com/android/settings/JbrAppControl.java
+index 11c12f4..b8b6fd4 100644
+--- a/src/com/android/settings/JbrAppControl.java
++++ b/src/com/android/settings/JbrAppControl.java
+@@ -209,6 +209,11 @@ public class JbrAppControl extends ListActivity {
+     }
+ 
+     private void showPermissions(final App app) {
++        if (JbrAppPermissions.enabled()) {   // jbr [AC200]: one page that knows both kinds of switches
++            startActivity(new android.content.Intent(this, JbrAppPermissions.class)
++                    .putExtra("android.intent.extra.PACKAGE_NAME", app.packageName));
++            return;
++        }
+         final CharSequence[] names = new CharSequence[app.groups.size()];
+         final boolean[] allowed = new boolean[names.length];
+         final Set<String> revoked = revoked();
+diff --git a/src/com/android/settings/JbrAppPermissions.java b/src/com/android/settings/JbrAppPermissions.java
+new file mode 100644
+index 0000000..b3441a6
+--- /dev/null
++++ b/src/com/android/settings/JbrAppPermissions.java
+@@ -0,0 +1,240 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package com.android.settings;
++
++import android.app.ActivityManager;
++import android.app.AlertDialog;
++import android.app.AppGlobals;
++import android.content.Context;
++import android.content.DialogInterface;
++import android.content.Intent;
++import android.content.pm.ApplicationInfo;
++import android.content.pm.IPackageManager;
++import android.content.pm.PackageInfo;
++import android.content.pm.PackageManager;
++import android.os.Bundle;
++import android.os.UserHandle;
++import android.preference.Preference;
++import android.preference.PreferenceActivity;
++import android.preference.PreferenceScreen;
++import android.preference.SwitchPreference;
++import android.provider.Settings;
++import android.util.Log;
++import android.view.View;
++import android.widget.Button;
++import android.widget.LinearLayout;
++
++import com.android.internal.app.JbrAppPerms;
++
++import java.util.Arrays;
++import java.util.LinkedHashSet;
++import java.util.Set;
++
++/**
++ * jbr [AC200]: App info > Permissions, one switch per group, only with runtime permissions switched on.
++ * A managed app and any app targeting 23+ gets its permission really taken away. Older apps get empty data through the
++ * {@link JbrAppPerms} list, as Android does for them; groups without such a hook (storage, phone, sensors) cannot be
++ * taken from an app older than Android 6.
++ * shortcut: English-only literal strings, as in JbrSettings.
++ */
++public class JbrAppPermissions extends PreferenceActivity implements Preference.OnPreferenceChangeListener {
++    private static final String TAG = "JbrAppPermissions";
++    private static final String EXTRA = "android.intent.extra.PACKAGE_NAME";
++    private static final int BUTTON_ID = 0x6a627231;
++
++    private final IPackageManager mPm = AppGlobals.getPackageManager();
++    private String mPackage;
++    private boolean mLegacy;
++    private String[] mRequested;
++
++    static boolean enabled() {
++        try {
++            return AppGlobals.getPackageManager().jbrRuntimePermissionsEnabled();
++        } catch (Exception e) {
++            return false;
++        }
++    }
++
++    /** The "Permissions" button of App info; nothing for system apps or with the feature off. */
++    public static void addButton(LinearLayout section, final String packageName, int appFlags) {
++        if ((appFlags & ApplicationInfo.FLAG_SYSTEM) != 0 || !enabled() || section.findViewById(BUTTON_ID) != null) {
++            return;
++        }
++        final Button button = new Button(section.getContext());
++        button.setId(BUTTON_ID);
++        button.setText("Permissions");
++        button.setOnClickListener(new View.OnClickListener() {
++            @Override
++            public void onClick(View v) {
++                v.getContext().startActivity(new Intent(v.getContext(), JbrAppPermissions.class)
++                        .putExtra(EXTRA, packageName));
++            }
++        });
++        section.addView(button, 0);
++        section.setVisibility(View.VISIBLE);
++    }
++
++    @Override
++    public void onCreate(Bundle savedInstanceState) {
++        super.onCreate(savedInstanceState);
++        getWindow().getDecorView().setFilterTouchesWhenObscured(true);
++        mPackage = getIntent().getStringExtra(EXTRA);
++        if (mPackage == null || !enabled()) {
++            finish();
++            return;
++        }
++        try {
++            final PackageInfo info = getPackageManager().getPackageInfo(mPackage, PackageManager.GET_PERMISSIONS);
++            if ((info.applicationInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0 || info.requestedPermissions == null) {
++                finish();
++                return;
++            }
++            mLegacy = info.applicationInfo.targetSdkVersion < 23;
++            mRequested = info.requestedPermissions;
++            setTitle(info.applicationInfo.loadLabel(getPackageManager()) + ": permissions");
++        } catch (PackageManager.NameNotFoundException e) {
++            finish();
++            return;
++        }
++        fill();
++    }
++
++    private void fill() {
++        final PreferenceScreen screen = getPreferenceManager().createPreferenceScreen(this);
++        final String[] labels = { "Calendar", "Call log", "Camera", "Contacts", "Location", "Microphone", "Phone",
++                "Body sensors", "SMS", "Storage" };   // order of JbrAppPerms.RUNTIME_GROUPS
++        for (int i = 0; i < labels.length; i++) {
++            final String group = JbrAppPerms.RUNTIME_GROUPS[i];
++            if (!requests(group)) continue;
++            final SwitchPreference p = new SwitchPreference(this);
++            p.setKey(group);
++            p.setTitle(labels[i]);
++            p.setPersistent(false);
++            final int state = state(group);
++            if (state == JbrAppPerms.STATE_UNMANAGED && mLegacy && !hasHook(group)) {
++                p.setChecked(true);
++                p.setEnabled(false);
++                p.setSummary("Cannot be turned off for an app made before Android 6");
++            } else {
++                p.setChecked((state == JbrAppPerms.STATE_UNMANAGED || state == JbrAppPerms.STATE_GRANTED)
++                        && !hooked(group));
++            }
++            p.setOnPreferenceChangeListener(this);
++            screen.addPreference(p);
++        }
++        setPreferenceScreen(screen);
++    }
++
++    private boolean requests(String group) {
++        for (String permission : mRequested) {
++            if (group.equals(JbrAppPerms.runtimeGroup(permission))) return true;
++        }
++        return false;
++    }
++
++    private int state(String group) {
++        try {
++            return mPm.jbrGetPermissionState(mPackage, group, UserHandle.myUserId());
++        } catch (Exception e) {
++            Log.w(TAG, "no state for " + mPackage, e);
++            return JbrAppPerms.STATE_UNMANAGED;
++        }
++    }
++
++    /** The JbrAppPerms list can hand out empty data for this group. */
++    private static boolean hasHook(String group) {
++        return !(JbrAppPerms.PHONE.equals(group) || JbrAppPerms.SENSORS.equals(group)
++                || JbrAppPerms.STORAGE.equals(group));
++    }
++
++    private Set<String> revoked() {
++        final Set<String> set = new LinkedHashSet<String>();
++        final String list = Settings.Secure.getString(getContentResolver(), JbrAppPerms.KEY);
++        if (list != null) {
++            for (String s : list.split(",")) {
++                if (s.length() > 0) set.add(s);
++            }
++        }
++        return set;
++    }
++
++    private String[] entries(String group) {
++        return JbrAppPerms.SMS.equals(group)
++                ? new String[] { mPackage + "/" + group, mPackage + "/" + JbrAppPerms.SMS_SEND }
++                : new String[] { mPackage + "/" + group };
++    }
++
++    private boolean hooked(String group) {
++        final Set<String> revoked = revoked();
++        for (String entry : entries(group)) {
++            if (revoked.contains(entry)) return true;
++        }
++        return false;
++    }
++
++    @Override
++    public boolean onPreferenceChange(final Preference preference, Object value) {
++        final String group = preference.getKey();
++        if (Boolean.TRUE.equals(value)) {
++            setHook(group, false);
++            return state(group) == JbrAppPerms.STATE_UNMANAGED || set(group, JbrAppPerms.STATE_GRANTED);
++        }
++        if (!mLegacy) return revoke(group);
++        final AlertDialog dialog = new AlertDialog.Builder(this)
++                .setMessage("This app was designed for an older version of Android. Denying permission may cause it "
++                        + "to no longer function as intended.")
++                .setNegativeButton(android.R.string.cancel, null)
++                .setPositiveButton("Deny anyway", new DialogInterface.OnClickListener() {
++                    @Override
++                    public void onClick(DialogInterface d, int which) {
++                        if (revoke(group)) ((SwitchPreference) preference).setChecked(false);
++                    }
++                })
++                .create();
++        dialog.show();
++        dialog.getWindow().getDecorView().setFilterTouchesWhenObscured(true);
++        return false;
++    }
++
++    /** Android 6+ apps (and managed ones) lose the permission itself; older apps get empty data. */
++    private boolean revoke(String group) {
++        if ((!mLegacy || state(group) != JbrAppPerms.STATE_UNMANAGED)
++                && set(group, JbrAppPerms.STATE_DENIED)) {   // the package manager kills the app
++            return true;
++        }
++        if (!hasHook(group)) return false;
++        setHook(group, true);   // old app, or a shared user with an old app
++        return true;
++    }
++
++    private boolean set(String group, int state) {
++        try {
++            mPm.jbrSetPermissionState(mPackage, group, state, UserHandle.myUserId());
++            return true;
++        } catch (Exception e) {
++            Log.w(TAG, "cannot set " + group + " of " + mPackage, e);
++            return false;
++        }
++    }
++
++    private void setHook(String group, boolean off) {
++        final Set<String> revoked = revoked();
++        boolean changed = false;
++        for (String entry : entries(group)) {
++            changed |= off ? revoked.add(entry) : revoked.remove(entry);
++        }
++        if (!changed) return;
++        final StringBuilder sb = new StringBuilder();
++        for (String s : revoked) {
++            if (sb.length() > 0) sb.append(',');
++            sb.append(s);
++        }
++        Settings.Secure.putString(getContentResolver(), JbrAppPerms.KEY, sb.toString());
++        ((ActivityManager) getSystemService(Context.ACTIVITY_SERVICE)).forceStopPackage(mPackage);
++    }
++}
+diff --git a/src/com/android/settings/JbrFeaturePrefs.java b/src/com/android/settings/JbrFeaturePrefs.java
+index 5357e30..5cfec42 100644
+--- a/src/com/android/settings/JbrFeaturePrefs.java
++++ b/src/com/android/settings/JbrFeaturePrefs.java
+@@ -9,6 +9,7 @@ package com.android.settings;
+ 
+ import android.app.Activity;
+ import android.app.AlertDialog;
++import android.app.AppGlobals;
+ import android.bluetooth.BluetoothAdapter;
+ import android.bluetooth.BluetoothDevice;
+ import android.content.ContentResolver;
+@@ -63,6 +64,33 @@ final class JbrFeaturePrefs {
+         new JbrFeaturePrefs(activity, screen).addAll();
+     }
+ 
++    /** jbr [AC200]: the switch lives in the package manager, so that only system apps can change it. */
++    private void runtimePermissions(PreferenceCategory c) {
++        CheckBoxPreference p = new CheckBoxPreference(mActivity);
++        p.setTitle("Runtime permissions");
++        p.setSummary("Apps made for Android 6 or newer, installed from now on, ask before using the camera, location, "
++                + "contacts and so on. Such apps are told they run on Android 6 (see API level per app). "
++                + "Change them later in App info > Permissions. Files on shared storage are not protected yet: "
++                + "an app without the storage permission can still open them by their path.");
++        p.setPersistent(false);
++        try {
++            p.setChecked(AppGlobals.getPackageManager().jbrRuntimePermissionsEnabled());
++        } catch (RemoteException e) {
++            return;
++        }
++        p.setOnPreferenceChangeListener(new Preference.OnPreferenceChangeListener() {
++            public boolean onPreferenceChange(Preference pref, Object value) {
++                try {
++                    AppGlobals.getPackageManager().jbrSetRuntimePermissionsEnabled(Boolean.TRUE.equals(value));
++                    return true;
++                } catch (Exception e) {   // only the owner may change it
++                    return false;
++                }
++            }
++        });
++        c.addPreference(p);
++    }
++
+     private void addAll() {
+         PreferenceCategory c = category("Screen");
+         toggle(c, "jbr_night_light", "Night Light", "Warmer screen colours, less blue light. Also a Quick Settings tile.");
+@@ -91,6 +119,7 @@ final class JbrFeaturePrefs {
+         sources.setSummary("Ask separately for each app that wants to install other apps.");
+         sources.setIntent(new Intent("android.settings.MANAGE_UNKNOWN_APP_SOURCES"));
+         c.addPreference(sources);
++        runtimePermissions(c);
+         Preference printing = new Preference(mActivity);   // jbr [AC195]
+         printing.setTitle(R.string.jbr_print_services_title);
+         printing.setSummary(R.string.jbr_print_services_summary);
+diff --git a/src/com/android/settings/JbrSmartLock.java b/src/com/android/settings/JbrSmartLock.java
+new file mode 100644
+index 0000000..874e928
+--- /dev/null
++++ b/src/com/android/settings/JbrSmartLock.java
+@@ -0,0 +1,139 @@
++package com.android.settings;
++
++import android.app.Activity;
++import android.app.admin.DevicePolicyManager;
++import android.bluetooth.BluetoothAdapter;
++import android.bluetooth.BluetoothDevice;
++import android.content.Intent;
++import android.os.Bundle;
++import android.os.UserHandle;
++import android.preference.CheckBoxPreference;
++import android.preference.Preference;
++import android.preference.PreferenceScreen;
++
++import com.android.internal.widget.JbrTrust;
++import com.android.internal.widget.LockPatternUtils;
++
++import java.util.List;
++import java.util.Set;
++
++/**
++ * jbr [AC202]: Smart Lock (Android 5), trusted Bluetooth devices. The screen asks for the PIN, pattern or password
++ * itself, whoever opened it, and shows nothing without it.
++ */
++public class JbrSmartLock extends SettingsPreferenceFragment implements Preference.OnPreferenceChangeListener {
++    private static final int CONFIRM_REQUEST = 57;
++    private static final String CONFIRMED = "jbr.confirmed";
++
++    private boolean mConfirmed;
++    private boolean mRefused;   // leave in onResume, where the fragment may pop itself
++
++    @Override
++    public void onCreate(Bundle savedInstanceState) {
++        super.onCreate(savedInstanceState);
++        setPreferenceScreen(getPreferenceManager().createPreferenceScreen(getActivity()));
++        mConfirmed = savedInstanceState != null && savedInstanceState.getBoolean(CONFIRMED);
++        if (!new LockPatternUtils(getActivity()).isSecure() || UserHandle.myUserId() != UserHandle.USER_OWNER) {
++            mConfirmed = false;
++            mRefused = true;
++        } else if (savedInstanceState == null
++                && !new ChooseLockSettingsHelper(getActivity(), this)
++                        .launchConfirmationActivity(CONFIRM_REQUEST, null, null)) {
++            mRefused = true;   // no way to confirm: nothing to change here
++        }
++    }
++
++    @Override
++    public void onActivityResult(int requestCode, int resultCode, Intent data) {
++        super.onActivityResult(requestCode, resultCode, data);
++        if (requestCode != CONFIRM_REQUEST) return;
++        if (resultCode == Activity.RESULT_OK) {
++            mConfirmed = true;   // onResume comes next and fills the list
++        } else {
++            mRefused = true;
++        }
++    }
++
++    @Override
++    public void onSaveInstanceState(Bundle outState) {
++        super.onSaveInstanceState(outState);
++        outState.putBoolean(CONFIRMED, mConfirmed);
++    }
++
++    @Override
++    public void onResume() {
++        super.onResume();
++        PreferenceScreen screen = getPreferenceScreen();
++        screen.removeAll();
++        if (mRefused) {
++            finishFragment();
++            return;
++        }
++        if (!mConfirmed) return;
++        DevicePolicyManager policy = (DevicePolicyManager) getSystemService("device_policy");
++        if ((policy.getKeyguardDisabledFeatures(null) & DevicePolicyManager.KEYGUARD_DISABLE_TRUST_AGENTS) != 0) {
++            note(screen, "Disabled by the device administrator");
++            return;
++        }
++        note(screen, "While a chosen device is connected, the screen unlocks without your PIN, pattern or password. "
++                + "You still need it after a restart, after 4 hours and after \"Lockdown\" in the power menu. "
++                + "Anyone holding the phone near the device can unlock it.");
++        List<String> trusted = JbrTrust.loadDevices();
++        BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
++        Set<BluetoothDevice> bonded = adapter != null && adapter.isEnabled() ? adapter.getBondedDevices() : null;
++        if (bonded == null || bonded.isEmpty()) {
++            note(screen, adapter != null && adapter.isEnabled() ? "No paired devices"
++                    : "Turn on Bluetooth to choose a paired device");
++        } else {
++            for (BluetoothDevice device : bonded) {
++                String name = device.getAliasName();
++                add(screen, device.getAddress(), name != null ? name : device.getAddress(), null,
++                        trusted.contains(device.getAddress()));
++            }
++        }
++        // trusted before, not in the list now (Bluetooth off or unpaired): can still be removed
++        for (String address : trusted) {
++            if (screen.findPreference(address) == null) {
++                add(screen, address, address, "Not available", true);
++            }
++        }
++    }
++
++    private void note(PreferenceScreen screen, String text) {
++        Preference preference = new Preference(getActivity()) {
++            @Override
++            protected void onBindView(android.view.View view) {
++                super.onBindView(view);
++                ((android.widget.TextView) view.findViewById(android.R.id.summary)).setMaxLines(8);
++            }
++        };
++        preference.setSummary(text);
++        preference.setSelectable(false);
++        screen.addPreference(preference);
++    }
++
++    private void add(PreferenceScreen screen, String address, String title, String summary, boolean checked) {
++        CheckBoxPreference preference = new CheckBoxPreference(getActivity());
++        preference.setKey(address);
++        preference.setPersistent(false);
++        preference.setTitle(title);
++        preference.setSummary(summary);
++        preference.setChecked(checked);
++        preference.setOnPreferenceChangeListener(this);
++        screen.addPreference(preference);
++    }
++
++    @Override
++    public boolean onPreferenceChange(Preference preference, Object value) {
++        if (!mConfirmed) return false;
++        List<String> trusted = JbrTrust.loadDevices();
++        trusted.remove(preference.getKey());
++        if (Boolean.TRUE.equals(value)) {
++            if (trusted.size() >= JbrTrust.MAX_DEVICES) return false;
++            trusted.add(preference.getKey());
++        }
++        if (!JbrTrust.saveDevices(trusted)) return false;
++        getActivity().sendBroadcast(new Intent(JbrTrust.ACTION_CHANGED));
++        return true;
++    }
++}
+diff --git a/src/com/android/settings/SecuritySettings.java b/src/com/android/settings/SecuritySettings.java
+index 59cd110..450044d 100644
+--- a/src/com/android/settings/SecuritySettings.java
++++ b/src/com/android/settings/SecuritySettings.java
+@@ -180,6 +180,16 @@ public class SecuritySettings extends SettingsPreferenceFragment
+             }
+         }
+ 
++        // jbr [AC202]: Smart Lock, only with a PIN, pattern or password set
++        if (mLockPatternUtils.isSecure() && UserHandle.myUserId() == UserHandle.USER_OWNER) {
++            Preference smartLock = new Preference(getActivity());
++            smartLock.setTitle("Smart Lock");
++            smartLock.setSummary("Unlock without PIN while a trusted Bluetooth device is connected");
++            smartLock.setFragment(JbrSmartLock.class.getName());
++            PreferenceGroup category = (PreferenceGroup) root.findPreference("security_category");
++            (category != null ? category : root).addPreference(smartLock);
++        }
++
+         // lock after preference
+         mLockAfter = (ListPreference) root.findPreference(KEY_LOCK_AFTER_TIMEOUT);
+         if (mLockAfter != null) {
+diff --git a/src/com/android/settings/applications/InstalledAppDetails.java b/src/com/android/settings/applications/InstalledAppDetails.java
+index b9352dd..4e395aa 100644
+--- a/src/com/android/settings/applications/InstalledAppDetails.java
++++ b/src/com/android/settings/applications/InstalledAppDetails.java
+@@ -761,6 +761,8 @@ public class InstalledAppDetails extends Fragment
+         } else {
+             permsView.setVisibility(View.GONE);
+         }
++        com.android.settings.JbrAppPermissions.addButton(permsView, packageName,
++                mAppEntry.info.flags);   // jbr [AC200]
+         // Premium SMS permission subsection
+         TextView securityBillingDesc = (TextView) permsView.findViewById(
+                 R.id.security_settings_billing_desc);
+-- 
+2.56.1
+

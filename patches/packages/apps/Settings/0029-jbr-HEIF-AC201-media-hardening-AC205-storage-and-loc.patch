@@ -1,0 +1,296 @@
+From 7a78fe3cb5bd8436d6a410cc2725c4ff1debd7b1 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 00:11:27 +0300
+Subject: [PATCH] jbr: HEIF (AC201), media hardening (AC205), storage and
+ location privacy (AC206)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I8f7ac609e96ab4795c9e1a99f5b5684de87973c6
+---
+ .../android/settings/JbrAppPermissions.java   | 177 +++++++++++++++++-
+ src/com/android/settings/JbrSettings.java     |   5 +
+ 2 files changed, 174 insertions(+), 8 deletions(-)
+
+diff --git a/src/com/android/settings/JbrAppPermissions.java b/src/com/android/settings/JbrAppPermissions.java
+index b3441a6..f07f6b3 100644
+--- a/src/com/android/settings/JbrAppPermissions.java
++++ b/src/com/android/settings/JbrAppPermissions.java
+@@ -19,11 +19,14 @@ import android.content.pm.PackageInfo;
+ import android.content.pm.PackageManager;
+ import android.os.Bundle;
+ import android.os.UserHandle;
++import android.preference.ListPreference;
+ import android.preference.Preference;
+ import android.preference.PreferenceActivity;
++import android.preference.PreferenceCategory;
+ import android.preference.PreferenceScreen;
+ import android.preference.SwitchPreference;
+ import android.provider.Settings;
++import android.text.format.DateUtils;
+ import android.util.Log;
+ import android.view.View;
+ import android.widget.Button;
+@@ -31,8 +34,14 @@ import android.widget.LinearLayout;
+ 
+ import com.android.internal.app.JbrAppPerms;
+ 
++import java.util.ArrayList;
+ import java.util.Arrays;
++import java.util.Collections;
++import java.util.Comparator;
++import java.util.HashMap;
+ import java.util.LinkedHashSet;
++import java.util.List;
++import java.util.Map;
+ import java.util.Set;
+ 
+ /**
+@@ -40,6 +49,8 @@ import java.util.Set;
+  * A managed app and any app targeting 23+ gets its permission really taken away. Older apps get empty data through the
+  * {@link JbrAppPerms} list, as Android does for them; groups without such a hook (storage, phone, sensors) cannot be
+  * taken from an app older than Android 6.
++ * jbr [AC206]: location has three answers; without a package the page is the overview per permission group, with the
++ * last use of camera, microphone and location.
+  * shortcut: English-only literal strings, as in JbrSettings.
+  */
+ public class JbrAppPermissions extends PreferenceActivity implements Preference.OnPreferenceChangeListener {
+@@ -51,6 +62,9 @@ public class JbrAppPermissions extends PreferenceActivity implements Preference.
+     private String mPackage;
+     private boolean mLegacy;
+     private String[] mRequested;
++    private int mTargetSdk;
++    private static final String[] LABELS = { "Calendar", "Call log", "Camera", "Contacts", "Location", "Microphone",
++            "Phone", "Body sensors", "SMS", "Storage" };   // order of JbrAppPerms.RUNTIME_GROUPS
+ 
+     static boolean enabled() {
+         try {
+@@ -84,7 +98,11 @@ public class JbrAppPermissions extends PreferenceActivity implements Preference.
+         super.onCreate(savedInstanceState);
+         getWindow().getDecorView().setFilterTouchesWhenObscured(true);
+         mPackage = getIntent().getStringExtra(EXTRA);
+-        if (mPackage == null || !enabled()) {
++        if (mPackage == null) {
++            setTitle("Permission manager");
++            return;   // onResume fills the overview
++        }
++        if (!enabled()) {
+             finish();
+             return;
+         }
+@@ -94,7 +112,8 @@ public class JbrAppPermissions extends PreferenceActivity implements Preference.
+                 finish();
+                 return;
+             }
+-            mLegacy = info.applicationInfo.targetSdkVersion < 23;
++            mTargetSdk = info.applicationInfo.targetSdkVersion;
++            mLegacy = mTargetSdk < 23;
+             mRequested = info.requestedPermissions;
+             setTitle(info.applicationInfo.loadLabel(getPackageManager()) + ": permissions");
+         } catch (PackageManager.NameNotFoundException e) {
+@@ -106,14 +125,16 @@ public class JbrAppPermissions extends PreferenceActivity implements Preference.
+ 
+     private void fill() {
+         final PreferenceScreen screen = getPreferenceManager().createPreferenceScreen(this);
+-        final String[] labels = { "Calendar", "Call log", "Camera", "Contacts", "Location", "Microphone", "Phone",
+-                "Body sensors", "SMS", "Storage" };   // order of JbrAppPerms.RUNTIME_GROUPS
+-        for (int i = 0; i < labels.length; i++) {
++        for (int i = 0; i < LABELS.length; i++) {
+             final String group = JbrAppPerms.RUNTIME_GROUPS[i];
+             if (!requests(group)) continue;
++            if (!mLegacy && JbrAppPerms.LOCATION.equals(group)) {
++                screen.addPreference(locationPreference());
++                continue;
++            }
+             final SwitchPreference p = new SwitchPreference(this);
+             p.setKey(group);
+-            p.setTitle(labels[i]);
++            p.setTitle(LABELS[i]);
+             p.setPersistent(false);
+             final int state = state(group);
+             if (state == JbrAppPerms.STATE_UNMANAGED && mLegacy && !hasHook(group)) {
+@@ -130,6 +151,135 @@ public class JbrAppPermissions extends PreferenceActivity implements Preference.
+         setPreferenceScreen(screen);
+     }
+ 
++    /** jbr [AC206]: "all the time", "only while in use" or "deny". */
++    private Preference locationPreference() {
++        final ListPreference p = new ListPreference(this) {
++            @Override
++            protected void showDialog(Bundle state) {
++                super.showDialog(state);
++                getDialog().getWindow().getDecorView().setFilterTouchesWhenObscured(true);
++            }
++        };
++        p.setKey(JbrAppPerms.LOCATION);
++        p.setTitle("Location");
++        p.setDialogTitle("Location");
++        p.setPersistent(false);
++        final int state = state(JbrAppPerms.LOCATION);
++        final boolean all = state == JbrAppPerms.STATE_UNMANAGED && !hooked(JbrAppPerms.LOCATION)
++                || state == JbrAppPerms.STATE_GRANTED;
++        final List<String> names = new ArrayList<String>();
++        final List<String> values = new ArrayList<String>();
++        if (all || mTargetSdk < 29 || Arrays.asList(mRequested).contains(JbrAppPerms.BACKGROUND_LOCATION)) {
++            names.add("Allow all the time");
++            values.add(String.valueOf(JbrAppPerms.STATE_GRANTED));
++        }
++        names.add("Only while in use");
++        values.add(String.valueOf(JbrAppPerms.STATE_FOREGROUND));
++        names.add("Deny");
++        values.add(String.valueOf(JbrAppPerms.STATE_DENIED));
++        p.setEntries(names.toArray(new String[names.size()]));
++        p.setEntryValues(values.toArray(new String[values.size()]));
++        p.setValue(String.valueOf(all ? JbrAppPerms.STATE_GRANTED : JbrAppPerms.isForegroundState(state)
++                ? JbrAppPerms.STATE_FOREGROUND : JbrAppPerms.STATE_DENIED));
++        p.setSummary("%s");
++        p.setOnPreferenceChangeListener(this);
++        return p;
++    }
++
++    @Override
++    protected void onResume() {
++        super.onResume();
++        if (mPackage == null) fillOverview();
++    }
++
++    /**
++     * jbr [AC206]: per group the apps that have it (system apps only once they used it).
++     * shortcut: built on the main thread; move to a loader if it gets slow with many apps.
++     */
++    private void fillOverview() {
++        final PreferenceScreen screen = getPreferenceManager().createPreferenceScreen(this);
++        setPreferenceScreen(screen);
++        final PackageManager pm = getPackageManager();
++        final Map<String, Long> used = new HashMap<String, Long>();   // "uid group"
++        try {
++            for (String line : mPm.jbrGetPermissionUsage()) {
++                final int space = line.lastIndexOf(' ');
++                used.put(line.substring(0, space), Long.valueOf(line.substring(space + 1)));
++            }
++        } catch (Exception e) {
++            Log.w(TAG, "no permission usage", e);
++        }
++        final List<PackageInfo> packages = pm.getInstalledPackages(PackageManager.GET_PERMISSIONS);
++        final Map<String, String> names = new HashMap<String, String>();
++        for (PackageInfo info : packages) {
++            names.put(info.packageName, info.applicationInfo.loadLabel(pm).toString());
++        }
++        Collections.sort(packages, new Comparator<PackageInfo>() {
++            @Override
++            public int compare(PackageInfo a, PackageInfo b) {
++                return names.get(a.packageName).compareToIgnoreCase(names.get(b.packageName));
++            }
++        });
++        final Set<String> revoked = revoked();
++        final long now = System.currentTimeMillis();
++        for (int i = 0; i < LABELS.length; i++) {
++            final String group = JbrAppPerms.RUNTIME_GROUPS[i];
++            final PreferenceCategory category = new PreferenceCategory(this);
++            category.setTitle(LABELS[i]);
++            screen.addPreference(category);
++            final Preference last = new Preference(this);
++            String lastName = null;
++            long lastTime = 0;
++            for (final PackageInfo info : packages) {
++                final Long time = used.get(info.applicationInfo.uid + " " + group);
++                if (time != null && time > lastTime) {
++                    lastTime = time;
++                    lastName = names.get(info.packageName);
++                }
++                final boolean system = (info.applicationInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
++                if (system && time == null || info.requestedPermissions == null
++                        || revoked.contains(info.packageName + "/" + group) || !holds(pm, info, group)) {
++                    continue;
++                }
++                final Preference row = new Preference(this);
++                row.setTitle(names.get(info.packageName));
++                String summary = time == null ? "" : "Used " + ago(time, now);
++                if (JbrAppPerms.LOCATION.equals(group)) {
++                    final boolean foreground = JbrAppPerms.isForegroundState(state(info.packageName, group));
++                    summary = (foreground ? "Only while in use" : "All the time")
++                            + (time == null ? "" : ". " + summary);
++                }
++                if (summary.length() > 0) row.setSummary(summary);
++                if (!system && enabled()) {
++                    row.setIntent(new Intent(this, JbrAppPermissions.class).putExtra(EXTRA, info.packageName));
++                }
++                category.addPreference(row);
++            }
++            if (lastName != null) {
++                last.setTitle("Last used by " + lastName);
++                last.setSummary(ago(lastTime, now));
++                last.setSelectable(false);
++                last.setOrder(-1);
++                category.addPreference(last);
++            }
++            if (category.getPreferenceCount() == 0) screen.removePreference(category);
++        }
++    }
++
++    private static boolean holds(PackageManager pm, PackageInfo info, String group) {
++        for (String permission : info.requestedPermissions) {
++            if (group.equals(JbrAppPerms.runtimeGroup(permission))
++                    && pm.checkPermission(permission, info.packageName) == PackageManager.PERMISSION_GRANTED) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    private static CharSequence ago(long time, long now) {
++        return DateUtils.getRelativeTimeSpanString(time, now, DateUtils.MINUTE_IN_MILLIS);
++    }
++
+     private boolean requests(String group) {
+         for (String permission : mRequested) {
+             if (group.equals(JbrAppPerms.runtimeGroup(permission))) return true;
+@@ -138,10 +288,14 @@ public class JbrAppPermissions extends PreferenceActivity implements Preference.
+     }
+ 
+     private int state(String group) {
++        return state(mPackage, group);
++    }
++
++    private int state(String packageName, String group) {
+         try {
+-            return mPm.jbrGetPermissionState(mPackage, group, UserHandle.myUserId());
++            return mPm.jbrGetPermissionState(packageName, group, UserHandle.myUserId());
+         } catch (Exception e) {
+-            Log.w(TAG, "no state for " + mPackage, e);
++            Log.w(TAG, "no state for " + packageName, e);
+             return JbrAppPerms.STATE_UNMANAGED;
+         }
+     }
+@@ -180,6 +334,13 @@ public class JbrAppPermissions extends PreferenceActivity implements Preference.
+     @Override
+     public boolean onPreferenceChange(final Preference preference, Object value) {
+         final String group = preference.getKey();
++        if (value instanceof String) {   // jbr [AC206]: location
++            final int wanted = Integer.parseInt((String) value);
++            if (wanted == JbrAppPerms.STATE_DENIED) return revoke(group);
++            setHook(group, false);
++            if (wanted == JbrAppPerms.STATE_GRANTED && state(group) == JbrAppPerms.STATE_UNMANAGED) return true;
++            return set(group, wanted);
++        }
+         if (Boolean.TRUE.equals(value)) {
+             setHook(group, false);
+             return state(group) == JbrAppPerms.STATE_UNMANAGED || set(group, JbrAppPerms.STATE_GRANTED);
+diff --git a/src/com/android/settings/JbrSettings.java b/src/com/android/settings/JbrSettings.java
+index b69a589..12e1544 100644
+--- a/src/com/android/settings/JbrSettings.java
++++ b/src/com/android/settings/JbrSettings.java
+@@ -228,6 +228,11 @@ public class JbrSettings extends PreferenceFragment implements Preference.OnPref
+         privacy.addPreference(appControl("App permissions",
+                 "Turn off location, camera, microphone, contacts, call log, calendar or message access per app.",
+                 JbrAppControl.ACTION_PERMISSIONS));
++        Preference manager = new Preference(getActivity());   // jbr [AC206]
++        manager.setTitle("Permission manager");
++        manager.setSummary("Which apps have each permission, and which last used camera, microphone and location.");
++        manager.setIntent(new android.content.Intent().setClass(getActivity(), JbrAppPermissions.class));
++        privacy.addPreference(manager);
+         privacy.addPreference(appControl("Usage access", "Apps that may see which apps you use and for how long.",
+                 "android.settings.USAGE_ACCESS_SETTINGS"));
+         Preference screenTime = new Preference(getActivity());   // jbr [compat API 28]
+-- 
+2.56.1
+

@@ -1,0 +1,283 @@
+From 2efa122164adc9cec5d855f2045b7e63e990bb5d Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 24 Dec 2026 23:06:56 +0300
+Subject: [PATCH] jbr: native API round 1 (AC199), runtime permissions (AC200),
+ Smart Lock and AVRCP 1.3 (AC202)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I499f2efa43cd6de3115ed1b52fafc53f3f5478eb
+---
+ btif/src/bluetooth.c  |  5 +++
+ btif/src/btif_av.c    | 33 ++++++++++++++++-
+ btif/src/btif_jbr.c   | 86 +++++++++++++++++++++++++++++++++++++++++++
+ btif/src/btif_rc.c    |  9 +++++
+ main/Android.mk       |  1 +
+ stack/avrc/avrc_sdp.c | 11 +++++-
+ 6 files changed, 142 insertions(+), 3 deletions(-)
+ create mode 100644 btif/src/btif_jbr.c
+
+diff --git a/btif/src/bluetooth.c b/btif/src/bluetooth.c
+index 89b6c0d..566593f 100644
+--- a/btif/src/bluetooth.c
++++ b/btif/src/bluetooth.c
+@@ -297,6 +297,8 @@ static int ssp_reply(const bt_bdaddr_t *bd_addr, bt_ssp_variant_t variant,
+     return btif_dm_ssp_reply(bd_addr, variant, accept, passkey);
+ }
+ 
++extern const void *btif_jbr_get_interface(void);   /* jbr [AC202] */
++
+ static const void* get_profile_interface (const char *profile_id)
+ {
+     ALOGI("get_profile_interface %s", profile_id);
+@@ -324,6 +326,9 @@ static const void* get_profile_interface (const char *profile_id)
+     if (is_profile(profile_id, BT_PROFILE_HEALTH_ID))
+         return btif_hl_get_interface();
+ 
++    if (is_profile(profile_id, "jbr"))   /* jbr [AC202]: BT_PROFILE_JBR_ID */
++        return btif_jbr_get_interface();
++
+ #if BLE_INCLUDED == TRUE
+     /* jbr: handed out before the controller is up; every call checks BTM_IsLeSupported() */
+     if (is_profile(profile_id, BT_PROFILE_GATT_ID))
+diff --git a/btif/src/btif_av.c b/btif/src/btif_av.c
+index 4419c22..3c9cd6b 100755
+--- a/btif/src/btif_av.c
++++ b/btif/src/btif_av.c
+@@ -26,6 +26,7 @@
+  *****************************************************************************/
+ 
+ #include <hardware/bluetooth.h>
++#include <cutils/properties.h>   /* jbr [AC202] */
+ #include "hardware/bt_av.h"
+ 
+ #define LOG_TAG "BTIF_AV"
+@@ -663,6 +664,17 @@ static BOOLEAN btif_av_state_started_handler(btif_sm_event_t event, void *p_data
+     return TRUE;
+ }
+ 
++/* jbr [AC202] */
++static void btif_av_copy_vendor(UINT16 event, char *p_dest, char *p_src)
++{
++    tBTA_AV *dest = (tBTA_AV *)p_dest;
++    tBTA_AV *src = (tBTA_AV *)p_src;
++
++    memcpy(dest, src, sizeof(tBTA_AV));
++    dest->vendor_cmd.p_data = (UINT8 *)(dest + 1);
++    memcpy(dest->vendor_cmd.p_data, src->vendor_cmd.p_data, src->vendor_cmd.len);
++}
++
+ /*****************************************************************************
+ **  Local event handlers
+ ******************************************************************************/
+@@ -674,6 +686,16 @@ static void btif_av_handle_event(UINT16 event, char* p_param)
+ 
+ static void bte_av_callback(tBTA_AV_EVT event, tBTA_AV *p_data)
+ {
++    /* jbr [AC202]: the bytes of a vendor command live in the BTA message, take them along */
++    if (event == BTA_AV_VENDOR_CMD_EVT && p_data->vendor_cmd.p_data != NULL
++            && p_data->vendor_cmd.len <= 512) {
++        btif_transfer_context(btif_av_handle_event, event, (char*)p_data,
++                              sizeof(tBTA_AV) + p_data->vendor_cmd.len, btif_av_copy_vendor);
++        return;
++    }
++    if (event == BTA_AV_VENDOR_CMD_EVT)
++        return;
++
+     /* Switch to BTIF context */
+     btif_transfer_context(btif_av_handle_event, event,
+                           (char*)p_data, sizeof(tBTA_AV), NULL);
+@@ -928,8 +950,15 @@ bt_status_t btif_av_execute_service(BOOLEAN b_enable)
+          /* Added BTA_AV_FEAT_NO_SCO_SSPD - this ensures that the BTA does not
+           * auto-suspend av streaming on AG events(SCO or Call). The suspend shall
+           * be initiated by the app/audioflinger layers */
+-         BTA_AvEnable(BTA_SEC_AUTHENTICATE, (BTA_AV_FEAT_RCTG | BTA_AV_FEAT_NO_SCO_SSPD),
+-                      bte_av_callback);
++         {
++             /* jbr [AC202]: AVRCP 1.3 metadata commands, unless switched off */
++             tBTA_AV_FEAT features = BTA_AV_FEAT_RCTG | BTA_AV_FEAT_NO_SCO_SSPD;
++             char value[PROPERTY_VALUE_MAX];
++             property_get("persist.bluetooth.avrcp13", value, "true");
++             if (strcmp(value, "false") != 0)
++                 features |= BTA_AV_FEAT_VENDOR;
++             BTA_AvEnable(BTA_SEC_AUTHENTICATE, features, bte_av_callback);
++         }
+          BTA_AvRegister(BTA_AV_CHNL_AUDIO, BTIF_AV_SERVICE_NAME, 0);
+      }
+      else {
+diff --git a/btif/src/btif_jbr.c b/btif/src/btif_jbr.c
+new file mode 100644
+index 0000000..fc93cd9
+--- /dev/null
++++ b/btif/src/btif_jbr.c
+@@ -0,0 +1,86 @@
++/* jbr [AC202]: AVRCP 1.3 metadata as raw vendor dependent frames (the PDUs are built in Java; this stack has no
++ * AVRC metadata builder or parser) and the security state of a link. */
++#include <hardware/bluetooth.h>
++#include <hardware/bt_jbr.h>
++
++#define LOG_TAG "BTIF_JBR"
++#include "btif_common.h"
++#include "bta_api.h"
++#include "bta_av_api.h"
++#include "avrc_defs.h"
++#include "btm_api.h"
++
++static btjbr_callbacks_t *jbr_callbacks = NULL;
++
++static bt_status_t init(btjbr_callbacks_t *callbacks)
++{
++    if (callbacks == NULL || callbacks->size < sizeof(btjbr_callbacks_t))
++        return BT_STATUS_PARM_INVALID;
++    jbr_callbacks = callbacks;
++    return BT_STATUS_SUCCESS;
++}
++
++static bt_status_t vendor_response(uint8_t handle, uint8_t label, uint8_t response, const uint8_t *data,
++        uint16_t len)
++{
++    if (data == NULL || len == 0 || len > BTJBR_MAX_PDU || handle >= BTA_AV_NUM_STRS + 2 || label > 0x0F)
++        return BT_STATUS_PARM_INVALID;
++    BTA_AvVendorRsp(handle, label, response, (UINT8 *)data, len, AVRC_CO_METADATA);
++    return BT_STATUS_SUCCESS;
++}
++
++static int get_link_flags(const bt_bdaddr_t *address)
++{
++    BD_ADDR bda;
++    UINT8 sec_flags = 0;
++    int flags;
++
++    if (address == NULL)
++        return 0;
++    memcpy(bda, address->address, BD_ADDR_LEN);
++    if (!BTM_IsAclConnectionUp(bda))
++        return 0;
++    flags = BTJBR_LINK_CONNECTED;
++    /* the stack clears both bits when the link goes down */
++    if (BTM_GetSecurityFlags(bda, &sec_flags)) {
++        if (sec_flags & BTM_SEC_FLAG_AUTHENTICATED) flags |= BTJBR_LINK_AUTHENTICATED;
++        if (sec_flags & BTM_SEC_FLAG_ENCRYPTED) flags |= BTJBR_LINK_ENCRYPTED;
++    }
++    return flags;
++}
++
++static void cleanup(void)
++{
++    jbr_callbacks = NULL;
++}
++
++static const btjbr_interface_t jbr_interface = {
++    sizeof(btjbr_interface_t),
++    init,
++    vendor_response,
++    get_link_flags,
++    cleanup,
++};
++
++const btjbr_interface_t *btif_jbr_get_interface(void)
++{
++    return &jbr_interface;
++}
++
++/* both in the btif task */
++void btif_jbr_rc_state(int connected)
++{
++    if (jbr_callbacks != NULL && jbr_callbacks->rc_state_cb != NULL)
++        jbr_callbacks->rc_state_cb(connected);
++}
++
++void btif_jbr_vendor_command(tBTA_AV_VENDOR *p)
++{
++    if (p->company_id == AVRC_CO_METADATA && p->p_data != NULL && p->len > 0 && p->len <= BTJBR_MAX_PDU
++            && jbr_callbacks != NULL && jbr_callbacks->vendor_command_cb != NULL) {
++        jbr_callbacks->vendor_command_cb(p->rc_handle, p->label, p->code, p->p_data, p->len);
++    } else if (p->p_data != NULL && p->len > 0 && p->len <= BTJBR_MAX_PDU) {
++        /* what BTA answered while vendor commands were not passed up */
++        BTA_AvVendorRsp(p->rc_handle, p->label, BTA_AV_RSP_NOT_IMPL, p->p_data, p->len, p->company_id);
++    }
++}
+diff --git a/btif/src/btif_rc.c b/btif/src/btif_rc.c
+index 68ddf5b..f4c1c27 100644
+--- a/btif/src/btif_rc.c
++++ b/btif/src/btif_rc.c
+@@ -101,6 +101,8 @@ static btif_rc_cb_t btif_rc_cb;
+ extern BOOLEAN btif_hf_call_terminated_recently();
+ extern BOOLEAN check_cod(const bt_bdaddr_t *remote_bdaddr, uint32_t cod);
+ extern BOOLEAN btif_av_is_connected(void);
++extern void btif_jbr_rc_state(int connected);                  /* jbr [AC202] */
++extern void btif_jbr_vendor_command(tBTA_AV_VENDOR *p);        /* jbr [AC202] */
+ 
+ /*****************************************************************************
+ **  Functions
+@@ -257,6 +259,8 @@ void handle_rc_connect (tBTA_AV_RC_OPEN *p_rc_open)
+     memcpy(btif_rc_cb.rc_addr, p_rc_open->peer_addr, sizeof(BD_ADDR));
+     btif_rc_cb.rc_connected = TRUE;
+     btif_rc_cb.rc_handle = p_rc_open->rc_handle;
++    if (p_rc_open->status == BTA_AV_SUCCESS)
++        btif_jbr_rc_state(1);   /* jbr [AC202] */
+ }
+ 
+ /***************************************************************************
+@@ -273,6 +277,7 @@ void handle_rc_disconnect (tBTA_AV_RC_CLOSE *p_rc_close)
+ 
+     btif_rc_cb.rc_handle = 0;
+     btif_rc_cb.rc_connected = FALSE;
++    btif_jbr_rc_state(0);   /* jbr [AC202] */
+     memset(btif_rc_cb.rc_addr, 0, sizeof(BD_ADDR));
+ #ifdef BTIF_RC_USE_UINPUT
+     close_uinput();
+@@ -426,6 +431,10 @@ void btif_rc_handler(tBTA_AV_EVT event, tBTA_AV *p_data)
+                                p_data->remote_cmd.key_state);
+             handle_rc_passthrough_cmd( (&p_data->remote_cmd) );
+         }break;
++        case BTA_AV_VENDOR_CMD_EVT:   /* jbr [AC202] */
++            btif_jbr_vendor_command(&p_data->vendor_cmd);
++            break;
++
+         default:
+             BTIF_TRACE_DEBUG0("Unhandled RC event");
+     }
+diff --git a/main/Android.mk b/main/Android.mk
+index 5ad7c2e..9f96e52 100644
+--- a/main/Android.mk
++++ b/main/Android.mk
+@@ -28,6 +28,7 @@ LOCAL_SRC_FILES += \
+     ../btif/src/btif_hf.c \
+     ../btif/src/btif_av.c \
+     ../btif/src/btif_rc.c \
++    ../btif/src/btif_jbr.c \
+     ../btif/src/btif_media_task.c \
+     ../btif/src/btif_hh.c \
+     ../btif/src/btif_hl.c \
+diff --git a/stack/avrc/avrc_sdp.c b/stack/avrc/avrc_sdp.c
+index 427894c..9844e59 100644
+--- a/stack/avrc/avrc_sdp.c
++++ b/stack/avrc/avrc_sdp.c
+@@ -22,6 +22,7 @@
+  *
+  ******************************************************************************/
+ #include <string.h>
++#include <cutils/properties.h>   /* jbr [AC202] */
+ 
+ #include "gki.h"
+ #include "avrc_api.h"
+@@ -212,7 +213,15 @@ UINT16 AVRC_AddRecord(UINT16 service_uuid, char *p_service_name,
+     result &= SDP_AddProtocolList(sdp_handle, AVRC_NUM_PROTO_ELEMS, (tSDP_PROTOCOL_ELEM *)avrc_proto_list);
+ 
+     /* add profile descriptor list   */
+-    result &= SDP_AddProfileDescriptorList(sdp_handle, UUID_SERVCLASS_AV_REMOTE_CONTROL, AVRC_REV_1_0);
++    /* jbr [AC202]: as target we answer the AVRCP 1.3 metadata commands, unless switched off */
++    {
++        char value[PROPERTY_VALUE_MAX];
++        UINT16 version = AVRC_REV_1_0;
++        property_get("persist.bluetooth.avrcp13", value, "true");
++        if (service_uuid == UUID_SERVCLASS_AV_REM_CTRL_TARGET && strcmp(value, "false") != 0)
++            version = AVRC_REV_1_3;
++        result &= SDP_AddProfileDescriptorList(sdp_handle, UUID_SERVCLASS_AV_REMOTE_CONTROL, version);
++    }
+ 
+     /* add supported categories */
+     p = temp;
+-- 
+2.56.1
+

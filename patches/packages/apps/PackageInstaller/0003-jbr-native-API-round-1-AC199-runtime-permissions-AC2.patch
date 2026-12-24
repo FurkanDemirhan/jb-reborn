@@ -1,0 +1,242 @@
+From 420d3c35b595da6c97d8a3c6e743288975aa4bce Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 24 Dec 2026 23:06:56 +0300
+Subject: [PATCH] jbr: native API round 1 (AC199), runtime permissions (AC200),
+ Smart Lock and AVRCP 1.3 (AC202)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ia11d2ee1ce86c5bfaec98d228bb6a258df0e5e8a
+---
+ AndroidManifest.xml                           |   7 +
+ .../JbrGrantPermissionsActivity.java          | 194 ++++++++++++++++++
+ 2 files changed, 201 insertions(+)
+ create mode 100644 src/com/android/packageinstaller/JbrGrantPermissionsActivity.java
+
+diff --git a/AndroidManifest.xml b/AndroidManifest.xml
+index f572a6e..0c8bef7 100644
+--- a/AndroidManifest.xml
++++ b/AndroidManifest.xml
+@@ -12,6 +12,7 @@
+     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
+     <uses-permission android:name="android.permission.MANAGE_USERS" />
+     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" /><!-- jbr [compat API 26]: per-app install list -->
++    <uses-permission android:name="android.permission.GRANT_REVOKE_PERMISSIONS" /><!-- jbr [AC200] -->
+     <application android:label="@string/app_name"
+             android:allowBackup="false"
+             android:theme="@android:style/Theme.DeviceDefault.DialogWhenLarge.NoActionBar">
+@@ -47,6 +48,12 @@
+                 <data android:scheme="package" />
+             </intent-filter>
+         </activity>
++        <!-- jbr [AC200]: Activity.requestPermissions; acts only for the activity that started it for a result. -->
++        <activity android:name=".JbrGrantPermissionsActivity"
++                android:theme="@android:style/Theme.Translucent.NoTitleBar"
++                android:configChanges="orientation|keyboardHidden|screenSize"
++                android:excludeFromRecents="true"
++                android:exported="true" />
+         <activity android:name=".InstallAppProgress"
+                 android:configChanges="orientation|keyboardHidden|screenSize">
+         </activity>
+diff --git a/src/com/android/packageinstaller/JbrGrantPermissionsActivity.java b/src/com/android/packageinstaller/JbrGrantPermissionsActivity.java
+new file mode 100644
+index 0000000..cf69c53
+--- /dev/null
++++ b/src/com/android/packageinstaller/JbrGrantPermissionsActivity.java
+@@ -0,0 +1,194 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package com.android.packageinstaller;
++
++import android.app.Activity;
++import android.app.AlertDialog;
++import android.app.AppGlobals;
++import android.content.DialogInterface;
++import android.content.Intent;
++import android.content.pm.ApplicationInfo;
++import android.content.pm.IPackageManager;
++import android.content.pm.PackageInfo;
++import android.content.pm.PackageManager;
++import android.os.Bundle;
++import android.os.UserHandle;
++import android.util.Log;
++import android.widget.CheckBox;
++import android.widget.CompoundButton;
++import android.widget.FrameLayout;
++
++import com.android.internal.app.JbrAppPerms;
++
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.List;
++
++/**
++ * jbr [AC200]: the dialog behind Activity.requestPermissions, one per permission group. It only ever acts for the activity
++ * that started it for a result (getCallingPackage), never for a package named in the intent, and ignores touches while
++ * another window covers it. Back does nothing, as on Android.
++ * shortcut: English-only literal strings, as in JbrSettings.
++ */
++public class JbrGrantPermissionsActivity extends Activity {
++    private static final String TAG = "JbrGrantPermissions";
++    private static final String NAMES = "android.content.pm.extra.REQUEST_PERMISSIONS_NAMES";
++    private static final String QUEUE = "queue";
++
++    private final IPackageManager mPm = AppGlobals.getPackageManager();
++    private String mCaller;
++    private CharSequence mLabel;
++    private String[] mNames;
++    private ArrayList<String> mQueue;   // groups still to ask
++    private AlertDialog mDialog;
++
++    @Override
++    protected void onCreate(Bundle saved) {
++        super.onCreate(saved);
++        mCaller = getCallingPackage();
++        mNames = getIntent().getStringArrayExtra(NAMES);
++        if (mCaller == null || mNames == null) {
++            finish();
++            return;
++        }
++        try {
++            final PackageInfo info = getPackageManager().getPackageInfo(mCaller, PackageManager.GET_PERMISSIONS);
++            final ApplicationInfo app = info.applicationInfo;
++            if (app.targetSdkVersion < 23) {   // cancelled: the app gets empty arrays
++                finish();
++                return;
++            }
++            // chosen by the app: one line, not long enough to push the question away
++            final String label = app.loadLabel(getPackageManager()).toString().replaceAll("[\\s\\p{C}]+", " ").trim();
++            mLabel = label.length() == 0 ? mCaller : label.length() > 60 ? label.substring(0, 60) + "\u2026" : label;
++            mQueue = saved != null ? saved.getStringArrayList(QUEUE) : null;
++            if (mQueue == null) mQueue = groupsToAsk(info.requestedPermissions);
++        } catch (Exception e) {
++            Log.w(TAG, "cannot ask for " + mCaller, e);
++            finish();
++            return;
++        }
++        ask();
++    }
++
++    private ArrayList<String> groupsToAsk(String[] requested) throws Exception {
++        final ArrayList<String> queue = new ArrayList<String>();
++        if (requested == null) return queue;
++        final List<String> declared = Arrays.asList(requested);
++        final PackageManager pm = getPackageManager();
++        for (String name : mNames) {
++            final String group = JbrAppPerms.runtimeGroup(name);
++            if (group == null || queue.contains(group) || !declared.contains(name)
++                    || pm.checkPermission(name, mCaller) == PackageManager.PERMISSION_GRANTED) {
++                continue;
++            }
++            try {
++                pm.getPermissionInfo(name, 0);
++            } catch (PackageManager.NameNotFoundException e) {
++                continue;   // unknown to this system: stays denied
++            }
++            final int state = mPm.jbrGetPermissionState(mCaller, group, UserHandle.myUserId());
++            if (state == JbrAppPerms.STATE_ASK || state == JbrAppPerms.STATE_DENIED) queue.add(group);
++        }
++        return queue;
++    }
++
++    private void ask() {
++        if (mQueue.isEmpty()) {
++            setResult(RESULT_OK, new Intent().putExtra(NAMES, mNames));
++            finish();
++            return;
++        }
++        final String group = mQueue.get(0);
++        final boolean askedBefore;
++        try {
++            askedBefore = mPm.jbrGetPermissionState(mCaller, group, UserHandle.myUserId()) == JbrAppPerms.STATE_DENIED;
++        } catch (Exception e) {
++            finish();
++            return;
++        }
++        final AlertDialog.Builder builder = new AlertDialog.Builder(this, AlertDialog.THEME_HOLO_DARK);
++        // the builder's context has the Holo theme, this translucent activity does not
++        final CheckBox never = askedBefore ? new CheckBox(builder.getContext()) : null;
++        builder.setTitle(mLabel)
++                .setMessage("Allow " + mLabel + " to " + question(group) + "?")
++                .setCancelable(false)
++                .setPositiveButton("Allow", new DialogInterface.OnClickListener() {
++                    @Override
++                    public void onClick(DialogInterface d, int which) {
++                        answer(group, JbrAppPerms.STATE_GRANTED);
++                    }
++                })
++                .setNegativeButton("Deny", new DialogInterface.OnClickListener() {
++                    @Override
++                    public void onClick(DialogInterface d, int which) {
++                        answer(group, never != null && never.isChecked()
++                                ? JbrAppPerms.STATE_DENIED_FOREVER : JbrAppPerms.STATE_DENIED);
++                    }
++                });
++        if (never != null) {
++            never.setText("Don't ask again");
++            final FrameLayout frame = new FrameLayout(this);
++            final int pad = (int) (16 * getResources().getDisplayMetrics().density);
++            frame.setPadding(pad, 0, pad, 0);
++            frame.addView(never);
++            builder.setView(frame);
++        }
++        mDialog = builder.create();
++        mDialog.show();
++        // no overlay may sit on top while the user taps
++        mDialog.getWindow().getDecorView().setFilterTouchesWhenObscured(true);
++        if (never != null) {
++            never.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
++                @Override
++                public void onCheckedChanged(CompoundButton button, boolean checked) {
++                    mDialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(!checked);
++                }
++            });
++        }
++    }
++
++    private void answer(String group, int state) {
++        try {
++            mPm.jbrSetPermissionState(mCaller, group, state, UserHandle.myUserId());
++        } catch (Exception e) {
++            Log.e(TAG, "cannot set " + group + " of " + mCaller, e);
++        }
++        mQueue.remove(group);
++        ask();
++    }
++
++    private static String question(String group) {
++        if (JbrAppPerms.CALENDAR.equals(group)) return "access your calendar";
++        if (JbrAppPerms.CALL_LOG.equals(group)) return "access your phone call logs";
++        if (JbrAppPerms.CAMERA.equals(group)) return "take pictures and record video";
++        if (JbrAppPerms.CONTACTS.equals(group)) return "access your contacts";
++        if (JbrAppPerms.LOCATION.equals(group)) return "access this device's location";
++        if (JbrAppPerms.MICROPHONE.equals(group)) return "record audio";
++        if (JbrAppPerms.PHONE.equals(group)) return "make and manage phone calls";
++        if (JbrAppPerms.SENSORS.equals(group)) return "access sensor data about your body and activity";
++        if (JbrAppPerms.SMS.equals(group)) return "send and view SMS messages";
++        return "access photos, media and files on your device";
++    }
++
++    @Override
++    protected void onSaveInstanceState(Bundle out) {
++        super.onSaveInstanceState(out);
++        out.putStringArrayList(QUEUE, mQueue);
++    }
++
++    @Override
++    public void onBackPressed() {
++    }
++
++    @Override
++    protected void onDestroy() {
++        if (mDialog != null) mDialog.dismiss();
++        super.onDestroy();
++    }
++}
+-- 
+2.56.1
+

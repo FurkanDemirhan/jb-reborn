@@ -891,3 +891,6 @@ New methods in `IInputMethodManager.aidl` must also be added to `frameworks/base
 
 ### 2026-12-24 — r132: api-stubs error 110 "hidden type"
 A new public method or class whose types are `@hide` (Image, BitmapParams) needs `@hide` itself. A stage's javac check does not run doclava.
+
+### 2026-12-25 — r134: libmediaplayerservice does not link
+`GraphicBuffer::lock/unlock` need `libui` in LOCAL_SHARED_LIBRARIES (a stage's object-file check does not link). Stopping a chain: kill `chain.sh` AND `scripts/art/build-device-image.sh`, then its container; the latter retries `make` three times and would write into the same out volume as the next chain.

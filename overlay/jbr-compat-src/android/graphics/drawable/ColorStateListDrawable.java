@@ -24,6 +24,7 @@ public class ColorStateListDrawable extends android.graphics.drawable.Drawable i
     /** Android 10 default: a ColorStateList of colour 0 when none was set. */
     public android.content.res.ColorStateList getColorStateList() { return mJbrColorStateList != null ? mJbrColorStateList : android.content.res.ColorStateList.valueOf(0); }
     public int getOpacity() {
+        if (mJbrColorFilter != null) return android.graphics.PixelFormat.TRANSLUCENT;   // jbr [AC204]
         int alpha = android.graphics.Color.alpha(mJbrColorStateList != null ? mJbrColorStateList.getDefaultColor() : 0);
         return alpha == 255 ? android.graphics.PixelFormat.OPAQUE : alpha == 0 ? android.graphics.PixelFormat.TRANSPARENT : android.graphics.PixelFormat.TRANSLUCENT;
     }

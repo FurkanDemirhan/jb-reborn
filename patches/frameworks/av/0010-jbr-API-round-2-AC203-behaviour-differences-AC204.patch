@@ -1,0 +1,324 @@
+From 174c8becc659bb98a57370932d1e92d439c7071f Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 24 Dec 2026 23:41:16 +0300
+Subject: [PATCH] jbr: API round 2 (AC203), behaviour differences (AC204)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I8d329a3f489d1c4fae8503797e50ff5ad15d90f6
+---
+ include/media/stagefright/MediaCodec.h |   2 +
+ media/libstagefright/ACodec.cpp        |  15 ++-
+ media/libstagefright/MediaCodec.cpp    |  22 ++++
+ media/mtp/MtpDevice.cpp                | 174 ++++++++++++++++---------
+ media/mtp/MtpDevice.h                  |  10 ++
+ 5 files changed, 159 insertions(+), 64 deletions(-)
+
+diff --git a/include/media/stagefright/MediaCodec.h b/include/media/stagefright/MediaCodec.h
+index 2453914..b9d0398 100644
+--- a/include/media/stagefright/MediaCodec.h
++++ b/include/media/stagefright/MediaCodec.h
+@@ -99,6 +99,8 @@ struct MediaCodec : public AHandler {
+             int64_t timeoutUs = 0ll);
+ 
+     status_t renderOutputBufferAndRelease(size_t index);
++    // jbr [AC203]: the frame carries this timestamp (non-virtual)
++    status_t renderOutputBufferAndRelease(size_t index, int64_t timestampNs);
+     status_t releaseOutputBuffer(size_t index);
+ 
+     status_t getOutputFormat(sp<AMessage> *format) const;
+diff --git a/media/libstagefright/ACodec.cpp b/media/libstagefright/ACodec.cpp
+index 0c2f6b7..0bb05fc 100644
+--- a/media/libstagefright/ACodec.cpp
++++ b/media/libstagefright/ACodec.cpp
+@@ -3001,11 +3001,20 @@ void ACodec::BaseState::onOutputBufferDrained(const sp<AMessage> &msg) {
+     if (mCodec->mNativeWindow != NULL
+             && msg->findInt32("render", &render) && render != 0) {
+         // The client wants this buffer to be rendered.
++        int64_t timestampNs;   // jbr [AC203]: the window keeps it until reset, so reset after queueing
++        bool timed = msg->findInt64("timestampNs", &timestampNs);
++        if (timed) {
++            native_window_set_buffers_timestamp(mCodec->mNativeWindow.get(), timestampNs);
++        }
+ 
+-        status_t err;
+-        if ((err = mCodec->mNativeWindow->queueBuffer(
++        status_t err = mCodec->mNativeWindow->queueBuffer(
+                     mCodec->mNativeWindow.get(),
+-                    info->mGraphicBuffer.get(), -1)) == OK) {
++                    info->mGraphicBuffer.get(), -1);
++        if (timed) {
++            native_window_set_buffers_timestamp(
++                    mCodec->mNativeWindow.get(), NATIVE_WINDOW_TIMESTAMP_AUTO);
++        }
++        if (err == OK) {
+             info->mStatus = BufferInfo::OWNED_BY_NATIVE_WINDOW;
+         } else {
+             mCodec->signalError(OMX_ErrorUndefined, err);
+diff --git a/media/libstagefright/MediaCodec.cpp b/media/libstagefright/MediaCodec.cpp
+index 77a728e..91a74f6 100644
+--- a/media/libstagefright/MediaCodec.cpp
++++ b/media/libstagefright/MediaCodec.cpp
+@@ -280,6 +280,16 @@ status_t MediaCodec::renderOutputBufferAndRelease(size_t index) {
+     return PostAndAwaitResponse(msg, &response);
+ }
+ 
++status_t MediaCodec::renderOutputBufferAndRelease(size_t index, int64_t timestampNs) {
++    sp<AMessage> msg = new AMessage(kWhatReleaseOutputBuffer, id());
++    msg->setSize("index", index);
++    msg->setInt32("render", true);
++    msg->setInt64("timestampNs", timestampNs);
++
++    sp<AMessage> response;
++    return PostAndAwaitResponse(msg, &response);
++}
++
+ status_t MediaCodec::releaseOutputBuffer(size_t index) {
+     sp<AMessage> msg = new AMessage(kWhatReleaseOutputBuffer, id());
+     msg->setSize("index", index);
+@@ -1461,10 +1471,22 @@ status_t MediaCodec::onReleaseOutputBuffer(const sp<AMessage> &msg) {
+ 
+     if (render) {
+         info->mNotify->setInt32("render", true);
++        int64_t timestampNs;
++        bool timed = msg->findInt64("timestampNs", &timestampNs);
++        if (timed) {
++            info->mNotify->setInt64("timestampNs", timestampNs);
++        }
+ 
+         if (mSoftRenderer != NULL) {
++            if (timed) {
++                native_window_set_buffers_timestamp(mNativeWindow.get(), timestampNs);
++            }
+             mSoftRenderer->render(
+                     info->mData->data(), info->mData->size(), NULL);
++            if (timed) {
++                native_window_set_buffers_timestamp(
++                        mNativeWindow.get(), NATIVE_WINDOW_TIMESTAMP_AUTO);
++            }
+         }
+     }
+ 
+diff --git a/media/mtp/MtpDevice.cpp b/media/mtp/MtpDevice.cpp
+index d672dff..f435b4e 100644
+--- a/media/mtp/MtpDevice.cpp
++++ b/media/mtp/MtpDevice.cpp
+@@ -417,6 +417,7 @@ MtpObjectHandle MtpDevice::sendObjectInfo(MtpObjectInfo* info) {
+     mRequest.setParameter(1, info->mStorageID);
+     mRequest.setParameter(2, info->mParent);
+ 
++    mData.reset();   // jbr [AC203]
+     mData.putUInt32(info->mStorageID);
+     mData.putUInt16(info->mFormat);
+     mData.putUInt16(info->mProtectionStatus);
+@@ -572,6 +573,116 @@ MtpProperty* MtpDevice::getObjectPropDesc(MtpObjectProperty code, MtpObjectForma
+     return NULL;
+ }
+ 
++// jbr [AC203]: data phase of a GetObject-like operation, after readDataHeader()
++bool MtpDevice::transferData(uint32_t remaining,
++        bool (* callback)(void* data, int offset, int length, void* clientData),
++        void* clientData) {
++    int offset = 0;
++
++    int initialDataLength = 0;
++    void* initialData = mData.getData(initialDataLength);
++    if (initialData) {
++        if (initialDataLength > 0 && (uint32_t)initialDataLength > remaining) {   // jbr [AC203]: device sent more
++            free(initialData);
++            return false;
++        }
++        if (initialDataLength > 0) {
++            if (!callback(initialData, 0, initialDataLength, clientData)) {
++                free(initialData);
++                return false;
++            }
++            remaining -= initialDataLength;
++            offset += initialDataLength;
++        }
++        free(initialData);
++    }
++
++    // USB reads greater than 16K don't work
++    char buffer1[16384], buffer2[16384];
++    mRequestIn1->buffer = buffer1;
++    mRequestIn2->buffer = buffer2;
++    struct usb_request* req = mRequestIn1;
++    void* writeBuffer = NULL;
++    int writeLength = 0;
++
++    while (remaining > 0 || writeBuffer) {
++        if (remaining > 0) {
++            // queue up a read request
++            req->buffer_length = (remaining > sizeof(buffer1) ? sizeof(buffer1) : remaining);
++            if (mData.readDataAsync(req)) {
++                ALOGE("readDataAsync failed");
++                return false;
++            }
++        } else {
++            req = NULL;
++        }
++
++        if (writeBuffer) {
++            // write previous buffer
++            if (!callback(writeBuffer, offset, writeLength, clientData)) {
++                ALOGE("write failed");
++                // wait for pending read before failing
++                if (req)
++                    mData.readDataWait(mDevice);
++                return false;
++            }
++            offset += writeLength;
++            writeBuffer = NULL;
++        }
++
++        // wait for read to complete
++        if (req) {
++            int read = mData.readDataWait(mDevice);
++            if (read < 0)
++                return false;
++
++            if (read > 0) {
++                writeBuffer = req->buffer;
++                writeLength = read;
++                remaining -= read;
++                req = (req == mRequestIn1 ? mRequestIn2 : mRequestIn1);
++            } else {
++                writeBuffer = NULL;
++            }
++        }
++    }
++    return true;
++}
++
++// jbr [AC203]: GetPartialObject (32 bit offset) or the Android 64 bit extension
++bool MtpDevice::readPartialObject(MtpObjectHandle handle, uint64_t offset, uint32_t size,
++        bool is64, bool (* callback)(void* data, int offset, int length, void* clientData),
++        void* clientData, uint32_t* outLength) {
++    Mutex::Autolock autoLock(mMutex);
++
++    mRequest.reset();
++    mRequest.setParameter(1, handle);
++    mRequest.setParameter(2, (uint32_t)offset);
++    if (is64) {
++        mRequest.setParameter(3, (uint32_t)(offset >> 32));
++        mRequest.setParameter(4, size);
++    } else {
++        mRequest.setParameter(3, size);
++    }
++    if (!sendRequest(is64 ? MTP_OPERATION_GET_PARTIAL_OBJECT_64 : MTP_OPERATION_GET_PARTIAL_OBJECT)
++            || !mData.readDataHeader(mRequestIn1)) {
++        return false;
++    }
++    uint32_t length = mData.getContainerLength();
++    if (length < MTP_CONTAINER_HEADER_SIZE || length - MTP_CONTAINER_HEADER_SIZE > size) {
++        return false;
++    }
++    length -= MTP_CONTAINER_HEADER_SIZE;
++    if (!transferData(length, callback, clientData)) {
++        return false;
++    }
++    if (readResponse() != MTP_RESPONSE_OK) {
++        return false;
++    }
++    *outLength = length;
++    return true;
++}
++
+ bool MtpDevice::readObject(MtpObjectHandle handle,
+         bool (* callback)(void* data, int offset, int length, void* clientData),
+         int objectSize, void* clientData) {
+@@ -592,67 +703,8 @@ bool MtpDevice::readObject(MtpObjectHandle handle,
+         uint32_t remaining = length;
+         int offset = 0;
+ 
+-        int initialDataLength = 0;
+-        void* initialData = mData.getData(initialDataLength);
+-        if (initialData) {
+-            if (initialDataLength > 0) {
+-                if (!callback(initialData, 0, initialDataLength, clientData))
+-                    goto fail;
+-                remaining -= initialDataLength;
+-                offset += initialDataLength;
+-            }
+-            free(initialData);
+-        }
+-
+-        // USB reads greater than 16K don't work
+-        char buffer1[16384], buffer2[16384];
+-        mRequestIn1->buffer = buffer1;
+-        mRequestIn2->buffer = buffer2;
+-        struct usb_request* req = mRequestIn1;
+-        void* writeBuffer = NULL;
+-        int writeLength = 0;
+-
+-        while (remaining > 0 || writeBuffer) {
+-            if (remaining > 0) {
+-                // queue up a read request
+-                req->buffer_length = (remaining > sizeof(buffer1) ? sizeof(buffer1) : remaining);
+-                if (mData.readDataAsync(req)) {
+-                    ALOGE("readDataAsync failed");
+-                    goto fail;
+-                }
+-            } else {
+-                req = NULL;
+-            }
+-
+-            if (writeBuffer) {
+-                // write previous buffer
+-                if (!callback(writeBuffer, offset, writeLength, clientData)) {
+-                    ALOGE("write failed");
+-                    // wait for pending read before failing
+-                    if (req)
+-                        mData.readDataWait(mDevice);
+-                    goto fail;
+-                }
+-                offset += writeLength;
+-                writeBuffer = NULL;
+-            }
+-
+-            // wait for read to complete
+-            if (req) {
+-                int read = mData.readDataWait(mDevice);
+-                if (read < 0)
+-                    goto fail;
+-
+-                if (read > 0) {
+-                    writeBuffer = req->buffer;
+-                    writeLength = read;
+-                    remaining -= read;
+-                    req = (req == mRequestIn1 ? mRequestIn2 : mRequestIn1);
+-                } else {
+-                    writeBuffer = NULL;
+-                }
+-            }
+-        }
++        if (!transferData(remaining, callback, clientData))
++            goto fail;
+ 
+         MtpResponseCode response = readResponse();
+         if (response == MTP_RESPONSE_OK)
+diff --git a/media/mtp/MtpDevice.h b/media/mtp/MtpDevice.h
+index b69203e..04849de 100644
+--- a/media/mtp/MtpDevice.h
++++ b/media/mtp/MtpDevice.h
+@@ -59,7 +59,17 @@ private:
+     // to ensure only one MTP transaction at a time
+     Mutex                   mMutex;
+ 
++    bool                    transferData(uint32_t remaining,
++                                    bool (* callback)(void* data, int offset, int length, void* clientData),
++                                    void* clientData);
++
+ public:
++    // jbr [AC203]
++    bool                    readPartialObject(MtpObjectHandle handle, uint64_t offset, uint32_t size,
++                                    bool is64,
++                                    bool (* callback)(void* data, int offset, int length, void* clientData),
++                                    void* clientData, uint32_t* outLength);
++
+                             MtpDevice(struct usb_device* device, int interface,
+                                     const struct usb_endpoint_descriptor *ep_in,
+                                     const struct usb_endpoint_descriptor *ep_out,
+-- 
+2.56.1
+

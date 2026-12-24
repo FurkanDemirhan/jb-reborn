@@ -1,0 +1,2979 @@
+From 00db4bc8c8ba2402cbff021eac28ce7e5a7d1fb5 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 24 Dec 2026 23:06:55 +0300
+Subject: [PATCH] jbr: native API round 1 (AC199), runtime permissions (AC200),
+ Smart Lock and AVRCP 1.3 (AC202)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ie0a03a05b7ed32f052030082723518675ac82086
+---
+ core/java/android/app/Activity.java           |  83 +++-
+ .../android/app/ActivityManagerNative.java    |  24 ++
+ core/java/android/app/ContextImpl.java        |  12 +
+ core/java/android/app/Fragment.java           |   3 +-
+ core/java/android/app/IActivityManager.java   |   4 +
+ core/java/android/app/KeyguardManager.java    |   4 +-
+ .../android/bluetooth/BluetoothDevice.java    |  15 +
+ core/java/android/bluetooth/IBluetooth.aidl   |   3 +
+ core/java/android/content/Context.java        |   5 +-
+ core/java/android/content/ContextWrapper.java |   5 +
+ .../android/content/pm/IPackageManager.aidl   |   6 +
+ .../android/content/pm/PackageParser.java     |  11 +
+ .../hardware/usb/UsbDeviceConnection.java     |  15 +-
+ core/java/android/media/ImageWriter.java      | 358 +++++++++++++++++-
+ core/java/android/opengl/EGLExt.java          |   5 +-
+ .../telephony/SubscriptionManager.java        |  53 ++-
+ .../com/android/internal/app/JbrAppPerms.java |  62 +++
+ .../com/android/internal/util/JbrAvrcp.java   | 208 ++++++++++
+ .../com/android/internal/widget/JbrTrust.java | 117 ++++++
+ core/jni/android/graphics/SurfaceTexture.cpp  |  14 +
+ .../android_hardware_UsbDeviceConnection.cpp  |  34 ++
+ core/jni/android_opengl_EGL15.cpp             |  24 +-
+ graphics/java/android/graphics/Bitmap.java    |  77 +++-
+ .../java/android/graphics/SurfaceTexture.java |   6 +-
+ jbr-compat-classes.list                       |   2 +
+ media/java/android/media/AudioService.java    |   2 +
+ .../android/media/MediaMetadataRetriever.java |  64 +++-
+ media/java/android/media/MediaRecorder.java   |   8 +-
+ media/jni/android_media_ImageReader.cpp       | 164 +++++++-
+ media/jni/android_media_MediaRecorder.cpp     |  18 +
+ .../internal/policy/impl/GlobalActions.java   |   4 +-
+ .../policy/impl/keyguard/JbrTrustMonitor.java | 208 ++++++++++
+ .../impl/keyguard/KeyguardHostView.java       |   5 +
+ .../impl/keyguard/KeyguardSecurityModel.java  |   5 +
+ .../impl/keyguard/KeyguardViewMediator.java   |  19 +
+ .../server/am/ActivityManagerService.java     |  40 +-
+ .../server/pm/JbrRuntimePermissions.java      | 223 +++++++++++
+ .../server/pm/PackageManagerService.java      | 218 ++++++++++-
+ .../android/telephony/SignalStrength.java     |  38 +-
+ 39 files changed, 2088 insertions(+), 78 deletions(-)
+ create mode 100644 core/java/com/android/internal/util/JbrAvrcp.java
+ create mode 100644 core/java/com/android/internal/widget/JbrTrust.java
+ create mode 100644 policy/src/com/android/internal/policy/impl/keyguard/JbrTrustMonitor.java
+ create mode 100644 services/java/com/android/server/pm/JbrRuntimePermissions.java
+
+diff --git a/core/java/android/app/Activity.java b/core/java/android/app/Activity.java
+index 1b103f88..80d0bcd8 100644
+--- a/core/java/android/app/Activity.java
++++ b/core/java/android/app/Activity.java
+@@ -925,6 +925,7 @@ public class Activity extends ContextThemeWrapper
+             android.os.PersistableBundle outPersistentState) {
+         onSaveInstanceState(outState, outPersistentState);
+         saveManagedDialogs(outState);
++        if (mJbrPermissionRequest) outState.putBoolean(JBR_PERMISSIONS_PENDING, true);   // jbr [AC200]
+     }
+ 
+     final void performRestoreInstanceState(Bundle savedInstanceState) {
+@@ -1167,6 +1168,7 @@ public class Activity extends ContextThemeWrapper
+     final void performSaveInstanceState(Bundle outState) {
+         onSaveInstanceState(outState);
+         saveManagedDialogs(outState);
++        if (mJbrPermissionRequest) outState.putBoolean(JBR_PERMISSIONS_PENDING, true);   // jbr [AC200]
+         if (DEBUG_LIFECYCLE) Slog.v(TAG, "onSaveInstanceState " + this + ": " + outState);
+     }
+ 
+@@ -5139,6 +5141,7 @@ public class Activity extends ContextThemeWrapper
+     }
+ 
+     final void performCreate(Bundle icicle) {
++        mJbrPermissionRequest = icicle != null && icicle.getBoolean(JBR_PERMISSIONS_PENDING, false);   // jbr [AC200]
+         onCreate(icicle);
+         mVisibleFromClient = !mWindow.getWindowStyle().getBoolean(
+                 com.android.internal.R.styleable.Window_windowNoDisplay, false);
+@@ -5337,6 +5340,10 @@ public class Activity extends ContextThemeWrapper
+         mFragments.noteStateNotSaved();
+         if (android.view.autofill.AutofillManager.JBR_AUTH_WHO.equals(who)) {   // jbr [compat API 26]
+             jbrAutofillManager().jbrOnAuthenticationResult(requestCode, resultCode, data);
++        } else if (who != null && who.startsWith(JBR_PERMISSIONS_WHO)) {   // jbr [AC200]
++            mJbrPermissionRequest = false;
++            jbrPermissionsResult(who.substring(JBR_PERMISSIONS_WHO.length()), requestCode,
++                    resultCode == RESULT_OK && data != null ? data.getStringArrayExtra(JBR_PERMISSIONS_NAMES) : null);
+         } else if (who == null) {
+             onActivityResult(requestCode, resultCode, data);
+         } else {
+@@ -5352,6 +5359,7 @@ public class Activity extends ContextThemeWrapper
+     }
+ 
+     public final void requestPermissions(final String[] permissions, final int requestCode) {
++        if (jbrRequestRuntimePermissions(null, permissions, requestCode)) return;   // jbr [AC200]
+         final int[] results = new int[permissions == null ? 0 : permissions.length];
+         for (int i = 0; i < results.length; i++) {
+             results[i] = checkPermission(permissions[i], android.os.Process.myPid(), android.os.Process.myUid());
+@@ -5364,7 +5372,80 @@ public class Activity extends ContextThemeWrapper
+     }
+ 
+     public boolean shouldShowRequestPermissionRationale(String permission) {
+-        return false;
++        return com.android.internal.app.JbrAppPerms.shouldShowRationale(getPackageName(), permission);   // jbr [AC200]
++    }
++
++    // jbr [AC200]: opt-in runtime permissions
++    private static final String JBR_PERMISSIONS_WHO = "@android:requestPermissions:";
++    private static final String JBR_PERMISSIONS_PENDING = "android:hasCurrentPermissionsRequest";
++    private static final String JBR_PERMISSIONS_NAMES = "android.content.pm.extra.REQUEST_PERMISSIONS_NAMES";
++    private boolean mJbrPermissionRequest;
++
++    /**
++     * jbr [AC200]: asks with the system dialog, as Android 10 does. False (nothing done) when the feature is off or there
++     * is nothing to ask for: the caller then answers at once, as before.
++     */
++    boolean jbrRequestRuntimePermissions(final Fragment fragment, String[] permissions, final int requestCode) {
++        try {
++            if (!android.app.AppGlobals.getPackageManager().jbrRuntimePermissionsEnabled()) return false;
++        } catch (Exception e) {
++            return false;
++        }
++        if (getApplicationInfo().targetSdkVersion < 23) {   // Android 10: empty arrays, as for a cancelled request
++            mHandler.post(new Runnable() {
++                public void run() {
++                    jbrPermissionsResult(fragment == null ? "" : fragment.mWho, requestCode, null);
++                }
++            });
++            return true;
++        }
++        // shortcut: an activity embedded in a TabActivity or ActivityGroup is answered without a dialog
++        if (permissions == null || mParent != null || requestCode < 0) return false;
++        // only when something was taken from this app: others are answered at once and never see a pause
++        boolean missing = false;
++        try {
++            for (String permission : permissions) {
++                final String group = com.android.internal.app.JbrAppPerms.runtimeGroup(permission);
++                missing |= group != null && checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED
++                        && android.app.AppGlobals.getPackageManager().jbrGetPermissionState(getPackageName(), group,
++                                android.os.UserHandle.myUserId())
++                                != com.android.internal.app.JbrAppPerms.STATE_UNMANAGED;
++            }
++        } catch (android.os.RemoteException e) {
++            return false;
++        }
++        if (!missing) return false;
++        if (mJbrPermissionRequest) {   // one request at a time
++            jbrPermissionsResult(fragment == null ? "" : fragment.mWho, requestCode, null);
++            return true;
++        }
++        final Intent intent = new Intent().setClassName("com.android.packageinstaller",
++                "com.android.packageinstaller.JbrGrantPermissionsActivity");
++        intent.putExtra(JBR_PERMISSIONS_NAMES, permissions);
++        final Fragment who = new Fragment();   // only carries the result "who"
++        who.mWho = JBR_PERMISSIONS_WHO + (fragment == null ? "" : fragment.mWho);
++        try {
++            startActivityFromFragment(who, intent, requestCode);
++        } catch (android.content.ActivityNotFoundException e) {
++            return false;
++        }
++        mJbrPermissionRequest = true;
++        return true;
++    }
++
++    /** jbr [AC200]: names null = cancelled. */
++    private void jbrPermissionsResult(String fragmentWho, int requestCode, String[] names) {
++        if (names == null) names = new String[0];
++        final int[] results = new int[names.length];
++        for (int i = 0; i < names.length; i++) {
++            results[i] = names[i] == null ? PackageManager.PERMISSION_DENIED : checkSelfPermission(names[i]);
++        }
++        if (fragmentWho == null || fragmentWho.length() == 0) {
++            onRequestPermissionsResult(requestCode, names, results);
++        } else {
++            final Fragment fragment = mFragments.findFragmentByWho(fragmentWho);
++            if (fragment != null) fragment.onRequestPermissionsResult(requestCode, names, results);
++        }
+     }
+ 
+     /** jbr [compat API 29]: delegates to the application-wide registration. */
+diff --git a/core/java/android/app/ActivityManagerNative.java b/core/java/android/app/ActivityManagerNative.java
+index f1fce8e8..5c0022ac 100644
+--- a/core/java/android/app/ActivityManagerNative.java
++++ b/core/java/android/app/ActivityManagerNative.java
+@@ -1063,6 +1063,16 @@ public abstract class ActivityManagerNative extends Binder implements IActivityM
+             return true;
+         }
+         
++        case REVOKE_URI_PERMISSION_FOR_PACKAGE_TRANSACTION: {   // jbr [AC199]
++            data.enforceInterface(IActivityManager.descriptor);
++            IApplicationThread app = ApplicationThreadNative.asInterface(data.readStrongBinder());
++            String targetPackage = data.readString();
++            Uri uri = Uri.CREATOR.createFromParcel(data);
++            revokeUriPermissionForPackage(app, targetPackage, uri, data.readInt());
++            reply.writeNoException();
++            return true;
++        }
++
+         case SHOW_WAITING_FOR_DEBUGGER_TRANSACTION: {
+             data.enforceInterface(IActivityManager.descriptor);
+             IBinder b = data.readStrongBinder();
+@@ -3268,6 +3278,20 @@ class ActivityManagerProxy implements IActivityManager
+         data.recycle();
+         reply.recycle();
+     }
++    public void revokeUriPermissionForPackage(IApplicationThread caller, String targetPackage,
++            Uri uri, int mode) throws RemoteException {
++        Parcel data = Parcel.obtain();
++        Parcel reply = Parcel.obtain();
++        data.writeInterfaceToken(IActivityManager.descriptor);
++        data.writeStrongBinder(caller.asBinder());
++        data.writeString(targetPackage);
++        uri.writeToParcel(data, 0);
++        data.writeInt(mode);
++        mRemote.transact(REVOKE_URI_PERMISSION_FOR_PACKAGE_TRANSACTION, data, reply, 0);
++        reply.readException();
++        data.recycle();
++        reply.recycle();
++    }
+     public void showWaitingForDebugger(IApplicationThread who, boolean waiting)
+             throws RemoteException {
+         Parcel data = Parcel.obtain();
+diff --git a/core/java/android/app/ContextImpl.java b/core/java/android/app/ContextImpl.java
+index de9ea3f9..64859f4b 100644
+--- a/core/java/android/app/ContextImpl.java
++++ b/core/java/android/app/ContextImpl.java
+@@ -1704,6 +1704,18 @@ class ContextImpl extends Context {
+         }
+     }
+ 
++    @Override
++    public void revokeUriPermission(String targetPackage, Uri uri, int modeFlags) {   // jbr [AC199]: API 26
++        if (targetPackage == null || uri == null) {
++            throw new IllegalArgumentException("targetPackage and uri must not be null");
++        }
++        try {
++            ActivityManagerNative.getDefault().revokeUriPermissionForPackage(
++                    mMainThread.getApplicationThread(), targetPackage, uri, modeFlags);
++        } catch (RemoteException e) {
++        }
++    }
++
+     @Override
+     public void revokeUriPermission(Uri uri, int modeFlags) {
+          try {
+diff --git a/core/java/android/app/Fragment.java b/core/java/android/app/Fragment.java
+index 6fcddb06..64888c8b 100644
+--- a/core/java/android/app/Fragment.java
++++ b/core/java/android/app/Fragment.java
+@@ -2136,6 +2136,7 @@ public class Fragment implements ComponentCallbacks2, OnCreateContextMenuListene
+             mFragmentManager.mHost.onRequestPermissionsFromFragment(this, p0, p1);
+             return;
+         }
++        if (mActivity.jbrRequestRuntimePermissions(this, p0, p1)) return;   // jbr [AC200]
+         final int[] r = new int[p0 == null ? 0 : p0.length];
+         for (int i = 0; i < r.length; i++) r[i] = mActivity.checkPermission(p0[i], android.os.Process.myPid(), android.os.Process.myUid());
+         mActivity.runOnUiThread(new Runnable() { public void run() { onRequestPermissionsResult(p1, p0, r); } });
+@@ -2194,7 +2195,7 @@ public class Fragment implements ComponentCallbacks2, OnCreateContextMenuListene
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean shouldShowRequestPermissionRationale(String p0) { return false; }
++    public boolean shouldShowRequestPermissionRationale(String p0) { return mActivity != null && mActivity.shouldShowRequestPermissionRationale(p0); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/app/IActivityManager.java b/core/java/android/app/IActivityManager.java
+index 1db26c91..cac9a3d9 100644
+--- a/core/java/android/app/IActivityManager.java
++++ b/core/java/android/app/IActivityManager.java
+@@ -661,4 +661,8 @@ public interface IActivityManager extends IInterface {
+     int TAKE_PERSISTABLE_URI_PERMISSION_TRANSACTION = IBinder.FIRST_CALL_TRANSACTION+161;
+     int RELEASE_PERSISTABLE_URI_PERMISSION_TRANSACTION = IBinder.FIRST_CALL_TRANSACTION+162;
+     int GET_PERSISTED_URI_PERMISSIONS_TRANSACTION = IBinder.FIRST_CALL_TRANSACTION+163;
++    // jbr [AC199]: Context.revokeUriPermission(toPackage, ...) (API 26)
++    public void revokeUriPermissionForPackage(IApplicationThread caller, String targetPackage, Uri uri,
++            int mode) throws RemoteException;
++    int REVOKE_URI_PERMISSION_FOR_PACKAGE_TRANSACTION = IBinder.FIRST_CALL_TRANSACTION+164;
+ }
+diff --git a/core/java/android/app/KeyguardManager.java b/core/java/android/app/KeyguardManager.java
+index 0934f266..7d197393 100644
+--- a/core/java/android/app/KeyguardManager.java
++++ b/core/java/android/app/KeyguardManager.java
+@@ -330,7 +330,9 @@ public class KeyguardManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean isDeviceLocked() { return isKeyguardLocked(); }   // jbr C97
++    public boolean isDeviceLocked() {   // jbr C97, [AC202]: a trusted device unlocks without PIN
++        return isKeyguardLocked() && !com.android.internal.widget.JbrTrust.isDeviceTrusted();
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/bluetooth/BluetoothDevice.java b/core/java/android/bluetooth/BluetoothDevice.java
+index aa5760c3..7ba04c50 100755
+--- a/core/java/android/bluetooth/BluetoothDevice.java
++++ b/core/java/android/bluetooth/BluetoothDevice.java
+@@ -835,6 +835,21 @@ public final class BluetoothDevice implements Parcelable {
+         return BOND_NONE;
+     }
+ 
++    /**
++     * jbr [AC202]: connected, authenticated, encrypted bits of the link to this device; 0 if unknown.
++     * @hide
++     */
++    public int jbrGetLinkFlags() {
++        IBluetooth service = sService;
++        if (service == null) return 0;
++        try {
++            return service.jbrGetLinkFlags(this);
++        } catch (RemoteException e) {
++            Log.e(TAG, "", e);
++            return 0;
++        }
++    }
++
+     /**
+      * Get the Bluetooth class of the remote device.
+      * <p>Requires {@link android.Manifest.permission#BLUETOOTH}.
+diff --git a/core/java/android/bluetooth/IBluetooth.aidl b/core/java/android/bluetooth/IBluetooth.aidl
+index 02064213..a54d2376 100644
+--- a/core/java/android/bluetooth/IBluetooth.aidl
++++ b/core/java/android/bluetooth/IBluetooth.aidl
+@@ -82,4 +82,7 @@ interface IBluetooth
+ 
+     // jbr [compat API 28]: last, so the other transaction codes stay
+     int getBatteryLevel(in BluetoothDevice device);
++
++    // jbr [AC202]: keep at the end. JbrTrust.LINK_* of an existing link, 0 if none
++    int jbrGetLinkFlags(in BluetoothDevice device);
+ }
+diff --git a/core/java/android/content/Context.java b/core/java/android/content/Context.java
+index e5f0155c..cefa0567 100644
+--- a/core/java/android/content/Context.java
++++ b/core/java/android/content/Context.java
+@@ -3016,10 +3016,9 @@ public abstract class Context {
+      */
+     public android.content.Intent registerReceiver(android.content.BroadcastReceiver p0, android.content.IntentFilter p1, String p2, android.os.Handler p3, int p4) { return registerReceiver(p0, p1, p2, p3); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
++     * jbr [AC199]: API 26; implemented by ContextImpl. Not abstract: apps may subclass Context.
+      */
+-    public void revokeUriPermission(String p0, android.net.Uri p1, int p2) {  }
++    public void revokeUriPermission(String toPackage, android.net.Uri uri, int modeFlags) {  }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/content/ContextWrapper.java b/core/java/android/content/ContextWrapper.java
+index b152594f..9965effd 100644
+--- a/core/java/android/content/ContextWrapper.java
++++ b/core/java/android/content/ContextWrapper.java
+@@ -532,6 +532,11 @@ public class ContextWrapper extends Context {
+         mBase.grantUriPermission(toPackage, uri, modeFlags);
+     }
+ 
++    @Override
++    public void revokeUriPermission(String targetPackage, Uri uri, int modeFlags) {   // jbr [AC199]
++        mBase.revokeUriPermission(targetPackage, uri, modeFlags);
++    }
++
+     @Override
+     public void revokeUriPermission(Uri uri, int modeFlags) {
+         mBase.revokeUriPermission(uri, modeFlags);
+diff --git a/core/java/android/content/pm/IPackageManager.aidl b/core/java/android/content/pm/IPackageManager.aidl
+index b9e432c1..692878cf 100644
+--- a/core/java/android/content/pm/IPackageManager.aidl
++++ b/core/java/android/content/pm/IPackageManager.aidl
+@@ -385,4 +385,10 @@ interface IPackageManager {
+ 
+     /** Reflects current DeviceStorageMonitorService state */
+     boolean isStorageLow();
++
++    // jbr [AC200]: opt-in runtime permissions. Setters need GRANT_REVOKE_PERMISSIONS (system signature).
++    boolean jbrRuntimePermissionsEnabled();
++    void jbrSetRuntimePermissionsEnabled(boolean enabled);
++    int jbrGetPermissionState(String packageName, String group, int userId);
++    void jbrSetPermissionState(String packageName, String group, int state, int userId);
+ }
+diff --git a/core/java/android/content/pm/PackageParser.java b/core/java/android/content/pm/PackageParser.java
+index a132cc31..20fa9d9f 100644
+--- a/core/java/android/content/pm/PackageParser.java
++++ b/core/java/android/content/pm/PackageParser.java
+@@ -1062,6 +1062,12 @@ public class PackageParser {
+ 
+                 sa.recycle();
+ 
++                // jbr [AC200]: "storage, only below Android 6" (4.2 ignores maxSdkVersion): never taken away at install
++                if (name != null && name.endsWith("_EXTERNAL_STORAGE") && attrs.getAttributeIntValue(
++                        "http://schemas.android.com/apk/res/android", "maxSdkVersion", Integer.MAX_VALUE) < 23) {
++                    pkg.jbrImplicitStorage = true;
++                }
++
+                 if (name != null && !pkg.requestedPermissions.contains(name)) {
+                     pkg.requestedPermissions.add(name.intern());
+                     pkg.requestedPermissionsRequired.add(Boolean.TRUE);
+@@ -1346,6 +1352,9 @@ public class PackageParser {
+         // storage access implicitly; otherwise getExternalFilesDir() returns null and they crash. Trade-off documented in docs/04 (AC21).
+         if (pkg.applicationInfo.targetSdkVersion >= 19) {
+             String[] jbrStorage = { android.Manifest.permission.WRITE_EXTERNAL_STORAGE, android.Manifest.permission.READ_EXTERNAL_STORAGE };
++            // jbr [AC200]: storage the app never declared itself
++            pkg.jbrImplicitStorage |= !pkg.requestedPermissions.contains(jbrStorage[0])
++                    && !pkg.requestedPermissions.contains(jbrStorage[1]);
+             for (String perm : jbrStorage) {
+                 if (!pkg.requestedPermissions.contains(perm)) {
+                     pkg.requestedPermissions.add(perm);
+@@ -3361,6 +3370,8 @@ public class PackageParser {
+ 
+         public final ArrayList<String> requestedPermissions = new ArrayList<String>();
+         public final ArrayList<Boolean> requestedPermissionsRequired = new ArrayList<Boolean>();
++        /** jbr [AC200]: the manifest asks for no storage on Android 6+ (AC21 added it): never taken away at install. */
++        public boolean jbrImplicitStorage;
+ 
+         public ArrayList<String> protectedBroadcasts;
+         
+diff --git a/core/java/android/hardware/usb/UsbDeviceConnection.java b/core/java/android/hardware/usb/UsbDeviceConnection.java
+index 6c5983d0..7a12cdca 100644
+--- a/core/java/android/hardware/usb/UsbDeviceConnection.java
++++ b/core/java/android/hardware/usb/UsbDeviceConnection.java
+@@ -259,10 +259,19 @@ public class UsbDeviceConnection {
+         return result;
+     }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
++     * jbr [AC199]: API 26. requestWait() that gives up after timeout milliseconds.
+      */
+-    public android.hardware.usb.UsbRequest requestWait(long p0) throws java.util.concurrent.TimeoutException { return null; }
++    public UsbRequest requestWait(long timeout) throws java.util.concurrent.TimeoutException {
++        if (timeout < 0) {
++            throw new IllegalArgumentException("timeout must not be negative");
++        }
++        UsbRequest request = native_request_wait_timeout(timeout);
++        if (request != null) {
++            request.dequeue();
++        }
++        return request;
++    }
++    private native UsbRequest native_request_wait_timeout(long timeout);
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/media/ImageWriter.java b/core/java/android/media/ImageWriter.java
+index 0b801dba..ac40efc5 100644
+--- a/core/java/android/media/ImageWriter.java
++++ b/core/java/android/media/ImageWriter.java
+@@ -1,24 +1,350 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
+-
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
+ package android.media;
+ 
++import android.graphics.ImageFormat;
++import android.graphics.Rect;
++import android.os.Handler;
++import android.os.Looper;
++import android.view.Surface;
++
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import java.util.ArrayList;
++
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [AC199]: ImageWriter (API 23) on the 4.2.2 BufferQueue: a CPU producer for any Surface.
++ * Deviations: BufferQueue has no producer release callback here, so onImageReleased is posted once per queued image
++ * as soon as it is queued (the next dequeueInputImage is what waits for the consumer); an Image of another
++ * producer is copied, not moved. Hand-written (keep in scripts/api-stubgen-classes.skip).
+  * @hide
+  */
+-public class ImageWriter implements java.lang.AutoCloseable {
+-    public void close() {  }
+-    public android.media.Image dequeueInputImage() { return null; }
+-    public int getFormat() { return 0; }
+-    public int getMaxImages() { return 0; }
+-    public static android.media.ImageWriter newInstance(android.view.Surface p0, int p1) { return null; }
+-    public static android.media.ImageWriter newInstance(android.view.Surface p0, int p1, int p2) { return null; }
+-    public void queueInputImage(android.media.Image p0) {  }
+-    public void setOnImageReleasedListener(android.media.ImageWriter.OnImageReleasedListener p0, android.os.Handler p1) {  }
+-    /**
+-     * jbr [compat stub]. @hide
+-     */
++public class ImageWriter implements AutoCloseable {
++    private static final long TIMESTAMP_AUTO = Long.MIN_VALUE;   // NATIVE_WINDOW_TIMESTAMP_AUTO
++    private static final int HAL_BLOB = 0x21;
++
++    private final int mMaxImages;
++    private final int mFormat;
++    private long mContext;
++    private final ArrayList<WriterImage> mDequeued = new ArrayList<WriterImage>();
++    private OnImageReleasedListener mListener;
++    private Handler mHandler;
++
+     public interface OnImageReleasedListener {
+-        void onImageReleased(android.media.ImageWriter p0);
++        void onImageReleased(ImageWriter writer);
++    }
++
++    public static ImageWriter newInstance(Surface surface, int maxImages) {
++        return new ImageWriter(surface, maxImages, 0);
++    }
++
++    public static ImageWriter newInstance(Surface surface, int maxImages, int format) {
++        if (format == 0) {
++            throw new IllegalArgumentException("Invalid format is specified: " + format);
++        }
++        return new ImageWriter(surface, maxImages, format);
++    }
++
++    private ImageWriter(Surface surface, int maxImages, int format) {
++        if (surface == null || maxImages < 1 || maxImages > 30) {
++            throw new IllegalArgumentException("Illegal input argument: surface " + surface
++                    + ", maxImages: " + maxImages);
++        }
++        int[] info = new int[1];
++        mMaxImages = maxImages;
++        mContext = nativeInit(surface, maxImages, format, info);
++        mFormat = format != 0 ? format : info[0] == HAL_BLOB ? ImageFormat.JPEG : info[0];
++    }
++
++    public int getMaxImages() {
++        return mMaxImages;
++    }
++
++    public int getFormat() {
++        return mFormat;
++    }
++
++    public synchronized Image dequeueInputImage() {
++        checkOpen();
++        if (mDequeued.size() >= mMaxImages) {
++            throw new IllegalStateException("Already dequeued max number of Images " + mMaxImages);
++        }
++        WriterImage image = dequeue();
++        mDequeued.add(image);
++        return image;
++    }
++
++    private WriterImage dequeue() {
++        int[] info = new int[3];
++        ByteBuffer[] buffers = new ByteBuffer[3];
++        int[] rows = new int[3];
++        int[] pixels = new int[3];
++        long handle = nativeDequeue(mContext, info, buffers, rows, pixels);
++        WriterPlane[] planes = new WriterPlane[info[2]];
++        for (int i = 0; i < planes.length; i++) {
++            planes[i] = new WriterPlane(buffers[i].order(ByteOrder.nativeOrder()), rows[i], pixels[i]);
++        }
++        return new WriterImage(handle, info[0], info[1], planes);
++    }
++
++    public synchronized void queueInputImage(Image image) {
++        checkOpen();
++        if (image == null) {
++            throw new IllegalArgumentException("image shouldn't be null");
++        }
++        WriterImage target;
++        if (image instanceof WriterImage) {
++            target = (WriterImage) image;
++            if (target.owner() != this || !mDequeued.remove(target)) {
++                throw new IllegalStateException("Image was not dequeued from this writer or was already queued");
++            }
++        } else {
++            target = copyOf(image);
++        }
++        Rect crop = target.getCropRect();
++        long timestamp = target.mTimestamp;
++        boolean locked = target.mPlanes.length != 0;
++        target.invalidate();
++        nativeQueue(mContext, target.mHandle, locked, timestamp, crop.left, crop.top, crop.right, crop.bottom);
++        if (image != target) {
++            image.close();
++        }
++        postReleased();
++    }
++
++    /** Images of an ImageReader and the like: 4.2.2 cannot move a buffer between queues, so copy the planes. */
++    private WriterImage copyOf(Image source) {
++        Image.Plane[] from = source.getPlanes();
++        WriterImage target = dequeue();
++        boolean ok = false;
++        try {
++            if (from.length == 0 || from.length != target.mPlanes.length
++                    || source.getWidth() != target.getWidth() || source.getHeight() != target.getHeight()
++                    || (from.length == 1 && (source.getFormat() != mFormat))) {
++                throw new IllegalArgumentException("Only an image of the writer's size and layout can be queued");
++            }
++            for (int i = 0; i < from.length; i++) {
++                int sub = i == 0 ? 1 : 2;
++                copyPlane(from[i], target.mPlanes[i], target.getWidth() / sub, target.getHeight() / sub);
++            }
++            target.setCropRect(source.getCropRect());
++            target.mTimestamp = source.getTimestamp();
++            ok = true;
++        } finally {
++            if (!ok) {
++                cancel(target);
++            }
++        }
++        return target;
++    }
++
++    private static void copyPlane(Image.Plane from, Image.Plane to, int width, int height) {
++        ByteBuffer src = from.getBuffer().duplicate();
++        ByteBuffer dst = to.getBuffer().duplicate();
++        if (from.getPixelStride() == 0) {   // JPEG blob
++            src.clear();
++            dst.clear();
++            src.limit(Math.min(src.capacity(), dst.capacity()));
++            dst.put(src);
++            return;
++        }
++        int srcStep = from.getPixelStride();
++        int dstStep = to.getPixelStride();
++        for (int y = 0; y < height; y++) {
++            int s = y * from.getRowStride();
++            int d = y * to.getRowStride();
++            if (srcStep == dstStep) {   // bulk row; the last interleaved chroma row is one byte short
++                int n = Math.min(width * srcStep, Math.min(src.capacity() - s, dst.capacity() - d));
++                src.limit(s + n).position(s);
++                dst.limit(d + n).position(d);
++                dst.put(src);
++            } else {   // semi-planar <-> planar: one byte per sample
++                for (int x = 0; x < width; x++) {
++                    dst.put(d + x * dstStep, src.get(s + x * srcStep));
++                }
++            }
++        }
++    }
++
++    public synchronized void setOnImageReleasedListener(OnImageReleasedListener listener, Handler handler) {
++        if (listener != null) {
++            Looper looper = handler != null ? handler.getLooper() : Looper.myLooper();
++            if (looper == null) {
++                throw new IllegalArgumentException("handler is null but the current thread is not a looper");
++            }
++            mHandler = new Handler(looper);
++        } else {
++            mHandler = null;
++        }
++        mListener = listener;
++    }
++
++    private void postReleased() {
++        final OnImageReleasedListener listener = mListener;
++        if (listener != null) {
++            mHandler.post(new Runnable() {
++                public void run() {
++                    listener.onImageReleased(ImageWriter.this);
++                }
++            });
++        }
++    }
++
++    public synchronized void close() {
++        if (mContext == 0) {
++            return;
++        }
++        setOnImageReleasedListener(null, null);
++        while (!mDequeued.isEmpty()) {
++            cancel(mDequeued.remove(mDequeued.size() - 1));
++        }
++        nativeClose(mContext);
++        mContext = 0;
++    }
++
++    @Override
++    protected void finalize() throws Throwable {
++        try {
++            close();
++        } finally {
++            super.finalize();
++        }
++    }
++
++    private void checkOpen() {
++        if (mContext == 0) {
++            throw new IllegalStateException("ImageWriter is closed");
++        }
++    }
++
++    private void cancel(WriterImage image) {
++        boolean locked = image.mPlanes.length != 0;
++        image.invalidate();
++        nativeCancel(mContext, image.mHandle, locked);
++    }
++
++    private synchronized void discard(WriterImage image) {
++        if (mDequeued.remove(image)) {
++            cancel(image);
++        }
++    }
++
++    private static final class WriterPlane extends Image.Plane {
++        private ByteBuffer mBuffer;
++        private final int mRowStride;
++        private final int mPixelStride;
++
++        WriterPlane(ByteBuffer buffer, int rowStride, int pixelStride) {
++            mBuffer = buffer;
++            mRowStride = rowStride;
++            mPixelStride = pixelStride;
++        }
++
++        public ByteBuffer getBuffer() {
++            if (mBuffer == null) {
++                throw new IllegalStateException("Image is already released");
++            }
++            return mBuffer;
++        }
++
++        public int getRowStride() {
++            getBuffer();
++            return mRowStride;
++        }
++
++        public int getPixelStride() {
++            getBuffer();
++            return mPixelStride;
++        }
++    }
++
++    private final class WriterImage extends Image {
++        final long mHandle;
++        final WriterPlane[] mPlanes;
++        private final int mWidth;
++        private final int mHeight;
++        long mTimestamp = TIMESTAMP_AUTO;
++        private boolean mValid = true;
++
++        WriterImage(long handle, int width, int height, WriterPlane[] planes) {
++            mHandle = handle;
++            mWidth = width;
++            mHeight = height;
++            mPlanes = planes;
++        }
++
++        ImageWriter owner() {
++            return ImageWriter.this;
++        }
++
++        /** The memory is unmapped after queue or cancel: drop the buffers so later access throws. */
++        void invalidate() {
++            mValid = false;
++            for (int i = 0; i < mPlanes.length; i++) {
++                ByteBuffer buffer = mPlanes[i].mBuffer;
++                if (buffer != null) {
++                    java.nio.NioUtils.freeDirectBuffer(buffer);
++                    mPlanes[i].mBuffer = null;
++                }
++            }
++        }
++
++        private void checkValid() {
++            if (!mValid) {
++                throw new IllegalStateException("Image is already released");
++            }
++        }
++
++        public int getFormat() {
++            checkValid();
++            return mFormat;
++        }
++
++        public int getWidth() {
++            checkValid();
++            return mWidth;
++        }
++
++        public int getHeight() {
++            checkValid();
++            return mHeight;
++        }
++
++        public long getTimestamp() {
++            checkValid();
++            return mTimestamp;
++        }
++
++        @Override
++        public void setTimestamp(long timestamp) {
++            checkValid();
++            mTimestamp = timestamp;
++        }
++
++        public Plane[] getPlanes() {
++            checkValid();
++            return mPlanes.clone();
++        }
++
++        public void close() {
++            discard(this);
++        }
++    }
++
++    private static native long nativeInit(Surface surface, int maxImages, int format, int[] info);
++    private static native long nativeDequeue(long context, int[] info, ByteBuffer[] planes, int[] rowStrides,
++            int[] pixelStrides);
++    private static native void nativeQueue(long context, long image, boolean locked, long timestamp,
++            int left, int top, int right, int bottom);
++    private static native void nativeCancel(long context, long image, boolean locked);
++    private static native void nativeClose(long context);
++
++    static {
++        System.loadLibrary("media_jni");
+     }
+ }
+diff --git a/core/java/android/opengl/EGLExt.java b/core/java/android/opengl/EGLExt.java
+index 9d17f263..90f6bc54 100644
+--- a/core/java/android/opengl/EGLExt.java
++++ b/core/java/android/opengl/EGLExt.java
+@@ -3,7 +3,7 @@
+ package android.opengl;
+ 
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [AC199]: hand-written (keep in scripts/api-stubgen-classes.skip); natives are registered with EGL15.
+  * @hide
+  */
+ public class EGLExt {
+@@ -13,5 +13,6 @@ public class EGLExt {
+     public static final int EGL_OPENGL_ES3_BIT_KHR = 64;
+     public static final int EGL_RECORDABLE_ANDROID = 12610;
+     public EGLExt() { }
+-    public static boolean eglPresentationTimeANDROID(android.opengl.EGLDisplay p0, android.opengl.EGLSurface p1, long p2) { return false; }
++    /** jbr [AC199]: timestamp in nanoseconds for the buffer the next eglSwapBuffers queues. */
++    public static native boolean eglPresentationTimeANDROID(android.opengl.EGLDisplay dpy, android.opengl.EGLSurface sur, long time);
+ }
+diff --git a/core/java/android/telephony/SubscriptionManager.java b/core/java/android/telephony/SubscriptionManager.java
+index d345813c..5baab440 100644
+--- a/core/java/android/telephony/SubscriptionManager.java
++++ b/core/java/android/telephony/SubscriptionManager.java
+@@ -20,17 +20,53 @@ public class SubscriptionManager {
+     public static final int SUBSCRIPTION_TYPE_LOCAL_SIM = 0;
+     public static final int SUBSCRIPTION_TYPE_REMOTE_SIM = 1;
+     public void addOnOpportunisticSubscriptionsChangedListener(java.util.concurrent.Executor p0, android.telephony.SubscriptionManager.OnOpportunisticSubscriptionsChangedListener p1) {  }
+-    public void addOnSubscriptionsChangedListener(android.telephony.SubscriptionManager.OnSubscriptionsChangedListener p0) {  }
++    // jbr [AC199]: the SIM cannot change while running, so only Android 10's initial callback exists
++    public void addOnSubscriptionsChangedListener(final android.telephony.SubscriptionManager.OnSubscriptionsChangedListener listener) {
++        android.os.Looper main = android.os.Looper.getMainLooper();
++        if (listener != null && main != null) {
++            new android.os.Handler(main).postAtTime(new Runnable() {
++                public void run() {
++                    listener.onSubscriptionsChanged();
++                }
++            }, listener, android.os.SystemClock.uptimeMillis());
++        }
++    }
+     public void addSubscriptionsIntoGroup(java.util.List<java.lang.Integer> p0, android.os.ParcelUuid p1) { throw new SecurityException("addSubscriptionsIntoGroup requires carrier privileges or a system permission"); }   // jbr [compat API 29]: what Android 10 does for an ordinary app
+     public boolean canManageSubscription(android.telephony.SubscriptionInfo p0) { if (!p0.isEmbedded()) throw new IllegalArgumentException("Not an embedded subscription"); return false; }   // jbr [compat API 28]
+     public android.os.ParcelUuid createSubscriptionGroup(java.util.List<java.lang.Integer> p0) { throw new SecurityException("createSubscriptionGroup requires carrier privileges or a system permission"); }   // jbr [compat API 29]: what Android 10 does for an ordinary app
+     public static android.telephony.SubscriptionManager from(android.content.Context p0) { return new android.telephony.SubscriptionManager(); }   // jbr: callers (e.g. Dialer apps) null-assert the result
+     public java.util.List<android.telephony.SubscriptionInfo> getAccessibleSubscriptionInfoList() { return java.util.Collections.emptyList(); }
+-    public android.telephony.SubscriptionInfo getActiveSubscriptionInfo(int p0) { return null; }
+-    public int getActiveSubscriptionInfoCount() { return 0; }
++    public android.telephony.SubscriptionInfo getActiveSubscriptionInfo(int subId) { return subId == 0 ? jbrSim() : null; }
++    public int getActiveSubscriptionInfoCount() { return jbrSim() == null ? 0 : 1; }
+     public int getActiveSubscriptionInfoCountMax() { return 1; }
+-    public android.telephony.SubscriptionInfo getActiveSubscriptionInfoForSimSlotIndex(int p0) { return null; }
+-    public java.util.List<android.telephony.SubscriptionInfo> getActiveSubscriptionInfoList() { return java.util.Collections.emptyList(); }
++    public android.telephony.SubscriptionInfo getActiveSubscriptionInfoForSimSlotIndex(int slot) { return slot == 0 ? jbrSim() : null; }
++    public java.util.List<android.telephony.SubscriptionInfo> getActiveSubscriptionInfoList() {
++        java.util.ArrayList<android.telephony.SubscriptionInfo> list = new java.util.ArrayList<android.telephony.SubscriptionInfo>();
++        android.telephony.SubscriptionInfo sim = jbrSim();
++        if (sim != null) {
++            list.add(sim);
++        }
++        return list;
++    }
++    // jbr [AC199]: subscription 0 is the one SIM; null when there is none or READ_PHONE_STATE is missing (lenient: no throw)
++    private static android.telephony.SubscriptionInfo jbrSim() {
++        android.telephony.TelephonyManager tm = android.telephony.TelephonyManager.getDefault();
++        if (tm.getSimState() != android.telephony.TelephonyManager.SIM_STATE_READY) {
++            return null;
++        }
++        try {
++            String iccId = tm.getSimSerialNumber();   // the server checks READ_PHONE_STATE
++            String operator = tm.getSimOperator();
++            boolean known = operator != null && operator.length() > 3;
++            String name = tm.getSimOperatorName();
++            return new android.telephony.SubscriptionInfo(0, iccId, 0,
++                    name == null || name.length() == 0 ? "SIM 1" : name, tm.getNetworkOperatorName(), 0,
++                    tm.getLine1Number(), DATA_ROAMING_DISABLE, null, known ? operator.substring(0, 3) : null,
++                    known ? operator.substring(3) : null, tm.getSimCountryIso());
++        } catch (SecurityException e) {
++            return null;
++        }
++    }
+     public static int getDefaultDataSubscriptionId() { return jbrDefaultId(); }
+     public static int getDefaultSmsSubscriptionId() { return jbrDefaultId(); }
+     public static int getDefaultSubscriptionId() { return jbrDefaultId(); }
+@@ -51,7 +87,12 @@ public class SubscriptionManager {
+     public static boolean isUsableSubscriptionId(int p0) { return isValidSubscriptionId(p0); }
+     public static boolean isValidSubscriptionId(int p0) { return p0 > INVALID_SUBSCRIPTION_ID && p0 != DEFAULT_SUBSCRIPTION_ID; }
+     public void removeOnOpportunisticSubscriptionsChangedListener(android.telephony.SubscriptionManager.OnOpportunisticSubscriptionsChangedListener p0) {  }
+-    public void removeOnSubscriptionsChangedListener(android.telephony.SubscriptionManager.OnSubscriptionsChangedListener p0) {  }
++    public void removeOnSubscriptionsChangedListener(android.telephony.SubscriptionManager.OnSubscriptionsChangedListener listener) {
++        android.os.Looper main = android.os.Looper.getMainLooper();
++        if (listener != null && main != null) {
++            new android.os.Handler(main).removeCallbacksAndMessages(listener);
++        }
++    }
+     public void removeSubscriptionsFromGroup(java.util.List<java.lang.Integer> p0, android.os.ParcelUuid p1) { throw new SecurityException("removeSubscriptionsFromGroup requires carrier privileges or a system permission"); }   // jbr [compat API 29]: what Android 10 does for an ordinary app
+     public boolean setOpportunistic(boolean p0, int p1) { throw new SecurityException("setOpportunistic requires carrier privileges or a system permission"); }   // jbr [compat API 29]: what Android 10 does for an ordinary app
+     public void setSubscriptionOverrideCongested(int p0, boolean p1, long p2) { throw new SecurityException("setSubscriptionOverrideCongested requires carrier privileges or a system permission"); }   // jbr [compat API 29]: what Android 10 does for an ordinary app
+diff --git a/core/java/com/android/internal/app/JbrAppPerms.java b/core/java/com/android/internal/app/JbrAppPerms.java
+index 52a6c487..da9bfffd 100644
+--- a/core/java/com/android/internal/app/JbrAppPerms.java
++++ b/core/java/com/android/internal/app/JbrAppPerms.java
+@@ -31,6 +31,68 @@ public final class JbrAppPerms {
+ 
+     private static final String TAG = "JbrAppPerms";
+ 
++    // jbr [AC200]: runtime permissions (Android 10 groups). State of one group of a managed app, see PackageManagerService.
++    public static final int STATE_UNMANAGED = -1;   // the app keeps its install-time grants
++    public static final int STATE_ASK = 0;          // never answered: not granted
++    public static final int STATE_GRANTED = 1;
++    public static final int STATE_DENIED = 2;
++    public static final int STATE_DENIED_FOREVER = 3;   // "Don't ask again"
++
++    public static final String PHONE = "phone";
++    public static final String SENSORS = "sensors";
++    public static final String STORAGE = "storage";
++
++    public static final String[] RUNTIME_GROUPS = { CALENDAR, CALL_LOG, CAMERA, CONTACTS, LOCATION, MICROPHONE, PHONE,
++            SENSORS, SMS, STORAGE };
++    // GET_ACCOUNTS stays granted: 4.2 would refuse apps even their own accounts, which Android 6+ allows without it.
++    private static final String[][] RUNTIME_PERMISSIONS = {
++            { "READ_CALENDAR", "WRITE_CALENDAR" },
++            { "READ_CALL_LOG", "WRITE_CALL_LOG", "PROCESS_OUTGOING_CALLS" },
++            { "CAMERA" },
++            { "READ_CONTACTS", "WRITE_CONTACTS" },
++            { "ACCESS_FINE_LOCATION", "ACCESS_COARSE_LOCATION", "ACCESS_BACKGROUND_LOCATION" },
++            { "RECORD_AUDIO" },
++            { "READ_PHONE_STATE", "READ_PHONE_NUMBERS", "CALL_PHONE", "ANSWER_PHONE_CALLS", "USE_SIP", "ACCEPT_HANDOVER",
++                    "com.android.voicemail.permission.ADD_VOICEMAIL" },
++            { "BODY_SENSORS", "ACTIVITY_RECOGNITION" },
++            { "SEND_SMS", "RECEIVE_SMS", "READ_SMS", "RECEIVE_WAP_PUSH", "RECEIVE_MMS" },
++            { "READ_EXTERNAL_STORAGE", "WRITE_EXTERNAL_STORAGE", "ACCESS_MEDIA_LOCATION" } };
++
++    private static final String ANDROID = "android.permission.";
++
++    /** The runtime permission group of a permission, or null when it is granted at install time. */
++    public static String runtimeGroup(String permission) {
++        if (permission == null) return null;
++        for (int g = 0; g < RUNTIME_PERMISSIONS.length; g++) {
++            for (String p : RUNTIME_PERMISSIONS[g]) {
++                if (p.indexOf('.') >= 0 ? permission.equals(p) : permission.startsWith(ANDROID)
++                        && permission.length() == ANDROID.length() + p.length() && permission.endsWith(p)) {
++                    return RUNTIME_GROUPS[g];
++                }
++            }
++        }
++        return null;
++    }
++
++    public static boolean isRuntimeGroup(String group) {
++        for (String g : RUNTIME_GROUPS) {
++            if (g.equals(group)) return true;
++        }
++        return false;
++    }
++
++    /** As Android 10: only after a "Deny" without "Don't ask again". */
++    public static boolean shouldShowRationale(String packageName, String permission) {
++        final String group = runtimeGroup(permission);
++        if (group == null) return false;
++        try {
++            return AppGlobals.getPackageManager().jbrGetPermissionState(packageName, group, UserHandle.myUserId())
++                    == STATE_DENIED;
++        } catch (Exception e) {
++            return false;
++        }
++    }
++
+     /** Set in system_server only (see {@link #watch}), so that permission checks there never call into the settings provider. */
+     private static volatile String sSystemList;
+ 
+diff --git a/core/java/com/android/internal/util/JbrAvrcp.java b/core/java/com/android/internal/util/JbrAvrcp.java
+new file mode 100644
+index 00000000..1f44cf7d
+--- /dev/null
++++ b/core/java/com/android/internal/util/JbrAvrcp.java
+@@ -0,0 +1,208 @@
++package com.android.internal.util;
++
++import java.io.ByteArrayOutputStream;
++import java.io.UnsupportedEncodingException;
++
++/**
++ * jbr [AC202]: the AVRCP 1.3 metadata PDUs (the operands of a vendor dependent frame after the company id):
++ * [pdu][packet type][parameter length, 2][parameters]. Pure conversion; the Bluetooth app keeps the state.
++ * @hide
++ */
++public final class JbrAvrcp {
++    public static final int PDU_GET_CAPABILITIES = 0x10;
++    public static final int PDU_LIST_APP_SETTINGS = 0x11;
++    public static final int PDU_GET_ELEMENT_ATTRIBUTES = 0x20;
++    public static final int PDU_GET_PLAY_STATUS = 0x30;
++    public static final int PDU_REGISTER_NOTIFICATION = 0x31;
++
++    public static final int CTYPE_STATUS = 0x01;
++    public static final int CTYPE_NOTIFY = 0x03;
++    public static final int RSP_NOT_IMPLEMENTED = 0x08;
++    public static final int RSP_REJECTED = 0x0A;
++    public static final int RSP_STABLE = 0x0C;
++    public static final int RSP_CHANGED = 0x0D;
++    public static final int RSP_INTERIM = 0x0F;
++
++    public static final int ERROR_BAD_COMMAND = 0;
++    public static final int ERROR_BAD_PARAMETER = 1;
++
++    public static final int EVENT_PLAY_STATUS = 1;
++    public static final int EVENT_TRACK = 2;
++    public static final int EVENT_POSITION = 5;
++
++    public static final int STOPPED = 0;
++    public static final int PLAYING = 1;
++    public static final int PAUSED = 2;
++    public static final int SEEK_FORWARD = 3;
++    public static final int SEEK_REVERSE = 4;
++    public static final int STATUS_ERROR = 0xFF;
++
++    public static final int ATTRIBUTE_TITLE = 1;
++    public static final int ATTRIBUTE_ARTIST = 2;
++    public static final int ATTRIBUTE_ALBUM = 3;
++    public static final int ATTRIBUTE_TRACK = 4;
++    public static final int ATTRIBUTE_TRACKS = 5;
++    public static final int ATTRIBUTE_GENRE = 6;
++    public static final int ATTRIBUTE_DURATION = 7;
++
++    public static final long UNKNOWN = -1;
++    /** One AV/C frame is 512 bytes; 6 are the frame header. We never split a response. */
++    public static final int MAX_PDU = 506;
++    private static final int CHARSET_UTF8 = 0x006A;
++
++    /** RemoteControlClient.PLAYSTATE_* to the AVRCP play status. */
++    public static int playStatus(int remoteControlState) {
++        switch (remoteControlState) {
++            case 1: return STOPPED;         // stopped
++            case 2: return PAUSED;          // paused
++            case 3: return PLAYING;         // playing
++            case 4: return SEEK_FORWARD;    // fast forwarding
++            case 5: return SEEK_REVERSE;    // rewinding
++            case 6:                         // skipping forwards
++            case 7:                         // skipping backwards
++            case 8: return PLAYING;         // buffering
++            case 9: return STATUS_ERROR;
++            default: return STOPPED;
++        }
++    }
++
++    /** Milliseconds as the unsigned 32 bit field; all ones means unknown. */
++    public static int millis(long ms) {
++        if (ms < 0) return 0xFFFFFFFF;
++        return (int) Math.min(ms, 0xFFFFFFFEL);
++    }
++
++    /** The parameters of a command from the remote, or null if the frame is malformed. */
++    public static byte[] parameters(byte[] pdu) {
++        if (pdu == null || pdu.length < 4 || (pdu[1] & 3) != 0) return null;
++        int length = ((pdu[2] & 0xFF) << 8) | (pdu[3] & 0xFF);
++        if (length != pdu.length - 4) return null;
++        byte[] parameters = new byte[length];
++        System.arraycopy(pdu, 4, parameters, 0, length);
++        return parameters;
++    }
++
++    public static int int32(byte[] data, int offset) {
++        return ((data[offset] & 0xFF) << 24) | ((data[offset + 1] & 0xFF) << 16)
++                | ((data[offset + 2] & 0xFF) << 8) | (data[offset + 3] & 0xFF);
++    }
++
++    public static byte[] pdu(int id, byte[] parameters) {
++        ByteArrayOutputStream out = new ByteArrayOutputStream();
++        out.write(id);
++        out.write(0);
++        write16(out, parameters.length);
++        out.write(parameters, 0, parameters.length);
++        return out.toByteArray();
++    }
++
++    public static byte[] error(int id, int status) {
++        return pdu(id, new byte[] { (byte) status });
++    }
++
++    /** null if the capability is unknown. */
++    public static byte[] capabilities(int capability) {
++        if (capability == 2) {          // company ids: only the Bluetooth SIG metadata one
++            return pdu(PDU_GET_CAPABILITIES, new byte[] { 2, 1, 0x00, 0x19, 0x58 });
++        }
++        if (capability == 3) {          // events
++            return pdu(PDU_GET_CAPABILITIES,
++                    new byte[] { 3, 3, EVENT_PLAY_STATUS, EVENT_TRACK, EVENT_POSITION });
++        }
++        return null;
++    }
++
++    /** The attribute ids a GetElementAttributes command asks for (none listed: all), or null if malformed. */
++    public static int[] requestedAttributes(byte[] parameters) {
++        if (parameters == null || parameters.length < 9) return null;
++        int count = parameters[8] & 0xFF;
++        if (parameters.length != 9 + 4 * count) return null;
++        if (count == 0) {
++            return new int[] { 1, 2, 3, 4, 5, 6, 7 };
++        }
++        int[] ids = new int[Math.min(count, 7)];
++        int n = 0;
++        for (int i = 0; i < count && n < ids.length; i++) {
++            int id = int32(parameters, 9 + 4 * i);
++            if (id >= ATTRIBUTE_TITLE && id <= ATTRIBUTE_DURATION) ids[n++] = id;
++        }
++        int[] known = new int[n];
++        System.arraycopy(ids, 0, known, 0, n);
++        return known;
++    }
++
++    /**
++     * @param ids at most 7 attribute ids
++     * @param values indexed by attribute id (length 8); null or empty values are sent with length 0
++     */
++    public static byte[] elementAttributes(int[] ids, String[] values) {
++        ByteArrayOutputStream out = new ByteArrayOutputStream();
++        out.write(ids.length);
++        int room = MAX_PDU - 4 - 1 - 8 * ids.length;
++        for (int i = 0; i < ids.length; i++) {
++            // an equal share of what is left, so that a long title does not push out the artist
++            byte[] value = utf8(values[ids[i]], room / (ids.length - i));
++            room -= value.length;
++            write16(out, 0);
++            write16(out, ids[i]);
++            write16(out, CHARSET_UTF8);
++            write16(out, value.length);
++            out.write(value, 0, value.length);
++        }
++        return pdu(PDU_GET_ELEMENT_ATTRIBUTES, out.toByteArray());
++    }
++
++    public static byte[] playStatusResponse(long duration, long position, int status) {
++        ByteArrayOutputStream out = new ByteArrayOutputStream();
++        write32(out, millis(duration));
++        write32(out, millis(position));
++        out.write(status);
++        return pdu(PDU_GET_PLAY_STATUS, out.toByteArray());
++    }
++
++    public static byte[] playStatusNotification(int status) {
++        return pdu(PDU_REGISTER_NOTIFICATION, new byte[] { EVENT_PLAY_STATUS, (byte) status });
++    }
++
++    /** AVRCP 1.3 identifies the track as 0 (there is one) or all ones (there is none). */
++    public static byte[] trackNotification(boolean selected) {
++        ByteArrayOutputStream out = new ByteArrayOutputStream();
++        out.write(EVENT_TRACK);
++        for (int i = 0; i < 8; i++) out.write(selected ? 0 : 0xFF);
++        return pdu(PDU_REGISTER_NOTIFICATION, out.toByteArray());
++    }
++
++    public static byte[] positionNotification(long position) {
++        ByteArrayOutputStream out = new ByteArrayOutputStream();
++        out.write(EVENT_POSITION);
++        write32(out, millis(position));
++        return pdu(PDU_REGISTER_NOTIFICATION, out.toByteArray());
++    }
++
++    /** UTF-8 of at most max bytes, cut between characters. */
++    static byte[] utf8(String text, int max) {
++        if (text == null || max <= 0) return new byte[0];
++        if (text.length() > max) text = text.substring(0, max);
++        try {
++            byte[] bytes = text.getBytes("UTF-8");
++            if (bytes.length <= max) return bytes;
++            int end = max;
++            while (end > 0 && (bytes[end] & 0xC0) == 0x80) end--;
++            byte[] cut = new byte[end];
++            System.arraycopy(bytes, 0, cut, 0, end);
++            return cut;
++        } catch (UnsupportedEncodingException e) {
++            return new byte[0];
++        }
++    }
++
++    private static void write16(ByteArrayOutputStream out, int value) {
++        out.write(value >> 8);
++        out.write(value);
++    }
++
++    private static void write32(ByteArrayOutputStream out, int value) {
++        write16(out, value >>> 16);
++        write16(out, value);
++    }
++}
+diff --git a/core/java/com/android/internal/widget/JbrTrust.java b/core/java/com/android/internal/widget/JbrTrust.java
+new file mode 100644
+index 00000000..9921cfe3
+--- /dev/null
++++ b/core/java/com/android/internal/widget/JbrTrust.java
+@@ -0,0 +1,117 @@
++package com.android.internal.widget;
++
++import android.bluetooth.BluetoothAdapter;
++import android.os.Environment;
++import android.os.FileUtils;
++import android.os.SystemClock;
++import android.os.SystemProperties;
++import android.os.UserHandle;
++import android.util.AtomicFile;
++
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * jbr [AC202]: Smart Lock, trusted Bluetooth devices: the rules and the stored device list. Every unknown is "locked".
++ * @hide
++ */
++public final class JbrTrust {
++    /** Trust ends this long after the last PIN, pattern or password unlock. */
++    public static final long TIMEOUT_MS = 4 * 60 * 60 * 1000L;
++    public static final int MAX_DEVICES = 16;
++    /** Sent by Settings after the list changed; it only makes the lock screen read the list again. */
++    public static final String ACTION_CHANGED = "com.android.internal.jbr.TRUST_CHANGED";
++    /** "user:deadline" (elapsedRealtime) while trusted, else empty; only system uids can write sys.* */
++    public static final String PROPERTY = "sys.jbr.trust";
++
++    public static final int LINK_CONNECTED = 1;
++    public static final int LINK_AUTHENTICATED = 2;
++    public static final int LINK_ENCRYPTED = 4;
++
++    public static boolean isSecureLink(int flags) {
++        int all = LINK_CONNECTED | LINK_AUTHENTICATED | LINK_ENCRYPTED;
++        return (flags & all) == all;
++    }
++
++    /**
++     * @param lastUnlock elapsedRealtime of the last real unlock, negative: none since boot or since "lock now"
++     */
++    public static boolean isTrusted(long now, long lastUnlock, boolean secureDeviceConnected,
++            boolean disabledByAdmin, int failedAttempts) {
++        return secureDeviceConnected && !disabledByAdmin
++                && failedAttempts < LockPatternUtils.FAILED_ATTEMPTS_BEFORE_TIMEOUT
++                && lastUnlock >= 0 && now >= lastUnlock && now - lastUnlock < TIMEOUT_MS;
++    }
++
++    public static String encodeState(int userId, long lastUnlock) {
++        return userId + ":" + (lastUnlock + TIMEOUT_MS);
++    }
++
++    public static boolean isStateTrusted(String state, int userId, long now) {
++        if (state == null) return false;
++        int colon = state.indexOf(':');
++        if (colon < 0) return false;
++        try {
++            long left = Long.parseLong(state.substring(colon + 1)) - now;
++            return Integer.parseInt(state.substring(0, colon)) == userId && left > 0 && left <= TIMEOUT_MS;
++        } catch (NumberFormatException e) {
++            return false;
++        }
++    }
++
++    /** For KeyguardManager.isDeviceLocked(), in any process. */
++    public static boolean isDeviceTrusted() {
++        return isStateTrusted(SystemProperties.get(PROPERTY), UserHandle.myUserId(), SystemClock.elapsedRealtime());
++    }
++
++    /** One Bluetooth address per line; anything else is ignored. */
++    public static List<String> parseDevices(String text) {
++        List<String> devices = new ArrayList<String>();
++        if (text == null) return devices;
++        for (String line : text.split("\n")) {
++            if (devices.size() < MAX_DEVICES && BluetoothAdapter.checkBluetoothAddress(line)
++                    && !devices.contains(line)) {
++                devices.add(line);
++            }
++        }
++        return devices;
++    }
++
++    // not in Settings.Secure or LockSettings: any app can read those
++    private static File file() {
++        return new File(Environment.getDataDirectory(), "system/jbr_trust_devices");
++    }
++
++    /** Owner only. Readable by system uids only. */
++    public static List<String> loadDevices() {
++        try {
++            return parseDevices(new String(new AtomicFile(file()).readFully(), "UTF-8"));
++        } catch (IOException e) {
++            return new ArrayList<String>();
++        }
++    }
++
++    public static boolean saveDevices(List<String> devices) {
++        AtomicFile file = new AtomicFile(file());
++        if (devices.isEmpty()) {
++            file.delete();
++            return !file().exists();
++        }
++        StringBuilder text = new StringBuilder();
++        for (String address : devices) text.append(address).append('\n');
++        FileOutputStream out = null;
++        try {
++            out = file.startWrite();
++            FileUtils.setPermissions(file().getPath(), 0600, -1, -1);
++            out.write(text.toString().getBytes("UTF-8"));
++            file.finishWrite(out);
++            return true;
++        } catch (IOException e) {
++            if (out != null) file.failWrite(out);
++            return false;
++        }
++    }
++}
+diff --git a/core/jni/android/graphics/SurfaceTexture.cpp b/core/jni/android/graphics/SurfaceTexture.cpp
+index c48b974f..7fd339f2 100644
+--- a/core/jni/android/graphics/SurfaceTexture.cpp
++++ b/core/jni/android/graphics/SurfaceTexture.cpp
+@@ -225,6 +225,19 @@ static void SurfaceTexture_updateTexImage(JNIEnv* env, jobject thiz)
+     }
+ }
+ 
++// jbr [AC199]: API 19
++static void SurfaceTexture_releaseTexImage(JNIEnv* env, jobject thiz)
++{
++    sp<SurfaceTexture> surfaceTexture(SurfaceTexture_getSurfaceTexture(env, thiz));
++    status_t err = surfaceTexture->releaseTexImage();
++    if (err == INVALID_OPERATION) {
++        jniThrowException(env, IllegalStateException, "Unable to release texture contents (see "
++                "logcat for details)");
++    } else if (err < 0) {
++        jniThrowRuntimeException(env, "Error during releaseTexImage (see logcat for details)");
++    }
++}
++
+ static jint SurfaceTexture_detachFromGLContext(JNIEnv* env, jobject thiz)
+ {
+     sp<SurfaceTexture> surfaceTexture(SurfaceTexture_getSurfaceTexture(env, thiz));
+@@ -266,6 +279,7 @@ static JNINativeMethod gSurfaceTextureMethods[] = {
+     {"nativeFinalize",             "()V",   (void*)SurfaceTexture_finalize },
+     {"nativeSetDefaultBufferSize", "(II)V", (void*)SurfaceTexture_setDefaultBufferSize },
+     {"nativeUpdateTexImage",       "()V",   (void*)SurfaceTexture_updateTexImage },
++    {"nativeReleaseTexImage",      "()V",   (void*)SurfaceTexture_releaseTexImage },   // jbr [AC199]
+     {"nativeDetachFromGLContext",  "()I",   (void*)SurfaceTexture_detachFromGLContext },
+     {"nativeAttachToGLContext",    "(I)I",   (void*)SurfaceTexture_attachToGLContext },
+     {"nativeGetTransformMatrix",   "([F)V", (void*)SurfaceTexture_getTransformMatrix },
+diff --git a/core/jni/android_hardware_UsbDeviceConnection.cpp b/core/jni/android_hardware_UsbDeviceConnection.cpp
+index 923781ed..2349468e 100644
+--- a/core/jni/android_hardware_UsbDeviceConnection.cpp
++++ b/core/jni/android_hardware_UsbDeviceConnection.cpp
+@@ -24,6 +24,10 @@
+ 
+ #include <usbhost/usbhost.h>
+ 
++#include <limits.h>
++#include <poll.h>
++#include <unistd.h>
++
+ #include <stdio.h>
+ #include <sys/types.h>
+ #include <sys/stat.h>
+@@ -195,6 +199,34 @@ android_hardware_UsbDeviceConnection_bulk_request(JNIEnv *env, jobject thiz,
+     return result;
+ }
+ 
++// jbr [AC199]: API 26. usbfs reports POLLOUT when a request can be reaped without blocking.
++// shortcut: if a second thread reaps it between poll and reap, this waits for the next one
++static jobject
++android_hardware_UsbDeviceConnection_request_wait_timeout(JNIEnv *env, jobject thiz, jlong timeout)
++{
++    struct usb_device* device = get_device_from_object(env, thiz);
++    if (!device) {
++        ALOGE("device is closed in native_request_wait");
++        return NULL;
++    }
++
++    struct pollfd p;
++    p.fd = usb_device_get_fd(device);
++    p.events = POLLOUT;
++    p.revents = 0;
++    int ms = timeout > INT_MAX ? INT_MAX : (int) timeout;
++    int ready = TEMP_FAILURE_RETRY(poll(&p, 1, ms));
++    if (ready == 0) {
++        jniThrowException(env, "java/util/concurrent/TimeoutException", NULL);
++        return NULL;
++    }
++    if (ready < 0) {
++        return NULL;
++    }
++    struct usb_request* request = usb_request_wait(device);
++    return request ? (jobject)request->client_data : NULL;
++}
++
+ static jobject
+ android_hardware_UsbDeviceConnection_request_wait(JNIEnv *env, jobject thiz)
+ {
+@@ -239,6 +271,8 @@ static JNINativeMethod method_table[] = {
+                                         (void *)android_hardware_UsbDeviceConnection_control_request},
+     {"native_bulk_request",     "(I[BII)I",
+                                         (void *)android_hardware_UsbDeviceConnection_bulk_request},
++    {"native_request_wait_timeout", "(J)Landroid/hardware/usb/UsbRequest;",
++                                        (void *)android_hardware_UsbDeviceConnection_request_wait_timeout},
+     {"native_request_wait",             "()Landroid/hardware/usb/UsbRequest;",
+                                         (void *)android_hardware_UsbDeviceConnection_request_wait},
+     { "native_get_serial",      "()Ljava/lang/String;",
+diff --git a/core/jni/android_opengl_EGL15.cpp b/core/jni/android_opengl_EGL15.cpp
+index 7dea77da..f627a8a7 100644
+--- a/core/jni/android_opengl_EGL15.cpp
++++ b/core/jni/android_opengl_EGL15.cpp
+@@ -15,7 +15,7 @@ typedef void *EGLImage;
+ #define EGL_NO_IMAGE ((EGLImage) 0)
+ 
+ static jclass egldisplayClass, eglsurfaceClass, eglimageClass, eglsyncClass;
+-static jmethodID egldisplayGetHandleID, eglconfigGetHandleID, eglcontextGetHandleID, eglimageGetHandleID, eglsyncGetHandleID;
++static jmethodID eglsurfaceGetHandleID, egldisplayGetHandleID, eglconfigGetHandleID, eglcontextGetHandleID, eglimageGetHandleID, eglsyncGetHandleID;
+ static jmethodID egldisplayConstructor, eglsurfaceConstructor, eglimageConstructor, eglsyncConstructor;
+ 
+ static jclass jbrClass(JNIEnv *_env, const char *name, jmethodID *getHandle) {
+@@ -29,8 +29,7 @@ static jclass jbrClass(JNIEnv *_env, const char *name, jmethodID *getHandle) {
+ // method IDs are looked up at registration; the EGL_NO_* fields are set by EGL15.java itself
+ static void jbrEglInit(JNIEnv *_env) {
+     egldisplayClass = jbrClass(_env, "android/opengl/EGLDisplay", &egldisplayGetHandleID);
+-    jmethodID unused;
+-    eglsurfaceClass = jbrClass(_env, "android/opengl/EGLSurface", &unused);
++    eglsurfaceClass = jbrClass(_env, "android/opengl/EGLSurface", &eglsurfaceGetHandleID);
+     eglimageClass = jbrClass(_env, "android/opengl/EGLImage", &eglimageGetHandleID);
+     eglsyncClass = jbrClass(_env, "android/opengl/EGLSync", &eglsyncGetHandleID);
+     jbrClass(_env, "android/opengl/EGLConfig", &eglconfigGetHandleID);
+@@ -436,6 +435,24 @@ android_eglDestroyImage
+     return (jboolean)_returnValue;
+ }
+ 
++// jbr [AC199]: EGLExt.eglPresentationTimeANDROID; libEGL validates the display and surface
++static jboolean android_eglPresentationTimeANDROID(JNIEnv *_env, jobject _this, jobject dpy, jobject sur, jlong time) {
++    if (dpy == NULL || sur == NULL) {
++        jniThrowException(_env, "java/lang/IllegalArgumentException", "Object is set to null.");
++        return JNI_FALSE;
++    }
++    EGLDisplay dpy_native = (EGLDisplay) fromEGLHandle(_env, egldisplayGetHandleID, dpy);
++    EGLSurface sur_native = (EGLSurface) fromEGLHandle(_env, eglsurfaceGetHandleID, sur);
++    typedef EGLBoolean (*Fn)(EGLDisplay, EGLSurface, int64_t);
++    static Fn fn;
++    if (!jbrResolve(_env, fn, "eglPresentationTimeANDROID")) return JNI_FALSE;
++    return fn(dpy_native, sur_native, time) ? JNI_TRUE : JNI_FALSE;
++}
++
++static const JNINativeMethod extMethods[] = {
++{"eglPresentationTimeANDROID", "(Landroid/opengl/EGLDisplay;Landroid/opengl/EGLSurface;J)Z", (void *) android_eglPresentationTimeANDROID },
++};
++
+ static const char *classPathName = "android/opengl/EGL15";
+ 
+ static const JNINativeMethod methods[] = {
+@@ -457,5 +474,6 @@ int register_android_opengl_jni_EGL15(JNIEnv *_env)
+     jbrInitBuffers(_env);
+     jbrEglInit(_env);
+     _env->PopLocalFrame(NULL);
++    android::AndroidRuntime::registerNativeMethods(_env, "android/opengl/EGLExt", extMethods, NELEM(extMethods));
+     return android::AndroidRuntime::registerNativeMethods(_env, classPathName, methods, NELEM(methods));
+ }
+diff --git a/graphics/java/android/graphics/Bitmap.java b/graphics/java/android/graphics/Bitmap.java
+index a059b6ba..ced8e8aa 100644
+--- a/graphics/java/android/graphics/Bitmap.java
++++ b/graphics/java/android/graphics/Bitmap.java
+@@ -448,6 +448,7 @@ public final class Bitmap implements Parcelable {
+         Bitmap b = nativeCopy(mNativeBitmap, config.nativeInt, isMutable);
+         if (b != null) {
+             b.mDensity = mDensity;
++            b.mJbrStraightAlpha = mJbrStraightAlpha && config == getConfig();
+         }
+         return b;
+     }
+@@ -882,8 +883,28 @@ public final class Bitmap implements Parcelable {
+         if (quality < 0 || quality > 100) {
+             throw new IllegalArgumentException("quality must be 0..100");
+         }
+-        return nativeCompress(mNativeBitmap, format.nativeInt, quality,
++        int pixels = mNativeBitmap;
++        Bitmap premultiplied = null;   // jbr [AC199]: the encoders expect premultiplied storage
++        if (jbrStraightPixels()) {
++            premultiplied = nativeCopy(mNativeBitmap, Config.ARGB_8888.nativeInt, true);
++            if (premultiplied == null) {
++                return false;
++            }
++            byte[] p = premultiplied.mBuffer;
++            for (int i = 0; i + 3 < p.length; i += 4) {
++                int a = p[i + 3] & 0xff;
++                for (int c = i; c < i + 3; c++) {
++                    p[c] = (byte) (((p[c] & 0xff) * a + 127) / 255);
++                }
++            }
++            pixels = premultiplied.mNativeBitmap;
++        }
++        boolean ok = nativeCompress(pixels, format.nativeInt, quality,
+                               stream, new byte[WORKING_COMPRESS_STORAGE]);
++        if (premultiplied != null) {
++            premultiplied.recycle();
++        }
++        return ok;
+     }
+ 
+     /**
+@@ -911,7 +932,7 @@ public final class Bitmap implements Parcelable {
+      *         otherwise
+      */
+     public final boolean isPremultiplied() {
+-        return getConfig() != Config.RGB_565 && hasAlpha();
++        return !mJbrStraightAlpha && getConfig() != Config.RGB_565 && hasAlpha();
+     }
+ 
+     /** Returns the bitmap's width */
+@@ -1115,6 +1136,9 @@ public final class Bitmap implements Parcelable {
+     public int getPixel(int x, int y) {
+         checkRecycled("Can't call getPixel() on a recycled bitmap");
+         checkPixelAccess(x, y);
++        if (jbrStraightPixels()) {
++            return jbrReadRaw(y * getRowBytes() + x * 4);
++        }
+         return nativeGetPixel(mNativeBitmap, x, y);
+     }
+ 
+@@ -1148,6 +1172,14 @@ public final class Bitmap implements Parcelable {
+             return; // nothing to do
+         }
+         checkPixelsAccess(x, y, width, height, offset, stride, pixels);
++        if (jbrStraightPixels()) {
++            for (int row = 0; row < height; row++) {
++                for (int col = 0; col < width; col++) {
++                    pixels[offset + row * stride + col] = jbrReadRaw((y + row) * getRowBytes() + (x + col) * 4);
++                }
++            }
++            return;
++        }
+         nativeGetPixels(mNativeBitmap, pixels, offset, stride,
+                         x, y, width, height);
+     }
+@@ -1229,6 +1261,10 @@ public final class Bitmap implements Parcelable {
+             throw new IllegalStateException();
+         }
+         checkPixelAccess(x, y);
++        if (jbrStraightPixels()) {
++            jbrWriteRaw(y * getRowBytes() + x * 4, color);
++            return;
++        }
+         nativeSetPixel(mNativeBitmap, x, y, color);
+     }
+ 
+@@ -1265,6 +1301,14 @@ public final class Bitmap implements Parcelable {
+             return; // nothing to do
+         }
+         checkPixelsAccess(x, y, width, height, offset, stride, pixels);
++        if (jbrStraightPixels()) {
++            for (int row = 0; row < height; row++) {
++                for (int col = 0; col < width; col++) {
++                    jbrWriteRaw((y + row) * getRowBytes() + (x + col) * 4, pixels[offset + row * stride + col]);
++                }
++            }
++            return;
++        }
+         nativeSetPixels(mNativeBitmap, pixels, offset, stride,
+                         x, y, width, height);
+     }
+@@ -1570,10 +1614,33 @@ public final class Bitmap implements Parcelable {
+     /** jbr [compat API 19]: same pixel buffer, new size/config. @hide */
+     public void setHeight(int height) { reconfigure(getWidth(), height, getConfig()); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
++     * jbr [AC199]: API 19. The pixel bytes stay as they are; only getPixel(s), setPixel(s), compress and
++     * isPremultiplied read them differently. No effect on opaque and non-ARGB_8888 bitmaps.
++     * shortcut: not kept through a Parcel; drawing such a bitmap shows it as premultiplied (Android 10 throws).
+      */
+-    public void setPremultiplied(boolean p0) {  }
++    public final void setPremultiplied(boolean premultiplied) {
++        checkRecycled("setPremultiplied called on a recycled bitmap");
++        mJbrStraightAlpha = !premultiplied;
++    }
++
++    private boolean mJbrStraightAlpha;
++
++    private boolean jbrStraightPixels() {
++        return mJbrStraightAlpha && mBuffer != null && getConfig() == Config.ARGB_8888 && hasAlpha();
++    }
++
++    /** ARGB_8888 storage is R, G, B, A in memory. */
++    private int jbrReadRaw(int at) {
++        return (mBuffer[at + 3] & 0xff) << 24 | (mBuffer[at] & 0xff) << 16
++                | (mBuffer[at + 1] & 0xff) << 8 | (mBuffer[at + 2] & 0xff);
++    }
++
++    private void jbrWriteRaw(int at, int color) {
++        mBuffer[at] = (byte) (color >> 16);
++        mBuffer[at + 1] = (byte) (color >> 8);
++        mBuffer[at + 2] = (byte) color;
++        mBuffer[at + 3] = (byte) (color >>> 24);
++    }
+     /** jbr [compat API 19]: same pixel buffer, new size/config. @hide */
+     public void setWidth(int width) { reconfigure(width, getHeight(), getConfig()); }
+     /**
+diff --git a/graphics/java/android/graphics/SurfaceTexture.java b/graphics/java/android/graphics/SurfaceTexture.java
+index bb273404..65b66471 100644
+--- a/graphics/java/android/graphics/SurfaceTexture.java
++++ b/graphics/java/android/graphics/SurfaceTexture.java
+@@ -320,6 +320,7 @@ public class SurfaceTexture {
+     private native long nativeGetTimestamp();
+     private native void nativeSetDefaultBufferSize(int width, int height);
+     private native void nativeUpdateTexImage();
++    private native void nativeReleaseTexImage();
+     private native int nativeDetachFromGLContext();
+     private native int nativeAttachToGLContext(int texName);
+     private native int nativeGetQueuedCount();
+@@ -388,10 +389,9 @@ public class SurfaceTexture {
+      */
+     public boolean isReleased() { return mJbrReleased; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
++     * jbr [AC199]: releases the texture image; same context rule as updateTexImage.
+      */
+-    public void releaseTexImage() {  }
++    public void releaseTexImage() { nativeReleaseTexImage(); }
+     /**
+      * jbr [compat]: callbacks go to the given handler's looper. shortcut: a null handler keeps the last looper
+      * (Android 10 would fall back to the creating looper), so the change is not undone.
+diff --git a/jbr-compat-classes.list b/jbr-compat-classes.list
+index f6acb62b..f7f51fb9 100644
+--- a/jbr-compat-classes.list
++++ b/jbr-compat-classes.list
+@@ -1973,3 +1973,5 @@ android/service/autofill/IFillCallback.class
+ android/service/autofill/IFillCallback$*.class
+ android/service/autofill/ISaveCallback.class
+ android/service/autofill/ISaveCallback$*.class
++com/android/internal/widget/JbrTrust.class
++com/android/internal/util/JbrAvrcp.class
+diff --git a/media/java/android/media/AudioService.java b/media/java/android/media/AudioService.java
+index 1c70c014..298019c8 100644
+--- a/media/java/android/media/AudioService.java
++++ b/media/java/android/media/AudioService.java
+@@ -5540,6 +5540,8 @@ public class AudioService extends IAudioService.Stub implements OnFinished {
+     /** Notification access is what Android 4.4 requires: the listener must be the caller's and enabled by the user. */
+     private boolean jbrMayControlMedia(ComponentName listener, int uid) {
+         if (listener == null) return false;
++        // jbr [AC202]: the Bluetooth app shows track information on car radios (AVRCP)
++        if (UserHandle.getAppId(uid) == android.os.Process.BLUETOOTH_UID) return true;
+         String[] packages = mContext.getPackageManager().getPackagesForUid(uid);
+         if (packages == null || !java.util.Arrays.asList(packages).contains(listener.getPackageName())) {
+             return false;
+diff --git a/media/java/android/media/MediaMetadataRetriever.java b/media/java/android/media/MediaMetadataRetriever.java
+index d3ef94cf..a1c0a2a1 100644
+--- a/media/java/android/media/MediaMetadataRetriever.java
++++ b/media/java/android/media/MediaMetadataRetriever.java
+@@ -587,25 +587,55 @@ public class MediaMetadataRetriever implements AutoCloseable   // jbr [compat AP
+ 
+     // jbr-stubgen begin
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public android.graphics.Bitmap getFrameAtIndex(int p0, android.media.MediaMetadataRetriever.BitmapParams p1) { return null; }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public android.graphics.Bitmap getFrameAtIndex(int p0) { return null; }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [AC199]: API 28. Frames are counted in presentation order. shortcut: each frame is found and decoded
++     * on its own (slow for large numFrames); decode in one pass if an app needs long runs.
+      * @hide
+      */
+-    public java.util.List<android.graphics.Bitmap> getFramesAtIndex(int p0, int p1, android.media.MediaMetadataRetriever.BitmapParams p2) { return java.util.Collections.emptyList(); }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public java.util.List<android.graphics.Bitmap> getFramesAtIndex(int p0, int p1) { return java.util.Collections.emptyList(); }
++    public Bitmap getFrameAtIndex(int frameIndex) {
++        return getFramesAtIndex(frameIndex, 1).get(0);
++    }
++
++    /** jbr [AC199]: API 28. @hide */
++    public Bitmap getFrameAtIndex(int frameIndex, BitmapParams params) {
++        return getFramesAtIndex(frameIndex, 1, params).get(0);
++    }
++
++    /** jbr [AC199]: API 28. @hide */
++    public java.util.List<Bitmap> getFramesAtIndex(int frameIndex, int numFrames) {
++        return getFramesAtIndex(frameIndex, numFrames, null);
++    }
++
++    /** jbr [AC199]: API 28. @hide */
++    public java.util.List<Bitmap> getFramesAtIndex(int frameIndex, int numFrames, BitmapParams params) {
++        if (!"yes".equals(extractMetadata(METADATA_KEY_HAS_VIDEO))) {
++            throw new IllegalStateException("Does not contail video or image sequences");
++        }
++        java.util.ArrayList<Bitmap> frames = new java.util.ArrayList<Bitmap>();
++        Bitmap.Config config = params == null ? Bitmap.Config.ARGB_8888 : params.getPreferredConfig();
++        for (int i = 0; i < numFrames && frameIndex >= 0; i++) {
++            Bitmap frame = _getFrameAtTime(frameIndex + i, JBR_OPTION_FRAME_INDEX);
++            if (frame == null) {
++                break;
++            }
++            if (frame.getConfig() != config) {
++                Bitmap converted = frame.copy(config, false);
++                if (converted != null) {
++                    frame = converted;
++                }
++            }
++            if (params != null) {
++                params.mActualConfig = frame.getConfig();
++            }
++            frames.add(frame);
++        }
++        if (numFrames < 1 || frames.size() != numFrames) {
++            throw new IllegalArgumentException("Invalid frameIndex or numFrames: (" + frameIndex + ", " + numFrames + ")");
++        }
++        return frames;
++    }
++
++    /** jbr [AC199]: private option of _getFrameAtTime, the time argument is a frame index (StagefrightMetadataRetriever). */
++    private static final int JBR_OPTION_FRAME_INDEX = 0x100;
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/media/java/android/media/MediaRecorder.java b/media/java/android/media/MediaRecorder.java
+index 5d6fccf3..fea520d8 100644
+--- a/media/java/android/media/MediaRecorder.java
++++ b/media/java/android/media/MediaRecorder.java
+@@ -200,6 +200,8 @@ public class MediaRecorder implements AudioRouting
+         public static final int CAMERA = 1;
+         /** @hide */
+         public static final int GRALLOC_BUFFER = 2;
++        /** jbr [AC199]: API 21 name of the same source. */
++        public static final int SURFACE = 2;
+     }
+ 
+     /**
+@@ -1170,10 +1172,10 @@ public class MediaRecorder implements AudioRouting
+         return mJbrRecording ? AudioManager.jbrRoutedInput() : null;
+     }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
++     * jbr [AC199]: the input of a VideoSource.SURFACE recording, valid between prepare() and stop().
+      */
+-    public android.view.Surface getSurface() { return null; }
++    public android.view.Surface getSurface() { return native_getSurface(); }
++    private native android.view.Surface native_getSurface();
+     /**
+      * jbr [compat API 24]: drops what is captured until resume(). Ignored when not recording.
+      * @hide
+diff --git a/media/jni/android_media_ImageReader.cpp b/media/jni/android_media_ImageReader.cpp
+index e9e9b526..b3ce43f3 100644
+--- a/media/jni/android_media_ImageReader.cpp
++++ b/media/jni/android_media_ImageReader.cpp
+@@ -28,6 +28,11 @@
+ #include <gui/CpuConsumer.h>
+ #include <gui/Surface.h>
+ #include <gui/ISurfaceTexture.h>
++#include <ui/Fence.h>
++#include <ui/GraphicBufferMapper.h>
++#include <ui/Rect.h>
++#include <hardware/gralloc.h>
++#include <system/window.h>
+ 
+ #include <android_runtime/AndroidRuntime.h>
+ #include <android_runtime/android_view_Surface.h>
+@@ -828,10 +833,167 @@ static JNINativeMethod gImageMethods[] = {
+     {"nativeGetHeight",        "()I",                         (void*)Image_getHeight },
+ };
+ 
++// ----------------------------------------------------------------------------
++// jbr [AC199]: ImageWriter (API 23), a CPU producer on the Surface. Planes use the ImageReader layout code above.
++// The Java class is synchronized; the context and buffer pointers never leave it.
++
++struct JbrImageWriter {
++    sp<ANativeWindow> window;
++};
++
++static JbrImageWriter* ImageWriter_context(jlong ctx) {
++    return reinterpret_cast<JbrImageWriter*>(ctx);
++}
++
++// info = { HAL format }
++static jlong ImageWriter_init(JNIEnv* env, jclass, jobject surface, jint maxImages, jint format,
++        jintArray info) {
++    sp<ANativeWindow> window(android_view_Surface_getNativeWindow(env, surface));
++    if (window == NULL) {
++        jniThrowException(env, "java/lang/IllegalArgumentException", "The surface has been released");
++        return 0;
++    }
++    int err = native_window_api_connect(window.get(), NATIVE_WINDOW_API_CPU);
++    if (err != 0) {
++        jniThrowException(env, "java/lang/IllegalStateException",
++                "Cannot connect to the surface (is another producer attached?)");
++        return 0;
++    }
++    int halFormat = format == 0 ? 0 : Image_getPixelFormat(env, format);
++    if (halFormat == 0) {
++        window->query(window.get(), NATIVE_WINDOW_FORMAT, &halFormat);
++    }
++    int minUndequeued = 0;
++    err = window->query(window.get(), NATIVE_WINDOW_MIN_UNDEQUEUED_BUFFERS, &minUndequeued);
++    if (err == 0) err = native_window_set_usage(window.get(), GRALLOC_USAGE_SW_WRITE_OFTEN);
++    if (err == 0) err = native_window_set_scaling_mode(window.get(),
++            NATIVE_WINDOW_SCALING_MODE_SCALE_TO_WINDOW);
++    // gralloc has no flexible YUV here; ImageReader accepts YV12 for YUV_420_888
++    if (err == 0) err = native_window_set_buffers_format(window.get(),
++            halFormat == HAL_PIXEL_FORMAT_YCbCr_420_888 ? HAL_PIXEL_FORMAT_YV12 : halFormat);
++    if (err == 0) err = native_window_set_buffer_count(window.get(), maxImages + minUndequeued);
++    if (err != 0) {
++        native_window_api_disconnect(window.get(), NATIVE_WINDOW_API_CPU);
++        jniThrowExceptionFmt(env, "java/lang/IllegalStateException",
++                "Cannot configure the surface for %d images (error %d)", maxImages, err);
++        return 0;
++    }
++    jint out = halFormat;
++    env->SetIntArrayRegion(info, 0, 1, &out);
++    JbrImageWriter* writer = new JbrImageWriter;
++    writer->window = window;
++    return reinterpret_cast<jlong>(writer);
++}
++
++// info = { width, height, plane count }; returns the native buffer
++static jlong ImageWriter_dequeue(JNIEnv* env, jclass, jlong ctx, jintArray info,
++        jobjectArray planes, jintArray rowStrides, jintArray pixelStrides) {
++    ANativeWindow* window = ImageWriter_context(ctx)->window.get();
++    ANativeWindowBuffer* anb = NULL;
++    int fenceFd = -1;
++    int err = window->dequeueBuffer(window, &anb, &fenceFd);
++    if (err != 0) {
++        jniThrowExceptionFmt(env, "java/lang/IllegalStateException",
++                "Cannot dequeue an image (error %d; is the consumer gone?)", err);
++        return 0;
++    }
++    if (fenceFd >= 0) {
++        sp<Fence> fence(new Fence(fenceFd));
++        fence->waitForever(1000, "ImageWriter_dequeue");
++    }
++
++    CpuConsumer::LockedBuffer buffer;
++    buffer.width = anb->width;
++    buffer.height = anb->height;
++    buffer.stride = anb->stride;
++    buffer.format = anb->format;
++    buffer.data = NULL;
++    int nPlanes = 0;
++    if (anb->format != HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED) {   // PRIVATE: no CPU planes
++        void* bits = NULL;
++        status_t res = GraphicBufferMapper::get().lock(anb->handle, GRALLOC_USAGE_SW_WRITE_OFTEN,
++                Rect(anb->width, anb->height), &bits);
++        if (res != OK) {
++            window->cancelBuffer(window, anb, -1);
++            jniThrowExceptionFmt(env, "java/lang/IllegalStateException",
++                    "Cannot lock the image buffer (error %d)", res);
++            return 0;
++        }
++        buffer.data = static_cast<uint8_t*>(bits);
++        nPlanes = (anb->format == HAL_PIXEL_FORMAT_YV12
++                || anb->format == HAL_PIXEL_FORMAT_YCrCb_420_SP) ? 3 : 1;
++    }
++
++    for (int i = 0; i < nPlanes; i++) {
++        uint8_t* base = NULL;
++        uint32_t size = 0;
++        jint row = Image_imageGetRowStride(env, &buffer, i, 0);
++        jint pixel = env->ExceptionCheck() ? 0 : Image_imageGetPixelStride(env, &buffer, i, 0);
++        if (!env->ExceptionCheck()) {
++            Image_getLockedBufferInfo(env, &buffer, i, &base, &size, 0);
++        }
++        if (env->ExceptionCheck()) {
++            GraphicBufferMapper::get().unlock(anb->handle);
++            window->cancelBuffer(window, anb, -1);
++            return 0;
++        }
++        env->SetIntArrayRegion(rowStrides, i, 1, &row);
++        env->SetIntArrayRegion(pixelStrides, i, 1, &pixel);
++        jobject bytes = env->NewDirectByteBuffer(base, size);
++        env->SetObjectArrayElement(planes, i, bytes);
++        env->DeleteLocalRef(bytes);
++    }
++    jint out[3] = { static_cast<jint>(anb->width), static_cast<jint>(anb->height), nPlanes };
++    env->SetIntArrayRegion(info, 0, 3, out);
++    return reinterpret_cast<jlong>(anb);
++}
++
++static void ImageWriter_queue(JNIEnv* env, jclass, jlong ctx, jlong handle, jboolean locked,
++        jlong timestamp, jint left, jint top, jint right, jint bottom) {
++    ANativeWindow* window = ImageWriter_context(ctx)->window.get();
++    ANativeWindowBuffer* anb = reinterpret_cast<ANativeWindowBuffer*>(handle);
++    if (locked) {
++        GraphicBufferMapper::get().unlock(anb->handle);
++    }
++    android_native_rect_t crop = { left, top, right, bottom };
++    native_window_set_crop(window, &crop);
++    native_window_set_buffers_timestamp(window, timestamp);
++    int err = window->queueBuffer(window, anb, -1);
++    if (err != 0) {
++        jniThrowExceptionFmt(env, "java/lang/IllegalStateException",
++                "Cannot queue the image (error %d; is the consumer gone?)", err);
++    }
++}
++
++static void ImageWriter_cancel(JNIEnv*, jclass, jlong ctx, jlong handle, jboolean locked) {
++    ANativeWindow* window = ImageWriter_context(ctx)->window.get();
++    ANativeWindowBuffer* anb = reinterpret_cast<ANativeWindowBuffer*>(handle);
++    if (locked) {
++        GraphicBufferMapper::get().unlock(anb->handle);
++    }
++    window->cancelBuffer(window, anb, -1);
++}
++
++static void ImageWriter_close(JNIEnv*, jclass, jlong ctx) {
++    JbrImageWriter* writer = ImageWriter_context(ctx);
++    native_window_api_disconnect(writer->window.get(), NATIVE_WINDOW_API_CPU);
++    delete writer;
++}
++
++static JNINativeMethod gImageWriterMethods[] = {
++    {"nativeInit",    "(Landroid/view/Surface;II[I)J",             (void*)ImageWriter_init },
++    {"nativeDequeue", "(J[I[Ljava/nio/ByteBuffer;[I[I)J",          (void*)ImageWriter_dequeue },
++    {"nativeQueue",   "(JJZJIIII)V",                               (void*)ImageWriter_queue },
++    {"nativeCancel",  "(JJZ)V",                                    (void*)ImageWriter_cancel },
++    {"nativeClose",   "(J)V",                                      (void*)ImageWriter_close },
++};
++
+ int register_android_media_ImageReader(JNIEnv *env) {
+     int ret1 = AndroidRuntime::registerNativeMethods(env,
+                    "android/media/ImageReader", gImageReaderMethods, NELEM(gImageReaderMethods));
+     int ret2 = AndroidRuntime::registerNativeMethods(env,
+                    "android/media/ImageReader$SurfaceImage", gImageMethods, NELEM(gImageMethods));
+-    return (ret1 || ret2);
++    int ret3 = AndroidRuntime::registerNativeMethods(env,
++                   "android/media/ImageWriter", gImageWriterMethods, NELEM(gImageWriterMethods));
++    return (ret1 || ret2 || ret3);
+ }
+diff --git a/media/jni/android_media_MediaRecorder.cpp b/media/jni/android_media_MediaRecorder.cpp
+index ff224e81..019ebea7 100644
+--- a/media/jni/android_media_MediaRecorder.cpp
++++ b/media/jni/android_media_MediaRecorder.cpp
+@@ -31,6 +31,7 @@
+ 
+ #include "jni.h"
+ #include "JNIHelp.h"
++#include "android_runtime/android_view_Surface.h"
+ #include "android_runtime/AndroidRuntime.h"
+ 
+ #include <system/audio.h>
+@@ -455,7 +456,24 @@ android_media_MediaRecorder_native_finalize(JNIEnv *env, jobject thiz)
+ 
+ // ----------------------------------------------------------------------------
+ 
++// jbr [AC199]: API 21. NULL from the server means "not prepared with VideoSource.SURFACE"
++static jobject
++android_media_MediaRecorder_getSurface(JNIEnv *env, jobject thiz)
++{
++    sp<MediaRecorder> mr = getMediaRecorder(env, thiz);
++    sp<ISurfaceTexture> producer;
++    if (mr != NULL) {
++        producer = mr->querySurfaceMediaSourceFromMediaServer();
++    }
++    if (producer == NULL) {
++        jniThrowException(env, "java/lang/IllegalStateException", "failed to get surface");
++        return NULL;
++    }
++    return android_view_Surface_createFromISurfaceTexture(env, producer);
++}
++
+ static JNINativeMethod gMethods[] = {
++    {"native_getSurface",    "()Landroid/view/Surface;",        (void *)android_media_MediaRecorder_getSurface},
+     {"setCamera",            "(Landroid/hardware/Camera;)V",    (void *)android_media_MediaRecorder_setCamera},
+     {"setVideoSource",       "(I)V",                            (void *)android_media_MediaRecorder_setVideoSource},
+     {"native_setAudioSource",       "(I)V",                            (void *)android_media_MediaRecorder_setAudioSource},
+diff --git a/policy/src/com/android/internal/policy/impl/GlobalActions.java b/policy/src/com/android/internal/policy/impl/GlobalActions.java
+index fa570f00..8be81b15 100644
+--- a/policy/src/com/android/internal/policy/impl/GlobalActions.java
++++ b/policy/src/com/android/internal/policy/impl/GlobalActions.java
+@@ -288,7 +288,9 @@ class GlobalActions implements DialogInterface.OnDismissListener, DialogInterfac
+             });
+ 
+         // jbr [compat API 28]: lockdown (Android 9), opt-in and only with a PIN, pattern or password
+-        if (Settings.System.getInt(mContext.getContentResolver(), "jbr_power_lockdown", 0) == 1
++        if ((Settings.System.getInt(mContext.getContentResolver(), "jbr_power_lockdown", 0) == 1
++                    // jbr [AC202]: "lock now" for Smart Lock users
++                    || !com.android.internal.widget.JbrTrust.loadDevices().isEmpty())
+                 && new LockPatternUtils(mContext).isSecure()) {
+             mItems.add(
+                 new SinglePressAction(com.android.internal.R.drawable.ic_lock_lock, "Lockdown") {
+diff --git a/policy/src/com/android/internal/policy/impl/keyguard/JbrTrustMonitor.java b/policy/src/com/android/internal/policy/impl/keyguard/JbrTrustMonitor.java
+new file mode 100644
+index 00000000..9a69cfde
+--- /dev/null
++++ b/policy/src/com/android/internal/policy/impl/keyguard/JbrTrustMonitor.java
+@@ -0,0 +1,208 @@
++package com.android.internal.policy.impl.keyguard;
++
++import android.app.admin.DevicePolicyManager;
++import android.bluetooth.BluetoothAdapter;
++import android.bluetooth.BluetoothDevice;
++import android.content.BroadcastReceiver;
++import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
++import android.os.AsyncTask;
++import android.os.Handler;
++import android.os.SystemClock;
++import android.os.SystemProperties;
++import android.os.UserHandle;
++import android.util.Log;
++
++import com.android.internal.widget.JbrTrust;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * jbr [AC202]: Smart Lock in system_server. Watches the trusted Bluetooth devices and remembers the last real unlock,
++ * in memory only, so after a reboot the credential is needed. Owner user only. The rules are in {@link JbrTrust}.
++ */
++final class JbrTrustMonitor extends BroadcastReceiver {
++    private static final String TAG = "JbrTrust";
++    // encryption comes some time after the ACL connection
++    private static final long[] RECHECK_MS = { 1000, 4000, 12000 };
++
++    private static volatile JbrTrustMonitor sInstance;
++
++    private final Context mContext;
++    private final KeyguardViewMediator mMediator;
++    private final KeyguardUpdateMonitor mUpdateMonitor;
++    private final Handler mHandler = new Handler();   // the keyguard thread
++    private final DevicePolicyManager mPolicy;
++
++    // guarded by this
++    private long mLastUnlock = -1;
++    private boolean mConnected;
++    private int mGeneration;   // a check started before a disconnect must not undo it
++    private List<String> mDevices = new ArrayList<String>();
++    private boolean mPublished;
++
++    private final Runnable mRefresh = new Runnable() {
++        public void run() {
++            AsyncTask.execute(mCheck);   // file and binder calls, not on the keyguard thread
++        }
++    };
++
++    private final Runnable mCheck = new Runnable() {
++        public void run() {
++            check();
++        }
++    };
++
++    private final Runnable mRecheck = new Runnable() {   // not removed by refreshNow()
++        public void run() {
++            AsyncTask.execute(mCheck);
++        }
++    };
++
++    static void start(Context context, KeyguardViewMediator mediator, KeyguardUpdateMonitor updateMonitor) {
++        if (sInstance == null) sInstance = new JbrTrustMonitor(context, mediator, updateMonitor);
++    }
++
++    private JbrTrustMonitor(Context context, KeyguardViewMediator mediator, KeyguardUpdateMonitor updateMonitor) {
++        mContext = context;
++        mMediator = mediator;
++        mUpdateMonitor = updateMonitor;
++        mPolicy = (DevicePolicyManager) context.getSystemService(Context.DEVICE_POLICY_SERVICE);
++        IntentFilter filter = new IntentFilter();
++        filter.addAction(BluetoothDevice.ACTION_ACL_CONNECTED);
++        filter.addAction(BluetoothDevice.ACTION_ACL_DISCONNECT_REQUESTED);
++        filter.addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED);
++        filter.addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
++        filter.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
++        filter.addAction(DevicePolicyManager.ACTION_DEVICE_POLICY_MANAGER_STATE_CHANGED);
++        filter.addAction(JbrTrust.ACTION_CHANGED);
++        context.registerReceiver(this, filter);
++    }
++
++    @Override
++    public void onReceive(Context context, Intent intent) {
++        String action = intent.getAction();
++        String address = null;
++        boolean off = false;
++        boolean lost = BluetoothDevice.ACTION_ACL_DISCONNECTED.equals(action)
++                || BluetoothDevice.ACTION_ACL_DISCONNECT_REQUESTED.equals(action)
++                || BluetoothDevice.ACTION_BOND_STATE_CHANGED.equals(action);
++        try {   // any app can send these: unreadable extras must not crash system_server, and only take trust away
++            if (lost) {
++                BluetoothDevice device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
++                address = device != null ? device.getAddress() : null;
++            }
++            off = BluetoothAdapter.ACTION_STATE_CHANGED.equals(action)
++                    && intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
++                            != BluetoothAdapter.STATE_ON;
++        } catch (RuntimeException e) {
++            Log.w(TAG, "bad broadcast " + action, e);
++            off = true;
++        }
++        boolean drop;
++        synchronized (this) {
++            drop = off || (address != null && mDevices.contains(address));
++            if (drop) {
++                mConnected = false;
++                mGeneration++;
++            }
++        }
++        if (drop) changed(true);
++        if (DevicePolicyManager.ACTION_DEVICE_POLICY_MANAGER_STATE_CHANGED.equals(action)) changed(true);
++        refreshNow();
++        if (BluetoothDevice.ACTION_ACL_CONNECTED.equals(action)) {
++            for (long delay : RECHECK_MS) mHandler.postDelayed(mRecheck, delay);
++        }
++    }
++
++    private void refreshNow() {
++        mHandler.removeCallbacks(mRefresh);
++        mHandler.post(mRefresh);
++    }
++
++    private void check() {
++        int generation;
++        synchronized (this) {
++            generation = mGeneration;
++        }
++        List<String> devices = JbrTrust.loadDevices();
++        boolean connected = false;
++        try {
++            BluetoothAdapter adapter = devices.isEmpty() ? null : BluetoothAdapter.getDefaultAdapter();
++            if (adapter != null && adapter.getState() == BluetoothAdapter.STATE_ON) {
++                for (String address : devices) {
++                    BluetoothDevice device = adapter.getRemoteDevice(address);
++                    if (device.getBondState() == BluetoothDevice.BOND_BONDED
++                            && JbrTrust.isSecureLink(device.jbrGetLinkFlags())) {
++                        connected = true;
++                        break;
++                    }
++                }
++            }
++        } catch (RuntimeException e) {
++            Log.w(TAG, "cannot ask Bluetooth, staying locked", e);
++            connected = false;
++        }
++        synchronized (this) {
++            mDevices = devices;
++            if (generation != mGeneration) return;
++            mConnected = connected;
++        }
++        changed(true);
++    }
++
++    private boolean trusted() {
++        boolean disabled = mPolicy == null || (mPolicy.getKeyguardDisabledFeatures(null, UserHandle.USER_OWNER)
++                & DevicePolicyManager.KEYGUARD_DISABLE_TRUST_AGENTS) != 0;
++        synchronized (this) {
++            return JbrTrust.isTrusted(SystemClock.elapsedRealtime(), mLastUnlock, mConnected, disabled,
++                    mUpdateMonitor.getFailedUnlockAttempts());
++        }
++    }
++
++    /** Publishes the state for isDeviceLocked() and redraws the lock screen if it turned. */
++    private void changed(boolean redraw) {
++        boolean trusted = trusted();
++        boolean turned;
++        synchronized (this) {
++            SystemProperties.set(JbrTrust.PROPERTY,
++                    trusted ? JbrTrust.encodeState(UserHandle.USER_OWNER, mLastUnlock) : "");
++            turned = trusted != mPublished;
++            mPublished = trusted;
++        }
++        if (turned && redraw) mMediator.jbrTrustChanged();
++    }
++
++    static boolean isTrusted(int userId) {
++        JbrTrustMonitor monitor = sInstance;
++        return monitor != null && userId == UserHandle.USER_OWNER && monitor.trusted();
++    }
++
++    /** A PIN, pattern or password was entered on the lock screen. */
++    static void onCredential(int userId) {
++        JbrTrustMonitor monitor = sInstance;
++        if (monitor == null || userId != UserHandle.USER_OWNER) return;
++        synchronized (monitor) {
++            monitor.mLastUnlock = SystemClock.elapsedRealtime();
++        }
++        monitor.changed(false);   // the lock screen is going away: do not rebuild it
++        monitor.refreshNow();
++    }
++
++    /** "Lock now" and user switch: nothing is trusted until the next credential. */
++    static void revoke() {
++        JbrTrustMonitor monitor = sInstance;
++        if (monitor == null) return;
++        synchronized (monitor) {
++            monitor.mLastUnlock = -1;
++        }
++        monitor.changed(true);
++    }
++
++    static void refresh() {
++        JbrTrustMonitor monitor = sInstance;
++        if (monitor != null) monitor.refreshNow();
++    }
++}
+diff --git a/policy/src/com/android/internal/policy/impl/keyguard/KeyguardHostView.java b/policy/src/com/android/internal/policy/impl/keyguard/KeyguardHostView.java
+index 35209504..fda571c1 100644
+--- a/policy/src/com/android/internal/policy/impl/keyguard/KeyguardHostView.java
++++ b/policy/src/com/android/internal/policy/impl/keyguard/KeyguardHostView.java
+@@ -447,6 +447,11 @@ public class KeyguardHostView extends KeyguardViewBase {
+             if (mCurrentSecuritySelection != SecurityMode.Biometric) {   // jbr [compat API 28]: a credential ends lockdown
+                 KeyguardUpdateMonitor.getInstance(mContext).jbrSetLockdownUser(UserHandle.USER_NULL);
+             }
++            // jbr [AC202]: only a PIN, pattern or password starts (again) the time in which a device is trusted
++            if (mCurrentSecuritySelection == SecurityMode.Pattern || mCurrentSecuritySelection == SecurityMode.PIN
++                    || mCurrentSecuritySelection == SecurityMode.Password) {
++                JbrTrustMonitor.onCredential(mLockPatternUtils.getCurrentUser());
++            }
+             mLockPatternUtils.reportSuccessfulPasswordAttempt();
+         }
+ 
+diff --git a/policy/src/com/android/internal/policy/impl/keyguard/KeyguardSecurityModel.java b/policy/src/com/android/internal/policy/impl/keyguard/KeyguardSecurityModel.java
+index 7d614661..73b91d8d 100644
+--- a/policy/src/com/android/internal/policy/impl/keyguard/KeyguardSecurityModel.java
++++ b/policy/src/com/android/internal/policy/impl/keyguard/KeyguardSecurityModel.java
+@@ -109,6 +109,11 @@ public class KeyguardSecurityModel {
+                     throw new IllegalStateException("Unknown unlock mode:" + mode);
+             }
+         }
++        // jbr [AC202]: a trusted device unlocks without the PIN, pattern or password
++        if ((mode == SecurityMode.PIN || mode == SecurityMode.Password || mode == SecurityMode.Pattern)
++                && JbrTrustMonitor.isTrusted(mLockPatternUtils.getCurrentUser())) {
++            return SecurityMode.None;
++        }
+         return mode;
+     }
+ 
+diff --git a/policy/src/com/android/internal/policy/impl/keyguard/KeyguardViewMediator.java b/policy/src/com/android/internal/policy/impl/keyguard/KeyguardViewMediator.java
+index bef2e5c2..356a0ffa 100644
+--- a/policy/src/com/android/internal/policy/impl/keyguard/KeyguardViewMediator.java
++++ b/policy/src/com/android/internal/policy/impl/keyguard/KeyguardViewMediator.java
+@@ -315,6 +315,7 @@ public class KeyguardViewMediator {
+             // We need to force a reset of the views, since lockNow (called by
+             // ActivityManagerService) will not reconstruct the keyguard if it is already showing.
+             synchronized (KeyguardViewMediator.this) {
++                JbrTrustMonitor.revoke();   // jbr [AC202]
+                 resetStateLocked(null);
+                 adjustStatusBarLocked();
+                 // Disable face unlock when the user switches.
+@@ -533,6 +534,7 @@ public class KeyguardViewMediator {
+             if (DEBUG) Log.d(TAG, "onSystemReady");
+             mSystemReady = true;
+             mUpdateMonitor.registerCallback(mUpdateCallback);
++            JbrTrustMonitor.start(mContext, this, mUpdateMonitor);   // jbr [AC202]
+ 
+             // Suppress biometric unlock right after boot until things have settled if it is the
+             // selected security method, otherwise unsuppress it.  It must be unsuppressed if it is
+@@ -565,6 +567,7 @@ public class KeyguardViewMediator {
+      *   {@link WindowManagerPolicy#OFF_BECAUSE_OF_PROX_SENSOR}.
+      */
+     public void onScreenTurnedOff(int why) {
++        JbrTrustMonitor.refresh();   // jbr [AC202]
+         synchronized (this) {
+             mScreenOn = false;
+             if (DEBUG) Log.d(TAG, "onScreenTurnedOff(" + why + ")");
+@@ -653,6 +656,7 @@ public class KeyguardViewMediator {
+      * Let's us know the screen was turned on.
+      */
+     public void onScreenTurnedOn(KeyguardViewManager.ShowListener showListener) {
++        JbrTrustMonitor.refresh();   // jbr [AC202]
+         synchronized (this) {
+             mScreenOn = true;
+             cancelDoKeyguardLaterLocked();
+@@ -823,6 +827,7 @@ public class KeyguardViewMediator {
+      * This must be safe to call from any thread and with any window manager locks held.
+      */
+     public void doKeyguardTimeout(Bundle options) {
++        JbrTrustMonitor.revoke();   // jbr [AC202]: lockNow() (device admin) wants the credential
+         mHandler.removeMessages(KEYGUARD_TIMEOUT);
+         Message msg = mHandler.obtainMessage(KEYGUARD_TIMEOUT, options);
+         mHandler.sendMessage(msg);
+@@ -987,6 +992,19 @@ public class KeyguardViewMediator {
+         mHandler.sendMessage(msg);
+     }
+ 
++    /** jbr [AC202]: trust came or went; rebuild a lock screen that is showing. Any thread. */
++    void jbrTrustChanged() {
++        mHandler.post(new Runnable() {
++            public void run() {
++                synchronized (KeyguardViewMediator.this) {
++                    if (mShowing && mKeyguardViewManager.isShowing()) {
++                        resetStateLocked(null);
++                    }
++                }
++            }
++        });
++    }
++
+     private boolean jbrIsLockdown() {
+         return mUpdateMonitor.jbrIsLockdown(mLockPatternUtils.getCurrentUser());
+     }
+@@ -997,6 +1015,7 @@ public class KeyguardViewMediator {
+             public void run() {
+                 synchronized (KeyguardViewMediator.this) {
+                     mUpdateMonitor.jbrSetLockdownUser(mLockPatternUtils.getCurrentUser());
++                    JbrTrustMonitor.revoke();   // jbr [AC202]
+                     if (mKeyguardViewManager.isShowing()) {
+                         resetStateLocked(null);   // rebuilds the lock screen without widgets and face unlock
+                         updateActivityLockScreenState();
+diff --git a/services/java/com/android/server/am/ActivityManagerService.java b/services/java/com/android/server/am/ActivityManagerService.java
+index 2671738c..72aa3678 100644
+--- a/services/java/com/android/server/am/ActivityManagerService.java
++++ b/services/java/com/android/server/am/ActivityManagerService.java
+@@ -5574,8 +5574,9 @@ public final class ActivityManagerService extends ActivityManagerNative
+         }
+     }
+ 
++    // jbr [AC199]: targetUid -1 = every grantee
+     private void revokeUriPermissionLocked(int callingUid, Uri uri,
+-            int modeFlags) {
++            int modeFlags, int targetUid) {
+         modeFlags &= (Intent.FLAG_GRANT_READ_URI_PERMISSION
+                 | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+         if (modeFlags == 0) {
+@@ -5607,12 +5608,18 @@ public final class ActivityManagerService extends ActivityManagerNative
+ 
+         // Does the caller have this permission on the URI?
+         if (!checkHoldingPermissionsLocked(pm, pi, uri, callingUid, modeFlags)) {
++            if (targetUid == callingUid) {
++                // jbr [AC199]: as Android 10, a grantee may always give up its own grants
++            } else if (targetUid >= 0) {
++                return;   // jbr [AC199]: not the owner; Android 10 leaves other apps' grants alone
++            } else {
+             // Right now, if you are not the original owner of the permission,
+             // you are not allowed to revoke it.
+             //if (!checkUriPermissionLocked(uri, callingUid, modeFlags)) {
+                 throw new SecurityException("Uid " + callingUid
+                         + " does not have permission to uri " + uri);
+             //}
++            }
+         }
+ 
+         // Go through all of the permissions and remove any that match.
+@@ -5621,6 +5628,9 @@ public final class ActivityManagerService extends ActivityManagerNative
+             final int NS = SEGMENTS.size();
+             int N = mGrantedUriPermissions.size();
+             for (int i=0; i<N; i++) {
++                if (targetUid >= 0 && mGrantedUriPermissions.keyAt(i) != targetUid) {
++                    continue;   // jbr [AC199]
++                }
+                 HashMap<Uri, UriPermission> perms
+                         = mGrantedUriPermissions.valueAt(i);
+                 Iterator<UriPermission> it = perms.values().iterator();
+@@ -5701,7 +5711,33 @@ public final class ActivityManagerService extends ActivityManagerNative
+                 return;
+             }
+ 
+-            revokeUriPermissionLocked(r.uid, uri, modeFlags);
++            revokeUriPermissionLocked(r.uid, uri, modeFlags, -1);
++        }
++    }
++
++    // jbr [AC199]: API 26. Grants are per uid here, so packages sharing the target's uid lose them too.
++    public void revokeUriPermissionForPackage(IApplicationThread caller, String targetPackage,
++            Uri uri, int modeFlags) {
++        enforceNotIsolatedCaller("revokeUriPermission");
++        synchronized(this) {
++            final ProcessRecord r = getRecordForAppLocked(caller);
++            if (r == null) {
++                throw new SecurityException("Unable to find app for caller "
++                        + caller + " when revoking permission to uri " + uri);
++            }
++            if (targetPackage == null || uri == null
++                    || !ContentResolver.SCHEME_CONTENT.equals(uri.getScheme())) {
++                return;
++            }
++            int targetUid = -1;
++            try {
++                targetUid = AppGlobals.getPackageManager().getPackageUid(
++                        targetPackage, UserHandle.getUserId(r.uid));
++            } catch (RemoteException ex) {
++            }
++            if (targetUid >= 0) {
++                revokeUriPermissionLocked(r.uid, uri, modeFlags, targetUid);
++            }
+         }
+     }
+ 
+diff --git a/services/java/com/android/server/pm/JbrRuntimePermissions.java b/services/java/com/android/server/pm/JbrRuntimePermissions.java
+new file mode 100644
+index 00000000..578c2b05
+--- /dev/null
++++ b/services/java/com/android/server/pm/JbrRuntimePermissions.java
+@@ -0,0 +1,223 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package com.android.server.pm;
++
++import android.util.AtomicFile;
++import android.util.Slog;
++import android.util.Xml;
++
++import com.android.internal.app.JbrAppPerms;
++import com.android.internal.util.FastXmlSerializer;
++
++import org.xmlpull.v1.XmlPullParser;
++import org.xmlpull.v1.XmlSerializer;
++
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.FileNotFoundException;
++import java.io.FileOutputStream;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.Iterator;
++import java.util.List;
++import java.util.Set;
++
++/**
++ * jbr [AC200]: state of the opt-in runtime permissions (/data/system/jbr-runtime-permissions.xml).
++ * packages.xml and the install-time grants stay as they are; for a "managed" app this only takes dangerous permissions away
++ * from the answers of the permission checks, so without this file (older image, broken file, switch off) every app has its
++ * install-time grants. Keys are package names, or "uid:" + shared user name.
++ * Not thread safe: PackageManagerService calls everything under mPackages.
++ */
++final class JbrRuntimePermissions {
++    private static final String TAG = "JbrRuntimePerms";
++
++    static final class App {
++        /** Set when the package manager raised the API level the app sees. */
++        boolean sdk;
++        /** Groups granted unless a user state says otherwise (implicit storage; what an existing app had). */
++        final Set<String> defaults = new HashSet<String>();
++        /** "userId:group" to JbrAppPerms.STATE_*. */
++        final HashMap<String, Integer> states = new HashMap<String, Integer>();
++    }
++
++    private final AtomicFile mFile;
++    private final HashMap<String, App> mApps = new HashMap<String, App>();
++    private boolean mEnabled;
++
++    JbrRuntimePermissions(File file) {
++        mFile = new AtomicFile(file);
++        try {
++            read();
++        } catch (FileNotFoundException e) {
++            // never switched on
++        } catch (Exception e) {
++            Slog.e(TAG, "Cannot read " + file + ", using install-time grants", e);
++            mApps.clear();
++            mEnabled = false;
++        }
++    }
++
++    boolean isEnabled() {
++        return mEnabled;
++    }
++
++    void setEnabled(boolean enabled) {
++        mEnabled = enabled;
++    }
++
++    /** Also when switched off. */
++    App get(String key) {
++        return mApps.get(key);
++    }
++
++    List<String> keys() {
++        return new ArrayList<String>(mApps.keySet());
++    }
++
++    App manage(String key) {
++        App app = mApps.get(key);
++        if (app == null) {
++            app = new App();
++            mApps.put(key, app);
++        }
++        return app;
++    }
++
++    App remove(String key) {
++        return mApps.remove(key);
++    }
++
++    /** JbrAppPerms.STATE_*; STATE_UNMANAGED when switched off or the app keeps its install-time grants. */
++    int state(String key, int userId, String group) {
++        if (!mEnabled) return JbrAppPerms.STATE_UNMANAGED;
++        final App app = mApps.get(key);
++        if (app == null) return JbrAppPerms.STATE_UNMANAGED;
++        final Integer state = app.states.get(userId + ":" + group);
++        if (state != null) return state;
++        return app.defaults.contains(group) ? JbrAppPerms.STATE_GRANTED : JbrAppPerms.STATE_ASK;
++    }
++
++    void setState(String key, int userId, String group, int state) {
++        manage(key).states.put(userId + ":" + group, state);
++    }
++
++    /** True when a check of this permission must answer "denied". Cheap when nothing is managed. */
++    boolean denies(String key, int userId, String permission) {
++        if (!mEnabled || !mApps.containsKey(key)) return false;
++        final String group = JbrAppPerms.runtimeGroup(permission);
++        if (group == null) return false;
++        final int state = state(key, userId, group);
++        return state != JbrAppPerms.STATE_UNMANAGED && state != JbrAppPerms.STATE_GRANTED;
++    }
++
++    /** The given set without the denied permissions; the same object when nothing is denied. */
++    HashSet<String> filter(String key, int userId, HashSet<String> granted) {
++        if (!mEnabled || !mApps.containsKey(key)) return granted;
++        final HashSet<String> result = new HashSet<String>();
++        for (String permission : granted) {
++            if (!denies(key, userId, permission)) result.add(permission);
++        }
++        return result;
++    }
++
++    void removeUser(int userId) {
++        final String prefix = userId + ":";
++        for (App app : mApps.values()) {
++            for (Iterator<String> it = app.states.keySet().iterator(); it.hasNext(); ) {
++                if (it.next().startsWith(prefix)) it.remove();
++            }
++        }
++    }
++
++    void removeUser(String key, int userId) {
++        final App app = mApps.get(key);
++        if (app == null) return;
++        final String prefix = userId + ":";
++        for (Iterator<String> it = app.states.keySet().iterator(); it.hasNext(); ) {
++            if (it.next().startsWith(prefix)) it.remove();
++        }
++    }
++
++    private void read() throws Exception {
++        final FileInputStream in = mFile.openRead();
++        try {
++            final XmlPullParser parser = Xml.newPullParser();
++            parser.setInput(in, "utf-8");
++            App app = null;
++            boolean root = false;
++            int type;
++            while ((type = parser.next()) != XmlPullParser.END_DOCUMENT) {
++                if (type != XmlPullParser.START_TAG) continue;
++                final String tag = parser.getName();
++                if (tag.equals("jbr-runtime-permissions")) {
++                    root = true;
++                    mEnabled = "true".equals(parser.getAttributeValue(null, "enabled"));
++                } else if (tag.equals("app")) {
++                    final String name = parser.getAttributeValue(null, "name");
++                    if (name == null) throw new IllegalStateException("app without name");
++                    app = manage(name);
++                    app.sdk = "true".equals(parser.getAttributeValue(null, "sdk"));
++                } else if (tag.equals("default") && app != null) {
++                    final String group = parser.getAttributeValue(null, "group");
++                    if (JbrAppPerms.isRuntimeGroup(group)) app.defaults.add(group);
++                } else if (tag.equals("state") && app != null) {
++                    final String group = parser.getAttributeValue(null, "group");
++                    final int user = Integer.parseInt(parser.getAttributeValue(null, "user"));
++                    final int value = Integer.parseInt(parser.getAttributeValue(null, "value"));
++                    if (JbrAppPerms.isRuntimeGroup(group) && user >= 0 && value >= JbrAppPerms.STATE_ASK
++                            && value <= JbrAppPerms.STATE_DENIED_FOREVER) {
++                        app.states.put(user + ":" + group, value);
++                    }
++                }
++            }
++            if (!root) throw new IllegalStateException("no root element");
++        } finally {
++            in.close();
++        }
++    }
++
++    void write() {
++        FileOutputStream out = null;
++        try {
++            out = mFile.startWrite();
++            final XmlSerializer xml = new FastXmlSerializer();
++            xml.setOutput(out, "utf-8");
++            xml.startDocument(null, true);
++            xml.startTag(null, "jbr-runtime-permissions");
++            xml.attribute(null, "enabled", String.valueOf(mEnabled));
++            for (HashMap.Entry<String, App> entry : mApps.entrySet()) {
++                final App app = entry.getValue();
++                xml.startTag(null, "app");
++                xml.attribute(null, "name", entry.getKey());
++                if (app.sdk) xml.attribute(null, "sdk", "true");
++                for (String group : app.defaults) {
++                    xml.startTag(null, "default");
++                    xml.attribute(null, "group", group);
++                    xml.endTag(null, "default");
++                }
++                for (HashMap.Entry<String, Integer> state : app.states.entrySet()) {
++                    final int colon = state.getKey().indexOf(':');
++                    xml.startTag(null, "state");
++                    xml.attribute(null, "user", state.getKey().substring(0, colon));
++                    xml.attribute(null, "group", state.getKey().substring(colon + 1));
++                    xml.attribute(null, "value", String.valueOf(state.getValue()));
++                    xml.endTag(null, "state");
++                }
++                xml.endTag(null, "app");
++            }
++            xml.endTag(null, "jbr-runtime-permissions");
++            xml.endDocument();
++            mFile.finishWrite(out);
++        } catch (Exception e) {
++            Slog.e(TAG, "Cannot write " + mFile.getBaseFile(), e);
++            if (out != null) mFile.failWrite(out);
++        }
++    }
++}
+diff --git a/services/java/com/android/server/pm/PackageManagerService.java b/services/java/com/android/server/pm/PackageManagerService.java
+index 467f8c4b..84e89eb1 100644
+--- a/services/java/com/android/server/pm/PackageManagerService.java
++++ b/services/java/com/android/server/pm/PackageManagerService.java
+@@ -32,6 +32,7 @@ import static libcore.io.OsConstants.S_IROTH;
+ import static libcore.io.OsConstants.S_IXOTH;
+ 
+ import com.android.internal.app.IMediaContainerService;
++import com.android.internal.app.JbrAppPerms;
+ import com.android.internal.app.ResolverActivity;
+ import com.android.internal.content.NativeLibraryHelper;
+ import com.android.internal.content.PackageHelper;
+@@ -333,6 +334,9 @@ public class PackageManagerService extends IPackageManager.Stub {
+             new HashMap<String, PackageParser.Package>();
+ 
+     final Settings mSettings;
++    // jbr [AC200]: opt-in runtime permissions, guarded by mPackages. Loaded here, before the first permission check.
++    private final JbrRuntimePermissions mJbrPerms = new JbrRuntimePermissions(
++            new File(Environment.getDataDirectory(), "system/jbr-runtime-permissions.xml"));
+     boolean mRestoredSettings;
+ 
+     // Group-ids that are given to all packages as read from etc/permissions/*.xml.
+@@ -1625,7 +1629,8 @@ public class PackageManagerService extends IPackageManager.Stub {
+         final GrantedPermissions gp = ps.sharedUser != null ? ps.sharedUser : ps;
+         final PackageUserState state = ps.readUserState(userId);
+         pi = PackageParser.generatePackageInfo(p, gp.gids, flags,
+-                ps.firstInstallTime, ps.lastUpdateTime, gp.grantedPermissions,
++                ps.firstInstallTime, ps.lastUpdateTime,
++                mJbrPerms.filter(jbrKey(ps), userId, gp.grantedPermissions),   // jbr [AC200]
+                 state, userId);
+         if (pi != null) {
+             pi.applicationInfo.enabledSetting = state.enabled;
+@@ -2057,10 +2062,14 @@ public class PackageManagerService extends IPackageManager.Stub {
+ 
+     public int checkPermission(String permName, String pkgName) {
+         final boolean enforcedDefault = isPermissionEnforcedDefault(permName);
++        final int jbrUserId = UserHandle.getCallingUserId();   // jbr [AC200]
+         synchronized (mPackages) {
+             PackageParser.Package p = mPackages.get(pkgName);
+             if (p != null && p.mExtras != null) {
+                 PackageSetting ps = (PackageSetting)p.mExtras;
++                if (mJbrPerms.denies(jbrKey(ps), jbrUserId, permName)) {
++                    return PackageManager.PERMISSION_DENIED;
++                }
+                 if (ps.sharedUser != null) {
+                     if (ps.sharedUser.grantedPermissions.contains(permName)) {
+                         return PackageManager.PERMISSION_GRANTED;
+@@ -2082,6 +2091,9 @@ public class PackageManagerService extends IPackageManager.Stub {
+             Object obj = mSettings.getUserIdLPr(UserHandle.getAppId(uid));
+             if (obj != null) {
+                 GrantedPermissions gp = (GrantedPermissions)obj;
++                if (mJbrPerms.denies(jbrKey(gp), UserHandle.getUserId(uid), permName)) {   // jbr [AC200]
++                    return PackageManager.PERMISSION_DENIED;
++                }
+                 if (gp.grantedPermissions.contains(permName)) {
+                     return PackageManager.PERMISSION_GRANTED;
+                 }
+@@ -7661,6 +7673,9 @@ public class PackageManagerService extends IPackageManager.Stub {
+                 res.returnCode = PackageManager.INSTALL_FAILED_INVALID_APK;
+             }
+         } else {
++            synchronized (mPackages) {
++                jbrNewPackageLPw(newPackage);   // jbr [AC200]: before anybody hears of the package
++            }
+             updateSettingsLI(newPackage,
+                     installerPackageName,
+                     res);
+@@ -7922,6 +7937,11 @@ public class PackageManagerService extends IPackageManager.Stub {
+             res.returnCode = PackageManager.INSTALL_SUCCEEDED;
+             //to update install status
+             mSettings.writeLPr();
++            // jbr [AC200]: an update may add the first dangerous permission of a managed app
++            if (newPackage.mExtras != null && mJbrPerms.isEnabled()) {
++                jbrSyncSdkLPw((PackageSetting) newPackage.mExtras);
++                mJbrPerms.write();
++            }
+         }
+     }
+ 
+@@ -8403,6 +8423,7 @@ public class PackageManagerService extends IPackageManager.Stub {
+         synchronized (mPackages) {
+             if (deletedPs != null) {
+                 if ((flags&PackageManager.DELETE_KEEP_DATA) == 0) {
++                    jbrForgetLPw(deletedPs);   // jbr [AC200]
+                     if (outInfo != null) {
+                         outInfo.removedAppId = mSettings.removePackageLPw(packageName);
+                     }
+@@ -8541,6 +8562,10 @@ public class PackageManagerService extends IPackageManager.Stub {
+                     // it is uninstalled.
+                     removeUser = user.getIdentifier();
+                     appId = ps.appId;
++                    if (ps.sharedUser == null && mJbrPerms.get(ps.name) != null) {   // jbr [AC200]
++                        mJbrPerms.removeUser(ps.name, removeUser);
++                        mJbrPerms.write();
++                    }
+                     mSettings.writePackageRestrictionsLPr(removeUser);
+                 } else {
+                     // We need to set it back to 'installed' so the uninstall
+@@ -10325,6 +10350,10 @@ public class PackageManagerService extends IPackageManager.Stub {
+     void cleanUpUserLILPw(int userHandle) {
+         if (mDirtyUsers.remove(userHandle));
+         mSettings.removeUserLPr(userHandle);
++        if (!mJbrPerms.keys().isEmpty()) {   // jbr [AC200]
++            mJbrPerms.removeUser(userHandle);
++            mJbrPerms.write();
++        }
+         if (mInstaller != null) {
+             // Technically, we shouldn't be doing this with the package lock
+             // held.  However, this is very rare, and there is already so much
+@@ -10419,6 +10448,193 @@ public class PackageManagerService extends IPackageManager.Stub {
+         }
+     }
+ 
++    // jbr [AC200]: opt-in runtime permissions ----------------------------------------------------------------------
++
++    private static String jbrKey(GrantedPermissions gp) {
++        return gp instanceof SharedUserSetting ? "uid:" + ((SharedUserSetting) gp).name : ((PackageSettingBase) gp).name;
++    }
++
++    private static String jbrKey(PackageSetting ps) {
++        return ps.sharedUser != null ? "uid:" + ps.sharedUser.name : ps.name;
++    }
++
++    private List<PackageSetting> jbrPackagesLPr(String key) {
++        final List<PackageSetting> result = new ArrayList<PackageSetting>();
++        for (PackageSetting ps : mSettings.mPackages.values()) {
++            if (key.equals(jbrKey(ps))) result.add(ps);
++        }
++        return result;
++    }
++
++    /** System apps and core uids always keep their install-time grants. */
++    private boolean jbrCanManage(PackageSetting ps) {
++        return ps.appId >= Process.FIRST_APPLICATION_UID && ps.pkg != null
++                && (ps.pkgFlags & ApplicationInfo.FLAG_SYSTEM) == 0
++                && ps.pkg.applicationInfo.targetSdkVersion >= 23;
++    }
++
++    private void jbrNewPackageLPw(PackageParser.Package pkg) {
++        final PackageSetting ps = (PackageSetting) pkg.mExtras;
++        if (ps == null || mSettings.mPackages.get(ps.name) != ps) return;
++        // other members of a shared user keep what they have, managed or not
++        if (ps.sharedUser != null && ps.sharedUser.packages.size() > 1) return;
++        final int level = SystemProperties.getInt(Build.VERSION.jbrSdkPropFor(ps.name), 0);
++        // the user chose a level below 6 for this app: it could not ask
++        if (!mJbrPerms.isEnabled() || !jbrCanManage(ps) || (level > 0 && level < 23)) {
++            // also drops what an older install of this name left behind
++            if (mJbrPerms.remove(jbrKey(ps)) != null) mJbrPerms.write();
++            return;
++        }
++        final JbrRuntimePermissions.App app = mJbrPerms.manage(jbrKey(ps));
++        if (pkg.jbrImplicitStorage) app.defaults.add(JbrAppPerms.STORAGE);
++        mJbrPerms.write();
++    }
++
++    /**
++     * An app that sees less than Android 6 never calls requestPermissions, so a managed app is told API 23 (the setting of
++     * JB-Reborn's "API level per app"). Switching the feature off takes that back. The caller writes the state file.
++     */
++    private void jbrSyncSdkLPw(PackageSetting ps) {
++        final JbrRuntimePermissions.App app = mJbrPerms.get(jbrKey(ps));
++        if (app == null || ps.pkg == null) return;
++        final String prop = Build.VERSION.jbrSdkPropFor(ps.name);
++        final int own = SystemProperties.getInt(prop, 0);
++        if (!mJbrPerms.isEnabled()) {
++            if (app.sdk && own == 23) SystemProperties.set(prop, "0");
++            return;
++        }
++        final int level = Build.VERSION.jbrResolveSdk(Build.VERSION.SDK_INT,
++                SystemProperties.getInt(Build.VERSION.JBR_SDK_PROP_ALL, 0), own, false);
++        if (level >= 23 || own != 0) return;
++        for (String permission : ps.pkg.requestedPermissions) {
++            final String group = JbrAppPerms.runtimeGroup(permission);
++            if (group != null && !(ps.pkg.jbrImplicitStorage && group.equals(JbrAppPerms.STORAGE))) {
++                SystemProperties.set(prop, "23");
++                app.sdk = true;
++                return;
++            }
++        }
++    }
++
++    private void jbrForgetLPw(PackageSetting ps) {
++        final JbrRuntimePermissions.App app = mJbrPerms.get(jbrKey(ps));
++        if (app == null) return;
++        final String prop = Build.VERSION.jbrSdkPropFor(ps.name);
++        if (app.sdk && SystemProperties.getInt(prop, 0) == 23) SystemProperties.set(prop, "0");
++        if (ps.sharedUser != null && ps.sharedUser.packages.size() > 1) return;
++        mJbrPerms.remove(jbrKey(ps));
++        mJbrPerms.write();
++    }
++
++    /** Every member of the key, so that a revoked permission cannot stay in use. Not under mPackages. */
++    private void jbrKill(List<PackageSetting> packages) {
++        final long token = Binder.clearCallingIdentity();
++        try {
++            for (PackageSetting ps : packages) {
++                killApplication(ps.name, ps.appId);
++            }
++        } finally {
++            Binder.restoreCallingIdentity(token);
++        }
++    }
++
++    @Override
++    public boolean jbrRuntimePermissionsEnabled() {
++        synchronized (mPackages) {
++            return mJbrPerms.isEnabled();
++        }
++    }
++
++    @Override
++    public void jbrSetRuntimePermissionsEnabled(boolean enabled) {
++        mContext.enforceCallingOrSelfPermission(GRANT_REVOKE_PERMISSIONS, null);
++        enforceCrossUserPermission(Binder.getCallingUid(), UserHandle.USER_OWNER, true,
++                "jbrSetRuntimePermissionsEnabled");   // one switch for all users
++        final List<PackageSetting> restricted = new ArrayList<PackageSetting>();
++        synchronized (mPackages) {
++            if (mJbrPerms.isEnabled() == enabled) return;
++            mJbrPerms.setEnabled(enabled);
++            for (String key : mJbrPerms.keys()) {
++                for (PackageSetting ps : jbrPackagesLPr(key)) {
++                    jbrSyncSdkLPw(ps);
++                    if (enabled) restricted.add(ps);
++                }
++            }
++            mJbrPerms.write();
++        }
++        jbrKill(restricted);
++    }
++
++    @Override
++    public int jbrGetPermissionState(String packageName, String group, int userId) {
++        final int uid = Binder.getCallingUid();
++        synchronized (mPackages) {
++            final PackageSetting ps = mSettings.mPackages.get(packageName);
++            if (ps == null || UserHandle.getAppId(uid) != ps.appId || UserHandle.getUserId(uid) != userId) {
++                mContext.enforceCallingOrSelfPermission(GRANT_REVOKE_PERMISSIONS, null);
++                enforceCrossUserPermission(uid, userId, true, "jbrGetPermissionState");
++            }
++            if (ps == null || !JbrAppPerms.isRuntimeGroup(group)) return JbrAppPerms.STATE_UNMANAGED;
++            return mJbrPerms.state(jbrKey(ps), userId, group);
++        }
++    }
++
++    @Override
++    public void jbrSetPermissionState(String packageName, String group, int state, int userId) {
++        mContext.enforceCallingOrSelfPermission(GRANT_REVOKE_PERMISSIONS, null);
++        enforceCrossUserPermission(Binder.getCallingUid(), userId, true, "jbrSetPermissionState");
++        if (!JbrAppPerms.isRuntimeGroup(group) || state < JbrAppPerms.STATE_ASK
++                || state > JbrAppPerms.STATE_DENIED_FOREVER || !sUserManager.exists(userId)) {
++            throw new IllegalArgumentException("Bad group, state or user: " + group + " " + state + " " + userId);
++        }
++        List<PackageSetting> revoked = null;
++        synchronized (mPackages) {
++            final PackageSetting ps = mSettings.mPackages.get(packageName);
++            if (ps == null || ps.pkg == null) {
++                throw new IllegalArgumentException("Unknown package: " + packageName);
++            }
++            if (!mJbrPerms.isEnabled()) return;   // off: everything is granted at install time
++            final String key = jbrKey(ps);
++            boolean requested = false;
++            for (PackageSetting member : jbrPackagesLPr(key)) {
++                if (member.pkg == null) continue;
++                for (String permission : member.pkg.requestedPermissions) {
++                    requested |= group.equals(JbrAppPerms.runtimeGroup(permission));
++                }
++            }
++            if (!requested) {
++                throw new SecurityException("Package " + packageName + " requests no permission of group " + group);
++            }
++            if (mJbrPerms.get(key) == null) {
++                // an app from before the switch: it keeps everything it has, except what is changed here
++                if (!jbrCanManage(ps)) {
++                    throw new IllegalArgumentException("Package " + packageName + " has install-time permissions only");
++                }
++                for (PackageSetting member : jbrPackagesLPr(key)) {
++                    if (member.pkg == null || !jbrCanManage(member)) {
++                        throw new IllegalArgumentException("Shared user of " + packageName + " has install-time permissions");
++                    }
++                }
++                final GrantedPermissions gp = ps.sharedUser != null ? ps.sharedUser : ps;
++                final JbrRuntimePermissions.App app = mJbrPerms.manage(key);
++                for (String permission : gp.grantedPermissions) {
++                    final String g = JbrAppPerms.runtimeGroup(permission);
++                    if (g != null) app.defaults.add(g);
++                }
++            }
++            final int old = mJbrPerms.state(key, userId, group);
++            mJbrPerms.setState(key, userId, group, state);
++            for (PackageSetting member : jbrPackagesLPr(key)) {
++                jbrSyncSdkLPw(member);
++            }
++            mJbrPerms.write();
++            if (old == JbrAppPerms.STATE_GRANTED && state != JbrAppPerms.STATE_GRANTED) {
++                revoked = jbrPackagesLPr(key);
++            }
++        }
++        if (revoked != null) jbrKill(revoked);
++    }
++
+     public boolean isStorageLow() {
+         final long token = Binder.clearCallingIdentity();
+         try {
+diff --git a/telephony/java/android/telephony/SignalStrength.java b/telephony/java/android/telephony/SignalStrength.java
+index 3e66fb27..5efbd2a0 100644
+--- a/telephony/java/android/telephony/SignalStrength.java
++++ b/telephony/java/android/telephony/SignalStrength.java
+@@ -973,14 +973,34 @@ public class SignalStrength implements Parcelable {
+ 
+     // jbr-stubgen begin
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public java.util.List<android.telephony.CellSignalStrength> getCellSignalStrengths() { return java.util.Collections.emptyList(); }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public <T extends android.telephony.CellSignalStrength> java.util.List<T> getCellSignalStrengths(Class<T> p0) { return java.util.Collections.emptyList(); }
++     * jbr [AC199]: API 29, built from the 4.2.2 RIL fields. UMTS strength arrives in the GSM fields here,
++     * so it is reported as CellSignalStrengthGsm.
++     */
++    public java.util.List<android.telephony.CellSignalStrength> getCellSignalStrengths() {
++        java.util.ArrayList<android.telephony.CellSignalStrength> cells =
++                new java.util.ArrayList<android.telephony.CellSignalStrength>(2);
++        if (mLteRsrp >= -140 && mLteRsrp <= -44) {
++            cells.add(new CellSignalStrengthLte(mLteSignalStrength, mLteRsrp, mLteRsrq, mLteRssnr,
++                    mLteCqi, Integer.MAX_VALUE));
++        }
++        if (!isGsm) {
++            if (mCdmaDbm > -120 || mEvdoDbm > -120) {
++                cells.add(new CellSignalStrengthCdma(mCdmaDbm, mCdmaEcio, mEvdoDbm, mEvdoEcio, mEvdoSnr));
++            }
++        } else if (mGsmSignalStrength >= 0 && mGsmSignalStrength <= 31) {
++            cells.add(new CellSignalStrengthGsm(mGsmSignalStrength, mGsmBitErrorRate));
++        }
++        return cells;
++    }
++    /** jbr [AC199]: API 29. */
++    public <T extends android.telephony.CellSignalStrength> java.util.List<T> getCellSignalStrengths(Class<T> type) {
++        java.util.ArrayList<T> cells = new java.util.ArrayList<T>(2);
++        for (android.telephony.CellSignalStrength cell : getCellSignalStrengths()) {
++            if (type.isInstance(cell)) {
++                cells.add(type.cast(cell));
++            }
++        }
++        return cells;
++    }
+     // jbr-stubgen end
+ }
+-- 
+2.56.1
+

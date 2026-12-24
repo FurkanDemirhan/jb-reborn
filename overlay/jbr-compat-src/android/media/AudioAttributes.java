@@ -25,6 +25,7 @@ public final class AudioAttributes implements Parcelable {
     public static final int ALLOW_CAPTURE_BY_ALL = 1, ALLOW_CAPTURE_BY_SYSTEM = 2, ALLOW_CAPTURE_BY_NONE = 3;
 
     private static final int FLAG_MUTE_HAPTIC = 0x800;
+    private static final int FLAG_SCO = 0x4, FLAG_BEACON = 0x8;
     private static final String[] USAGE_NAMES = { "USAGE_UNKNOWN", "USAGE_MEDIA", "USAGE_VOICE_COMMUNICATION",
             "USAGE_VOICE_COMMUNICATION_SIGNALLING", "USAGE_ALARM", "USAGE_NOTIFICATION", "USAGE_NOTIFICATION_RINGTONE",
             "USAGE_NOTIFICATION_COMMUNICATION_REQUEST", "USAGE_NOTIFICATION_COMMUNICATION_INSTANT",
@@ -47,10 +48,14 @@ public final class AudioAttributes implements Parcelable {
     public boolean areHapticChannelsMuted() { return mHapticMuted; }
 
     /** Stream type used for volume control of this sound (as AudioAttributes.toLegacyStreamType on API 21+). */
-    public int getVolumeControlStream() { return toLegacyStreamType(this); }
+    public int getVolumeControlStream() {
+        final int stream = toLegacyStreamType(this);   // jbr [AC204]: DTMF and SCO use the call volume
+        return stream == AudioManager.STREAM_DTMF || stream == 6 /* BLUETOOTH_SCO */ ? AudioManager.STREAM_VOICE_CALL : stream;
+    }
 
     /** @hide */
     public static int toLegacyStreamType(AudioAttributes aa) {
+        if ((aa.mFlags & FLAG_SCO) != 0) return 6;   // jbr [AC204]: STREAM_BLUETOOTH_SCO
         switch (aa.mUsage) {
             case USAGE_VOICE_COMMUNICATION: return AudioManager.STREAM_VOICE_CALL;
             case USAGE_VOICE_COMMUNICATION_SIGNALLING: return AudioManager.STREAM_DTMF;
@@ -91,7 +96,11 @@ public final class AudioAttributes implements Parcelable {
         Builder setInternalLegacyStreamType(int streamType) {
             switch (streamType) {
                 case AudioManager.STREAM_VOICE_CALL: mA.mContentType = CONTENT_TYPE_SPEECH; mA.mUsage = USAGE_VOICE_COMMUNICATION; break;
+                // jbr [AC204]: 7 (SYSTEM_ENFORCED), 6 (BLUETOOTH_SCO) and 9 (TTS) as in Android 10
+                case 7: mA.mFlags |= FLAG_AUDIBILITY_ENFORCED;   // fall through
                 case AudioManager.STREAM_SYSTEM: mA.mContentType = CONTENT_TYPE_SONIFICATION; mA.mUsage = USAGE_ASSISTANCE_SONIFICATION; break;
+                case 6: mA.mContentType = CONTENT_TYPE_SPEECH; mA.mUsage = USAGE_VOICE_COMMUNICATION; mA.mFlags |= FLAG_SCO; break;
+                case 9: mA.mContentType = CONTENT_TYPE_SONIFICATION; mA.mUsage = USAGE_UNKNOWN; mA.mFlags |= FLAG_BEACON; break;
                 case AudioManager.STREAM_RING: mA.mContentType = CONTENT_TYPE_SONIFICATION; mA.mUsage = USAGE_NOTIFICATION_RINGTONE; break;
                 case AudioManager.STREAM_ALARM: mA.mContentType = CONTENT_TYPE_SONIFICATION; mA.mUsage = USAGE_ALARM; break;
                 case AudioManager.STREAM_NOTIFICATION: mA.mContentType = CONTENT_TYPE_SONIFICATION; mA.mUsage = USAGE_NOTIFICATION; break;

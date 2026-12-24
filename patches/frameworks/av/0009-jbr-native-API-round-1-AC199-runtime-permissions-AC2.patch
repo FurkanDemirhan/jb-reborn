@@ -1,0 +1,191 @@
+From 501e4aaf3d840a28058ff9463a7d706807a12f3b Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 24 Dec 2026 23:06:55 +0300
+Subject: [PATCH] jbr: native API round 1 (AC199), runtime permissions (AC200),
+ Smart Lock and AVRCP 1.3 (AC202)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I053d68907a744722e01b7f7b5b6259070258d4ce
+---
+ .../media/stagefright/SurfaceMediaSource.h    |  2 +
+ .../MediaRecorderClient.cpp                   |  3 +-
+ .../StagefrightRecorder.cpp                   | 26 +++++++++--
+ .../StagefrightMetadataRetriever.cpp          | 46 +++++++++++++++++++
+ media/libstagefright/SurfaceMediaSource.cpp   |  5 ++
+ 5 files changed, 78 insertions(+), 4 deletions(-)
+
+diff --git a/include/media/stagefright/SurfaceMediaSource.h b/include/media/stagefright/SurfaceMediaSource.h
+index e56527d..afcd92c 100644
+--- a/include/media/stagefright/SurfaceMediaSource.h
++++ b/include/media/stagefright/SurfaceMediaSource.h
+@@ -58,6 +58,8 @@ class SurfaceMediaSource : public MediaSource,
+                                 public MediaBufferObserver,
+                                 protected BufferQueue::ConsumerListener {
+ public:
++    enum { kJbrReservedBuffers = 4 };   // jbr [AC199]: constant only, layout unchanged
++
+     enum { MIN_UNDEQUEUED_BUFFERS = 4};
+ 
+     struct FrameAvailableListener : public virtual RefBase {
+diff --git a/media/libmediaplayerservice/MediaRecorderClient.cpp b/media/libmediaplayerservice/MediaRecorderClient.cpp
+index eadc8ee..86a372b 100644
+--- a/media/libmediaplayerservice/MediaRecorderClient.cpp
++++ b/media/libmediaplayerservice/MediaRecorderClient.cpp
+@@ -95,7 +95,8 @@ status_t MediaRecorderClient::setPreviewSurface(const sp<Surface>& surface)
+ status_t MediaRecorderClient::setVideoSource(int vs)
+ {
+     ALOGV("setVideoSource(%d)", vs);
+-    if (!checkPermission(cameraPermission)) {
++    // jbr [AC199]: as Android 10, a surface source only records what the app draws into it
++    if (vs != VIDEO_SOURCE_GRALLOC_BUFFER && !checkPermission(cameraPermission)) {
+         return PERMISSION_DENIED;
+     }
+     Mutex::Autolock lock(mLock);
+diff --git a/media/libmediaplayerservice/StagefrightRecorder.cpp b/media/libmediaplayerservice/StagefrightRecorder.cpp
+index 421946b..b481eb5 100644
+--- a/media/libmediaplayerservice/StagefrightRecorder.cpp
++++ b/media/libmediaplayerservice/StagefrightRecorder.cpp
+@@ -91,6 +91,9 @@ status_t StagefrightRecorder::init() {
+ // while encoding GL Frames
+ sp<ISurfaceTexture> StagefrightRecorder::querySurfaceMediaSource() const {
+     ALOGV("Get SurfaceMediaSource");
++    if (mSurfaceMediaSource == NULL) {   // jbr [AC199]: not prepared; used to crash mediaserver
++        return NULL;
++    }
+     return mSurfaceMediaSource->getBufferQueue();
+ }
+ 
+@@ -734,6 +737,16 @@ status_t StagefrightRecorder::setListener(const sp<IMediaRecorderClient> &listen
+ }
+ 
+ status_t StagefrightRecorder::prepare() {
++    // jbr [AC199]: MediaRecorder.getSurface() (API 21) hands out the surface between prepare() and start()
++    if (mVideoSource == VIDEO_SOURCE_GRALLOC_BUFFER) {
++        status_t err = setupSurfaceMediaSource();
++        if (err != OK) {
++            return err;
++        }
++        // BufferQueue refuses this once the producer is connected, so reserve it now
++        return mSurfaceMediaSource->getBufferQueue()->setMaxAcquiredBufferCount(
++                SurfaceMediaSource::kJbrReservedBuffers);
++    }
+     return OK;
+ }
+ 
+@@ -1259,9 +1272,11 @@ status_t StagefrightRecorder::setupMediaSource(
+         // If using GRAlloc buffers, setup surfacemediasource.
+         // Later a handle to that will be passed
+         // to the client side when queried
+-        status_t err = setupSurfaceMediaSource();
+-        if (err != OK) {
+-            return err;
++        if (mSurfaceMediaSource == NULL) {   // jbr [AC199]: normally made by prepare()
++            status_t err = setupSurfaceMediaSource();
++            if (err != OK) {
++                return err;
++            }
+         }
+         *mediaSource = mSurfaceMediaSource;
+     } else {
+@@ -1648,6 +1663,11 @@ status_t StagefrightRecorder::stop() {
+         mWriter.clear();
+     }
+ 
++    if (mSurfaceMediaSource != NULL) {   // jbr [AC199]: unblock a producer of a never-started source
++        mSurfaceMediaSource->getBufferQueue()->consumerDisconnect();
++        mSurfaceMediaSource.clear();
++    }
++
+     if (mOutputFd >= 0) {
+         ::close(mOutputFd);
+         mOutputFd = -1;
+diff --git a/media/libstagefright/StagefrightMetadataRetriever.cpp b/media/libstagefright/StagefrightMetadataRetriever.cpp
+index a2f3f13..7ff915f 100644
+--- a/media/libstagefright/StagefrightMetadataRetriever.cpp
++++ b/media/libstagefright/StagefrightMetadataRetriever.cpp
+@@ -23,6 +23,9 @@
+ #include <media/stagefright/foundation/ADebug.h>
+ #include <media/stagefright/ColorConverter.h>
+ #include <media/stagefright/DataSource.h>
++#include <media/stagefright/MediaBuffer.h>
++#include <media/stagefright/MediaErrors.h>
++#include <utils/Vector.h>
+ #include <media/stagefright/FileSource.h>
+ #include <media/stagefright/MediaExtractor.h>
+ #include <media/stagefright/MetaData.h>
+@@ -318,6 +321,42 @@ static VideoFrame *extractVideoFrameWithCodecFlags(
+     return frame;
+ }
+ 
++// jbr [AC199]: MediaMetadataRetriever.getFrameAtIndex (API 28); keep the value equal to the Java one
++static const int kJbrOptionFrameIndex = 0x100;
++static const int kJbrMaxReorder = 32;   // no codec reorders frames further than this
++
++static int jbrCompareTimes(const int64_t *a, const int64_t *b) {
++    return *a < *b ? -1 : (*a > *b ? 1 : 0);
++}
++
++// Presentation time of the index-th frame, from the sample times of the compressed track.
++static status_t jbrFrameTime(const sp<MediaSource> &source, int64_t index, int64_t *timeUs) {
++    if (source == NULL || index < 0 || index > 1000000) {
++        return BAD_VALUE;
++    }
++    status_t err = source->start();
++    if (err != OK) {
++        return err;
++    }
++    Vector<int64_t> times;
++    MediaBuffer *buffer = NULL;
++    while (times.size() <= (size_t)(index + kJbrMaxReorder) && source->read(&buffer) == OK) {
++        int64_t t;
++        if (buffer->range_length() > 0 && buffer->meta_data()->findInt64(kKeyTime, &t)) {
++            times.push(t);
++        }
++        buffer->release();
++        buffer = NULL;
++    }
++    source->stop();
++    if ((size_t)index >= times.size()) {
++        return ERROR_END_OF_STREAM;
++    }
++    times.sort(jbrCompareTimes);
++    *timeUs = times[index];
++    return OK;
++}
++
+ VideoFrame *StagefrightMetadataRetriever::getFrameAtTime(
+         int64_t timeUs, int option) {
+ 
+@@ -362,6 +401,13 @@ VideoFrame *StagefrightMetadataRetriever::getFrameAtTime(
+     sp<MetaData> trackMeta = mExtractor->getTrackMetaData(
+             i, MediaExtractor::kIncludeExtensiveMetaData);
+ 
++    if (option == kJbrOptionFrameIndex) {   // jbr [AC199]: timeUs is a frame index
++        if (jbrFrameTime(mExtractor->getTrack(i), timeUs, &timeUs) != OK) {
++            return NULL;
++        }
++        option = MediaSource::ReadOptions::SEEK_CLOSEST;
++    }
++
+     sp<MediaSource> source = mExtractor->getTrack(i);
+ 
+     if (source.get() == NULL) {
+diff --git a/media/libstagefright/SurfaceMediaSource.cpp b/media/libstagefright/SurfaceMediaSource.cpp
+index 3c002fc..9999fb0 100644
+--- a/media/libstagefright/SurfaceMediaSource.cpp
++++ b/media/libstagefright/SurfaceMediaSource.cpp
+@@ -168,6 +168,11 @@ status_t SurfaceMediaSource::start(MetaData *params)
+     status_t err =
+         mBufferQueue->setMaxAcquiredBufferCount(mMaxAcquiredBufferCount);
+ 
++    if (err == INVALID_OPERATION) {   // jbr [AC199]: producer connected before start()
++        mMaxAcquiredBufferCount = kJbrReservedBuffers;
++        err = OK;
++    }
++
+     if (err != OK) {
+         return err;
+     }
+-- 
+2.56.1
+

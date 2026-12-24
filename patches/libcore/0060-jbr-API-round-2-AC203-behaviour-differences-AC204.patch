@@ -1,0 +1,142 @@
+From 2387d95ffe57d8fc0e2bbfa4e17570f7c721895a Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 24 Dec 2026 23:41:17 +0300
+Subject: [PATCH] jbr: API round 2 (AC203), behaviour differences (AC204)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ib1e3c0b82880a538731dd23885b7f91120b7ea11
+---
+ luni/src/main/java/java/util/Calendar.java    | 22 ++++++++++---------
+ .../src/main/java/java/util/zip/Deflater.java |  9 ++++++--
+ .../java/java/util/zip/ZipInputStream.java    | 12 ++++++++--
+ luni/src/main/java/libcore/net/MimeUtils.java |  2 ++
+ 4 files changed, 31 insertions(+), 14 deletions(-)
+
+diff --git a/luni/src/main/java/java/util/Calendar.java b/luni/src/main/java/java/util/Calendar.java
+index 57309bf..0fd4ccc 100644
+--- a/luni/src/main/java/java/util/Calendar.java
++++ b/luni/src/main/java/java/util/Calendar.java
+@@ -835,16 +835,18 @@ public abstract class Calendar implements Serializable, Cloneable, Comparable<Ca
+             }
+             if (isInstantSet()) {
+                 cal.setTimeInMillis(instant);
+-            } else if (fields != null) {
+-                cal.clear();
+-                for (int i = 0; i < FIELD_COUNT; i++) {
+-                    if (fields[i] > 0) cal.set(i, fields[NFIELDS + i]);
+-                }
+-                if (isSet(WEEK_YEAR)) {
+-                    int wy = fields[NFIELDS + WEEK_YEAR];
+-                    int woy = isSet(WEEK_OF_YEAR) ? fields[NFIELDS + WEEK_OF_YEAR] : 1;
+-                    int dow = isSet(DAY_OF_WEEK) ? fields[NFIELDS + DAY_OF_WEEK] : cal.getFirstDayOfWeek();
+-                    cal.setWeekDate(wy, woy, dow);
++            } else {
++                cal.clear();   // jbr [AC204]: nothing set means 1970, not now
++                if (fields != null) {
++                    for (int i = 0; i < FIELD_COUNT; i++) {
++                        if (fields[i] > 0) cal.set(i, fields[NFIELDS + i]);
++                    }
++                    if (isSet(WEEK_YEAR)) {
++                        int wy = fields[NFIELDS + WEEK_YEAR];
++                        int woy = isSet(WEEK_OF_YEAR) ? fields[NFIELDS + WEEK_OF_YEAR] : 1;
++                        int dow = isSet(DAY_OF_WEEK) ? fields[NFIELDS + DAY_OF_WEEK] : cal.getFirstDayOfWeek();
++                        cal.setWeekDate(wy, woy, dow);
++                    }
+                 }
+                 cal.getTimeInMillis();
+             }
+diff --git a/luni/src/main/java/java/util/zip/Deflater.java b/luni/src/main/java/java/util/zip/Deflater.java
+index 044b976..e6f0848 100644
+--- a/luni/src/main/java/java/util/zip/Deflater.java
++++ b/luni/src/main/java/java/util/zip/Deflater.java
+@@ -147,6 +147,8 @@ public class Deflater {
+ 
+     private int inLength;
+ 
++    private long dictionaryBytes;   // jbr [AC204]: zlib counts a preset dictionary as input
++
+     private final CloseGuard guard = CloseGuard.get();
+ 
+     /**
+@@ -317,7 +319,7 @@ public class Deflater {
+      */
+     public synchronized int getTotalIn() {
+         checkOpen();
+-        return (int) getTotalInImpl(streamHandle);
++        return (int) (getTotalInImpl(streamHandle) - dictionaryBytes);
+     }
+ 
+     private native long getTotalInImpl(long handle);
+@@ -356,6 +358,7 @@ public class Deflater {
+         flushParm = NO_FLUSH;
+         finished = false;
+         resetImpl(streamHandle);
++        dictionaryBytes = 0;
+         inputBuffer = null;
+     }
+ 
+@@ -380,7 +383,9 @@ public class Deflater {
+     public synchronized void setDictionary(byte[] buf, int offset, int byteCount) {
+         checkOpen();
+         Arrays.checkOffsetAndCount(buf.length, offset, byteCount);
++        final long before = getTotalInImpl(streamHandle);
+         setDictionaryImpl(buf, offset, byteCount, streamHandle);
++        dictionaryBytes += getTotalInImpl(streamHandle) - before;
+     }
+ 
+     private native void setDictionaryImpl(byte[] buf, int offset, int byteCount, long handle);
+@@ -456,7 +461,7 @@ public class Deflater {
+      */
+     public synchronized long getBytesRead() {
+         checkOpen();
+-        return getTotalInImpl(streamHandle);
++        return getTotalInImpl(streamHandle) - dictionaryBytes;
+     }
+ 
+     /**
+diff --git a/luni/src/main/java/java/util/zip/ZipInputStream.java b/luni/src/main/java/java/util/zip/ZipInputStream.java
+index e7c4566..ada230c 100644
+--- a/luni/src/main/java/java/util/zip/ZipInputStream.java
++++ b/luni/src/main/java/java/util/zip/ZipInputStream.java
+@@ -228,7 +228,11 @@ public class ZipInputStream extends InflaterInputStream implements ZipConstants
+         }
+ 
+         // Read the signature to see whether there's another local file header.
+-        Streams.readFully(in, hdrBuf, 0, 4);
++        try {
++            Streams.readFully(in, hdrBuf, 0, 4);
++        } catch (java.io.EOFException e) {
++            return null;   // jbr [AC204]: empty or cut-off input has no next entry (Android 10)
++        }
+         int hdr = Memory.peekInt(hdrBuf, 0, ByteOrder.LITTLE_ENDIAN);
+         if (hdr == CENSIG) {
+             entriesEnd = true;
+@@ -239,7 +243,11 @@ public class ZipInputStream extends InflaterInputStream implements ZipConstants
+         }
+ 
+         // Read the local file header.
+-        Streams.readFully(in, hdrBuf, 0, (LOCHDR - LOCVER));
++        try {
++            Streams.readFully(in, hdrBuf, 0, (LOCHDR - LOCVER));
++        } catch (java.io.EOFException e) {
++            return null;
++        }
+         int version = peekShort(0) & 0xff;
+         if (version > ZIPLocalHeaderVersionNeeded) {
+             throw new ZipException("Cannot read local header version " + version);
+diff --git a/luni/src/main/java/libcore/net/MimeUtils.java b/luni/src/main/java/libcore/net/MimeUtils.java
+index 6ea0baf..f4e62be 100644
+--- a/luni/src/main/java/libcore/net/MimeUtils.java
++++ b/luni/src/main/java/libcore/net/MimeUtils.java
+@@ -234,6 +234,8 @@ public final class MimeUtils {
+         add("audio/x-sd2", "sd2");
+         add("audio/x-wav", "wav");
+         add("image/bmp", "bmp");
++        add("image/heic", "heic");    // jbr [AC201]
++        add("image/heif", "heif");
+         add("image/gif", "gif");
+         add("image/ico", "cur");
+         add("image/ico", "ico");
+-- 
+2.56.1
+

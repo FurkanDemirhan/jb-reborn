@@ -1,0 +1,605 @@
+From ebd50c8021dcd1a8a124550ba45c93a74d267175 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 24 Dec 2026 23:06:56 +0300
+Subject: [PATCH] jbr: native API round 1 (AC199), runtime permissions (AC200),
+ Smart Lock and AVRCP 1.3 (AC202)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I6b428bb7ebf4202a62f60ef003e55b500fec3355
+---
+ jni/Android.mk                                |   3 +-
+ jni/com_android_bluetooth.h                   |   2 +
+ ...oid_bluetooth_btservice_AdapterService.cpp |   6 +
+ jni/com_android_bluetooth_jbr.cpp             | 117 ++++++
+ .../android/bluetooth/a2dp/A2dpService.java   |   6 +
+ src/com/android/bluetooth/a2dp/Avrcp.java     | 360 ++++++++++++++++++
+ .../bluetooth/btservice/AdapterService.java   |   9 +
+ 7 files changed, 502 insertions(+), 1 deletion(-)
+ create mode 100644 jni/com_android_bluetooth_jbr.cpp
+ create mode 100644 src/com/android/bluetooth/a2dp/Avrcp.java
+
+diff --git a/jni/Android.mk b/jni/Android.mk
+index ee822d9..93617d8 100644
+--- a/jni/Android.mk
++++ b/jni/Android.mk
+@@ -9,7 +9,8 @@ LOCAL_SRC_FILES:= \
+     com_android_bluetooth_hid.cpp \
+     com_android_bluetooth_hdp.cpp \
+     com_android_bluetooth_pan.cpp \
+-    com_android_bluetooth_gatt.cpp
++    com_android_bluetooth_gatt.cpp \
++    com_android_bluetooth_jbr.cpp
+ 
+ LOCAL_C_INCLUDES += \
+     $(JNI_H_INCLUDE) \
+diff --git a/jni/com_android_bluetooth.h b/jni/com_android_bluetooth.h
+index d255b5d..29c4aaa 100644
+--- a/jni/com_android_bluetooth.h
++++ b/jni/com_android_bluetooth.h
+@@ -43,6 +43,8 @@ int register_com_android_bluetooth_pan(JNIEnv* env);
+ 
+ int register_com_android_bluetooth_gatt(JNIEnv* env);
+ 
++int register_com_android_bluetooth_jbr(JNIEnv* env);   // jbr [AC202]
++
+ }
+ 
+ #endif /* COM_ANDROID_BLUETOOTH_H */
+diff --git a/jni/com_android_bluetooth_btservice_AdapterService.cpp b/jni/com_android_bluetooth_btservice_AdapterService.cpp
+index c9f863f..b8c2090 100755
+--- a/jni/com_android_bluetooth_btservice_AdapterService.cpp
++++ b/jni/com_android_bluetooth_btservice_AdapterService.cpp
+@@ -986,5 +986,11 @@ jint JNI_OnLoad(JavaVM *jvm, void *reserved)
+       return JNI_ERR;
+    }
+ 
++   // jbr [AC202]
++   if ((status = android::register_com_android_bluetooth_jbr(e)) < 0) {
++       ALOGE("jni jbr registration failure: %d", status);
++      return JNI_ERR;
++   }
++
+    return JNI_VERSION_1_6;
+ }
+diff --git a/jni/com_android_bluetooth_jbr.cpp b/jni/com_android_bluetooth_jbr.cpp
+new file mode 100644
+index 0000000..f0ad4f4
+--- /dev/null
++++ b/jni/com_android_bluetooth_jbr.cpp
+@@ -0,0 +1,117 @@
++/* jbr [AC202]: the "jbr" profile interface: AVRCP 1.3 frames and link security, for a2dp/Avrcp.java */
++#define LOG_TAG "BluetoothJbrJni"
++
++#include "com_android_bluetooth.h"
++#include "hardware/bt_jbr.h"
++#include "utils/Log.h"
++#include "android_runtime/AndroidRuntime.h"
++
++#include <string.h>
++
++namespace android {
++
++static jmethodID method_onRcState;
++static jmethodID method_onVendorCommand;
++static const btjbr_interface_t *sJbrInterface = NULL;
++static jobject sCallbacksObj = NULL;
++
++static bool onCallbackThread(JNIEnv *env) {
++    return env != NULL && env == AndroidRuntime::getJNIEnv();
++}
++
++static void rc_state_callback(int connected) {
++    JNIEnv *env = getCallbackEnv();
++    if (!onCallbackThread(env) || sCallbacksObj == NULL) return;
++    env->CallVoidMethod(sCallbacksObj, method_onRcState, (jboolean) (connected != 0));
++    checkAndClearExceptionFromCallback(env, __FUNCTION__);
++}
++
++static void vendor_command_callback(uint8_t handle, uint8_t label, uint8_t ctype, const uint8_t *data,
++        uint16_t len) {
++    JNIEnv *env = getCallbackEnv();
++    if (!onCallbackThread(env) || sCallbacksObj == NULL || data == NULL || len > BTJBR_MAX_PDU) return;
++    jbyteArray bytes = env->NewByteArray(len);
++    if (bytes == NULL) {
++        checkAndClearExceptionFromCallback(env, __FUNCTION__);
++        return;
++    }
++    env->SetByteArrayRegion(bytes, 0, len, (const jbyte *) data);
++    env->CallVoidMethod(sCallbacksObj, method_onVendorCommand, (jint) handle, (jint) label, (jint) ctype,
++            bytes);
++    checkAndClearExceptionFromCallback(env, __FUNCTION__);
++    env->DeleteLocalRef(bytes);
++}
++
++static btjbr_callbacks_t sCallbacks = {
++    sizeof(sCallbacks),
++    rc_state_callback,
++    vendor_command_callback,
++};
++
++static const btjbr_interface_t *getInterface() {
++    const bt_interface_t *bluetooth = getBluetoothInterface();
++    if (bluetooth == NULL) return NULL;
++    const btjbr_interface_t *jbr =
++            (const btjbr_interface_t *) bluetooth->get_profile_interface(BT_PROFILE_JBR_ID);
++    return jbr != NULL && jbr->size >= sizeof(btjbr_interface_t) ? jbr : NULL;
++}
++
++static void classInitNative(JNIEnv *env, jclass clazz) {
++    method_onRcState = env->GetMethodID(clazz, "onRcState", "(Z)V");
++    method_onVendorCommand = env->GetMethodID(clazz, "onVendorCommand", "(III[B)V");
++}
++
++static void cleanupNative(JNIEnv *env, jobject object) {
++    if (sJbrInterface != NULL) {
++        sJbrInterface->cleanup();
++        sJbrInterface = NULL;
++    }
++    if (sCallbacksObj != NULL) {
++        env->DeleteGlobalRef(sCallbacksObj);
++        sCallbacksObj = NULL;
++    }
++}
++
++static void initNative(JNIEnv *env, jobject object) {
++    cleanupNative(env, object);
++    const btjbr_interface_t *jbr = getInterface();
++    if (jbr == NULL) {
++        ALOGW("no jbr interface in this Bluetooth stack");
++        return;
++    }
++    sCallbacksObj = env->NewGlobalRef(object);
++    if (jbr->init(&sCallbacks) == BT_STATUS_SUCCESS) sJbrInterface = jbr;
++}
++
++static void vendorResponseNative(JNIEnv *env, jobject object, jint handle, jint label, jint response,
++        jbyteArray data) {
++    if (sJbrInterface == NULL || data == NULL) return;
++    jsize len = env->GetArrayLength(data);
++    if (len <= 0 || len > BTJBR_MAX_PDU) return;
++    uint8_t bytes[BTJBR_MAX_PDU];
++    env->GetByteArrayRegion(data, 0, len, (jbyte *) bytes);
++    sJbrInterface->vendor_response((uint8_t) handle, (uint8_t) label, (uint8_t) response, bytes,
++            (uint16_t) len);
++}
++
++static jint linkFlagsNative(JNIEnv *env, jclass clazz, jbyteArray address) {
++    const btjbr_interface_t *jbr = getInterface();
++    if (jbr == NULL || address == NULL || env->GetArrayLength(address) != 6) return 0;
++    bt_bdaddr_t bda;
++    env->GetByteArrayRegion(address, 0, 6, (jbyte *) bda.address);
++    return jbr->get_link_flags(&bda);
++}
++
++static JNINativeMethod sMethods[] = {
++    {"classInitNative", "()V", (void *) classInitNative},
++    {"initNative", "()V", (void *) initNative},
++    {"cleanupNative", "()V", (void *) cleanupNative},
++    {"vendorResponseNative", "(III[B)V", (void *) vendorResponseNative},
++    {"linkFlagsNative", "([B)I", (void *) linkFlagsNative},
++};
++
++int register_com_android_bluetooth_jbr(JNIEnv *env) {
++    return jniRegisterNativeMethods(env, "com/android/bluetooth/a2dp/Avrcp", sMethods, NELEM(sMethods));
++}
++
++}
+diff --git a/src/com/android/bluetooth/a2dp/A2dpService.java b/src/com/android/bluetooth/a2dp/A2dpService.java
+index 0e7515a..5e9790c 100755
+--- a/src/com/android/bluetooth/a2dp/A2dpService.java
++++ b/src/com/android/bluetooth/a2dp/A2dpService.java
+@@ -39,6 +39,7 @@ public class A2dpService extends ProfileService {
+     private static final String TAG="A2dpService";
+ 
+     private A2dpStateMachine mStateMachine;
++    private Avrcp mAvrcp;   // jbr [AC202]
+     private static A2dpService sAd2dpService;
+ 
+     protected String getName() {
+@@ -51,12 +52,17 @@ public class A2dpService extends ProfileService {
+ 
+     protected boolean start() {
+         mStateMachine = A2dpStateMachine.make(this, this);
++        mAvrcp = Avrcp.make(this);   // jbr [AC202]
+         setA2dpService(this);
+         return true;
+     }
+ 
+     protected boolean stop() {
+         mStateMachine.doQuit();
++        if (mAvrcp != null) {   // jbr [AC202]
++            mAvrcp.quit();
++            mAvrcp = null;
++        }
+         return true;
+     }
+ 
+diff --git a/src/com/android/bluetooth/a2dp/Avrcp.java b/src/com/android/bluetooth/a2dp/Avrcp.java
+new file mode 100644
+index 0000000..f1b6e53
+--- /dev/null
++++ b/src/com/android/bluetooth/a2dp/Avrcp.java
+@@ -0,0 +1,360 @@
++package com.android.bluetooth.a2dp;
++
++import android.app.PendingIntent;
++import android.bluetooth.BluetoothDevice;
++import android.content.ComponentName;
++import android.content.Context;
++import android.graphics.Bitmap;
++import android.media.IAudioService;
++import android.media.IRemoteControlDisplay;
++import android.media.RemoteControlClient;
++import android.os.Bundle;
++import android.os.Handler;
++import android.os.Looper;
++import android.os.RemoteException;
++import android.os.ServiceManager;
++import android.os.SystemClock;
++import android.os.SystemProperties;
++import android.util.Log;
++
++import com.android.bluetooth.Utils;
++import com.android.internal.util.JbrAvrcp;
++
++/**
++ * jbr [AC202]: AVRCP 1.3 target (Android 4.3): title, artist, album, duration, position and play state for car radios
++ * and headsets, from the same remote control display messages the lock screen gets. It registers as a display only
++ * while a remote control connection is up. All state is on the main looper.
++ */
++public final class Avrcp {
++    private static final String TAG = "BluetoothAvrcp";
++    // MediaMetadataRetriever keys, as RemoteControlClient puts them into the metadata bundle
++    private static final String KEY_TRACK = "0";
++    private static final String KEY_ALBUM = "1";
++    private static final String KEY_ARTIST = "2";
++    private static final String KEY_GENRE = "6";
++    private static final String KEY_TITLE = "7";
++    private static final String KEY_DURATION = "9";
++    private static final String KEY_TRACKS = "10";
++    private static final String KEY_ALBUM_ARTIST = "13";
++    private static final long SEEK_JUMP_MS = 2000;
++
++    static {
++        classInitNative();
++    }
++
++    private final Context mContext;
++    private final Handler mHandler = new Handler(Looper.getMainLooper());
++
++    private boolean mQuit;
++    private boolean mRegistered;
++    private int mHandle = -1;
++    // what the current player last told the display
++    private int mGeneration;
++    private Bundle mMetadata = new Bundle();
++    private int mPlayState = RemoteControlClient.PLAYSTATE_NONE;
++    // pending notifications: the transaction label, -1 none, and what was reported in the interim response
++    private int mStatusLabel = -1;
++    private int mTrackLabel = -1;
++    private int mPositionLabel = -1;
++    private int mReportedStatus;
++    private String mReportedTrack;
++    private long mReportedPosition;
++    private long mReportedAt;
++    private boolean mReportedMoving;
++    private long mPositionInterval;
++
++    static Avrcp make(Context context) {
++        if (!SystemProperties.getBoolean("persist.bluetooth.avrcp13", true)) return null;
++        Avrcp avrcp = new Avrcp(context);
++        avrcp.initNative();
++        return avrcp;
++    }
++
++    private Avrcp(Context context) {
++        mContext = context;
++    }
++
++    void quit() {
++        cleanupNative();
++        mHandler.post(new Runnable() {
++            public void run() {
++                onConnected(false);
++                mQuit = true;
++            }
++        });
++    }
++
++    /** JbrTrust.LINK_* bits of the link to a device, for Smart Lock. */
++    public static int linkFlags(BluetoothDevice device) {
++        return linkFlagsNative(Utils.getByteAddress(device));
++    }
++
++    // from JNI, on the Bluetooth stack's thread
++    private void onRcState(final boolean connected) {
++        mHandler.post(new Runnable() {
++            public void run() {
++                onConnected(connected);
++            }
++        });
++    }
++
++    // from JNI, on the Bluetooth stack's thread
++    private void onVendorCommand(final int handle, final int label, final int ctype, final byte[] pdu) {
++        mHandler.post(new Runnable() {
++            public void run() {
++                command(handle, label, ctype, pdu);
++            }
++        });
++    }
++
++    private void onConnected(boolean connected) {
++        if (mQuit) return;
++        mStatusLabel = mTrackLabel = mPositionLabel = -1;
++        mHandler.removeCallbacks(mPositionTick);
++        if (connected == mRegistered) return;
++        IAudioService audio = IAudioService.Stub.asInterface(ServiceManager.getService(Context.AUDIO_SERVICE));
++        try {
++            if (connected) {
++                mRegistered = audio.jbrRegisterRemoteController(mDisplay, new ComponentName(mContext, Avrcp.class));
++            } else {
++                audio.unregisterRemoteControlDisplay(mDisplay);
++                mRegistered = false;
++                mMetadata = new Bundle();
++                mPlayState = RemoteControlClient.PLAYSTATE_NONE;
++            }
++        } catch (RemoteException e) {
++            Log.e(TAG, "audio service is gone", e);
++        }
++    }
++
++    private void command(int handle, int label, int ctype, byte[] pdu) {
++        if (mQuit || pdu == null || pdu.length == 0) return;
++        if (!mRegistered) onConnected(true);   // the connection was up before we were
++        mHandle = handle;
++        int id = pdu[0] & 0xFF;
++        byte[] parameters = JbrAvrcp.parameters(pdu);
++        if (parameters == null) {
++            reject(label, id, JbrAvrcp.ERROR_BAD_PARAMETER);
++            return;
++        }
++        byte[] response = null;
++        switch (id) {
++            case JbrAvrcp.PDU_GET_CAPABILITIES:
++                if (parameters.length == 1) response = JbrAvrcp.capabilities(parameters[0]);
++                break;
++            case JbrAvrcp.PDU_LIST_APP_SETTINGS:
++                response = JbrAvrcp.pdu(id, new byte[] { 0 });
++                break;
++            case JbrAvrcp.PDU_GET_ELEMENT_ATTRIBUTES:
++                int[] ids = JbrAvrcp.requestedAttributes(parameters);
++                if (ids != null) response = JbrAvrcp.elementAttributes(ids, attributes());
++                break;
++            case JbrAvrcp.PDU_GET_PLAY_STATUS:
++                response = JbrAvrcp.playStatusResponse(duration(), position(), status());
++                break;
++            case JbrAvrcp.PDU_REGISTER_NOTIFICATION:
++                if (ctype == JbrAvrcp.CTYPE_NOTIFY && parameters.length == 5) register(label, parameters);
++                else reject(label, id, JbrAvrcp.ERROR_BAD_PARAMETER);
++                return;
++            default:
++                reject(label, id, JbrAvrcp.ERROR_BAD_COMMAND);
++                return;
++        }
++        if (response == null) reject(label, id, JbrAvrcp.ERROR_BAD_PARAMETER);
++        else send(label, JbrAvrcp.RSP_STABLE, response);
++    }
++
++    private void register(int label, byte[] parameters) {
++        switch (parameters[0]) {
++            case JbrAvrcp.EVENT_PLAY_STATUS:
++                mStatusLabel = label;
++                mReportedStatus = status();
++                send(label, JbrAvrcp.RSP_INTERIM, JbrAvrcp.playStatusNotification(mReportedStatus));
++                break;
++            case JbrAvrcp.EVENT_TRACK:
++                mTrackLabel = label;
++                mReportedTrack = track();
++                send(label, JbrAvrcp.RSP_INTERIM, JbrAvrcp.trackNotification(mReportedTrack != null));
++                break;
++            case JbrAvrcp.EVENT_POSITION:
++                mPositionLabel = label;
++                // seconds; at least one, at most an hour
++                long seconds = JbrAvrcp.int32(parameters, 1) & 0xFFFFFFFFL;
++                mPositionInterval = Math.max(1, Math.min(seconds, 3600)) * 1000;
++                mReportedPosition = position();
++                mReportedAt = SystemClock.elapsedRealtime();
++                mReportedMoving = moving();
++                send(label, JbrAvrcp.RSP_INTERIM, JbrAvrcp.positionNotification(mReportedPosition));
++                schedulePosition();
++                break;
++            default:
++                reject(label, JbrAvrcp.PDU_REGISTER_NOTIFICATION, JbrAvrcp.ERROR_BAD_PARAMETER);
++                break;
++        }
++    }
++
++    /** Something changed: answer the registrations it concerns. Each is answered once. */
++    private void update() {
++        if (mStatusLabel >= 0 && status() != mReportedStatus) {
++            send(mStatusLabel, JbrAvrcp.RSP_CHANGED, JbrAvrcp.playStatusNotification(status()));
++            mStatusLabel = -1;
++        }
++        if (mTrackLabel >= 0) {
++            String track = track();
++            if (track == null ? mReportedTrack != null : !track.equals(mReportedTrack)) {
++                send(mTrackLabel, JbrAvrcp.RSP_CHANGED, JbrAvrcp.trackNotification(track != null));
++                mTrackLabel = -1;
++            }
++        }
++        if (mPositionLabel >= 0) {
++            long position = position();
++            long expected = mReportedPosition
++                    + (mReportedMoving ? SystemClock.elapsedRealtime() - mReportedAt : 0);
++            if (moving() != mReportedMoving || (position < 0) != (mReportedPosition < 0)
++                    || (position >= 0 && Math.abs(position - expected) > SEEK_JUMP_MS)) {
++                positionChanged();
++            } else {
++                schedulePosition();
++            }
++        }
++    }
++
++    private void schedulePosition() {
++        mHandler.removeCallbacks(mPositionTick);
++        if (mPositionLabel >= 0 && moving() && mReportedPosition >= 0) {
++            long wait = mReportedAt + mPositionInterval - SystemClock.elapsedRealtime();
++            mHandler.postDelayed(mPositionTick, Math.max(0, wait));
++        }
++    }
++
++    private final Runnable mPositionTick = new Runnable() {
++        public void run() {
++            if (mPositionLabel >= 0) positionChanged();
++        }
++    };
++
++    private void positionChanged() {
++        mHandler.removeCallbacks(mPositionTick);
++        send(mPositionLabel, JbrAvrcp.RSP_CHANGED, JbrAvrcp.positionNotification(position()));
++        mPositionLabel = -1;
++    }
++
++    private void reject(int label, int id, int status) {
++        send(label, JbrAvrcp.RSP_REJECTED, JbrAvrcp.error(id, status));
++    }
++
++    private void send(int label, int response, byte[] pdu) {
++        vendorResponseNative(mHandle, label, response, pdu);
++    }
++
++    private int status() {
++        return JbrAvrcp.playStatus(mPlayState);
++    }
++
++    private boolean moving() {
++        return mPlayState == RemoteControlClient.PLAYSTATE_PLAYING
++                || mPlayState == RemoteControlClient.PLAYSTATE_FAST_FORWARDING
++                || mPlayState == RemoteControlClient.PLAYSTATE_REWINDING;
++    }
++
++    // the bundle comes from another app: a wrong type reads as absent
++
++    private long number(String key, long absent) {
++        return mMetadata.getLong(key, absent);
++    }
++
++    private String text(String key) {
++        String value = mMetadata.getString(key);
++        return value != null ? value : "";
++    }
++
++    private long duration() {
++        long duration = number(KEY_DURATION, JbrAvrcp.UNKNOWN);
++        return duration > 0 ? duration : JbrAvrcp.UNKNOWN;
++    }
++
++    private long position() {
++        long position = number("jbr.position", JbrAvrcp.UNKNOWN);
++        if (position < 0) return JbrAvrcp.UNKNOWN;
++        return RemoteControlClient.jbrPosition(position,
++                SystemClock.elapsedRealtime() - number("jbr.position_time", 0),
++                mMetadata.getFloat("jbr.speed", 1f), moving(), duration());
++    }
++
++    /** null if the player has said nothing about a track. */
++    private String track() {
++        String track = text(KEY_TITLE) + '\n' + text(KEY_ARTIST) + '\n' + text(KEY_ALBUM) + '\n' + duration();
++        return track.equals("\n\n\n" + JbrAvrcp.UNKNOWN) ? null : track;
++    }
++
++    private String[] attributes() {
++        String[] values = new String[8];
++        values[JbrAvrcp.ATTRIBUTE_TITLE] = text(KEY_TITLE);
++        String artist = text(KEY_ARTIST);
++        values[JbrAvrcp.ATTRIBUTE_ARTIST] = artist.length() > 0 ? artist : text(KEY_ALBUM_ARTIST);
++        values[JbrAvrcp.ATTRIBUTE_ALBUM] = text(KEY_ALBUM);
++        long track = number(KEY_TRACK, 0);
++        long tracks = number(KEY_TRACKS, 0);
++        values[JbrAvrcp.ATTRIBUTE_TRACK] = track > 0 ? String.valueOf(track) : "";
++        values[JbrAvrcp.ATTRIBUTE_TRACKS] = tracks > 0 ? String.valueOf(tracks) : "";
++        values[JbrAvrcp.ATTRIBUTE_GENRE] = text(KEY_GENRE);
++        values[JbrAvrcp.ATTRIBUTE_DURATION] = duration() > 0 ? String.valueOf(duration()) : "";
++        return values;
++    }
++
++    private final IRemoteControlDisplay.Stub mDisplay = new IRemoteControlDisplay.Stub() {
++        public void setCurrentClientId(final int generation, PendingIntent mediaIntent, final boolean clearing) {
++            mHandler.post(new Runnable() {
++                public void run() {
++                    if (generation == mGeneration && !clearing) return;
++                    mGeneration = generation;
++                    mMetadata = new Bundle();
++                    mPlayState = RemoteControlClient.PLAYSTATE_NONE;
++                    update();
++                }
++            });
++        }
++
++        public void setPlaybackState(final int generation, final int state, long stateChangeTimeMs) {
++            mHandler.post(new Runnable() {
++                public void run() {
++                    if (generation != mGeneration) return;
++                    mPlayState = state;
++                    update();
++                }
++            });
++        }
++
++        public void setTransportControlFlags(int generation, int flags) {
++        }
++
++        public void setMetadata(final int generation, final Bundle metadata) {
++            mHandler.post(new Runnable() {
++                public void run() {
++                    if (generation != mGeneration || metadata == null) return;
++                    try {
++                        metadata.size();   // unparcel now: an app's bundle may not be readable here
++                    } catch (RuntimeException e) {
++                        Log.w(TAG, "unreadable metadata", e);
++                        return;
++                    }
++                    mMetadata = metadata;
++                    update();
++                }
++            });
++        }
++
++        public void setArtwork(int generation, Bitmap artwork) {
++        }
++
++        public void setAllMetadata(int generation, Bundle metadata, Bitmap artwork) {
++            setMetadata(generation, metadata);
++        }
++    };
++
++    private static native void classInitNative();
++    private native void initNative();
++    private native void cleanupNative();
++    private native void vendorResponseNative(int handle, int label, int response, byte[] pdu);
++    private static native int linkFlagsNative(byte[] address);
++}
+diff --git a/src/com/android/bluetooth/btservice/AdapterService.java b/src/com/android/bluetooth/btservice/AdapterService.java
+index bc2b6ef..5babaf9 100755
+--- a/src/com/android/bluetooth/btservice/AdapterService.java
++++ b/src/com/android/bluetooth/btservice/AdapterService.java
+@@ -775,6 +775,15 @@ public class AdapterService extends Service {
+             return service.jbrGetBatteryLevel(device);
+         }
+ 
++        // jbr [AC202]: for Smart Lock in system_server, nobody else
++        public int jbrGetLinkFlags(BluetoothDevice device) {
++            if (Binder.getCallingUid() != android.os.Process.SYSTEM_UID || !Utils.checkCaller()
++                    || device == null || getService() == null) {
++                return 0;
++            }
++            return com.android.bluetooth.a2dp.Avrcp.linkFlags(device);
++        }
++
+         public int getRemoteClass(BluetoothDevice device) {
+             if (!Utils.checkCaller()) {
+                 Log.w(TAG,"getRemoteClass(): not allowed for non-active user");
+-- 
+2.56.1
+

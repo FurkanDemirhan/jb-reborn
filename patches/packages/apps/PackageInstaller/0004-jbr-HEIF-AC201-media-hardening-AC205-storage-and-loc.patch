@@ -1,0 +1,155 @@
+From c43cac178089cae13db65b75d8607c6fcf016787 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 00:11:27 +0300
+Subject: [PATCH] jbr: HEIF (AC201), media hardening (AC205), storage and
+ location privacy (AC206)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I7c1bf119e7d1798da1a48e5825f36e6eadd60ee6
+---
+ .../JbrGrantPermissionsActivity.java          | 79 +++++++++++++++----
+ 1 file changed, 62 insertions(+), 17 deletions(-)
+
+diff --git a/src/com/android/packageinstaller/JbrGrantPermissionsActivity.java b/src/com/android/packageinstaller/JbrGrantPermissionsActivity.java
+index cf69c53..f985a03 100644
+--- a/src/com/android/packageinstaller/JbrGrantPermissionsActivity.java
++++ b/src/com/android/packageinstaller/JbrGrantPermissionsActivity.java
+@@ -19,6 +19,7 @@ import android.content.pm.PackageManager;
+ import android.os.Bundle;
+ import android.os.UserHandle;
+ import android.util.Log;
++import android.view.View;
+ import android.widget.CheckBox;
+ import android.widget.CompoundButton;
+ import android.widget.FrameLayout;
+@@ -45,6 +46,9 @@ public class JbrGrantPermissionsActivity extends Activity {
+     private CharSequence mLabel;
+     private String[] mNames;
+     private ArrayList<String> mQueue;   // groups still to ask
++    // jbr [AC206]: location, "all the time" against "only while in use"
++    private int mTargetSdk;
++    private boolean mAlwaysAsked;   // the app may be offered "all the time"
+     private AlertDialog mDialog;
+ 
+     @Override
+@@ -66,6 +70,11 @@ public class JbrGrantPermissionsActivity extends Activity {
+             // chosen by the app: one line, not long enough to push the question away
+             final String label = app.loadLabel(getPackageManager()).toString().replaceAll("[\\s\\p{C}]+", " ").trim();
+             mLabel = label.length() == 0 ? mCaller : label.length() > 60 ? label.substring(0, 60) + "\u2026" : label;
++            mTargetSdk = app.targetSdkVersion;
++            // Android 10: an app made for it must declare the background permission and ask for it by name
++            mAlwaysAsked = mTargetSdk < 29 || Arrays.asList(mNames).contains(JbrAppPerms.BACKGROUND_LOCATION)
++                    && info.requestedPermissions != null
++                    && Arrays.asList(info.requestedPermissions).contains(JbrAppPerms.BACKGROUND_LOCATION);
+             mQueue = saved != null ? saved.getStringArrayList(QUEUE) : null;
+             if (mQueue == null) mQueue = groupsToAsk(info.requestedPermissions);
+         } catch (Exception e) {
+@@ -93,7 +102,18 @@ public class JbrGrantPermissionsActivity extends Activity {
+                 continue;   // unknown to this system: stays denied
+             }
+             final int state = mPm.jbrGetPermissionState(mCaller, group, UserHandle.myUserId());
+-            if (state == JbrAppPerms.STATE_ASK || state == JbrAppPerms.STATE_DENIED) queue.add(group);
++            if (state == JbrAppPerms.STATE_ASK || state == JbrAppPerms.STATE_DENIED) {
++                // jbr [AC206]: Android 10 ignores a request for the background permission alone
++                if (mTargetSdk >= 29 && JbrAppPerms.LOCATION.equals(group)
++                        && !Arrays.asList(mNames).contains("android.permission.ACCESS_FINE_LOCATION")
++                        && !Arrays.asList(mNames).contains("android.permission.ACCESS_COARSE_LOCATION")) {
++                    continue;
++                }
++                queue.add(group);
++            } else if (state == JbrAppPerms.STATE_FOREGROUND && mAlwaysAsked
++                    && JbrAppPerms.BACKGROUND_LOCATION.equals(name)) {
++                queue.add(group);   // from "while in use" to "all the time"
++            }
+         }
+         return queue;
+     }
+@@ -105,32 +125,46 @@ public class JbrGrantPermissionsActivity extends Activity {
+             return;
+         }
+         final String group = mQueue.get(0);
+-        final boolean askedBefore;
++        final int state;
+         try {
+-            askedBefore = mPm.jbrGetPermissionState(mCaller, group, UserHandle.myUserId()) == JbrAppPerms.STATE_DENIED;
++            state = mPm.jbrGetPermissionState(mCaller, group, UserHandle.myUserId());
+         } catch (Exception e) {
+             finish();
+             return;
+         }
++        final boolean askedBefore = state == JbrAppPerms.STATE_DENIED;
++        final boolean location = JbrAppPerms.LOCATION.equals(group);
++        final boolean upgrade = location && state == JbrAppPerms.STATE_FOREGROUND;
+         final AlertDialog.Builder builder = new AlertDialog.Builder(this, AlertDialog.THEME_HOLO_DARK);
+         // the builder's context has the Holo theme, this translucent activity does not
+         final CheckBox never = askedBefore ? new CheckBox(builder.getContext()) : null;
+         builder.setTitle(mLabel)
+                 .setMessage("Allow " + mLabel + " to " + question(group) + "?")
+-                .setCancelable(false)
+-                .setPositiveButton("Allow", new DialogInterface.OnClickListener() {
+-                    @Override
+-                    public void onClick(DialogInterface d, int which) {
+-                        answer(group, JbrAppPerms.STATE_GRANTED);
+-                    }
+-                })
+-                .setNegativeButton("Deny", new DialogInterface.OnClickListener() {
+-                    @Override
+-                    public void onClick(DialogInterface d, int which) {
+-                        answer(group, never != null && never.isChecked()
+-                                ? JbrAppPerms.STATE_DENIED_FOREVER : JbrAppPerms.STATE_DENIED);
+-                    }
+-                });
++                .setCancelable(false);
++        // jbr [AC206]: three answers for location
++        if (upgrade) {
++            builder.setMessage("Allow " + mLabel + " to access this device's location all the time, also when you are "
++                    + "not using it?")
++                    .setPositiveButton("All the time", choose(group, JbrAppPerms.STATE_GRANTED))
++                    .setNeutralButton("While in use", choose(group, JbrAppPerms.STATE_FOREGROUND))
++                    .setNegativeButton("Don't ask again", choose(group, JbrAppPerms.STATE_FOREGROUND_FOREVER));
++        } else {
++            if (location && mAlwaysAsked) {
++                builder.setPositiveButton("All the time", choose(group, JbrAppPerms.STATE_GRANTED))
++                        .setNeutralButton("While in use", choose(group, JbrAppPerms.STATE_FOREGROUND));
++            } else if (location && mTargetSdk >= 29) {
++                builder.setPositiveButton("While in use", choose(group, JbrAppPerms.STATE_FOREGROUND));
++            } else {
++                builder.setPositiveButton("Allow", choose(group, JbrAppPerms.STATE_GRANTED));
++            }
++            builder.setNegativeButton("Deny", new DialogInterface.OnClickListener() {
++                @Override
++                public void onClick(DialogInterface d, int which) {
++                    answer(group, never != null && never.isChecked()
++                            ? JbrAppPerms.STATE_DENIED_FOREVER : JbrAppPerms.STATE_DENIED);
++                }
++            });
++        }
+         if (never != null) {
+             never.setText("Don't ask again");
+             final FrameLayout frame = new FrameLayout(this);
+@@ -148,11 +182,22 @@ public class JbrGrantPermissionsActivity extends Activity {
+                 @Override
+                 public void onCheckedChanged(CompoundButton button, boolean checked) {
+                     mDialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(!checked);
++                    final View neutral = mDialog.getButton(AlertDialog.BUTTON_NEUTRAL);
++                    if (neutral != null) neutral.setEnabled(!checked);
+                 }
+             });
+         }
+     }
+ 
++    private DialogInterface.OnClickListener choose(final String group, final int state) {
++        return new DialogInterface.OnClickListener() {
++            @Override
++            public void onClick(DialogInterface d, int which) {
++                answer(group, state);
++            }
++        };
++    }
++
+     private void answer(String group, int state) {
+         try {
+             mPm.jbrSetPermissionState(mCaller, group, state, UserHandle.myUserId());
+-- 
+2.56.1
+

@@ -50,7 +50,8 @@ cd "$OLDPWD"
 
 echo "4/4 device tree $OWNER/$DEVREPO"
 D=aosp-4.2.2/device/samsung/goldenve3g
-if git -C $D log --format='%ae %ce' | grep -qE 'user|\.local'; then
+LOCAL=$(git -C $D log --format='%ae %ce' | grep -cE 'user|\.local' || true)   # not grep -q: with pipefail its early exit counted as "nothing found"
+if [ "$LOCAL" != 0 ]; then
   echo "   skipped: its commits carry the local computer name; rewrite the authors in an export clone first"
 elif [ -d $D/.git ]; then
   BR=$(git_gh ls-remote --symref "https://github.com/$OWNER/$DEVREPO.git" HEAD | awk '/^ref:/ {sub("refs/heads/","",$2); print $2; exit}')
