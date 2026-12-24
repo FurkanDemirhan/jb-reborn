@@ -463,7 +463,7 @@ public class GeminiR88CompatTests {
                 ((Boolean) smCls.getMethod("isValidSubscriptionId", int.class).invoke(null, 0)).booleanValue());
         assertFalse("SubscriptionManager.isValidSubscriptionId(-1)",
                 ((Boolean) smCls.getMethod("isValidSubscriptionId", int.class).invoke(null, -1)).booleanValue());
-        assertEquals("SmsManager.getSubscriptionId", 0L,
+        assertEquals("SmsManager.getSubscriptionId", (long) android.telephony.SubscriptionManager.getDefaultSmsSubscriptionId(),
                 ((Integer) Class.forName("android.telephony.SmsManager").getMethod("getSubscriptionId")
                         .invoke(Class.forName("android.telephony.SmsManager").getMethod("getDefault").invoke(null))).longValue());
         assertNotNull("SmsManager.getCarrierConfigValues",
@@ -749,7 +749,8 @@ public class GeminiR88CompatTests {
     public void testR89Next09WidgetMagnifier() throws Throwable {
         Class<?> mCls = Class.forName("android.widget.Magnifier");
         Class<?> bCls = Class.forName("android.widget.Magnifier$Builder");
-        Object b = bCls.getConstructor(android.view.View.class).newInstance(new Object[] { null });
+        Object b = bCls.getConstructor(android.view.View.class)
+                .newInstance(new android.view.View(OverlayTests.ctx()));   // A10 rejects a null view
         bCls.getMethod("setSize", int.class, int.class).invoke(b, 200, 80);
         bCls.getMethod("setInitialZoom", float.class).invoke(b, 2.0f);
         bCls.getMethod("setCornerRadius", float.class).invoke(b, 6.0f);

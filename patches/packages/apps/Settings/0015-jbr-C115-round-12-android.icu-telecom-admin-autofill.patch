@@ -1,0 +1,778 @@
+From 144426d37b47ec636ed3491c1f7948ed12190aae Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Tue, 22 Dec 2026 16:28:13 +0300
+Subject: [PATCH] jbr [C115]: round 12: android.icu, telecom/admin/autofill,
+ hardware-gated APIs for other devices, behaviour fixes, user and system
+ features
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Change-Id: Ia1e5f65816668e1b83a3168d70f6fbb706fb2cc9
+---
+ AndroidManifest.xml                           |  32 +++
+ src/com/android/settings/JbrAppControl.java   | 268 ++++++++++++++++++
+ .../settings/JbrConfirmCredential.java        |  32 +++
+ src/com/android/settings/JbrFeaturePrefs.java | 267 +++++++++++++++++
+ src/com/android/settings/JbrSettings.java     |  71 ++++-
+ 5 files changed, 668 insertions(+), 2 deletions(-)
+ create mode 100644 src/com/android/settings/JbrAppControl.java
+ create mode 100644 src/com/android/settings/JbrConfirmCredential.java
+ create mode 100644 src/com/android/settings/JbrFeaturePrefs.java
+
+diff --git a/AndroidManifest.xml b/AndroidManifest.xml
+index 14207db..dfecef4 100644
+--- a/AndroidManifest.xml
++++ b/AndroidManifest.xml
+@@ -1514,5 +1514,37 @@
+             </intent-filter>
+         </receiver>
+ 
++        <!-- jbr [r12]: per-app permissions and device idle exemptions -->
++        <activity android:name="JbrAppControl" android:label="App permissions"
++            android:theme="@android:style/Theme.Holo">
++            <intent-filter>
++                <action android:name="android.intent.action.MANAGE_APP_PERMISSIONS" />
++                <category android:name="android.intent.category.DEFAULT" />
++            </intent-filter>
++            <intent-filter>
++                <action android:name="android.settings.USAGE_ACCESS_SETTINGS" />
++                <category android:name="android.intent.category.DEFAULT" />
++            </intent-filter>
++            <intent-filter>
++                <action android:name="android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS" />
++                <category android:name="android.intent.category.DEFAULT" />
++            </intent-filter>
++            <intent-filter>
++                <action android:name="android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
++                <category android:name="android.intent.category.DEFAULT" />
++                <data android:scheme="package" />
++            </intent-filter>
++        </activity>
++
++        <!-- jbr [r12]: confirm device credential for apps (API 21) -->
++        <activity android:name="JbrConfirmCredential" android:label="Confirm your screen lock"
++            android:theme="@android:style/Theme.Translucent.NoTitleBar"
++            android:excludeFromRecents="true">
++            <intent-filter>
++                <action android:name="android.app.action.CONFIRM_DEVICE_CREDENTIAL" />
++                <category android:name="android.intent.category.DEFAULT" />
++            </intent-filter>
++        </activity>
++
+     </application>
+ </manifest>
+diff --git a/src/com/android/settings/JbrAppControl.java b/src/com/android/settings/JbrAppControl.java
+new file mode 100644
+index 0000000..d364c83
+--- /dev/null
++++ b/src/com/android/settings/JbrAppControl.java
+@@ -0,0 +1,268 @@
++package com.android.settings;
++
++import android.app.ActivityManager;
++import android.app.AlertDialog;
++import android.app.ListActivity;
++import android.content.Context;
++import android.content.DialogInterface;
++import android.content.pm.ApplicationInfo;
++import android.content.pm.PackageInfo;
++import android.content.pm.PackageManager;
++import android.os.Bundle;
++import android.provider.Settings;
++import android.view.View;
++import android.view.ViewGroup;
++import android.widget.ArrayAdapter;
++import android.widget.ListView;
++import android.widget.TextView;
++
++import com.android.internal.app.JbrAppPerms;
++
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.Collections;
++import java.util.LinkedHashSet;
++import java.util.List;
++import java.util.Set;
++
++/**
++ * jbr [r12]: per-app switches for installed (not system) apps, one screen per intent action:
++ * app permissions (see JbrAppPerms), usage access (UsageStatsService) and which apps device idle must leave alone (JbrDoze).
++ * shortcut: English-only literal strings, as in JbrSettings; apps are listed on the UI thread.
++ */
++public class JbrAppControl extends ListActivity {
++    public static final String ACTION_PERMISSIONS = "android.intent.action.MANAGE_APP_PERMISSIONS";
++    private static final String ACTION_EXEMPT_LIST = "android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS";
++    private static final String ACTION_EXEMPT_REQUEST = "android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS";
++    private static final String ACTION_USAGE = "android.settings.USAGE_ACCESS_SETTINGS";
++    private static final String WHITELIST = "jbr_doze_whitelist";
++    private static final String USAGE_ACCESS = "jbr_usage_access";   // Settings.Secure, read by UsageStatsService
++
++    private static final String[] GROUPS = { JbrAppPerms.LOCATION, JbrAppPerms.CAMERA, JbrAppPerms.MICROPHONE,
++            JbrAppPerms.CONTACTS, JbrAppPerms.CALL_LOG, JbrAppPerms.CALENDAR, JbrAppPerms.SMS };
++    private static final String[] LABELS = { "Location", "Camera", "Microphone", "Contacts", "Call log", "Calendar",
++            "Text messages (read)" };
++    private static final String[][] PERMISSIONS = {
++            { "android.permission.ACCESS_FINE_LOCATION", "android.permission.ACCESS_COARSE_LOCATION" },
++            { "android.permission.CAMERA" },
++            { "android.permission.RECORD_AUDIO" },
++            { "android.permission.READ_CONTACTS", "android.permission.WRITE_CONTACTS" },
++            { "android.permission.READ_CALL_LOG", "android.permission.WRITE_CALL_LOG" },
++            { "android.permission.READ_CALENDAR", "android.permission.WRITE_CALENDAR" },
++            { "android.permission.READ_SMS", "android.permission.WRITE_SMS" } };
++
++    private static class App {
++        String packageName;
++        String label;
++        List<Integer> groups = new ArrayList<Integer>();
++    }
++
++    private final List<App> mApps = new ArrayList<App>();
++    private boolean mPermissions;
++    private boolean mUsage;
++
++    @Override
++    public void onCreate(Bundle savedInstanceState) {
++        super.onCreate(savedInstanceState);
++        getWindow().getDecorView().setFilterTouchesWhenObscured(true);
++        final String action = getIntent().getAction();
++        if (ACTION_EXEMPT_REQUEST.equals(action)) {
++            requestExemption();
++            return;
++        }
++        mUsage = ACTION_USAGE.equals(action);
++        mPermissions = !mUsage && !ACTION_EXEMPT_LIST.equals(action);
++        setTitle(mPermissions ? "App permissions" : mUsage ? "Usage access" : "Not battery optimised");
++        loadApps();
++        if (mPermissions) {
++            setListAdapter(new ArrayAdapter<App>(this, android.R.layout.simple_list_item_2, android.R.id.text1, mApps) {
++                @Override
++                public View getView(int position, View convertView, ViewGroup parent) {
++                    final View v = super.getView(position, convertView, parent);
++                    final App app = getItem(position);
++                    ((TextView) v.findViewById(android.R.id.text1)).setText(app.label);
++                    ((TextView) v.findViewById(android.R.id.text2)).setText(offSummary(app));
++                    return v;
++                }
++            });
++            final String wanted = getIntent().getStringExtra("android.intent.extra.PACKAGE_NAME");
++            for (App app : mApps) {
++                if (app.packageName.equals(wanted)) showPermissions(app);
++            }
++        } else {
++            final List<String> labels = new ArrayList<String>();
++            for (App app : mApps) labels.add(app.label);
++            setListAdapter(new ArrayAdapter<String>(this, android.R.layout.simple_list_item_multiple_choice, labels));
++            getListView().setChoiceMode(ListView.CHOICE_MODE_MULTIPLE);
++            final Set<String> chosen = read(chosenList());
++            for (int i = 0; i < mApps.size(); i++) {
++                getListView().setItemChecked(i, chosen.contains(mApps.get(i).packageName));
++            }
++        }
++    }
++
++    private void loadApps() {
++        final PackageManager pm = getPackageManager();
++        for (PackageInfo info : pm.getInstalledPackages(PackageManager.GET_PERMISSIONS)) {
++            if ((info.applicationInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0) continue;
++            final App app = new App();
++            app.packageName = info.packageName;
++            app.label = String.valueOf(info.applicationInfo.loadLabel(pm));
++            if (mPermissions && info.requestedPermissions != null) {
++                final List<String> requested = Arrays.asList(info.requestedPermissions);
++                for (int g = 0; g < GROUPS.length; g++) {
++                    if (!Collections.disjoint(requested, Arrays.asList(PERMISSIONS[g]))) app.groups.add(g);
++                }
++            }
++            if (mUsage && (info.requestedPermissions == null || !Arrays.asList(info.requestedPermissions)
++                    .contains("android.permission.PACKAGE_USAGE_STATS"))) {
++                continue;
++            }
++            if (!mPermissions || !app.groups.isEmpty()) mApps.add(app);
++        }
++        Collections.sort(mApps, new java.util.Comparator<App>() {
++            @Override
++            public int compare(App a, App b) {
++                return a.label.compareToIgnoreCase(b.label);
++            }
++        });
++    }
++
++    private static Set<String> read(String commaList) {
++        final Set<String> set = new LinkedHashSet<String>();
++        if (commaList != null) {
++            for (String s : commaList.split(",")) {
++                if (s.length() > 0) set.add(s);
++            }
++        }
++        return set;
++    }
++
++    private static String join(Set<String> set) {
++        final StringBuilder sb = new StringBuilder();
++        for (String s : set) {
++            if (sb.length() > 0) sb.append(',');
++            sb.append(s);
++        }
++        return sb.toString();
++    }
++
++    private Set<String> revoked() {
++        return read(Settings.Secure.getString(getContentResolver(), JbrAppPerms.KEY));
++    }
++
++    private String offSummary(App app) {
++        final Set<String> revoked = revoked();
++        final StringBuilder off = new StringBuilder();
++        for (int g : app.groups) {
++            if (revoked.contains(app.packageName + "/" + GROUPS[g])) {
++                off.append(off.length() == 0 ? "Off: " : ", ").append(LABELS[g]);
++            }
++        }
++        return off.length() == 0 ? "All allowed" : off.toString();
++    }
++
++    @Override
++    protected void onListItemClick(ListView list, View v, int position, long id) {
++        final App app = mApps.get(position);
++        if (mPermissions) {
++            showPermissions(app);
++        } else {
++            setChosen(app.packageName, list.isItemChecked(position));
++        }
++    }
++
++    private void showPermissions(final App app) {
++        final CharSequence[] names = new CharSequence[app.groups.size()];
++        final boolean[] allowed = new boolean[names.length];
++        final Set<String> revoked = revoked();
++        for (int i = 0; i < names.length; i++) {
++            names[i] = LABELS[app.groups.get(i)];
++            allowed[i] = !revoked.contains(app.packageName + "/" + GROUPS[app.groups.get(i)]);
++        }
++        final AlertDialog dialog = new AlertDialog.Builder(this)
++                .setTitle(app.label + ": allowed")
++                .setMultiChoiceItems(names, allowed, new DialogInterface.OnMultiChoiceClickListener() {
++                    @Override
++                    public void onClick(DialogInterface d, int which, boolean checked) {
++                        allowed[which] = checked;
++                    }
++                })
++                .setNegativeButton(android.R.string.cancel, null)
++                .setPositiveButton(android.R.string.ok, new DialogInterface.OnClickListener() {
++                    @Override
++                    public void onClick(DialogInterface d, int which) {
++                        save(app, allowed);
++                    }
++                })
++                .create();
++        dialog.show();
++        dialog.getWindow().getDecorView().setFilterTouchesWhenObscured(true);
++    }
++
++    private void save(App app, boolean[] allowed) {
++        final Set<String> revoked = revoked();
++        boolean changed = false;
++        for (int i = 0; i < allowed.length; i++) {
++            final String entry = app.packageName + "/" + GROUPS[app.groups.get(i)];
++            changed |= allowed[i] ? revoked.remove(entry) : revoked.add(entry);
++        }
++        if (!changed) return;
++        Settings.Secure.putString(getContentResolver(), JbrAppPerms.KEY, join(revoked));
++        // as Android does: restart the app so it cannot keep using what it already opened
++        ((ActivityManager) getSystemService(Context.ACTIVITY_SERVICE)).forceStopPackage(app.packageName);
++        ((ArrayAdapter<?>) getListAdapter()).notifyDataSetChanged();
++    }
++
++    private String chosenList() {
++        return mUsage ? Settings.Secure.getString(getContentResolver(), USAGE_ACCESS)
++                : Settings.Global.getString(getContentResolver(), WHITELIST);
++    }
++
++    private void setChosen(String packageName, boolean chosen) {
++        final Set<String> set = read(chosenList());
++        if (chosen) set.add(packageName); else set.remove(packageName);
++        if (mUsage) {
++            Settings.Secure.putString(getContentResolver(), USAGE_ACCESS, join(set));
++        } else {
++            Settings.Global.putString(getContentResolver(), WHITELIST, join(set));
++        }
++    }
++
++    private void requestExemption() {
++        final String packageName = getIntent().getData() == null ? null : getIntent().getData().getSchemeSpecificPart();
++        final CharSequence label;
++        try {
++            label = getPackageManager().getApplicationInfo(packageName, 0).loadLabel(getPackageManager());
++        } catch (Exception e) {
++            finish();
++            return;
++        }
++        final AlertDialog dialog = new AlertDialog.Builder(this)
++                .setTitle("Ignore battery optimisation?")
++                .setMessage(label + " could then use the battery in the background while the phone is idle.")
++                .setNegativeButton(android.R.string.no, new DialogInterface.OnClickListener() {
++                    @Override
++                    public void onClick(DialogInterface d, int which) {
++                        finish();
++                    }
++                })
++                .setPositiveButton(android.R.string.yes, new DialogInterface.OnClickListener() {
++                    @Override
++                    public void onClick(DialogInterface d, int which) {
++                        setChosen(packageName, true);
++                        setResult(RESULT_OK);
++                        finish();
++                    }
++                })
++                .setOnCancelListener(new DialogInterface.OnCancelListener() {
++                    @Override
++                    public void onCancel(DialogInterface d) {
++                        finish();
++                    }
++                })
++                .create();
++        dialog.show();
++        dialog.getWindow().getDecorView().setFilterTouchesWhenObscured(true);
++    }
++}
+diff --git a/src/com/android/settings/JbrConfirmCredential.java b/src/com/android/settings/JbrConfirmCredential.java
+new file mode 100644
+index 0000000..8a1765c
+--- /dev/null
++++ b/src/com/android/settings/JbrConfirmCredential.java
+@@ -0,0 +1,32 @@
++package com.android.settings;
++
++import android.app.Activity;
++import android.content.Intent;
++import android.os.Bundle;
++
++/**
++ * jbr [r12]: KeyguardManager.createConfirmDeviceCredentialIntent() (5.0). Asks for the lock pattern/PIN/password with the
++ * existing confirm screens and reports only OK or CANCELED: their result carries the password, which stays in this app.
++ */
++public class JbrConfirmCredential extends Activity {
++    private static final int REQUEST = 1;
++
++    @Override
++    public void onCreate(Bundle savedInstanceState) {
++        super.onCreate(savedInstanceState);
++        if (savedInstanceState != null) return;   // the confirm screen is already on top
++        final CharSequence title = getIntent().getCharSequenceExtra("android.app.extra.TITLE");
++        final CharSequence description = getIntent().getCharSequenceExtra("android.app.extra.DESCRIPTION");
++        if (!new ChooseLockSettingsHelper(this).launchConfirmationActivity(REQUEST, title, description)) {
++            finish();   // no secure lock: CANCELED
++        }
++    }
++
++    @Override
++    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
++        if (requestCode == REQUEST) {
++            setResult(resultCode == RESULT_OK ? RESULT_OK : RESULT_CANCELED);
++            finish();
++        }
++    }
++}
+diff --git a/src/com/android/settings/JbrFeaturePrefs.java b/src/com/android/settings/JbrFeaturePrefs.java
+new file mode 100644
+index 0000000..648f6a3
+--- /dev/null
++++ b/src/com/android/settings/JbrFeaturePrefs.java
+@@ -0,0 +1,267 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package com.android.settings;
++
++import android.app.Activity;
++import android.app.AlertDialog;
++import android.bluetooth.BluetoothAdapter;
++import android.bluetooth.BluetoothDevice;
++import android.content.ComponentName;
++import android.content.ContentResolver;
++import android.content.Context;
++import android.content.DialogInterface;
++import android.content.Intent;
++import android.content.IntentFilter;
++import android.content.pm.PackageManager;
++import android.content.pm.ResolveInfo;
++import android.hardware.usb.IUsbManager;
++import android.net.NetworkPolicyManager;
++import android.net.wifi.WifiConfiguration;
++import android.net.wifi.WifiManager;
++import android.os.Handler;
++import android.os.PowerManager;
++import android.os.RemoteException;
++import android.os.ServiceManager;
++import android.os.SystemProperties;
++import android.preference.CheckBoxPreference;
++import android.preference.ListPreference;
++import android.preference.Preference;
++import android.preference.PreferenceCategory;
++import android.preference.PreferenceScreen;
++import android.provider.Settings;
++import android.util.DisplayMetrics;
++import android.view.Display;
++import android.view.IWindowManager;
++import android.widget.Toast;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * jbr: more opt-in switches on Settings > JB-Reborn (Android 4.3 to 10 features). Everything is off or stock until chosen.
++ * shortcut: English-only literal strings, like the rest of the screen.
++ */
++final class JbrFeaturePrefs {
++    private final Activity mActivity;
++    private final ContentResolver mCr;
++    private final PreferenceScreen mScreen;
++
++    private JbrFeaturePrefs(Activity activity, PreferenceScreen screen) {
++        mActivity = activity;
++        mCr = activity.getContentResolver();
++        mScreen = screen;
++    }
++
++    static void add(Activity activity, PreferenceScreen screen) {
++        new JbrFeaturePrefs(activity, screen).addAll();
++    }
++
++    private void addAll() {
++        PreferenceCategory c = category("Screen");
++        toggle(c, "jbr_night_light", "Night Light", "Warmer screen colours, less blue light. Also a Quick Settings tile.");
++        schedule(c, "jbr_night_light_schedule", "Night Light schedule");
++        displaySize(c);
++        toggle(c, "jbr_battery_percent", "Battery percentage", "Show the charge in percent next to the status bar battery icon.");
++        toggle(c, "jbr_text_magnifier", "Text magnifier", "Enlarge the text under your finger while you drag a cursor or selection handle.");
++
++        c = category("Apps and menus");
++        homeApp(c);
++        toggle(c, "jbr_recents_clear_all", "Clear all in recent apps", "Adds a \"Clear all\" button to the recent apps screen.");
++        toggle(c, "jbr_power_screenshot", "Screenshot in power menu", "Adds \"Screenshot\" to the menu of the power button.");
++        schedule(c, "jbr_dnd_schedule", "Do not disturb schedule");
++
++        c = category("Reset");
++        action(c, "Reset network settings", "Forget Wi-Fi networks and paired Bluetooth devices, lift the background data limit.",
++                new Runnable() { public void run() { confirmNetworkReset(); } });
++        if ("1".equals(SystemProperties.get("ro.adb.secure", "0"))) {   // without it every computer is allowed anyway
++            action(c, "Revoke USB debugging authorisations", "Computers must be approved again.",
++                    new Runnable() { public void run() { revokeAdbKeys(); } });
++        }
++    }
++
++    private PreferenceCategory category(String title) {
++        PreferenceCategory c = new PreferenceCategory(mActivity);
++        c.setTitle(title);
++        mScreen.addPreference(c);
++        return c;
++    }
++
++    private void toggle(PreferenceCategory c, final String key, String title, String summary) {
++        CheckBoxPreference p = new CheckBoxPreference(mActivity);
++        p.setTitle(title);
++        p.setSummary(summary);
++        p.setPersistent(false);
++        p.setChecked(Settings.System.getInt(mCr, key, 0) == 1);
++        p.setOnPreferenceChangeListener(new Preference.OnPreferenceChangeListener() {
++            public boolean onPreferenceChange(Preference pref, Object value) {
++                Settings.System.putInt(mCr, key, Boolean.TRUE.equals(value) ? 1 : 0);
++                return true;
++            }
++        });
++        c.addPreference(p);
++    }
++
++    private interface Choice { void chosen(String value); }
++
++    private void list(PreferenceCategory c, String title, final CharSequence[] labels, final CharSequence[] values,
++            String current, final Choice choice) {
++        final ListPreference p = new ListPreference(mActivity);
++        p.setTitle(title);
++        p.setDialogTitle(title);
++        p.setEntries(labels);
++        p.setEntryValues(values);
++        p.setPersistent(false);
++        p.setValue(current);
++        p.setSummary(p.getEntry());
++        p.setOnPreferenceChangeListener(new Preference.OnPreferenceChangeListener() {
++            public boolean onPreferenceChange(Preference pref, Object value) {
++                choice.chosen((String) value);
++                int i = p.findIndexOfValue((String) value);
++                if (i >= 0) p.setSummary(labels[i]);
++                return true;
++            }
++        });
++        c.addPreference(p);
++    }
++
++    private void schedule(PreferenceCategory c, final String key, String title) {
++        String current = Settings.System.getString(mCr, key);
++        list(c, title, new CharSequence[] { "No schedule", "21:00 to 06:00", "22:00 to 07:00", "23:00 to 07:00", "00:00 to 08:00" },
++                new CharSequence[] { "", "21-6", "22-7", "23-7", "0-8" }, current == null ? "" : current, new Choice() {
++            public void chosen(String value) { Settings.System.putString(mCr, key, value); }
++        });
++    }
++
++    // Android 7.0 "Display size": a forced density. Like Android, never go below 320 dp of screen width.
++    private void displaySize(PreferenceCategory c) {
++        DisplayMetrics m = new DisplayMetrics();
++        mActivity.getWindowManager().getDefaultDisplay().getRealMetrics(m);
++        final int stock = DisplayMetrics.DENSITY_DEVICE;
++        int max = Math.min(m.widthPixels, m.heightPixels) * DisplayMetrics.DENSITY_DEFAULT / 320;
++        final int[] percent = { 85, 92, 100, 115, 130 };
++        final String[] names = { "Small", "Smaller", "Default", "Large", "Largest" };
++        List<CharSequence> labels = new ArrayList<CharSequence>();
++        List<CharSequence> values = new ArrayList<CharSequence>();
++        for (int i = 0; i < percent.length; i++) {
++            int density = stock * percent[i] / 100;
++            if (percent[i] != 100 && (density < DisplayMetrics.DENSITY_LOW || density > max)) continue;
++            labels.add(names[i]);
++            values.add(Integer.toString(density));
++        }
++        String forced = Settings.Global.getString(mCr, Settings.Global.DISPLAY_DENSITY_FORCED);
++        list(c, "Display size", labels.toArray(new CharSequence[labels.size()]), values.toArray(new CharSequence[values.size()]),
++                forced == null || forced.length() == 0 ? Integer.toString(stock) : forced, new Choice() {
++            public void chosen(String value) {
++                IWindowManager wm = IWindowManager.Stub.asInterface(ServiceManager.getService(Context.WINDOW_SERVICE));
++                try {
++                    if (Integer.parseInt(value) == stock) {
++                        wm.clearForcedDisplayDensity(Display.DEFAULT_DISPLAY);
++                    } else {
++                        wm.setForcedDisplayDensity(Display.DEFAULT_DISPLAY, Integer.parseInt(value));
++                    }
++                } catch (RemoteException e) {
++                    return;
++                }
++                confirm("Display size", "Some parts (status bar, running apps) only follow after a restart.", "Restart now",
++                        new Runnable() { public void run() {
++                            ((PowerManager) mActivity.getSystemService(Context.POWER_SERVICE)).reboot(null);
++                        } });
++            }
++        });
++    }
++
++    // Android 4.4 "Home" picker
++    private void homeApp(PreferenceCategory c) {
++        final PackageManager pm = mActivity.getPackageManager();
++        final List<ResolveInfo> homes = pm.queryIntentActivities(
++                new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), PackageManager.MATCH_DEFAULT_ONLY);
++        CharSequence[] labels = new CharSequence[homes.size()];
++        CharSequence[] values = new CharSequence[homes.size()];
++        final ComponentName[] components = new ComponentName[homes.size()];
++        for (int i = 0; i < homes.size(); i++) {
++            ResolveInfo r = homes.get(i);
++            components[i] = new ComponentName(r.activityInfo.packageName, r.activityInfo.name);
++            labels[i] = r.loadLabel(pm);
++            values[i] = components[i].flattenToString();
++        }
++        List<IntentFilter> filters = new ArrayList<IntentFilter>();
++        List<ComponentName> preferred = new ArrayList<ComponentName>();
++        pm.getPreferredActivities(filters, preferred, null);
++        String current = null;
++        for (int i = 0; i < filters.size(); i++) {
++            if (filters.get(i).hasCategory(Intent.CATEGORY_HOME)) current = preferred.get(i).flattenToString();
++        }
++        list(c, "Home app", labels, values, current, new Choice() {
++            public void chosen(String value) {
++                IntentFilter filter = new IntentFilter(Intent.ACTION_MAIN);
++                filter.addCategory(Intent.CATEGORY_HOME);
++                filter.addCategory(Intent.CATEGORY_DEFAULT);
++                for (ComponentName home : components) pm.clearPackagePreferredActivities(home.getPackageName());
++                pm.addPreferredActivity(filter, IntentFilter.MATCH_CATEGORY_EMPTY, components, ComponentName.unflattenFromString(value));
++            }
++        });
++    }
++
++    private void action(PreferenceCategory c, String title, String summary, final Runnable run) {
++        Preference p = new Preference(mActivity);
++        p.setTitle(title);
++        p.setSummary(summary);
++        p.setOnPreferenceClickListener(new Preference.OnPreferenceClickListener() {
++            public boolean onPreferenceClick(Preference pref) {
++                run.run();
++                return true;
++            }
++        });
++        c.addPreference(p);
++    }
++
++    private void confirm(String title, String message, String yes, final Runnable run) {
++        new AlertDialog.Builder(mActivity)
++                .setTitle(title)
++                .setMessage(message)
++                .setPositiveButton(yes, new DialogInterface.OnClickListener() {
++                    public void onClick(DialogInterface dialog, int which) { run.run(); }
++                })
++                .setNegativeButton(android.R.string.cancel, null)
++                .show();
++    }
++
++    private void confirmNetworkReset() {
++        confirm("Reset network settings",
++                "All saved Wi-Fi networks and paired Bluetooth devices are removed. This cannot be undone. "
++                + "Wi-Fi and Bluetooth that are switched off keep their lists.", "Reset", new Runnable() {
++            public void run() {
++                // shortcut: both stacks only edit their lists while on (4.2 limit), which the dialog says
++                WifiManager wifi = (WifiManager) mActivity.getSystemService(Context.WIFI_SERVICE);
++                List<WifiConfiguration> networks = wifi.getConfiguredNetworks();
++                if (networks != null) {
++                    for (WifiConfiguration network : networks) wifi.removeNetwork(network.networkId);
++                    wifi.saveConfiguration();
++                }
++                BluetoothAdapter bt = BluetoothAdapter.getDefaultAdapter();
++                if (bt != null && bt.isEnabled()) {
++                    for (BluetoothDevice device : bt.getBondedDevices()) device.removeBond();
++                }
++                NetworkPolicyManager.from(mActivity).setRestrictBackground(false);
++                Toast.makeText(mActivity, "Network settings reset", Toast.LENGTH_SHORT).show();
++            }
++        });
++    }
++
++    private void revokeAdbKeys() {
++        confirm("Revoke USB debugging authorisations", "Every computer must be approved again.", "Revoke", new Runnable() {
++            public void run() {
++                try {
++                    IUsbManager.Stub.asInterface(ServiceManager.getService(Context.USB_SERVICE)).clearUsbDebuggingKeys();
++                } catch (RemoteException e) {
++                    Toast.makeText(mActivity, "Failed", Toast.LENGTH_SHORT).show();
++                }
++            }
++        });
++    }
++}
+diff --git a/src/com/android/settings/JbrSettings.java b/src/com/android/settings/JbrSettings.java
+index 527dead..14c255f 100644
+--- a/src/com/android/settings/JbrSettings.java
++++ b/src/com/android/settings/JbrSettings.java
+@@ -50,9 +50,11 @@ public class JbrSettings extends PreferenceFragment implements Preference.OnPref
+     // ids = the names SystemUI gives its tiles (C50), stock order; shortcut: no drag-to-reorder UI, order is the stock one
+     // jbr [C69]: + "time" (the clock tile vanished once a list was saved); a picked tile is always shown (SystemUI C69)
+     private static final String[] QS_IDS = { "user", "brightness", "time", "settings", "wifi", "rssi", "rotationLock", "battery", "batterysaver",
+-            "airplane", "flashlight", "dnd", "bluetooth", "alarm", "location", "wifiDisplay", "ime", "bugreport" };
++            "airplane", "flashlight", "dnd", "bluetooth", "alarm", "location", "wifiDisplay", "ime", "bugreport",
++            "nightlight", "invert", "hotspot", "datasaver" };
+     private static final String[] QS_LABELS = { "User", "Brightness", "Clock", "Settings", "Wi-Fi", "Mobile data", "Auto-rotate",
+-            "Battery", "Battery saver", "Airplane mode", "Flashlight", "Do not disturb", "Bluetooth", "Alarm", "Location", "Wireless display", "Input method", "Bug report" };
++            "Battery", "Battery saver", "Airplane mode", "Flashlight", "Do not disturb", "Bluetooth", "Alarm", "Location", "Wireless display", "Input method", "Bug report",
++            "Night Light", "Invert colors", "Hotspot", "Data saver" };
+     private MultiSelectListPreference mQsTiles;
+ 
+     /** jbr [C73]: Settings.System key read by VolumePanel (framework): 1 = volume popup gets the "more" button (media/ringer/alarm). */
+@@ -73,6 +75,16 @@ public class JbrSettings extends PreferenceFragment implements Preference.OnPref
+     private CheckBoxPreference mBatterySaver;
+     private ListPreference mBatterySaverTrigger;
+ 
++    /** jbr [r12]: Settings.Secure key read by SystemUI JbrLockNotifications and the keyguard. */
++    private static final String KEY_LOCK_NOTIFICATIONS = "jbr_lockscreen_notifications";
++    private static final CharSequence[] LOCK_NOTIFICATION_LABELS = { "Do not show", "Show, hide contents on a secure lock",
++            "Show all contents" };
++    private ListPreference mLockNotifs;
++
++    /** jbr [r12]: Settings.Global key read by JbrDoze (system_server). */
++    private static final String KEY_DOZE = "jbr_doze";
++    private CheckBoxPreference mDoze;
++
+     /** jbr [C108]: Compatibility: API level (Build.VERSION.SDK_INT) that apps see, system-wide and per app. */
+     private static final CharSequence[] SDK_VALUES = { "0", "17", "19", "21", "23", "24", "26", "28", "29" };
+     private static final CharSequence[] SDK_LABELS_ALL = { "Off (real: API 17)", "API 17", "API 19 (4.4)", "API 21 (5.0)", "API 23 (6.0)", "API 24 (7.0)",
+@@ -145,6 +157,16 @@ public class JbrSettings extends PreferenceFragment implements Preference.OnPref
+         mHeadsUp.setOnPreferenceChangeListener(this);
+         notifs.addPreference(mHeadsUp);
+ 
++        mLockNotifs = new ListPreference(getActivity());   // jbr [r12]
++        mLockNotifs.setKey(KEY_LOCK_NOTIFICATIONS);
++        mLockNotifs.setTitle("Notifications on lock screen");
++        mLockNotifs.setDialogTitle("Notifications on lock screen");
++        mLockNotifs.setEntries(LOCK_NOTIFICATION_LABELS);
++        mLockNotifs.setEntryValues(new CharSequence[] { "0", "1", "2" });
++        mLockNotifs.setPersistent(false);
++        mLockNotifs.setOnPreferenceChangeListener(this);
++        notifs.addPreference(mLockNotifs);
++
+         PreferenceCategory sound = new PreferenceCategory(getActivity());
+         sound.setTitle("Sound");
+         screen.addPreference(sound);
+@@ -178,6 +200,27 @@ public class JbrSettings extends PreferenceFragment implements Preference.OnPref
+         mBatterySaverTrigger.setOnPreferenceChangeListener(this);
+         power.addPreference(mBatterySaverTrigger);
+ 
++        // jbr [r12]: device idle, listed under Battery
++        mDoze = new CheckBoxPreference(getActivity());
++        mDoze.setKey(KEY_DOZE);
++        mDoze.setTitle("Deep sleep when idle");
++        mDoze.setSummary("After 30 minutes with the screen off and no charger, installed apps wait for short maintenance "
++                + "windows. Alarm clocks keep working; messages in other apps may arrive late unless the app is exempted below.");
++        mDoze.setPersistent(false);
++        mDoze.setOnPreferenceChangeListener(this);
++        power.addPreference(mDoze);
++        power.addPreference(appControl("Apps exempt from deep sleep", null,
++                "android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS"));
++
++        PreferenceCategory privacy = new PreferenceCategory(getActivity());   // jbr [r12]
++        privacy.setTitle("Privacy");
++        screen.addPreference(privacy);
++        privacy.addPreference(appControl("App permissions",
++                "Turn off location, camera, microphone, contacts, call log, calendar or message access per app.",
++                JbrAppControl.ACTION_PERMISSIONS));
++        privacy.addPreference(appControl("Usage access", "Apps that may see which apps you use and for how long.",
++                "android.settings.USAGE_ACCESS_SETTINGS"));
++
+         PreferenceCategory compat = new PreferenceCategory(getActivity());   // jbr [C108]
+         compat.setTitle("Compatibility");
+         screen.addPreference(compat);
+@@ -239,9 +282,19 @@ public class JbrSettings extends PreferenceFragment implements Preference.OnPref
+         emojiTest.setSelectable(false);
+         dev.addPreference(emojiTest);
+ 
++        JbrFeaturePrefs.add(getActivity(), screen);
++
+         setPreferenceScreen(screen);
+     }
+ 
++    private Preference appControl(String title, String summary, String action) {
++        Preference p = new Preference(getActivity());
++        p.setTitle(title);
++        p.setSummary(summary);
++        p.setIntent(new android.content.Intent(action).setClass(getActivity(), JbrAppControl.class));
++        return p;
++    }
++
+     @Override
+     public void onResume() {
+         super.onResume();
+@@ -272,6 +325,10 @@ public class JbrSettings extends PreferenceFragment implements Preference.OnPref
+             p.setValue(v);
+             p.setSummary(sdkSummary(v, SDK_LABELS_APP));
+         }
++        mDoze.setChecked(Settings.Global.getInt(getActivity().getContentResolver(), KEY_DOZE, 0) == 1);   // jbr [r12]
++        int lockNotifs = Settings.Secure.getInt(getActivity().getContentResolver(), KEY_LOCK_NOTIFICATIONS, 0);   // jbr [r12]
++        mLockNotifs.setValue(Integer.toString(lockNotifs));
++        mLockNotifs.setSummary(LOCK_NOTIFICATION_LABELS[lockNotifs >= 0 && lockNotifs < 3 ? lockNotifs : 0]);
+         mMemOverlay.setChecked(Settings.System.getInt(getActivity().getContentResolver(), KEY_MEM_OVERLAY, 0) == 1);
+         mVolumeExpand.setChecked(Settings.System.getInt(getActivity().getContentResolver(), KEY_VOLUME_EXPAND, 0) == 1);
+         String tiles = Settings.System.getString(getActivity().getContentResolver(), KEY_QS_TILES);
+@@ -329,6 +386,16 @@ public class JbrSettings extends PreferenceFragment implements Preference.OnPref
+             mBatterySaverTrigger.setSummary("0".equals(String.valueOf(newValue)) ? "Never" : "At " + newValue + "% battery");
+             return true;
+         }
++        if (preference == mDoze) {   // jbr [r12]
++            Settings.Global.putInt(cr, KEY_DOZE, Boolean.TRUE.equals(newValue) ? 1 : 0);
++            return true;
++        }
++        if (preference == mLockNotifs) {   // jbr [r12]
++            int mode = Integer.parseInt(String.valueOf(newValue));
++            Settings.Secure.putInt(cr, KEY_LOCK_NOTIFICATIONS, mode);
++            mLockNotifs.setSummary(LOCK_NOTIFICATION_LABELS[mode]);
++            return true;
++        }
+         if (preference == mMemOverlay) {
+             Settings.System.putInt(cr, KEY_MEM_OVERLAY, Boolean.TRUE.equals(newValue) ? 1 : 0);
+             return true;
+-- 
+2.56.1
+

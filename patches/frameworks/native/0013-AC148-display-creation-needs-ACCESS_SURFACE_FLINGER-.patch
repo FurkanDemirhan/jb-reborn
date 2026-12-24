@@ -1,0 +1,81 @@
+From 2524948fb66e87f15858c8529e124ddf632c087b Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 13:18:44 +0300
+Subject: [PATCH] AC148: display creation needs ACCESS_SURFACE_FLINGER; vsync
+ timestamp workaround removed (AC150)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I639b2ab4103a0a164faabd4e26abfff47e184879
+---
+ services/surfaceflinger/DisplayDevice.cpp             | 11 +++++++++++
+ .../surfaceflinger/DisplayHardware/HWComposer.cpp     |  3 ---
+ services/surfaceflinger/SurfaceFlinger.cpp            | 10 +++++++++-
+ 3 files changed, 20 insertions(+), 4 deletions(-)
+
+diff --git a/services/surfaceflinger/DisplayDevice.cpp b/services/surfaceflinger/DisplayDevice.cpp
+index ce98b67..ea0b537 100644
+--- a/services/surfaceflinger/DisplayDevice.cpp
++++ b/services/surfaceflinger/DisplayDevice.cpp
+@@ -139,6 +139,17 @@ void DisplayDevice::init(EGLConfig config)
+     eglQuerySurface(display, surface, EGL_WIDTH,  &mDisplayWidth);
+     eglQuerySurface(display, surface, EGL_HEIGHT, &mDisplayHeight);
+ 
++    // jbr [compat API 21]: a virtual display consumer that stops reading must drop frames, not stall the
++    // compositor (and with it the whole screen) inside dequeueBuffer
++    if (mType >= DisplayDevice::DISPLAY_VIRTUAL && surface != EGL_NO_SURFACE) {
++        window->setSwapInterval(window, 0);
++        // dropping frames needs one spare buffer more than the driver sized for in synchronous mode
++        int minUndequeued = 0;
++        if (window->query(window, NATIVE_WINDOW_MIN_UNDEQUEUED_BUFFERS, &minUndequeued) == NO_ERROR) {
++            native_window_set_buffer_count(window, minUndequeued + 2);
++        }
++    }
++
+     mDisplay = display;
+     mSurface = surface;
+     mFormat  = format;
+diff --git a/services/surfaceflinger/DisplayHardware/HWComposer.cpp b/services/surfaceflinger/DisplayHardware/HWComposer.cpp
+index 0373af1..2c61caa 100644
+--- a/services/surfaceflinger/DisplayHardware/HWComposer.cpp
++++ b/services/surfaceflinger/DisplayHardware/HWComposer.cpp
+@@ -291,9 +291,6 @@ void HWComposer::invalidate() {
+ 
+ void HWComposer::vsync(int disp, int64_t timestamp) {
+     ATRACE_INT("VSYNC", ++mVSyncCount&1);
+-    // jbr [device C40]: the Marvell HAL reports minus the wall-clock boot time, so every frame looked late
+-    const nsecs_t now = systemTime(CLOCK_MONOTONIC);
+-    if (timestamp > now || now - timestamp > s2ns(1)) timestamp = now;
+     mEventHandler.onVSyncReceived(disp, timestamp);
+     Mutex::Autolock _l(mLock);
+     mLastHwVSync = timestamp;
+diff --git a/services/surfaceflinger/SurfaceFlinger.cpp b/services/surfaceflinger/SurfaceFlinger.cpp
+index fac8192..df96f1a 100644
+--- a/services/surfaceflinger/SurfaceFlinger.cpp
++++ b/services/surfaceflinger/SurfaceFlinger.cpp
+@@ -1209,7 +1209,13 @@ void SurfaceFlinger::handleTransactionLocked(uint32_t transactionFlags)
+                         hw->setProjection(state.orientation,
+                                 state.viewport, state.frame);
+                         hw->setDisplayName(state.displayName);
+-                        mDisplays.add(display, hw);
++                        // jbr [compat API 21]: apps now provide virtual display surfaces; one that EGL refuses
++                        // (already connected to a camera or codec, say) must not reach composition
++                        if (state.isVirtualDisplay() && hw->getEGLSurface() == EGL_NO_SURFACE) {
++                            ALOGE("virtual display surface rejected by EGL (0x%x)", eglGetError());
++                        } else {
++                            mDisplays.add(display, hw);
++                        }
+                         if (!state.isVirtualDisplay()) {
+                             mEventThread->onHotplugReceived(state.type, true);
+                         }
+@@ -2542,6 +2548,8 @@ status_t SurfaceFlinger::onTransact(
+ {
+     switch (code) {
+         case CREATE_CONNECTION:
++        case CREATE_DISPLAY:    // jbr [compat API 21]: apps mirror the screen only through MediaProjection
++        case DESTROY_DISPLAY:
+         case SET_TRANSACTION_STATE:
+         case BOOT_FINISHED:
+         case BLANK:
+-- 
+2.56.1
+

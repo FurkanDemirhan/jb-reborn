@@ -8,13 +8,22 @@
 
 package android.graphics.drawable;
 
+import android.animation.Animator;
+import android.animation.AnimatorInflater;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.AnimatorSet;
+import android.animation.ObjectAnimator;
+import android.content.Context;
+import android.content.ContextWrapper;
 import android.content.res.Resources;
 import android.content.res.TypedArray;
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
+import android.os.Handler;
 import android.util.AttributeSet;
+import android.util.Log;
 
 import com.android.internal.R;
 
@@ -22,17 +31,35 @@ import org.xmlpull.v1.XmlPullParser;
 import org.xmlpull.v1.XmlPullParserException;
 
 import java.io.IOException;
+import java.util.ArrayList;
 
 /**
- * jbr [compat API 21], hand-written: an &lt;animated-vector&gt; shows its static vector drawable; the property animations of the
- * &lt;target&gt; children are parsed away and never run (start() is a no-op).  Upgrade path: drive VectorDrawable groups/paths with
- * ObjectAnimators as the original does.
+ * jbr [compat API 21], hand-written after 5.1: runs the &lt;target&gt; property animators on the groups/paths of the vector
+ * drawable and redraws every frame while one is running (UI thread; no RenderThread).
+ * shortcut: &lt;propertyValuesHolder&gt; targets (API 23) are skipped, add them to AnimatorInflater when an app needs them.
  * @hide
  */
 public class AnimatedVectorDrawable extends Drawable implements Animatable {
     private Drawable mDrawable;
     private int mAlpha = 255;
     private ColorFilter mColorFilter;   // shortcut: alpha/filter set before inflate() are not pushed to mDrawable, upgrade by applying them after mutate()
+    private final ArrayList<Animator> mAnimators = new ArrayList<Animator>();
+    private ArrayList<Animatable2.AnimationCallback> mCallbacks;
+    private int mPending;   // animators started and not yet ended
+    private final Animator.AnimatorListener mListener = new AnimatorListenerAdapter() {
+        @Override
+        public void onAnimationEnd(Animator animation) {
+            if (mPending > 0 && --mPending == 0) {
+                invalidateSelf();
+                // posted: 4.2.2's ValueAnimator loses a start() made from inside its own end notification
+                if (mCallbacks != null) new Handler().post(new Runnable() {
+                    public void run() {
+                        notifyCallbacks(false);
+                    }
+                });
+            }
+        }
+    };
 
     public AnimatedVectorDrawable() {
     }
@@ -55,13 +82,59 @@ public class AnimatedVectorDrawable extends Drawable implements Animatable {
         int depth = parser.getDepth();
         int type;
         while ((type = parser.next()) != XmlPullParser.END_DOCUMENT && (type != XmlPullParser.END_TAG || parser.getDepth() > depth)) {
-            // <target> children: not animated here
+            if (type == XmlPullParser.START_TAG && "target".equals(parser.getName())) {
+                addTarget(r, theme, attrs.getAttributeValue(ANDROID_NS, "name"),
+                        attrs.getAttributeResourceValue(ANDROID_NS, "animation", 0));
+            }
+        }
+    }
+
+    private static final String ANDROID_NS = "http://schemas.android.com/apk/res/android";
+
+    private void addTarget(final Resources r, final Resources.Theme theme, String name, int animationId) {
+        if (!(mDrawable instanceof VectorDrawable) || name == null || animationId == 0) return;
+        VectorDrawable vector = (VectorDrawable) mDrawable;
+        Object target = vector.getTargetByName(name);
+        if (target == null) return;
+        // AnimatorInflater and AnimationUtils only need the Context for its resources and theme.
+        Context context = new ContextWrapper(null) {
+            private Resources.Theme mTheme = theme;
+
+            @Override
+            public Resources getResources() {
+                return r;
+            }
+
+            @Override
+            public Resources.Theme getTheme() {
+                if (mTheme == null) mTheme = r.newTheme();
+                return mTheme;
+            }
+        };
+        try {
+            Animator animator = AnimatorInflater.loadAnimator(context, animationId);
+            animator.setTarget(target);
+            animator.addListener(mListener);
+            mAnimators.add(animator);
+            vector.setAllowCaching(false);
+        } catch (RuntimeException e) {
+            // an animator this platform cannot read leaves its target static, as before
+            Log.w("AnimatedVectorDrawable", "cannot animate target " + name, e);
+        }
+    }
+
+    private void notifyCallbacks(boolean start) {
+        if (mCallbacks == null) return;
+        for (Animatable2.AnimationCallback callback : new ArrayList<Animatable2.AnimationCallback>(mCallbacks)) {
+            if (start) callback.onAnimationStart(this);
+            else callback.onAnimationEnd(this);
         }
     }
 
     @Override
     public void draw(Canvas canvas) {
         if (mDrawable != null) mDrawable.draw(canvas);
+        if (mPending > 0) invalidateSelf();
     }
 
     @Override
@@ -118,30 +191,55 @@ public class AnimatedVectorDrawable extends Drawable implements Animatable {
 
     @Override
     public void start() {
+        if (mPending > 0 || mAnimators.isEmpty()) return;
+        mPending = mAnimators.size();
+        notifyCallbacks(true);
+        for (Animator animator : mAnimators) animator.start();
+        invalidateSelf();
     }
 
     @Override
     public void stop() {
+        if (mPending == 0) return;
+        for (Animator animator : mAnimators) animator.end();
+        invalidateSelf();
     }
 
     @Override
     public boolean isRunning() {
-        return false;
+        return mPending > 0;
     }
 
-    // jbr [compat API 23]: nothing is animated, so there is no animation state to rewind
+    // jbr [compat API 23]: stop and rewind, last animator first so a property animated twice ends at its first value
     public void reset() {
+        stop();
+        for (int i = mAnimators.size() - 1; i >= 0; i--) rewind(mAnimators.get(i));
+        invalidateSelf();
     }
 
-    // jbr [compat API 23]: animation callbacks never fire because nothing is animated (Animatable2 is not implemented on purpose:
-    // an interface from framework-compat.jar cannot be a superinterface of a framework.jar class)
+    private static void rewind(Animator animator) {
+        if (animator instanceof ObjectAnimator) {
+            ((ObjectAnimator) animator).setCurrentPlayTime(0);
+            ((ObjectAnimator) animator).cancel();   // setCurrentPlayTime leaves a stopped animator seeking
+        } else if (animator instanceof AnimatorSet) {
+            ArrayList<Animator> children = ((AnimatorSet) animator).getChildAnimations();
+            for (int i = children.size() - 1; i >= 0; i--) rewind(children.get(i));
+        }
+    }
+
+    // jbr [compat API 23] (Animatable2 is not implemented on purpose: an interface from framework-compat.jar cannot be a
+    // superinterface of a framework.jar class)
     public void registerAnimationCallback(Animatable2.AnimationCallback callback) {
+        if (callback == null) return;
+        if (mCallbacks == null) mCallbacks = new ArrayList<Animatable2.AnimationCallback>();
+        if (!mCallbacks.contains(callback)) mCallbacks.add(callback);
     }
 
     public boolean unregisterAnimationCallback(Animatable2.AnimationCallback callback) {
-        return false;
+        return mCallbacks != null && mCallbacks.remove(callback);
     }
 
     public void clearAnimationCallbacks() {
+        mCallbacks = null;
     }
 }

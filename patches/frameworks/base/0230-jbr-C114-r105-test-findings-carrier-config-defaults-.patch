@@ -1,0 +1,438 @@
+From afbbb36a15dcdfb2b05e6752afe6da8fe1539127 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Tue, 22 Dec 2026 14:01:17 +0300
+Subject: [PATCH] jbr [C114]: r105 test findings: carrier config defaults,
+ wearable action extender, small getters and equality
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Change-Id: I030884409b8710e07754269cb6424b024c048512
+---
+ core/java/android/app/Notification.java       |  61 ++++--
+ .../android/media/MediaMetadataEditor.java    |   3 +-
+ .../telephony/CarrierConfigManager.java       | 174 +++++++++++++++++-
+ core/java/android/text/TextUtils.java         |   2 +-
+ core/java/android/view/ViewDebug.java         |   6 +
+ .../ContentCaptureCondition.java              |   9 +
+ .../textclassifier/ConversationActions.java   |  14 +-
+ graphics/java/android/graphics/Paint.java     |   4 +-
+ .../android/media/RemoteControlClient.java    |   7 +
+ .../android/net/wifi/p2p/WifiP2pConfig.java   |   7 +
+ 10 files changed, 262 insertions(+), 25 deletions(-)
+
+diff --git a/core/java/android/app/Notification.java b/core/java/android/app/Notification.java
+index 4409339d..27d54e36 100644
+--- a/core/java/android/app/Notification.java
++++ b/core/java/android/app/Notification.java
+@@ -860,28 +860,55 @@ public class Notification implements Parcelable
+          * jbr [compat stub]. @hide
+          */
+         public static final class WearableExtender implements android.app.Notification.Action.Extender {
+-            private boolean mJbrAvailableOffline = true;
++            // bundle layout and flag bits as in Android 10
++            private int mJbrFlags = 1;   // 1 offline, 2 launches activity, 4 inline
++            private CharSequence mInProgressLabel;
++            private CharSequence mConfirmLabel;
++            private CharSequence mCancelLabel;
+             public WearableExtender() { }
+             public WearableExtender(android.app.Notification.Action p0) {
+-                // the support library stores these in the action extras
+                 android.os.Bundle b = p0 == null || p0.getExtras() == null
+                         ? null : p0.getExtras().getBundle("android.wearable.EXTENSIONS");
+-                if (b != null) mJbrAvailableOffline = (b.getInt("flags", 1) & 1) != 0;
++                if (b != null) {
++                    mJbrFlags = b.getInt("flags", 1);
++                    mInProgressLabel = b.getCharSequence("inProgressLabel");
++                    mConfirmLabel = b.getCharSequence("confirmLabel");
++                    mCancelLabel = b.getCharSequence("cancelLabel");
++                }
++            }
++            public android.app.Notification.Action.WearableExtender clone() {
++                WearableExtender that = new WearableExtender();
++                that.mJbrFlags = mJbrFlags;
++                that.mInProgressLabel = mInProgressLabel;
++                that.mConfirmLabel = mConfirmLabel;
++                that.mCancelLabel = mCancelLabel;
++                return that;
++            }
++            public android.app.Notification.Action.Builder extend(android.app.Notification.Action.Builder p0) {
++                android.os.Bundle b = new android.os.Bundle();
++                if (mJbrFlags != 1) b.putInt("flags", mJbrFlags);
++                if (mInProgressLabel != null) b.putCharSequence("inProgressLabel", mInProgressLabel);
++                if (mConfirmLabel != null) b.putCharSequence("confirmLabel", mConfirmLabel);
++                if (mCancelLabel != null) b.putCharSequence("cancelLabel", mCancelLabel);
++                p0.getExtras().putBundle("android.wearable.EXTENSIONS", b);
++                return p0;
++            }
++            public CharSequence getCancelLabel() { return mCancelLabel; }
++            public CharSequence getConfirmLabel() { return mConfirmLabel; }
++            public boolean getHintDisplayActionInline() { return (mJbrFlags & 4) != 0; }
++            public boolean getHintLaunchesActivity() { return (mJbrFlags & 2) != 0; }
++            public CharSequence getInProgressLabel() { return mInProgressLabel; }
++            public boolean isAvailableOffline() { return (mJbrFlags & 1) != 0; }
++            public android.app.Notification.Action.WearableExtender setAvailableOffline(boolean p0) { return flag(1, p0); }
++            public android.app.Notification.Action.WearableExtender setCancelLabel(CharSequence p0) { mCancelLabel = p0; return this; }
++            public android.app.Notification.Action.WearableExtender setConfirmLabel(CharSequence p0) { mConfirmLabel = p0; return this; }
++            public android.app.Notification.Action.WearableExtender setHintDisplayActionInline(boolean p0) { return flag(4, p0); }
++            public android.app.Notification.Action.WearableExtender setHintLaunchesActivity(boolean p0) { return flag(2, p0); }
++            public android.app.Notification.Action.WearableExtender setInProgressLabel(CharSequence p0) { mInProgressLabel = p0; return this; }
++            private WearableExtender flag(int mask, boolean on) {
++                mJbrFlags = on ? mJbrFlags | mask : mJbrFlags & ~mask;
++                return this;
+             }
+-            public android.app.Notification.Action.WearableExtender clone() { return this; }
+-            public android.app.Notification.Action.Builder extend(android.app.Notification.Action.Builder p0) { return p0; }   // no wearables: nothing to attach
+-            public CharSequence getCancelLabel() { return null; }
+-            public CharSequence getConfirmLabel() { return null; }
+-            public boolean getHintDisplayActionInline() { return false; }
+-            public boolean getHintLaunchesActivity() { return false; }
+-            public CharSequence getInProgressLabel() { return null; }
+-            public boolean isAvailableOffline() { return mJbrAvailableOffline; }
+-            public android.app.Notification.Action.WearableExtender setAvailableOffline(boolean p0) { mJbrAvailableOffline = p0; return this; }
+-            public android.app.Notification.Action.WearableExtender setCancelLabel(CharSequence p0) { return this; }
+-            public android.app.Notification.Action.WearableExtender setConfirmLabel(CharSequence p0) { return this; }
+-            public android.app.Notification.Action.WearableExtender setHintDisplayActionInline(boolean p0) { return this; }
+-            public android.app.Notification.Action.WearableExtender setHintLaunchesActivity(boolean p0) { return this; }
+-            public android.app.Notification.Action.WearableExtender setInProgressLabel(CharSequence p0) { return this; }
+         }
+         // jbr-stubgen-classes end
+ }
+diff --git a/core/java/android/media/MediaMetadataEditor.java b/core/java/android/media/MediaMetadataEditor.java
+index 7af21c36..ced4b957 100644
+--- a/core/java/android/media/MediaMetadataEditor.java
++++ b/core/java/android/media/MediaMetadataEditor.java
+@@ -17,7 +17,7 @@ public abstract class MediaMetadataEditor {
+         Object v = editorValue(p0);
+         return v instanceof android.graphics.Bitmap ? (android.graphics.Bitmap) v : p1;
+     }
+-    public int[] getEditableKeys() { return new int[0]; }
++    public int[] getEditableKeys() { return editableKeys(); }
+     public long getLong(int p0, long p1) throws java.lang.IllegalArgumentException {
+         Object v = editorValue(p0);
+         return v instanceof Long ? ((Long) v).longValue() : p1;
+@@ -39,4 +39,5 @@ public abstract class MediaMetadataEditor {
+     // jbr: the storage is the subclass's (RemoteControlClient.MetadataEditor)
+     Object editorValue(int key) { return null; }
+     void clearEditableKeys() { }
++    int[] editableKeys() { return new int[0]; }
+ }
+diff --git a/core/java/android/telephony/CarrierConfigManager.java b/core/java/android/telephony/CarrierConfigManager.java
+index 30c444b9..5f002cd4 100644
+--- a/core/java/android/telephony/CarrierConfigManager.java
++++ b/core/java/android/telephony/CarrierConfigManager.java
+@@ -179,8 +179,178 @@ public class CarrierConfigManager {
+     public static final String KEY_VVM_SSL_ENABLED_BOOL = "vvm_ssl_enabled_bool";
+     public static final String KEY_VVM_TYPE_STRING = "vvm_type_string";
+     public static final String KEY_WORLD_PHONE_BOOL = "world_phone_bool";
+-    // shortcut: no carrier config service; an empty bundle = "no carrier overrides"
+-    public android.os.PersistableBundle getConfig() { return new android.os.PersistableBundle(); }
++    // shortcut: no carrier config service, so always Android 10's defaults (no carrier overrides)
++    public android.os.PersistableBundle getConfig() {
++        android.os.PersistableBundle b = new android.os.PersistableBundle();
++        b.putBoolean("carrier_config_applied_bool", false);
++        b.putBoolean("additional_call_setting_bool", true);
++        b.putBoolean("allow_adding_apns_bool", true);
++        b.putBoolean("allow_add_call_during_video_call", true);
++        b.putBoolean("allow_emergency_numbers_in_call_log_bool", false);
++        b.putBoolean("allow_emergency_video_calls_bool", false);
++        b.putBoolean("allow_local_dtmf_tones_bool", true);
++        b.putBoolean("allow_merge_wifi_calls_when_vowifi_off_bool", true);
++        b.putBoolean("allow_non_emergency_calls_in_ecm_bool", true);
++        b.putBoolean("always_show_emergency_alert_onoff_bool", false);
++        b.putBoolean("apn_expand_bool", true);
++        b.putBoolean("auto_retry_enabled_bool", false);
++        b.putBoolean("call_barring_supports_deactivate_all_bool", true);
++        b.putBoolean("call_barring_supports_password_change_bool", true);
++        b.putBoolean("call_barring_visibility_bool", false);
++        b.putStringArray("call_forwarding_blocks_while_roaming_string_array", null);
++        b.putBoolean("carrier_allow_turnoff_ims_bool", true);
++        b.putString("call_screening_app", "");
++        b.putString("carrier_config_version_string", "");
++        b.putInt("carrier_default_wfc_ims_mode_int", 2);
++        b.putInt("carrier_default_wfc_ims_roaming_mode_int", 2);
++        b.putBoolean("carrier_force_disable_etws_cmas_test_bool", false);
++        b.putBoolean("carrier_ims_gba_required_bool", false);
++        b.putBoolean("carrier_instant_lettering_available_bool", false);
++        b.putString("carrier_instant_lettering_encoding_string", "");
++        b.putString("carrier_instant_lettering_escaped_chars_string", "");
++        b.putString("carrier_instant_lettering_invalid_chars_string", "");
++        b.putInt("carrier_instant_lettering_length_limit_int", 64);
++        b.putBoolean("carrier_name_override_bool", false);
++        b.putString("carrier_name_string", "");
++        b.putBoolean("carrier_settings_enable_bool", false);
++        b.putBoolean("carrier_supports_ss_over_ut_bool", false);
++        b.putBoolean("carrier_use_ims_first_for_emergency_bool", true);
++        b.putBoolean("carrier_ut_provisioning_required_bool", false);
++        b.putBoolean("carrier_volte_available_bool", false);
++        b.putBoolean("carrier_volte_provisioned_bool", false);
++        b.putBoolean("carrier_volte_provisioning_required_bool", false);
++        b.putBoolean("carrier_volte_tty_supported_bool", true);
++        b.putBoolean("carrier_vt_available_bool", false);
++        b.putString("carrier_vvm_package_name_string", "");
++        b.putStringArray("carrier_vvm_package_name_string_array", null);
++        b.putBoolean("carrier_wfc_ims_available_bool", false);
++        b.putBoolean("carrier_wfc_supports_wifi_only_bool", false);
++        b.putInt("cdma_3waycall_flash_delay_int", 0);
++        b.putInt("cdma_dtmf_tone_delay_int", 100);
++        b.putStringArray("cdma_nonroaming_networks_string_array", null);
++        b.putInt("cdma_roaming_mode_int", -1);
++        b.putStringArray("cdma_roaming_networks_string_array", null);
++        b.putBoolean("ci_action_on_sys_update_bool", false);
++        b.putString("ci_action_on_sys_update_extra_string", "");
++        b.putString("ci_action_on_sys_update_extra_val_string", "");
++        b.putString("ci_action_on_sys_update_intent_string", "");
++        b.putString("config_ims_package_override_string", null);
++        b.putBoolean("config_telephony_use_own_number_for_voicemail_bool", false);
++        b.putBoolean("csp_enabled_bool", false);
++        b.putLong("data_limit_threshold_bytes_long", -1);
++        b.putLong("data_warning_threshold_bytes_long", -1);
++        b.putString("default_sim_call_manager_string", "");
++        b.putString("default_vm_number_string", "");
++        b.putStringArray("dial_string_replace_string_array", null);
++        b.putBoolean("disable_cdma_activation_code_bool", false);
++        b.putBoolean("display_hd_audio_property_bool", true);
++        b.putBoolean("drop_video_call_when_answering_audio_call_bool", false);
++        b.putBoolean("dtmf_type_enabled_bool", false);
++        b.putInt("duration_blocking_disabled_after_emergency_int", 7200);
++        b.putBoolean("editable_enhanced_4g_lte_bool", true);
++        b.putBoolean("editable_voicemail_number_bool", false);
++        b.putBoolean("editable_voicemail_number_setting_bool", true);
++        b.putStringArray("emergency_number_prefix_string_array", new String[0]);
++        b.putBoolean("enable_dialer_key_vibration_bool", true);
++        b.putBoolean("enhanced_4g_lte_on_by_default_bool", true);
++        b.putBoolean("force_home_network_bool", false);
++        b.putInt("gsm_dtmf_tone_delay_int", 0);
++        b.putStringArray("gsm_nonroaming_networks_string_array", null);
++        b.putStringArray("gsm_roaming_networks_string_array", null);
++        b.putBoolean("has_in_call_noise_suppression_bool", false);
++        b.putBoolean("hide_carrier_network_settings_bool", false);
++        b.putBoolean("hide_enhanced_4g_lte_bool", false);
++        b.putBoolean("hide_ims_apn_bool", false);
++        b.putBoolean("hide_preferred_network_type_bool", false);
++        b.putBoolean("hide_preset_apn_details_bool", false);
++        b.putBoolean("hide_sim_lock_settings_bool", false);
++        b.putBoolean("ignore_sim_network_locked_events_bool", false);
++        b.putInt("ims_conference_size_limit_int", 5);
++        b.putInt("ims_dtmf_tone_delay_int", 0);
++        b.putBoolean("is_ims_conference_size_enforced_bool", false);
++        b.putBoolean("mdn_is_additional_voicemail_number_bool", false);
++        b.putBoolean("aliasEnabled", false);
++        b.putInt("aliasMaxChars", 48);
++        b.putInt("aliasMinChars", 2);
++        b.putBoolean("allowAttachAudio", true);
++        b.putBoolean("enabledTransID", false);
++        b.putString("emailGatewayNumber", "");
++        b.putBoolean("enableGroupMms", true);
++        b.putString("httpParams", "");
++        b.putInt("httpSocketTimeout", 60 * 1000);
++        b.putInt("maxImageHeight", 480);
++        b.putInt("maxImageWidth", 640);
++        b.putInt("maxMessageSize", 300 * 1024);
++        b.putInt("maxMessageTextSize", -1);
++        b.putBoolean("enableMMSDeliveryReports", false);
++        b.putBoolean("enabledMMS", true);
++        b.putBoolean("enableMMSReadReports", false);
++        b.putBoolean("enableMultipartSMS", true);
++        b.putString("naiSuffix", "");
++        b.putBoolean("enabledNotifyWapMMSC", false);
++        b.putInt("recipientLimit", Integer.MAX_VALUE);
++        b.putBoolean("sendMultipartSmsAsSeparateMessages", false);
++        b.putBoolean("config_cellBroadcastAppLinks", true);
++        b.putBoolean("enableSMSDeliveryReports", true);
++        b.putInt("smsToMmsTextLengthThreshold", -1);
++        b.putInt("smsToMmsTextThreshold", -1);
++        b.putInt("maxSubjectLength", 40);
++        b.putBoolean("supportHttpCharsetHeader", false);
++        b.putBoolean("supportMmsContentDisposition", true);
++        b.putString("uaProfTagName", "x-wap-profile");
++        b.putString("uaProfUrl", "");
++        b.putString("userAgent", "");
++        b.putInt("monthly_data_cycle_day_int", -1);
++        b.putIntArray("only_single_dc_allowed_int_array", new int[]{ 4, 5, 6, 7, 8, 12 });
++        b.putBoolean("operator_selection_expand_bool", true);
++        b.putLong("opportunistic_network_data_switch_hysteresis_time_long", 10000);
++        b.putLong("opportunistic_network_entry_or_exit_hysteresis_time_long", 10000);
++        b.putInt("opportunistic_network_entry_threshold_bandwidth_int", 1024);
++        b.putInt("opportunistic_network_entry_threshold_rsrp_int", -108);
++        b.putInt("opportunistic_network_entry_threshold_rssnr_int", 45);
++        b.putInt("opportunistic_network_exit_threshold_rsrp_int", -118);
++        b.putInt("opportunistic_network_exit_threshold_rssnr_int", 10);
++        b.putBoolean("prefer_2g_bool", true);
++        b.putIntArray("radio_restart_failure_causes_int_array", new int[]{});
++        b.putString("rcs_config_server_url_string", "");
++        b.putBoolean("require_entitlement_checks_bool", true);
++        b.putBoolean("restart_radio_on_pdp_fail_regular_deactivation_bool", false);
++        b.putBoolean("rtt_supported_bool", false);
++        b.putBoolean("show_apn_setting_cdma_bool", false);
++        b.putBoolean("show_call_blocking_disabled_notification_always_bool", false);
++        b.putBoolean("show_cdma_choices_bool", false);
++        b.putBoolean("show_iccid_in_sim_status_bool", false);
++        b.putBoolean("show_onscreen_dial_button_bool", true);
++        b.putBoolean("show_signal_strength_in_sim_status_bool", true);
++        b.putBoolean("simplified_network_settings_bool", false);
++        b.putBoolean("sim_network_unlock_allow_dismiss_bool", true);
++        b.putBoolean("sms_requires_destination_number_conversion_bool", false);
++        b.putBoolean("support_3gpp_call_forwarding_while_roaming_bool", true);
++        b.putBoolean("support_clir_network_default_bool", true);
++        b.putBoolean("support_conference_call_bool", true);
++        b.putBoolean("support_emergency_sms_over_ims_bool", false);
++        b.putBoolean("support_pause_ims_video_calls_bool", false);
++        b.putBoolean("support_swap_after_merge_bool", true);
++        b.putBoolean("treat_downgraded_video_calls_as_video_calls_bool", false);
++        b.putBoolean("tty_supported_bool", true);
++        b.putBoolean("use_hfa_for_provisioning_bool", false);
++        b.putBoolean("use_otasp_for_provisioning_bool", false);
++        b.putBoolean("use_rcs_presence_bool", false);
++        b.putBoolean("voicemail_notification_persistent_bool", false);
++        b.putBoolean("voice_privacy_disable_ui_bool", false);
++        b.putInt("volte_replacement_rat_int", 0);
++        b.putBoolean("vvm_cellular_data_required_bool", false);
++        b.putString("vvm_client_prefix_string", "//VVM");
++        b.putString("vvm_destination_number_string", "");
++        b.putStringArray("vvm_disabled_capabilities_string_array", null);
++        b.putBoolean("vvm_legacy_mode_enabled_bool", false);
++        b.putInt("vvm_port_number_int", 0);
++        b.putBoolean("vvm_prefetch_bool", true);
++        b.putBoolean("vvm_ssl_enabled_bool", false);
++        b.putString("vvm_type_string", "");
++        b.putBoolean("world_phone_bool", false);
++        return b;
++    }
+     public android.os.PersistableBundle getConfigForSubId(int p0) { return getConfig(); }
+     public static boolean isConfigForIdentifiedCarrier(android.os.PersistableBundle p0) {
+         return p0 != null && p0.getBoolean("carrier_config_applied_bool", false);
+diff --git a/core/java/android/text/TextUtils.java b/core/java/android/text/TextUtils.java
+index 363ff184..2a82b33d 100644
+--- a/core/java/android/text/TextUtils.java
++++ b/core/java/android/text/TextUtils.java
+@@ -1868,7 +1868,7 @@ public class TextUtils {
+             if (c == '\n' || type == Character.LINE_SEPARATOR
+                     || type == Character.PARAGRAPH_SEPARATOR) {
+                 if (firstLine) break;
+-                clean.append(singleLine ? ' ' : c);
++                if (!singleLine) clean.append(c);
+             } else if (type != Character.CONTROL) {
+                 clean.append(c);
+             }
+diff --git a/core/java/android/view/ViewDebug.java b/core/java/android/view/ViewDebug.java
+index 92b7c945..6b7f8c06 100644
+--- a/core/java/android/view/ViewDebug.java
++++ b/core/java/android/view/ViewDebug.java
+@@ -173,6 +173,12 @@ public class ViewDebug {
+          * @return the category as String
+          */
+         String category() default "";
++
++        /** @hide */
++        boolean formatToHexString() default false;
++
++        /** @hide */
++        boolean hasAdjacentMapping() default false;
+     }
+ 
+     /**
+diff --git a/core/java/android/view/contentcapture/ContentCaptureCondition.java b/core/java/android/view/contentcapture/ContentCaptureCondition.java
+index 2cf4f5a1..2398d7ad 100644
+--- a/core/java/android/view/contentcapture/ContentCaptureCondition.java
++++ b/core/java/android/view/contentcapture/ContentCaptureCondition.java
+@@ -23,6 +23,15 @@ public final class ContentCaptureCondition implements android.os.Parcelable {
+         mFlags = p1;
+     }
+     public int describeContents() { return 0; }
++    @Override
++    public boolean equals(Object o) {
++        if (this == o) return true;
++        if (!(o instanceof ContentCaptureCondition)) return false;
++        ContentCaptureCondition other = (ContentCaptureCondition) o;
++        return mFlags == other.mFlags && java.util.Objects.equals(mLocusId, other.mLocusId);
++    }
++    @Override
++    public int hashCode() { return 31 * mFlags + java.util.Objects.hashCode(mLocusId); }
+     public int getFlags() { return mFlags; }
+     public android.content.LocusId getLocusId() { return mLocusId; }
+     public void writeToParcel(android.os.Parcel p0, int p1) {
+diff --git a/core/java/android/view/textclassifier/ConversationActions.java b/core/java/android/view/textclassifier/ConversationActions.java
+index 371c2fe2..0be11a0f 100644
+--- a/core/java/android/view/textclassifier/ConversationActions.java
++++ b/core/java/android/view/textclassifier/ConversationActions.java
+@@ -58,8 +58,11 @@ public final class ConversationActions implements android.os.Parcelable {
+ 
+         private Message(android.os.Parcel in) {
+             mAuthor = in.readParcelable(null);
+-            // shortcut: reference time (ZonedDateTime, DateTimeFormatter) is not present here, so it is always written as absent.
+-            in.readInt();
++            if (in.readInt() != 0) {
++                mReferenceTime = java.time.ZonedDateTime.ofInstant(
++                        java.time.Instant.ofEpochMilli(in.readLong()),
++                        java.time.ZoneId.of(in.readString(), java.util.Collections.<String, String>emptyMap()));
++            }
+             mText = in.readCharSequence();
+             mExtras = in.readBundle();
+         }
+@@ -71,7 +74,12 @@ public final class ConversationActions implements android.os.Parcelable {
+ 
+         public void writeToParcel(android.os.Parcel parcel, int flags) {
+             parcel.writeParcelable(mAuthor, flags);
+-            parcel.writeInt(0);
++            parcel.writeInt(mReferenceTime != null ? 1 : 0);
++            if (mReferenceTime != null) {
++                // shortcut: millisecond precision; the framework's java.time stubs have no formatter or nanos
++                parcel.writeLong(mReferenceTime.toInstant().toEpochMilli());
++                parcel.writeString(mReferenceTime.getZone().getId());
++            }
+             parcel.writeCharSequence(mText);
+             parcel.writeBundle(mExtras);
+         }
+diff --git a/graphics/java/android/graphics/Paint.java b/graphics/java/android/graphics/Paint.java
+index 65c5ecdd..40548a00 100644
+--- a/graphics/java/android/graphics/Paint.java
++++ b/graphics/java/android/graphics/Paint.java
+@@ -2554,7 +2554,9 @@ public class Paint {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public float getTextRunAdvances(char[] p0, int p1, int p2, int p3, int p4, boolean p5, float[] p6, int p7) { return 0; }
++    public float getTextRunAdvances(char[] p0, int p1, int p2, int p3, int p4, boolean p5, float[] p6, int p7) {
++        return getTextRunAdvances(p0, p1, p2, p3, p4, p5 ? DIRECTION_RTL : DIRECTION_LTR, p6, p7);
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/media/java/android/media/RemoteControlClient.java b/media/java/android/media/RemoteControlClient.java
+index 24b04147..feaae47f 100644
+--- a/media/java/android/media/RemoteControlClient.java
++++ b/media/java/android/media/RemoteControlClient.java
+@@ -413,6 +413,13 @@ public class RemoteControlClient
+             return key == BITMAP_KEY_ARTWORK ? mEditorArtwork : mEditorMetadata.get(String.valueOf(key));
+         }
+ 
++        @Override
++        synchronized int[] editableKeys() {
++            // the only editable key in Android 10
++            return mEditableKeys.contains(RATING_KEY_BY_USER)
++                    ? new int[] { RATING_KEY_BY_USER } : new int[0];
++        }
++
+         @Override
+         synchronized void clearEditableKeys() {
+             if (!mApplied) {
+diff --git a/wifi/java/android/net/wifi/p2p/WifiP2pConfig.java b/wifi/java/android/net/wifi/p2p/WifiP2pConfig.java
+index 87409dfb..05c2d8f9 100644
+--- a/wifi/java/android/net/wifi/p2p/WifiP2pConfig.java
++++ b/wifi/java/android/net/wifi/p2p/WifiP2pConfig.java
+@@ -51,6 +51,13 @@ public class WifiP2pConfig implements Parcelable {
+      */
+     public int groupOwnerIntent = -1;
+ 
++    /** @hide */
++    public static final int GROUP_OWNER_BAND_AUTO = 0;
++    /** @hide */
++    public static final int GROUP_OWNER_BAND_2GHZ = 1;
++    /** @hide */
++    public static final int GROUP_OWNER_BAND_5GHZ = 2;
++
+     /** @hide */
+     public int netId = WifiP2pGroup.PERSISTENT_NET_ID;
+ 
+-- 
+2.56.1
+

@@ -176,6 +176,11 @@ public class CallbackProxies {
         public void onClosed(CameraCaptureSession session) {
             mProxy.invoke("onClosed", session);
         }
+
+        @Override
+        public void onSurfacePrepared(CameraCaptureSession session, android.view.Surface surface) {
+            mProxy.invoke("onSurfacePrepared", session, surface);
+        }
     }
 
     private CallbackProxies() {

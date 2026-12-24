@@ -72,7 +72,8 @@ try:
                     if "dex2oat" not in q.sh("ps | grep [d]ex2oat", 5): break
             else:
                 time.sleep(int(os.environ.get("CORPUS_PRELAUNCH", "0")))   # ART: let the background dex2oat of the new app finish
-            o = q.run("monkey -p %s -c android.intent.category.LAUNCHER 1" % app["pkg"], r"Events injected: \d|monkey aborted|No activities found", 90)
+            # --pct-syskeys 0: monkey aborts (-5) on a machine with no physical keys (arm64 virt)
+            o = q.run("monkey --pct-syskeys 0 -p %s -c android.intent.category.LAUNCHER 1" % app["pkg"], r"Events injected: \d|monkey aborted|No activities found", 90)
             r["launch"] = "ok" if "Events injected: 1" in o else ("no-activity" if "No activities" in o else "monkey-fail")
             if os.environ.get("CORPUS_ADAPTIVE") and r["launch"] == "ok":   # leave as soon as the app's window has focus (+4 s for the first frame), max CORPUS_SETTLE s
                 _t = time.time()

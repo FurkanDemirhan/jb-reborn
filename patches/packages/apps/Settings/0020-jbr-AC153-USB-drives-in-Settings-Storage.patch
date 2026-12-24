@@ -1,0 +1,138 @@
+From e095dff9e68860e348ef3c26ec21714a6ded8722 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 14:32:41 +0300
+Subject: [PATCH] jbr [AC153]: USB drives in Settings > Storage
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I3c75b0c739598d33d02ce03e26ec31597260a84d
+---
+ res/values/strings.xml                        |  7 ++++++
+ .../android/settings/deviceinfo/Memory.java   | 25 ++++++++++++++++---
+ .../StorageVolumePreferenceCategory.java      | 15 +++++++----
+ 3 files changed, 38 insertions(+), 9 deletions(-)
+
+diff --git a/res/values/strings.xml b/res/values/strings.xml
+index 0c88518..3582cc7 100644
+--- a/res/values/strings.xml
++++ b/res/values/strings.xml
+@@ -4474,4 +4474,11 @@
+     <string name="jbr_memory_usage_title">Memory usage</string>
+     <string name="jbr_memory_usage_header">%1$s free of %2$s</string>
+     <string name="jbr_security_patch">Android security patch level</string>
++    <!-- jbr: USB drive on an OTG adapter -->
++    <string name="jbr_usb_mount">Mount USB storage</string>
++    <string name="jbr_usb_unmount">Unmount USB storage</string>
++    <string name="jbr_usb_unmount_summary">Unmount the drive so you can safely unplug it</string>
++    <string name="jbr_usb_unmount_title">Unmount USB storage?</string>
++    <string name="jbr_usb_unmount_text">Apps that are using the drive will be stopped.</string>
++    <string name="jbr_usb_unmount_toast">USB storage will be unmounted.</string>
+ </resources>
+diff --git a/src/com/android/settings/deviceinfo/Memory.java b/src/com/android/settings/deviceinfo/Memory.java
+index c8c70d7..17668d5 100644
+--- a/src/com/android/settings/deviceinfo/Memory.java
++++ b/src/com/android/settings/deviceinfo/Memory.java
+@@ -96,7 +96,9 @@ public class Memory extends SettingsPreferenceFragment {
+ 
+         final StorageVolume[] storageVolumes = mStorageManager.getVolumeList();
+         for (StorageVolume volume : storageVolumes) {
+-            if (!volume.isEmulated()) {
++            // jbr: no section for a USB port with nothing in it
++            if (!volume.isEmulated() && (!volume.isUsb() || StorageVolume.isPresent(
++                    mStorageManager.getVolumeState(volume.getPath())))) {
+                 addCategory(StorageVolumePreferenceCategory.buildForPhysical(context, volume));
+             }
+         }
+@@ -139,6 +141,13 @@ public class Memory extends SettingsPreferenceFragment {
+         public void onStorageStateChanged(String path, String oldState, String newState) {
+             Log.i(TAG, "Received storage state changed notification that " + path +
+                     " changed state from " + oldState + " to " + newState);
++            // jbr: rebuild the screen, USB sections come and go
++            if (path.startsWith(StorageVolume.USB_PATH_PREFIX)) {
++                if (getActivity() != null && !Environment.MEDIA_CHECKING.equals(newState)) {
++                    getActivity().recreate();
++                }
++                return;
++            }
+             for (StorageVolumePreferenceCategory category : mCategories) {
+                 final StorageVolume volume = category.getStorageVolume();
+                 if (volume != null && path.equals(volume.getPath())) {
+@@ -268,13 +277,15 @@ public class Memory extends SettingsPreferenceFragment {
+         switch (id) {
+         case DLG_CONFIRM_UNMOUNT:
+                 return new AlertDialog.Builder(getActivity())
+-                    .setTitle(R.string.dlg_confirm_unmount_title)
++                    .setTitle(isUsbClicked() ? R.string.jbr_usb_unmount_title
++                            : R.string.dlg_confirm_unmount_title)
+                     .setPositiveButton(R.string.dlg_ok, new DialogInterface.OnClickListener() {
+                         public void onClick(DialogInterface dialog, int which) {
+                             doUnmount();
+                         }})
+                     .setNegativeButton(R.string.cancel, null)
+-                    .setMessage(R.string.dlg_confirm_unmount_text)
++                    .setMessage(isUsbClicked() ? R.string.jbr_usb_unmount_text
++                            : R.string.dlg_confirm_unmount_text)
+                     .create();
+         case DLG_ERROR_UNMOUNT:
+                 return new AlertDialog.Builder(getActivity())
+@@ -288,7 +299,8 @@ public class Memory extends SettingsPreferenceFragment {
+ 
+     private void doUnmount() {
+         // Present a toast here
+-        Toast.makeText(getActivity(), R.string.unmount_inform_text, Toast.LENGTH_SHORT).show();
++        Toast.makeText(getActivity(), isUsbClicked() ? R.string.jbr_usb_unmount_toast
++                : R.string.unmount_inform_text, Toast.LENGTH_SHORT).show();
+         IMountService mountService = getMountService();
+         try {
+             sLastClickedMountToggle.setEnabled(false);
+@@ -301,6 +313,11 @@ public class Memory extends SettingsPreferenceFragment {
+         }
+     }
+ 
++    private static boolean isUsbClicked() {
++        return sClickedMountPoint != null
++                && sClickedMountPoint.startsWith(StorageVolume.USB_PATH_PREFIX);
++    }
++
+     private void showDialogInner(int id) {
+         removeDialog(id);
+         showDialog(id);
+diff --git a/src/com/android/settings/deviceinfo/StorageVolumePreferenceCategory.java b/src/com/android/settings/deviceinfo/StorageVolumePreferenceCategory.java
+index 1599ec7..ec5db18 100644
+--- a/src/com/android/settings/deviceinfo/StorageVolumePreferenceCategory.java
++++ b/src/com/android/settings/deviceinfo/StorageVolumePreferenceCategory.java
+@@ -196,8 +196,10 @@ public class StorageVolumePreferenceCategory extends PreferenceCategory {
+         final boolean isRemovable = mVolume != null ? mVolume.isRemovable() : false;
+         if (isRemovable) {
+             mMountTogglePreference = new Preference(context);
+-            mMountTogglePreference.setTitle(R.string.sd_eject);
+-            mMountTogglePreference.setSummary(R.string.sd_eject_summary);
++            mMountTogglePreference.setTitle(mVolume.isUsb() ? R.string.jbr_usb_unmount
++                    : R.string.sd_eject);
++            mMountTogglePreference.setSummary(mVolume.isUsb() ? R.string.jbr_usb_unmount_summary
++                    : R.string.sd_eject_summary);
+             addPreference(mMountTogglePreference);
+         }
+ 
+@@ -251,13 +253,16 @@ public class StorageVolumePreferenceCategory extends PreferenceCategory {
+         if (Environment.MEDIA_MOUNTED.equals(state)
+                 || Environment.MEDIA_MOUNTED_READ_ONLY.equals(state)) {
+             mMountTogglePreference.setEnabled(true);
+-            mMountTogglePreference.setTitle(mResources.getString(R.string.sd_eject));
+-            mMountTogglePreference.setSummary(mResources.getString(R.string.sd_eject_summary));
++            mMountTogglePreference.setTitle(mResources.getString(mVolume.isUsb()
++                    ? R.string.jbr_usb_unmount : R.string.sd_eject));
++            mMountTogglePreference.setSummary(mResources.getString(mVolume.isUsb()
++                    ? R.string.jbr_usb_unmount_summary : R.string.sd_eject_summary));
+         } else {
+             if (Environment.MEDIA_UNMOUNTED.equals(state) || Environment.MEDIA_NOFS.equals(state)
+                     || Environment.MEDIA_UNMOUNTABLE.equals(state)) {
+                 mMountTogglePreference.setEnabled(true);
+-                mMountTogglePreference.setTitle(mResources.getString(R.string.sd_mount));
++                mMountTogglePreference.setTitle(mResources.getString(mVolume.isUsb()
++                        ? R.string.jbr_usb_mount : R.string.sd_mount));
+                 mMountTogglePreference.setSummary(mResources.getString(R.string.sd_mount_summary));
+             } else {
+                 mMountTogglePreference.setEnabled(false);
+-- 
+2.56.1
+

@@ -1,0 +1,174 @@
+From 60b36ac9b84ff4ff1b800eaccf90c03d694a9363 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Tue, 22 Dec 2026 18:20:38 +0300
+Subject: [PATCH] jbr [C117]: DateFormat/NumberFormat context, ICU date
+ patterns, per-unit measure format, MediaDataSource temp file
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Change-Id: Ica75fda38cdb0d0b9312270802e79018af6096d0
+---
+ core/java/android/icu/text/DateFormat.java    |  6 ++--
+ .../icu/text/DateTimePatternGenerator.java    | 32 ++-----------------
+ core/java/android/icu/text/MeasureFormat.java | 11 ++++++-
+ core/java/android/icu/text/NumberFormat.java  |  4 +--
+ core/java/android/media/MediaDataSource.java  | 17 +++++++---
+ 5 files changed, 28 insertions(+), 42 deletions(-)
+
+diff --git a/core/java/android/icu/text/DateFormat.java b/core/java/android/icu/text/DateFormat.java
+index b9698cd9..d1d8f47e 100644
+--- a/core/java/android/icu/text/DateFormat.java
++++ b/core/java/android/icu/text/DateFormat.java
+@@ -103,7 +103,7 @@ public class DateFormat extends UFormat {
+     public static DateFormat getInstanceForSkeleton(String skeleton) { return getInstanceForSkeleton(skeleton, Locale.getDefault()); }
+     public static DateFormat getInstanceForSkeleton(String skeleton, ULocale l) { return getInstanceForSkeleton(skeleton, l.toLocale()); }
+     public static DateFormat getInstanceForSkeleton(String skeleton, Locale l) {
+-        return new DateFormat(new java.text.SimpleDateFormat(DateTimePatternGenerator.bestPattern(skeleton), l));
++        return new DateFormat(new java.text.SimpleDateFormat(DateTimePatternGenerator.getInstance(l).getBestPattern(skeleton), l));
+     }
+     public static DateFormat getDateInstance(int style, Locale l) { return new DateFormat(java.text.DateFormat.getDateInstance(style, l)); }
+     public static DateFormat getTimeInstance(int style, Locale l) { return new DateFormat(java.text.DateFormat.getTimeInstance(style, l)); }
+@@ -136,9 +136,7 @@ public class DateFormat extends UFormat {
+     public void setTimeZone(TimeZone tz) { mFmt.setTimeZone(tz.jbrToJava()); }
+     public void setContext(DisplayContext c) { if (c.type() == DisplayContext.Type.CAPITALIZATION) mContext = c; }
+     public DisplayContext getContext(DisplayContext.Type type) {
+-        return type == DisplayContext.Type.CAPITALIZATION ? mContext
+-                : type == DisplayContext.Type.DIALECT_HANDLING ? DisplayContext.STANDARD_NAMES
+-                : type == DisplayContext.Type.DISPLAY_LENGTH ? DisplayContext.LENGTH_FULL : DisplayContext.SUBSTITUTE;
++        return type == DisplayContext.Type.CAPITALIZATION ? mContext : DisplayContext.CAPITALIZATION_NONE;   // as Android 10
+     }
+     public void setCalendar(Calendar cal) { mFmt.setCalendar(cal.jbrCalendar()); }
+     public TimeZone getTimeZone() { return TimeZone.jbrWrap(mFmt.getTimeZone()); }
+diff --git a/core/java/android/icu/text/DateTimePatternGenerator.java b/core/java/android/icu/text/DateTimePatternGenerator.java
+index 9fa38675..53b37c20 100644
+--- a/core/java/android/icu/text/DateTimePatternGenerator.java
++++ b/core/java/android/icu/text/DateTimePatternGenerator.java
+@@ -11,44 +11,16 @@ package android.icu.text;
+ import android.icu.util.ULocale;
+ import java.util.Locale;
+ 
+-/** jbr [compat API 24], hand-written: skeleton -> pattern by inserting separators (no CLDR data on this platform). */
++/** jbr [compat API 24], hand-written: skeleton -> pattern from the platform ICU's CLDR data. */
+ public class DateTimePatternGenerator {
+     private final Locale mLocale;
+     private DateTimePatternGenerator(Locale l) { mLocale = l; }
+     public static DateTimePatternGenerator getInstance() { return new DateTimePatternGenerator(Locale.getDefault()); }
+     public static DateTimePatternGenerator getInstance(Locale l) { return new DateTimePatternGenerator(l); }
+     public static DateTimePatternGenerator getInstance(ULocale l) { return new DateTimePatternGenerator(l.toLocale()); }
+-    public String getBestPattern(String skeleton) { return bestPattern(skeleton); }
++    public String getBestPattern(String skeleton) { return libcore.icu.ICU.getBestDateTimePattern(skeleton, mLocale); }
+     public DateFormat.HourCycle getDefaultHourCycle() {
+         return android.text.format.DateFormat.is24HourFormat(android.app.ActivityThread.currentApplication())
+                 ? DateFormat.HourCycle.HOUR_CYCLE_23 : DateFormat.HourCycle.HOUR_CYCLE_12;
+     }
+-
+-    /** "yMMMd" -> "MMM d, y", "Hm" -> "HH:mm", "jm" -> "h:mm a" style: group runs, put date fields first, time fields after. */
+-    static String bestPattern(String skeleton) {
+-        StringBuilder date = new StringBuilder(), time = new StringBuilder();
+-        boolean ampm = false;
+-        int i = 0;
+-        while (i < skeleton.length()) {
+-            char c = skeleton.charAt(i); int j = i; while (j < skeleton.length() && skeleton.charAt(j) == c) j++;
+-            String run = skeleton.substring(i, j); i = j;
+-            switch (c) {
+-                case 'u': run = run.replace('u', 'y'); c = 'y';   // 'u' (extended year) -> 'y'
+-                case 'y': case 'M': case 'L': case 'd': case 'E': case 'c':
+-                    if (date.length() > 0) date.append(c == 'y' ? ", " : " ");
+-                    date.append(c == 'L' ? run.replace('L', 'M') : c == 'c' ? run.replace('c', 'E') : run); break;
+-                case 'j': case 'h': case 'H': case 'k': case 'K':
+-                    if (c == 'j') { boolean h24 = false; try { h24 = android.text.format.DateFormat.is24HourFormat(android.app.ActivityThread.currentApplication()); } catch (RuntimeException e) { } run = run.replace('j', h24 ? 'H' : 'h'); c = run.charAt(0); }
+-                    if (c == 'h' || c == 'K') ampm = true;
+-                    time.append(c == 'H' && run.length() == 1 ? "HH" : run); break;
+-                case 'm': case 's':
+-                    time.append(':').append(run.length() == 1 ? run + run : run); break;
+-                case 'a': ampm = true; break;
+-                default: break;
+-            }
+-        }
+-        String t = time.toString(); if (t.startsWith(":")) t = t.substring(1);
+-        if (ampm && t.length() > 0) t += " a";
+-        return date.length() > 0 && t.length() > 0 ? date + " " + t : date.length() > 0 ? date.toString() : t;
+-    }
+ }
+diff --git a/core/java/android/icu/text/MeasureFormat.java b/core/java/android/icu/text/MeasureFormat.java
+index 8f296bd6..2918bfaf 100644
+--- a/core/java/android/icu/text/MeasureFormat.java
++++ b/core/java/android/icu/text/MeasureFormat.java
+@@ -41,7 +41,16 @@ public class MeasureFormat extends UFormat {
+     public static MeasureFormat getCurrencyFormat(Locale locale) { return new MeasureFormat(locale, FormatWidth.WIDE, NumberFormat.getCurrencyInstance(locale)); }
+     public StringBuilder formatMeasurePerUnit(Measure measure, MeasureUnit perUnit, StringBuilder appendTo, FieldPosition pos) {
+         return appendTo.append(formatMeasure(measure)).append(mWidth == FormatWidth.WIDE ? " per " : "/")
+-                .append(mWidth == FormatWidth.WIDE ? perUnit.wideOne.trim() : perUnit.shortName.trim());
++                .append(mWidth == FormatWidth.WIDE ? perUnit.wideOne.trim() : perSymbol(perUnit));
++    }
++    /** CLDR en per-unit symbols of time units differ from their stand-alone short names ("m/s", not "m/sec"). */
++    private static String perSymbol(MeasureUnit u) {
++        if ("duration".equals(u.getType())) {
++            String s = u.getSubtype();
++            if (s.equals("minute")) return "min";
++            if (s.equals("second") || s.equals("hour") || s.equals("day") || s.equals("week") || s.equals("month") || s.equals("year")) return s.substring(0, 1);
++        }
++        return u.shortName.trim();
+     }
+     public ULocale getLocale() { return ULocale.forLocale(mLocale); }
+ 
+diff --git a/core/java/android/icu/text/NumberFormat.java b/core/java/android/icu/text/NumberFormat.java
+index 47970f78..d289868e 100644
+--- a/core/java/android/icu/text/NumberFormat.java
++++ b/core/java/android/icu/text/NumberFormat.java
+@@ -121,9 +121,7 @@ public class NumberFormat extends UFormat {
+ 
+     public void setContext(DisplayContext context) { if (context.type() == DisplayContext.Type.CAPITALIZATION) mContext = context; }
+     public DisplayContext getContext(DisplayContext.Type type) {
+-        return type == DisplayContext.Type.CAPITALIZATION ? mContext
+-                : type == DisplayContext.Type.DIALECT_HANDLING ? DisplayContext.STANDARD_NAMES
+-                : type == DisplayContext.Type.DISPLAY_LENGTH ? DisplayContext.LENGTH_FULL : DisplayContext.SUBSTITUTE;
++        return type == DisplayContext.Type.CAPITALIZATION ? mContext : DisplayContext.CAPITALIZATION_NONE;   // as Android 10
+     }
+     public Currency getCurrency() { return Currency.fromJavaCurrency(mFmt.getCurrency()); }
+     public android.icu.util.CurrencyAmount parseCurrency(CharSequence text, ParsePosition pos) {
+diff --git a/core/java/android/media/MediaDataSource.java b/core/java/android/media/MediaDataSource.java
+index bebf79b1..0e6aeb6b 100644
+--- a/core/java/android/media/MediaDataSource.java
++++ b/core/java/android/media/MediaDataSource.java
+@@ -65,7 +65,7 @@ public abstract class MediaDataSource implements Closeable {
+ 
+     /**
+      * jbr [compat API 23]: the 4.2.2 media server cannot call back into the app, so the source is copied once into an
+-     * already unlinked temporary file. shortcut: everything is read before playback starts and sources over 256 MB are
++     * temporary file that is removed once the player has opened it. shortcut: everything is read before playback starts and sources over 256 MB are
+      * refused; streaming needs a native IDataSource bridge.
+      * @hide
+      */
+@@ -73,7 +73,8 @@ public abstract class MediaDataSource implements Closeable {
+         if (source == null) {
+             throw new IllegalArgumentException("dataSource is null");
+         }
+-        File file = File.createTempFile("mds", null);
++        final File file = File.createTempFile("mds", null);
++        boolean done = false;
+         try {
+             FileOutputStream out = new FileOutputStream(file);
+             try {
+@@ -96,9 +97,17 @@ public abstract class MediaDataSource implements Closeable {
+             } finally {
+                 out.close();
+             }
+-            return new FileInputStream(file);
++            // deleted on close(), not now: mediaserver's fstat of an already unlinked file fails with ENOENT on this phone
++            FileInputStream in = new FileInputStream(file) {
++                @Override
++                public void close() throws IOException {
++                    try { super.close(); } finally { file.delete(); }
++                }
++            };
++            done = true;
++            return in;
+         } finally {
+-            file.delete();
++            if (!done) file.delete();
+         }
+     }
+ }
+-- 
+2.56.1
+

@@ -1,5 +1,6 @@
-# JB-Reborn bundled apps (F-Droid, Aurora Store, microG GmsCore/GsfProxy/FakeStore): the APKs go to /system/jbr-apps and are
-# installed as normal apps on first boot by /system/etc/jbr-apps-install.sh (see README.md). Fetch them first: ./fetch-apks.sh
+# JB-Reborn bundled apps (F-Droid, Aurora Store, microG GmsCore/GsfProxy/FakeStore): system apps with their original signature, so
+# updates from F-Droid install over them. Class ETC on purpose: the APPS class would zipalign them, which breaks the v2 signature.
+# Fetch them first: ./fetch-apks.sh (it also unpacks the native libraries for /system/app-lib, see jbr-apps.mk).
 LOCAL_PATH := $(call my-dir)
 
 define jbr-bundled-app
@@ -8,7 +9,7 @@ LOCAL_MODULE := $(1).apk
 LOCAL_MODULE_CLASS := ETC
 LOCAL_MODULE_TAGS := optional
 LOCAL_SRC_FILES := apk/$(1).apk
-LOCAL_MODULE_PATH := $(TARGET_OUT)/jbr-apps
+LOCAL_MODULE_PATH := $(TARGET_OUT_APPS)
 include $(BUILD_PREBUILT)
 endef
 
@@ -39,4 +40,14 @@ LOCAL_MODULE_CLASS := ETC
 LOCAL_MODULE_TAGS := optional
 LOCAL_SRC_FILES := profiles/com.aurora.store_preferences.xml
 LOCAL_MODULE_PATH := $(TARGET_OUT)/jbr-apps/profiles
+include $(BUILD_PREBUILT)
+
+# jbr: microG's own repository for F-Droid, so that microG gets updates (certificate = the one published on microg.org)
+include $(CLEAR_VARS)
+LOCAL_MODULE := jbr-fdroid-repos.json
+LOCAL_MODULE_STEM := additional_repos.json
+LOCAL_MODULE_CLASS := ETC
+LOCAL_MODULE_TAGS := optional
+LOCAL_SRC_FILES := additional_repos.json
+LOCAL_MODULE_PATH := $(TARGET_OUT)/etc/org.fdroid.fdroid
 include $(BUILD_PREBUILT)

@@ -1,0 +1,144 @@
+From 04171853046cd748869b5cc00689db4dcf0df0bc Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Tue, 22 Dec 2026 16:28:13 +0300
+Subject: [PATCH] jbr [C115]: round 12: android.icu, telecom/admin/autofill,
+ hardware-gated APIs for other devices, behaviour fixes, user and system
+ features
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Change-Id: I2dcf6c1161cbc6f49537ceb6b267f2d1698d6596
+---
+ services/surfaceflinger/SurfaceFlinger.cpp | 45 +++++++++++++++++++---
+ services/surfaceflinger/SurfaceFlinger.h   |  2 +
+ 2 files changed, 41 insertions(+), 6 deletions(-)
+
+diff --git a/services/surfaceflinger/SurfaceFlinger.cpp b/services/surfaceflinger/SurfaceFlinger.cpp
+index 84f670e..fac8192 100644
+--- a/services/surfaceflinger/SurfaceFlinger.cpp
++++ b/services/surfaceflinger/SurfaceFlinger.cpp
+@@ -98,6 +98,7 @@ SurfaceFlinger::SurfaceFlinger()
+         mDebugDisableHWC(0),
+         mDebugDisableTransformHint(0),
+         mJbrForceDark(0),
++        mJbrNightLight(0),
+         mDebugInSwapBuffers(0),
+         mLastSwapBufferTime(0),
+         mDebugInTransaction(0),
+@@ -952,7 +953,7 @@ void SurfaceFlinger::setUpHWComposer() {
+                         for (size_t i=0 ; cur!=end && i<count ; ++i, ++cur) {
+                             const sp<LayerBase>& layer(currentLayers[i]);
+                             layer->setGeometry(hw, *cur);
+-                            if (mDebugDisableHWC || mDebugRegion || mJbrForceDark) {
++                            if (mDebugDisableHWC || mDebugRegion || mJbrForceDark || mJbrNightLight) {
+                                 cur->setSkip(true);
+                             }
+                         }
+@@ -1504,7 +1505,7 @@ void SurfaceFlinger::doDisplayComposition(const sp<const DisplayDevice>& hw,
+     hw->swapRegion.orSelf(dirtyRegion);
+ 
+     uint32_t flags = hw->getFlags();
+-    if (mJbrForceDark) {
++    if (mJbrForceDark || mJbrNightLight) {
+         // jbr [C106]: force-dark invert quad spans the screen, so compose full bounds cleanly
+         dirtyRegion.set(hw->bounds());
+         hw->swapRegion = dirtyRegion;
+@@ -1647,6 +1648,9 @@ void SurfaceFlinger::doComposeSurfaces(const sp<const DisplayDevice>& hw, const
+     if (hasGlesComposition && CC_UNLIKELY(mJbrForceDark)) {
+         drawJbrForceDarkOverlay(hw);
+     }
++    if (hasGlesComposition && CC_UNLIKELY(mJbrNightLight)) {
++        drawJbrNightLightOverlay(hw);
++    }
+ 
+     // disable scissor at the end of the frame
+     glDisable(GL_SCISSOR_TEST);
+@@ -1675,6 +1679,30 @@ void SurfaceFlinger::drawJbrForceDarkOverlay(const sp<const DisplayDevice>& hw)
+     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+ }
+ 
++// jbr: Night Light (Android 7.1) = multiply the frame with a warm colour, which removes part of the blue (and some green)
++void SurfaceFlinger::drawJbrNightLightOverlay(const sp<const DisplayDevice>& hw) const
++{
++    const GLfloat w = hw->getWidth();
++    const GLfloat h = hw->getHeight();
++    const GLfloat vertices[4][2] = {
++            { 0, 0 },
++            { 0, h },
++            { w, h },
++            { w, 0 },
++    };
++    glDisable(GL_TEXTURE_EXTERNAL_OES);
++    glDisable(GL_TEXTURE_2D);
++    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
++    glEnable(GL_BLEND);
++    glBlendFunc(GL_ZERO, GL_SRC_COLOR);
++    glColor4f(1.0f, 0.82f, 0.60f, 1.0f);
++    glVertexPointer(2, GL_FLOAT, 0, vertices);
++    glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
++    glDisable(GL_BLEND);
++    glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
++    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++}
++
+ void SurfaceFlinger::drawWormhole(const sp<const DisplayDevice>& hw,
+         const Region& region) const
+ {
+@@ -2471,10 +2499,10 @@ void SurfaceFlinger::dumpAllLocked(
+      */
+     snprintf(buffer, SIZE, "h/w composer state:\n");
+     result.append(buffer);
+-    snprintf(buffer, SIZE, "  h/w composer %s and %s (jbr_force_dark=%d)\n",
++    snprintf(buffer, SIZE, "  h/w composer %s and %s (jbr_force_dark=%d jbr_night_light=%d)\n",
+             hwc.initCheck()==NO_ERROR ? "present" : "not present",
+                     (mDebugDisableHWC || mDebugRegion) ? "disabled" : "enabled",
+-                    mJbrForceDark);
++                    mJbrForceDark, mJbrNightLight);
+     result.append(buffer);
+     hwc.dump(result, buffer, SIZE);
+ 
+@@ -2550,7 +2578,7 @@ status_t SurfaceFlinger::onTransact(
+     status_t err = BnSurfaceComposer::onTransact(code, data, reply, flags);
+     if (err == UNKNOWN_TRANSACTION || err == PERMISSION_DENIED) {
+         CHECK_INTERFACE(ISurfaceComposer, data, reply);
+-        if (code == 1014) { // jbr [C106]: opt-in force-dark toggle (system_server / root / hardware test)
++        if (code == 1014 || code == 1015) { // jbr [C106]: opt-in force-dark (1014) and night light (1015) toggles (system_server / root / hardware test)
+             IPCThreadState* ipc = IPCThreadState::self();
+             const int uid = ipc->getCallingUid();
+             if (uid != AID_SYSTEM && uid != 0
+@@ -2559,7 +2587,12 @@ status_t SurfaceFlinger::onTransact(
+                         "can't access SurfaceFlinger pid=%d, uid=%d", ipc->getCallingPid(), uid);
+                 return PERMISSION_DENIED;
+             }
+-            mJbrForceDark = data.readInt32() ? 1 : 0;
++            const int on = data.readInt32() ? 1 : 0;
++            if (code == 1014) {
++                mJbrForceDark = on;
++            } else {
++                mJbrNightLight = on;
++            }
+             invalidateHwcGeometry();
+             repaintEverything();
+             return NO_ERROR;
+diff --git a/services/surfaceflinger/SurfaceFlinger.h b/services/surfaceflinger/SurfaceFlinger.h
+index f39f666..3f6354f 100644
+--- a/services/surfaceflinger/SurfaceFlinger.h
++++ b/services/surfaceflinger/SurfaceFlinger.h
+@@ -372,6 +372,7 @@ private:
+     void drawWormhole(const sp<const DisplayDevice>& hw,
+             const Region& region) const;
+     void drawJbrForceDarkOverlay(const sp<const DisplayDevice>& hw) const; // jbr [C106]
++    void drawJbrNightLightOverlay(const sp<const DisplayDevice>& hw) const;
+     GLuint getProtectedTexName() const {
+         return mProtectedTexName;
+     }
+@@ -442,6 +443,7 @@ private:
+     int mDebugDisableHWC;
+     int mDebugDisableTransformHint;
+     int mJbrForceDark; // jbr [C106]
++    int mJbrNightLight;
+     volatile nsecs_t mDebugInSwapBuffers;
+     nsecs_t mLastSwapBufferTime;
+     volatile nsecs_t mDebugInTransaction;
+-- 
+2.56.1
+

@@ -1,0 +1,204 @@
+From 62ab0616711b7af7bb1c90c4bb6be1a788c85ce1 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 09:09:09 +0300
+Subject: [PATCH] jbr: stop SMS and MMS from blocked numbers before any app
+ (AC139)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I12419415607b33a7bb29f1825de7bcd19a1e3bb9
+---
+ .../internal/telephony/SMSDispatcher.java     | 84 +++++++++++++++++--
+ .../internal/telephony/WapPushOverSms.java    | 25 +++++-
+ 2 files changed, 99 insertions(+), 10 deletions(-)
+
+diff --git a/src/java/com/android/internal/telephony/SMSDispatcher.java b/src/java/com/android/internal/telephony/SMSDispatcher.java
+index 6740372..a7af7e9 100644
+--- a/src/java/com/android/internal/telephony/SMSDispatcher.java
++++ b/src/java/com/android/internal/telephony/SMSDispatcher.java
+@@ -38,6 +38,8 @@ import android.os.AsyncResult;
+ import android.os.Binder;
+ import android.os.Handler;
+ import android.os.Message;
++import android.text.TextUtils;
++import android.provider.BlockedNumberContract;
+ import android.os.PowerManager;
+ import android.os.SystemProperties;
+ import android.provider.Settings;
+@@ -555,11 +557,12 @@ public abstract class SMSDispatcher extends Handler {
+                     return mWapPush.dispatchWapPdu(sms.getUserData());
+                 } else {
+                     // The message was sent to a port, so concoct a URI for it.
+-                    dispatchPortAddressedPdus(pdus, smsHeader.portAddrs.destPort);
++                    dispatchPortAddressedPdus(pdus, smsHeader.portAddrs.destPort,
++                            sms.getOriginatingAddress());
+                 }
+             } else {
+                 // Normal short and non-port-addressed message, dispatch it.
+-                dispatchPdus(pdus);
++                dispatchPdus(pdus, sms.getOriginatingAddress());
+             }
+             return Activity.RESULT_OK;
+         } else {
+@@ -696,7 +699,7 @@ public abstract class SMSDispatcher extends Handler {
+                 pdus = new byte[1][];
+                 pdus[0] = datagram;
+                 // The messages were sent to any other WAP port
+-                dispatchPortAddressedPdus(pdus, destPort);
++                dispatchPortAddressedPdus(pdus, destPort, address);
+                 return Activity.RESULT_OK;
+             }
+         }
+@@ -715,11 +718,11 @@ public abstract class SMSDispatcher extends Handler {
+                 return mWapPush.dispatchWapPdu(output.toByteArray());
+             } else {
+                 // The messages were sent to a port, so concoct a URI for it
+-                dispatchPortAddressedPdus(pdus, destPort);
++                dispatchPortAddressedPdus(pdus, destPort, address);
+             }
+         } else {
+             // The messages were not sent to a port
+-            dispatchPdus(pdus);
++            dispatchPdus(pdus, address);
+         }
+         return Activity.RESULT_OK;
+     }
+@@ -728,12 +731,13 @@ public abstract class SMSDispatcher extends Handler {
+      * Dispatches standard PDUs to interested applications
+      *
+      * @param pdus The raw PDUs making up the message
++     * @param address the originating address
+      */
+-    protected void dispatchPdus(byte[][] pdus) {
++    protected void dispatchPdus(byte[][] pdus, String address) {
+         Intent intent = new Intent(Intents.SMS_RECEIVED_ACTION);
+         intent.putExtra("pdus", pdus);
+         intent.putExtra("format", getFormat());
+-        dispatch(intent, RECEIVE_SMS_PERMISSION);
++        jbrDispatchUnlessBlocked(intent, RECEIVE_SMS_PERMISSION, address);
+     }
+ 
+     /**
+@@ -741,13 +745,75 @@ public abstract class SMSDispatcher extends Handler {
+      *
+      * @param pdus The raw PDUs making up the message
+      * @param port The destination port of the messages
++     * @param address the originating address
+      */
+-    protected void dispatchPortAddressedPdus(byte[][] pdus, int port) {
++    protected void dispatchPortAddressedPdus(byte[][] pdus, int port, String address) {
+         Uri uri = Uri.parse("sms://localhost:" + port);
+         Intent intent = new Intent(Intents.DATA_SMS_RECEIVED_ACTION, uri);
+         intent.putExtra("pdus", pdus);
+         intent.putExtra("format", getFormat());
+-        dispatch(intent, RECEIVE_SMS_PERMISSION);
++        jbrDispatchUnlessBlocked(intent, RECEIVE_SMS_PERMISSION, address);
++    }
++
++    // jbr [compat API 24]: longest a message waits for the block list
++    private static final int JBR_BLOCK_TIMEOUT_MS = 2000;
++
++    /**
++     * jbr [compat API 24]: dispatch(), except that a blocked sender's message is acknowledged to
++     * the network and reaches no app. The lookup runs off this (main) thread; an error or no
++     * answer in time delivers. Call on this handler's thread.
++     */
++    void jbrDispatchUnlessBlocked(final Intent intent, final String permission,
++            final String address) {
++        try {
++            // "1": BlockedNumberProvider saw an empty list
++            if (!"1".equals(SystemProperties.get("persist.radio.jbr_noblock"))
++                    && !TextUtils.isEmpty(address)
++                    && !PhoneNumberUtils.isEmergencyNumber(address)
++                    && !PhoneNumberUtils.isLocalEmergencyNumber(address, mContext)) {
++                final boolean[] done = new boolean[1];
++                final Runnable deliver = new Runnable() {
++                    public void run() {
++                        if (done[0]) return;
++                        done[0] = true;
++                        dispatch(intent, permission);
++                    }
++                };
++                final Thread lookup = new Thread("jbrBlockCheck") {
++                    @Override
++                    public void run() {
++                        boolean blocked = false;
++                        try {
++                            blocked = BlockedNumberContract.isBlocked(mContext, address);
++                        } catch (Throwable t) {
++                            Log.w(TAG, "block list lookup failed, delivering: " + t);
++                        }
++                        final boolean answer = blocked;
++                        SMSDispatcher.this.post(new Runnable() {
++                            public void run() {
++                                if (done[0]) return; // timed out, already delivered
++                                removeCallbacks(deliver);
++                                if (answer) {
++                                    done[0] = true;
++                                    Log.i(TAG, "dropped a message from a blocked number");
++                                    acknowledgeLastIncomingSms(true,
++                                            Intents.RESULT_SMS_HANDLED, null);
++                                } else {
++                                    deliver.run();
++                                }
++                            }
++                        });
++                    }
++                };
++                mWakeLock.acquire(WAKE_LOCK_TIMEOUT);
++                lookup.start();
++                postDelayed(deliver, JBR_BLOCK_TIMEOUT_MS);
++                return;
++            }
++        } catch (Throwable t) {
++            Log.w(TAG, "block list check failed, delivering: " + t);
++        }
++        dispatch(intent, permission);
+     }
+ 
+     /**
+diff --git a/src/java/com/android/internal/telephony/WapPushOverSms.java b/src/java/com/android/internal/telephony/WapPushOverSms.java
+index e2779dc..189b643 100755
+--- a/src/java/com/android/internal/telephony/WapPushOverSms.java
++++ b/src/java/com/android/internal/telephony/WapPushOverSms.java
+@@ -123,6 +123,26 @@ public class WapPushOverSms {
+     }
+ 
+ 
++    /**
++     * jbr [compat API 24]: the From address of an m-notification-ind, else null. Only the headers
++     * are parsed. Reflection because mms-common is built on top of this library.
++     */
++    private static String jbrMmsSender(byte[] data) {
++        try {
++            // X-Mms-Message-Type: m-notification-ind
++            if (data.length < 2 || data[0] != (byte) 0x8C || data[1] != (byte) 0x82) return null;
++            Class<?> parser = Class.forName("com.google.android.mms.pdu.PduParser");
++            Object pdu = parser.getMethod("parse").invoke(
++                    parser.getConstructor(byte[].class).newInstance(new Object[] { data }));
++            Object from = pdu.getClass().getMethod("getFrom").invoke(pdu);
++            // "+905551234567/TYPE=PLMN"
++            return ((String) from.getClass().getMethod("getString").invoke(from)).split("/TYPE=")[0];
++        } catch (Throwable t) {
++            Log.w(LOG_TAG, "no MMS sender, delivering: " + t);
++            return null;
++        }
++    }
++
+     /**
+      * Dispatches inbound messages that are in the WAP PDU format. See
+      * wap-230-wsp-20010705-a section 8 for details on the WAP PDU format.
+@@ -268,7 +288,10 @@ public class WapPushOverSms {
+         intent.putExtra("data", intentData);
+         intent.putExtra("contentTypeParameters", pduDecoder.getContentParameters());
+ 
+-        mSmsDispatcher.dispatch(intent, permission);
++        // jbr [compat API 24]: an MMS notification names its sender in the From header
++        mSmsDispatcher.jbrDispatchUnlessBlocked(intent, permission,
++                mimeType.equals(WspTypeDecoder.CONTENT_TYPE_B_MMS)
++                        ? jbrMmsSender(intentData) : null);
+ 
+         return Activity.RESULT_OK;
+     }
+-- 
+2.56.1
+

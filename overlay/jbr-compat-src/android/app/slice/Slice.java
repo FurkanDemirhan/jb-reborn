@@ -60,10 +60,30 @@ public final class Slice implements Parcelable {
     private final SliceSpec mSpec;
     private final List<String> mHints;
 
-    private Slice(Uri uri, SliceSpec spec, List<String> hints) {
+    private final List<SliceItem> mItems;
+
+    private Slice(Uri uri, SliceSpec spec, List<String> hints, List<SliceItem> items) {
         mUri = uri;
         mSpec = spec;
         mHints = Collections.unmodifiableList(hints);
+        mItems = Collections.unmodifiableList(items);
+    }
+
+    /** @hide */
+    protected Slice(Parcel in) {
+        List<String> hints = new ArrayList<String>();
+        in.readStringList(hints);
+        int n = in.readInt();
+        List<SliceItem> items = new ArrayList<SliceItem>(n);
+        for (int i = 0; i < n; i++) {
+            items.add(SliceItem.CREATOR.createFromParcel(in));
+        }
+        Uri uri = in.readInt() != 0 ? Uri.CREATOR.createFromParcel(in) : null;
+        SliceSpec spec = in.readInt() != 0 ? SliceSpec.CREATOR.createFromParcel(in) : null;
+        mUri = uri;
+        mSpec = spec;
+        mHints = Collections.unmodifiableList(hints);
+        mItems = Collections.unmodifiableList(items);
     }
 
     public SliceSpec getSpec() {
@@ -76,7 +96,7 @@ public final class Slice implements Parcelable {
 
     /** Always empty on this ROM (see class comment). */
     public List<SliceItem> getItems() {
-        return Collections.emptyList();
+        return mItems;
     }
 
     public List<String> getHints() {
@@ -98,12 +118,21 @@ public final class Slice implements Parcelable {
 
     @Override
     public void writeToParcel(Parcel out, int flags) {
+        out.writeStringList(mHints);
+        out.writeInt(mItems.size());
+        for (int i = 0; i < mItems.size(); i++) {
+            mItems.get(i).writeToParcel(out, flags);
+        }
+        out.writeInt(mUri != null ? 1 : 0);
+        if (mUri != null) Uri.writeToParcel(out, mUri);
+        out.writeInt(mSpec != null ? 1 : 0);
+        if (mSpec != null) mSpec.writeToParcel(out, flags);
     }
 
     public static final Parcelable.Creator<Slice> CREATOR = new Parcelable.Creator<Slice>() {
         @Override
         public Slice createFromParcel(Parcel in) {
-            return new Slice(null, null, Collections.<String>emptyList());
+            return new Slice(in);
         }
 
         @Override
@@ -120,6 +149,7 @@ public final class Slice implements Parcelable {
         private final Uri mUri;
         private SliceSpec mSpec;
         private final List<String> mHints = new ArrayList<String>();
+        private final List<SliceItem> mItems = new ArrayList<SliceItem>();
 
         public Builder(Uri uri) {
             mUri = uri;
@@ -158,39 +188,49 @@ public final class Slice implements Parcelable {
         }
 
         public Builder addSubSlice(Slice slice, String subType) {
+            mItems.add(new SliceItem(slice, SliceItem.FORMAT_SLICE, subType, slice.getHints()));
             return this;
         }
 
         public Builder addAction(PendingIntent action, Slice slice, String subType) {
+            mItems.add(new SliceItem(new android.util.Pair<PendingIntent, Slice>(action, slice),
+                    SliceItem.FORMAT_ACTION, subType, slice.getHints()));
             return this;
         }
 
         public Builder addBundle(Bundle b, String subType, List<String> hints) {
+            mItems.add(new SliceItem(b, SliceItem.FORMAT_BUNDLE, subType, hints));
             return this;
         }
 
         public Builder addLong(long value, String subType, List<String> hints) {
+            mItems.add(new SliceItem(value, SliceItem.FORMAT_LONG, subType, hints));
             return this;
         }
 
         public Builder addRemoteInput(RemoteInput input, String subType, List<String> hints) {
+            mItems.add(new SliceItem(input, SliceItem.FORMAT_REMOTE_INPUT, subType, hints));
             return this;
         }
 
         public Builder addText(CharSequence text, String subType, List<String> hints) {
+            mItems.add(new SliceItem(text, SliceItem.FORMAT_TEXT, subType, hints));
             return this;
         }
 
         public Builder addIcon(Icon icon, String subType, List<String> hints) {
+            mItems.add(new SliceItem(icon, SliceItem.FORMAT_IMAGE, subType, hints));
             return this;
         }
 
         public Builder addInt(int value, String subType, List<String> hints) {
+            mItems.add(new SliceItem(value, SliceItem.FORMAT_INT, subType, hints));
             return this;
         }
 
         public Slice build() {
-            return new Slice(mUri, mSpec, new ArrayList<String>(mHints));
+            return new Slice(mUri, mSpec, new ArrayList<String>(mHints),
+                    new ArrayList<SliceItem>(mItems));
         }
     }
 }

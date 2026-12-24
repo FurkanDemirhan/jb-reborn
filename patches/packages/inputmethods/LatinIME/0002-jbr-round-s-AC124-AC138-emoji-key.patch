@@ -1,0 +1,558 @@
+From e8aa828fdd42151d03725b9d008de7a2bbd73079 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 06:36:41 +0300
+Subject: [PATCH] jbr [round s, AC124-AC138]: emoji key
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Icc00eda3db3452b2c1ca634969154b6d1e798b47
+---
+ java/res/values/attrs.xml                     |   2 +
+ java/res/values/strings.xml                   |   5 +
+ java/res/xml/key_space.xml                    |  30 ++++
+ java/res/xml/prefs.xml                        |   6 +
+ .../inputmethod/keyboard/Keyboard.java        |   1 +
+ .../inputmethod/keyboard/KeyboardId.java      |   7 +-
+ .../keyboard/KeyboardLayoutSet.java           |   9 +-
+ .../keyboard/KeyboardSwitcher.java            |   2 +
+ .../keyboard/internal/KeyboardBuilder.java    |   4 +-
+ .../keyboard/internal/KeyboardCodesSet.java   |   3 +
+ .../android/inputmethod/latin/EmojiPanel.java | 150 ++++++++++++++++++
+ .../android/inputmethod/latin/LatinIME.java   |  65 +++++++-
+ 12 files changed, 276 insertions(+), 8 deletions(-)
+ create mode 100644 java/src/com/android/inputmethod/latin/EmojiPanel.java
+
+diff --git a/java/res/values/attrs.xml b/java/res/values/attrs.xml
+index 53051d0..39450d5 100644
+--- a/java/res/values/attrs.xml
++++ b/java/res/values/attrs.xml
+@@ -388,6 +388,8 @@
+         <attr name="navigatePrevious" format="boolean" />
+         <attr name="passwordInput" format="boolean" />
+         <attr name="clobberSettingsKey" format="boolean" />
++        <!-- jbr [compat API 19] -->
++        <attr name="jbrEmojiKey" format="boolean" />
+         <attr name="shortcutKeyEnabled" format="boolean" />
+         <attr name="hasShortcutKey" format="boolean" />
+         <attr name="languageSwitchKeyEnabled" format="boolean" />
+diff --git a/java/res/values/strings.xml b/java/res/values/strings.xml
+index 13aca71..eca265b 100644
+--- a/java/res/values/strings.xml
++++ b/java/res/values/strings.xml
+@@ -375,4 +375,9 @@
+     <string name="prefs_keypress_vibration_duration_settings">Keypress vibration duration settings</string>
+     <!-- Title of the settings for keypress sound volume -->
+     <string name="prefs_keypress_sound_volume_settings">Keypress sound volume settings</string>
++
++    <!-- jbr [compat API 19]: keyboard setting that adds an emoji key next to the space bar -->
++    <string name="jbr_emoji_key">Emoji key</string>
++    <!-- jbr [compat API 19]: the delete button of the emoji panel -->
++    <string name="jbr_emoji_delete">Delete</string>
+ </resources>
+diff --git a/java/res/xml/key_space.xml b/java/res/xml/key_space.xml
+index 02ee42f..28b007c 100644
+--- a/java/res/xml/key_space.xml
++++ b/java/res/xml/key_space.xml
+@@ -44,6 +44,36 @@
+             <Key
+                 latin:keyStyle="zwnjKeyStyle" />
+         </case>
++        <!-- jbr [compat API 19]: the optional emoji key takes its width from the space bar -->
++        <case
++            latin:jbrEmojiKey="true"
++            latin:languageSwitchKeyEnabled="true"
++        >
++            <Key
++                latin:keyStyle="languageSwitchKeyStyle" />
++            <Key
++                latin:keyLabel="&#x263A;"
++                latin:code="!code/key_emoji"
++                latin:keyActionFlags="noKeyPreview"
++                latin:backgroundType="functional"
++                latin:keyWidth="10%p" />
++            <Key
++                latin:keyStyle="spaceKeyStyle"
++                latin:keyWidth="30%p" />
++        </case>
++        <case
++            latin:jbrEmojiKey="true"
++        >
++            <Key
++                latin:keyLabel="&#x263A;"
++                latin:code="!code/key_emoji"
++                latin:keyActionFlags="noKeyPreview"
++                latin:backgroundType="functional"
++                latin:keyWidth="10%p" />
++            <Key
++                latin:keyStyle="spaceKeyStyle"
++                latin:keyWidth="40%p" />
++        </case>
+         <case
+             latin:languageSwitchKeyEnabled="true"
+         >
+diff --git a/java/res/xml/prefs.xml b/java/res/xml/prefs.xml
+index 9172b24..bcce9e2 100644
+--- a/java/res/xml/prefs.xml
++++ b/java/res/xml/prefs.xml
+@@ -37,6 +37,12 @@
+             android:title="@string/sound_on_keypress"
+             android:defaultValue="@bool/config_default_sound_enabled"
+             android:persistent="true" />
++        <!-- jbr [compat API 19] -->
++        <CheckBoxPreference
++            android:key="jbr_emoji_key"
++            android:title="@string/jbr_emoji_key"
++            android:persistent="true"
++            android:defaultValue="false" />
+         <CheckBoxPreference
+             android:key="popup_on"
+             android:title="@string/popup_on_keypress"
+diff --git a/java/src/com/android/inputmethod/keyboard/Keyboard.java b/java/src/com/android/inputmethod/keyboard/Keyboard.java
+index b7c7f41..2ec168a 100644
+--- a/java/src/com/android/inputmethod/keyboard/Keyboard.java
++++ b/java/src/com/android/inputmethod/keyboard/Keyboard.java
+@@ -84,6 +84,7 @@ public class Keyboard {
+     public static final int CODE_RESEARCH = -11;
+     // Code value representing the code is not specified.
+     public static final int CODE_UNSPECIFIED = -12;
++    public static final int CODE_EMOJI = -13; // jbr [compat API 19]: opens the emoji panel
+ 
+     public final KeyboardId mId;
+     public final int mThemeId;
+diff --git a/java/src/com/android/inputmethod/keyboard/KeyboardId.java b/java/src/com/android/inputmethod/keyboard/KeyboardId.java
+index 5e8a8f6..e3a7356 100644
+--- a/java/src/com/android/inputmethod/keyboard/KeyboardId.java
++++ b/java/src/com/android/inputmethod/keyboard/KeyboardId.java
+@@ -73,13 +73,15 @@ public final class KeyboardId {
+     public final boolean mShortcutKeyEnabled;
+     public final boolean mHasShortcutKey;
+     public final boolean mLanguageSwitchKeyEnabled;
++    public final boolean mJbrEmojiKey; // jbr [compat API 19]
+     public final String mCustomActionLabel;
+ 
+     private final int mHashCode;
+ 
+     public KeyboardId(int elementId, InputMethodSubtype subtype, int deviceFormFactor,
+             int orientation, int width, int mode, EditorInfo editorInfo, boolean clobberSettingsKey,
+-            boolean shortcutKeyEnabled, boolean hasShortcutKey, boolean languageSwitchKeyEnabled) {
++            boolean shortcutKeyEnabled, boolean hasShortcutKey, boolean languageSwitchKeyEnabled,
++            boolean jbrEmojiKey) {
+         mSubtype = subtype;
+         mLocale = SubtypeLocale.getSubtypeLocale(subtype);
+         mDeviceFormFactor = deviceFormFactor;
+@@ -92,6 +94,7 @@ public final class KeyboardId {
+         mShortcutKeyEnabled = shortcutKeyEnabled;
+         mHasShortcutKey = hasShortcutKey;
+         mLanguageSwitchKeyEnabled = languageSwitchKeyEnabled;
++        mJbrEmojiKey = jbrEmojiKey;
+         mCustomActionLabel = (editorInfo.actionLabel != null)
+                 ? editorInfo.actionLabel.toString() : null;
+ 
+@@ -110,6 +113,7 @@ public final class KeyboardId {
+                 id.mShortcutKeyEnabled,
+                 id.mHasShortcutKey,
+                 id.mLanguageSwitchKeyEnabled,
++                id.mJbrEmojiKey,
+                 id.isMultiLine(),
+                 id.imeAction(),
+                 id.mCustomActionLabel,
+@@ -132,6 +136,7 @@ public final class KeyboardId {
+                 && other.mShortcutKeyEnabled == mShortcutKeyEnabled
+                 && other.mHasShortcutKey == mHasShortcutKey
+                 && other.mLanguageSwitchKeyEnabled == mLanguageSwitchKeyEnabled
++                && other.mJbrEmojiKey == mJbrEmojiKey
+                 && other.isMultiLine() == isMultiLine()
+                 && other.imeAction() == imeAction()
+                 && TextUtils.equals(other.mCustomActionLabel, mCustomActionLabel)
+diff --git a/java/src/com/android/inputmethod/keyboard/KeyboardLayoutSet.java b/java/src/com/android/inputmethod/keyboard/KeyboardLayoutSet.java
+index c7813ab..2f01387 100644
+--- a/java/src/com/android/inputmethod/keyboard/KeyboardLayoutSet.java
++++ b/java/src/com/android/inputmethod/keyboard/KeyboardLayoutSet.java
+@@ -101,6 +101,7 @@ public final class KeyboardLayoutSet {
+         boolean mVoiceKeyOnMain;
+         boolean mNoSettingsKey;
+         boolean mLanguageSwitchKeyEnabled;
++        boolean mJbrEmojiKey; // jbr [compat API 19]
+         InputMethodSubtype mSubtype;
+         int mDeviceFormFactor;
+         int mOrientation;
+@@ -200,7 +201,7 @@ public final class KeyboardLayoutSet {
+         return new KeyboardId(keyboardLayoutSetElementId, params.mSubtype, params.mDeviceFormFactor,
+                 params.mOrientation, params.mWidth, params.mMode, params.mEditorInfo,
+                 params.mNoSettingsKey, voiceKeyEnabled, hasShortcutKey,
+-                params.mLanguageSwitchKeyEnabled);
++                params.mLanguageSwitchKeyEnabled, params.mJbrEmojiKey);
+     }
+ 
+     public static final class Builder {
+@@ -266,6 +267,12 @@ public final class KeyboardLayoutSet {
+             return this;
+         }
+ 
++        // jbr [compat API 19]
++        public Builder setJbrEmojiKey(final boolean enabled) {
++            mParams.mJbrEmojiKey = enabled;
++            return this;
++        }
++
+         // For test only
+         public void disableTouchPositionCorrectionDataForTest() {
+             mParams.mDisableTouchPositionCorrectionDataForTest = true;
+diff --git a/java/src/com/android/inputmethod/keyboard/KeyboardSwitcher.java b/java/src/com/android/inputmethod/keyboard/KeyboardSwitcher.java
+index de8097b..d40cf8f 100644
+--- a/java/src/com/android/inputmethod/keyboard/KeyboardSwitcher.java
++++ b/java/src/com/android/inputmethod/keyboard/KeyboardSwitcher.java
+@@ -144,6 +144,8 @@ public final class KeyboardSwitcher implements KeyboardState.SwitchActions {
+                 settingsValues.isVoiceKeyEnabled(editorInfo),
+                 settingsValues.isVoiceKeyOnMain(),
+                 settingsValues.isLanguageSwitchKeyEnabled(mThemeContext));
++        // jbr [compat API 19]: off unless switched on in the keyboard settings
++        builder.setJbrEmojiKey(mPrefs.getBoolean("jbr_emoji_key", false));
+         mKeyboardLayoutSet = builder.build();
+         try {
+             mState.onLoadKeyboard(mResources.getString(R.string.layout_switch_back_symbols));
+diff --git a/java/src/com/android/inputmethod/keyboard/internal/KeyboardBuilder.java b/java/src/com/android/inputmethod/keyboard/internal/KeyboardBuilder.java
+index b314a37..a752857 100644
+--- a/java/src/com/android/inputmethod/keyboard/internal/KeyboardBuilder.java
++++ b/java/src/com/android/inputmethod/keyboard/internal/KeyboardBuilder.java
+@@ -626,6 +626,8 @@ public class KeyboardBuilder<KP extends KeyboardParams> {
+             final boolean languageSwitchKeyEnabledMatched = matchBoolean(a,
+                     R.styleable.Keyboard_Case_languageSwitchKeyEnabled,
+                     id.mLanguageSwitchKeyEnabled);
++            final boolean jbrEmojiKeyMatched = matchBoolean(a, // jbr [compat API 19]
++                    R.styleable.Keyboard_Case_jbrEmojiKey, id.mJbrEmojiKey);
+             final boolean isMultiLineMatched = matchBoolean(a,
+                     R.styleable.Keyboard_Case_isMultiLine, id.isMultiLine());
+             final boolean imeActionMatched = matchInteger(a,
+@@ -641,7 +643,7 @@ public class KeyboardBuilder<KP extends KeyboardParams> {
+                     && clobberSettingsKeyMatched && shortcutKeyEnabledMatched
+                     && hasShortcutKeyMatched && languageSwitchKeyEnabledMatched
+                     && isMultiLineMatched && imeActionMatched && localeCodeMatched
+-                    && languageCodeMatched && countryCodeMatched;
++                    && languageCodeMatched && countryCodeMatched && jbrEmojiKeyMatched;
+ 
+             if (DEBUG) {
+                 startTag("<%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s>%s", TAG_CASE,
+diff --git a/java/src/com/android/inputmethod/keyboard/internal/KeyboardCodesSet.java b/java/src/com/android/inputmethod/keyboard/internal/KeyboardCodesSet.java
+index 840d713..46b5e83 100644
+--- a/java/src/com/android/inputmethod/keyboard/internal/KeyboardCodesSet.java
++++ b/java/src/com/android/inputmethod/keyboard/internal/KeyboardCodesSet.java
+@@ -62,6 +62,7 @@ public final class KeyboardCodesSet {
+         "key_right_square_bracket",
+         "key_left_curly_bracket",
+         "key_right_curly_bracket",
++        "key_emoji", // jbr [compat API 19]
+     };
+ 
+     private static final int CODE_LEFT_PARENTHESIS = '(';
+@@ -97,6 +98,7 @@ public final class KeyboardCodesSet {
+         CODE_RIGHT_SQUARE_BRACKET,
+         CODE_LEFT_CURLY_BRACKET,
+         CODE_RIGHT_CURLY_BRACKET,
++        Keyboard.CODE_EMOJI, // jbr [compat API 19]
+     };
+ 
+     private static final int[] RTL = {
+@@ -123,6 +125,7 @@ public final class KeyboardCodesSet {
+         CODE_LEFT_SQUARE_BRACKET,
+         CODE_RIGHT_CURLY_BRACKET,
+         CODE_LEFT_CURLY_BRACKET,
++        Keyboard.CODE_EMOJI, // jbr [compat API 19]
+     };
+ 
+     private static final String LANGUAGE_DEFAULT = "DEFAULT";
+diff --git a/java/src/com/android/inputmethod/latin/EmojiPanel.java b/java/src/com/android/inputmethod/latin/EmojiPanel.java
+new file mode 100644
+index 0000000..417bfde
+--- /dev/null
++++ b/java/src/com/android/inputmethod/latin/EmojiPanel.java
+@@ -0,0 +1,150 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.inputmethod.latin;
++
++import android.content.Context;
++import android.view.Gravity;
++import android.view.View;
++import android.view.ViewGroup;
++import android.widget.AbsListView;
++import android.widget.AdapterView;
++import android.widget.BaseAdapter;
++import android.widget.Button;
++import android.widget.GridView;
++import android.widget.LinearLayout;
++import android.widget.TextView;
++
++/**
++ * jbr [compat API 19]: a scrolling grid of emoji. Built only when the emoji key is pressed; the
++ * grid keeps just the visible cells.
++ */
++final class EmojiPanel {
++    interface Listener {
++        void onEmoji(String emoji);
++        void onDelete();
++        void onClose();
++    }
++
++    // first and last code point pairs; single code points that AndroidEmoji.ttf has glyphs for
++    private static final int[] RANGES = {
++        0x1F601, 0x1F606, 0x1F609, 0x1F60D, 0x1F60F, 0x1F60F, 0x1F612, 0x1F614,
++        0x1F616, 0x1F616, 0x1F618, 0x1F618, 0x1F61A, 0x1F61A, 0x1F61C, 0x1F61E,
++        0x1F620, 0x1F625, 0x1F628, 0x1F62B, 0x1F62D, 0x1F62D, 0x1F630, 0x1F633,
++        0x1F635, 0x1F635, 0x1F637, 0x1F640, 0x1F645, 0x1F64F, 0x1F440, 0x1F440,
++        0x1F442, 0x1F450, 0x1F466, 0x1F46B, 0x1F46E, 0x1F46F, 0x1F474, 0x1F478,
++        0x1F47C, 0x1F487, 0x1F48B, 0x1F48B, 0x1F4AA, 0x1F4AA, 0x1F48C, 0x1F48F,
++        0x1F491, 0x1F491, 0x1F493, 0x1F49F, 0x1F4A1, 0x1F4A9, 0x1F525, 0x1F525,
++        0x1F31F, 0x1F31F, 0x1F40C, 0x1F40E, 0x1F411, 0x1F412, 0x1F414, 0x1F414,
++        0x1F417, 0x1F429, 0x1F42B, 0x1F43E, 0x1F330, 0x1F331, 0x1F334, 0x1F335,
++        0x1F337, 0x1F34A, 0x1F34C, 0x1F34F, 0x1F351, 0x1F37B, 0x1F380, 0x1F393,
++        0x1F3A0, 0x1F3C4, 0x1F3C6, 0x1F3C6, 0x1F3C8, 0x1F3C8, 0x1F3CA, 0x1F3CA,
++        0x1F680, 0x1F680, 0x1F683, 0x1F685, 0x1F687, 0x1F687, 0x1F689, 0x1F689,
++        0x1F68C, 0x1F68C, 0x1F68F, 0x1F68F, 0x1F691, 0x1F693, 0x1F695, 0x1F695,
++        0x1F697, 0x1F697, 0x1F699, 0x1F69A, 0x1F6A2, 0x1F6A2, 0x1F6A4, 0x1F6A5,
++        0x1F6A7, 0x1F6AD, 0x1F6B2, 0x1F6B2, 0x1F6B6, 0x1F6B6, 0x1F6B9, 0x1F6BE,
++        0x1F6C0, 0x1F6C0, 0x1F319, 0x1F319, 0x1F31B, 0x1F31B, 0x1F320, 0x1F320,
++        0x1F4F1, 0x1F4F1, 0x1F4BB, 0x1F4BB, 0x1F4B0, 0x1F4B0, 0x1F4DA, 0x1F4DA,
++    };
++
++    static View create(final Context context, final Listener listener) {
++        final float density = context.getResources().getDisplayMetrics().density;
++        final int cell = (int) (44 * density);
++
++        int count = 0;
++        for (int i = 0; i < RANGES.length; i += 2) {
++            count += RANGES[i + 1] - RANGES[i] + 1;
++        }
++        final String[] emoji = new String[count];
++        int next = 0;
++        for (int i = 0; i < RANGES.length; i += 2) {
++            for (int c = RANGES[i]; c <= RANGES[i + 1]; c++) {
++                emoji[next++] = new String(Character.toChars(c));
++            }
++        }
++
++        final GridView grid = new GridView(context);
++        grid.setNumColumns(GridView.AUTO_FIT);
++        grid.setColumnWidth(cell);
++        grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
++        grid.setAdapter(new BaseAdapter() {
++            public int getCount() {
++                return emoji.length;
++            }
++
++            public Object getItem(int position) {
++                return emoji[position];
++            }
++
++            public long getItemId(int position) {
++                return position;
++            }
++
++            public View getView(int position, View convertView, ViewGroup parent) {
++                TextView view = (TextView) convertView;
++                if (view == null) {
++                    view = new TextView(context);
++                    view.setLayoutParams(new AbsListView.LayoutParams(
++                            ViewGroup.LayoutParams.MATCH_PARENT, cell));
++                    view.setGravity(Gravity.CENTER);
++                    view.setTextSize(26);
++                    view.setTextColor(0xffffffff);
++                }
++                view.setText(emoji[position]);
++                return view;
++            }
++        });
++        grid.setOnItemClickListener(new AdapterView.OnItemClickListener() {
++            public void onItemClick(AdapterView<?> parent, View view, int position, long id) {
++                listener.onEmoji(emoji[position]);
++            }
++        });
++
++        final Button close = new Button(context);
++        close.setText("ABC");
++        close.setOnClickListener(new View.OnClickListener() {
++            public void onClick(View view) {
++                listener.onClose();
++            }
++        });
++        // shortcut: one character per tap, no key repeat
++        final Button delete = new Button(context);
++        delete.setText(R.string.jbr_emoji_delete);
++        delete.setOnClickListener(new View.OnClickListener() {
++            public void onClick(View view) {
++                listener.onDelete();
++            }
++        });
++
++        final LinearLayout bar = new LinearLayout(context);
++        bar.addView(close, new LinearLayout.LayoutParams(0,
++                ViewGroup.LayoutParams.WRAP_CONTENT, 1));
++        bar.addView(delete, new LinearLayout.LayoutParams(0,
++                ViewGroup.LayoutParams.WRAP_CONTENT, 1));
++
++        final LinearLayout panel = new LinearLayout(context);
++        panel.setOrientation(LinearLayout.VERTICAL);
++        panel.setBackgroundColor(0xff000000);
++        panel.addView(grid, new LinearLayout.LayoutParams(
++                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
++        panel.addView(bar, new LinearLayout.LayoutParams(
++                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
++        return panel;
++    }
++
++    private EmojiPanel() {
++    }
++}
+diff --git a/java/src/com/android/inputmethod/latin/LatinIME.java b/java/src/com/android/inputmethod/latin/LatinIME.java
+index 1d561c0..5f8df12 100644
+--- a/java/src/com/android/inputmethod/latin/LatinIME.java
++++ b/java/src/com/android/inputmethod/latin/LatinIME.java
+@@ -50,6 +50,7 @@ import android.util.Printer;
+ import android.view.KeyCharacterMap;
+ import android.view.KeyEvent;
+ import android.view.View;
++import android.view.ViewGroup;
+ import android.view.ViewGroup.LayoutParams;
+ import android.view.Window;
+ import android.view.WindowManager;
+@@ -606,6 +607,7 @@ public final class LatinIME extends InputMethodService implements KeyboardAction
+     @Override
+     public void setInputView(final View view) {
+         super.setInputView(view);
++        jbrHideEmojiPanel(); // jbr [compat API 19]
+         mExtractArea = getWindow().getWindow().getDecorView()
+                 .findViewById(android.R.id.extractArea);
+         mKeyPreviewBackingView = view.findViewById(R.id.key_preview_backing);
+@@ -659,6 +661,7 @@ public final class LatinIME extends InputMethodService implements KeyboardAction
+     @SuppressWarnings("deprecation")
+     private void onStartInputViewInternal(final EditorInfo editorInfo, final boolean restarting) {
+         super.onStartInputView(editorInfo, restarting);
++        if (!restarting) jbrHideEmojiPanel(); // jbr [compat API 19]: some apps restart input after every character
+         final KeyboardSwitcher switcher = mKeyboardSwitcher;
+         final MainKeyboardView mainKeyboardView = switcher.getMainKeyboardView();
+ 
+@@ -806,6 +809,7 @@ public final class LatinIME extends InputMethodService implements KeyboardAction
+ 
+     @Override
+     public void onWindowHidden() {
++        jbrHideEmojiPanel(); // jbr [compat API 19]
+         if (ProductionFlag.IS_EXPERIMENTAL) {
+             ResearchLogger.latinIME_onWindowHidden(mLastSelectionStart, mLastSelectionEnd,
+                     getCurrentInputConnection());
+@@ -832,6 +836,7 @@ public final class LatinIME extends InputMethodService implements KeyboardAction
+     }
+ 
+     private void onFinishInputViewInternal(final boolean finishingInput) {
++        jbrHideEmojiPanel(); // jbr [compat API 19]
+         super.onFinishInputView(finishingInput);
+         mKeyboardSwitcher.onFinishInputView();
+         final MainKeyboardView mainKeyboardView = mKeyboardSwitcher.getMainKeyboardView();
+@@ -1082,12 +1087,14 @@ public final class LatinIME extends InputMethodService implements KeyboardAction
+         final int extraHeight = extractHeight + backingHeight + suggestionsHeight;
+         int touchY = extraHeight;
+         // Need to set touchable region only if input view is being shown
+-        if (mainKeyboardView.isShown()) {
++        // jbr [compat API 19]: the emoji panel stands in for the keyboard
++        final View board = mJbrEmojiPanel != null ? mJbrEmojiPanel : mainKeyboardView;
++        if (board.isShown()) {
+             if (mSuggestionsContainer.getVisibility() == View.VISIBLE) {
+                 touchY -= suggestionsHeight;
+             }
+-            final int touchWidth = mainKeyboardView.getWidth();
+-            final int touchHeight = mainKeyboardView.getHeight() + extraHeight
++            final int touchWidth = board.getWidth();
++            final int touchHeight = board.getHeight() + extraHeight
+                     // Extend touchable region below the keyboard.
+                     + EXTENDED_TOUCHABLE_REGION_HEIGHT;
+             outInsets.touchableInsets = InputMethodService.Insets.TOUCHABLE_INSETS_REGION;
+@@ -1390,6 +1397,10 @@ public final class LatinIME extends InputMethodService implements KeyboardAction
+         case Keyboard.CODE_LANGUAGE_SWITCH:
+             handleLanguageSwitchKey();
+             break;
++        case Keyboard.CODE_EMOJI: // jbr [compat API 19]
++            mSpaceState = spaceState;
++            jbrShowEmojiPanel();
++            break;
+         case Keyboard.CODE_RESEARCH:
+             if (ProductionFlag.IS_EXPERIMENTAL) {
+                 ResearchLogger.getInstance().onResearchKeySelected(this);
+@@ -1725,10 +1736,10 @@ public final class LatinIME extends InputMethodService implements KeyboardAction
+                     // relying on this behavior so we continue to support it for older apps.
+                     sendDownUpKeyEventForBackwardCompatibility(KeyEvent.KEYCODE_DEL);
+                 } else {
+-                    mConnection.deleteSurroundingText(1, 0);
++                    jbrDeleteBeforeCursor();
+                 }
+                 if (mDeleteCount > DELETE_ACCELERATE_AT) {
+-                    mConnection.deleteSurroundingText(1, 0);
++                    jbrDeleteBeforeCursor();
+                 }
+             }
+             if (mCurrentSettings.isSuggestionsRequested(mDisplayOrientation)) {
+@@ -1737,6 +1748,50 @@ public final class LatinIME extends InputMethodService implements KeyboardAction
+         }
+     }
+ 
++    // jbr [compat API 19]: one character, both halves of it when it is a surrogate pair (emoji)
++    private void jbrDeleteBeforeCursor() {
++        final CharSequence before = mConnection.getTextBeforeCursor(2, 0);
++        final boolean pair = before != null && before.length() == 2
++                && Character.isSurrogatePair(before.charAt(0), before.charAt(1));
++        mConnection.deleteSurroundingText(pair ? 2 : 1, 0);
++    }
++
++    // jbr [compat API 19]: the emoji panel takes the place of the keyboard until "ABC"
++    private View mJbrEmojiPanel;
++
++    private void jbrShowEmojiPanel() {
++        final View keyboard = mKeyboardSwitcher.getMainKeyboardView();
++        if (mJbrEmojiPanel != null || keyboard == null || keyboard.getHeight() == 0
++                || !(keyboard.getParent() instanceof ViewGroup)) {
++            return;
++        }
++        mJbrEmojiPanel = EmojiPanel.create(keyboard.getContext(), new EmojiPanel.Listener() {
++            public void onEmoji(final String emoji) {
++                onTextInput(emoji);
++            }
++
++            public void onDelete() {
++                onCodeInput(Keyboard.CODE_DELETE,
++                        Constants.NOT_A_COORDINATE, Constants.NOT_A_COORDINATE);
++            }
++
++            public void onClose() {
++                jbrHideEmojiPanel();
++            }
++        });
++        ((ViewGroup) keyboard.getParent()).addView(mJbrEmojiPanel,
++                ViewGroup.LayoutParams.MATCH_PARENT, keyboard.getHeight());
++        keyboard.setVisibility(View.GONE);
++    }
++
++    private void jbrHideEmojiPanel() {
++        if (mJbrEmojiPanel == null) return;
++        ((ViewGroup) mJbrEmojiPanel.getParent()).removeView(mJbrEmojiPanel);
++        mJbrEmojiPanel = null;
++        final View keyboard = mKeyboardSwitcher.getMainKeyboardView();
++        if (keyboard != null) keyboard.setVisibility(View.VISIBLE);
++    }
++
+     private boolean maybeStripSpace(final int code,
+             final int spaceState, final boolean isFromSuggestionStrip) {
+         if (Keyboard.CODE_ENTER == code && SPACE_STATE_SWAP_PUNCTUATION == spaceState) {
+-- 
+2.56.1
+

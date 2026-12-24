@@ -14,7 +14,7 @@ JB-Reborn takes the opposite route to a "port": keep the **original, known-good 
 **Why it matters**
 * **Less e-waste, longer hardware life.** A usable second life for a device that would otherwise be thrown away; the same recipe applies to other old devices (the memory tuner, ART fixes and compat layer are device agnostic; only a small device tree is per-device).
 * **Modern open-source apps on old phones.** F-Droid-style apps, messengers, a browser and even large apps run (the corpus has 375 apps, ~318 launch cleanly in the emulator), instead of "this app requires Android 5.0".
-* **Security basics for old devices.** Current CA roots, TLS 1.2, time-zone data, and kernel security fixes can be backported without waiting for a vendor that no longer exists.
+* **Security basics for old devices.** Current CA roots, TLS 1.3, time-zone data, and kernel security fixes can be backported without waiting for a vendor that no longer exists.
 * **Access and affordability.** Cheap or hand-me-down hardware stays useful for students, schools and low-income users; no Google account or services are needed.
 * **Privacy and independence.** The whole system is open source and inspectable, with no vendor telemetry, and it does not depend on a company's support window.
 * **Compatibility as a method, not a hack.** Every change is a small patch with a reason, a cost (RAM/size/boot time) and a test; there is an on-device self-test suite (~10,000 checks) and an app corpus, and everything can be reproduced **in QEMU without a phone**. That makes the work reviewable and reusable.
@@ -23,10 +23,11 @@ JB-Reborn takes the opposite route to a "port": keep the **original, known-good 
 
 **What it is not:** it is not a modern Android (`SDK_INT` stays 17, apps that need a real GPU, Bluetooth LE or API 30+ features do not all work), and it is experimental — see the status below.
 
-## Status (2026-12-18)
-* Latest image: **r101** (phone: Samsung GT-I8200). Highlights since r72: Android 5-10 API batches checked against a real Android 10 emulator, argument validation and value types made real (print, audio, keystore, text classifier, companion, Bluetooth LE scan records, ...), profile-guided AOT, memory tuner, and **Settings > JB-Reborn > Compatibility**: choose the API level apps see (system-wide or per app) for apps that check `Build.VERSION.SDK_INT` themselves (off by default; `SDK_INT` is still 17 otherwise).
-* App corpus (375 open-source apps, run in QEMU): **319 launch cleanly** (install + start + no crash + window in front). Of the 55 that do not, 21 run fine on the real phone (the emulator only has GLES 1), 3 need `java.lang.invoke` (not available on ART 5.1), 2 test the API level themselves (see the new setting), the rest are service-like apps, apps needing a real GPU / Bluetooth LE / API 30+, or network-only apps.
-* Self-test suite (`tests/selftest`, ~80K lines, runs on the ROM itself): **10,306 checks pass, 1 known failure fixed in the source after the r101 build**.
+## Status (2026-12-24)
+* Latest image: **r131** (phone: Samsung GT-I8200). New since r102: TLS 1.3 (Conscrypt + BoringSSL) for apps, PDF rendering, autofill, notification channels, reply suggestions, media seek bar, VP9 / HEVC / Opus codecs, ordered language list, smart text selection, colour correction and greyscale, print services, an own recovery and an installer. **Settings > JB-Reborn > Compatibility** chooses the API level apps see, off by default (`SDK_INT` stays 17).
+* **Known problem in r131:** on the first start after an update some apps crash ("Messaging has stopped"); restart the phone once. A fix is in work.
+* App corpus (375 open-source apps, last full run in QEMU with an older image): **319 launch cleanly** (install + start + no crash + window in front). Of the 55 that do not, 21 run fine on the real phone (the emulator only has GLES 1), 3 need `java.lang.invoke` (not available on ART 5.1), 2 test the API level themselves (see the new setting), the rest are service-like apps, apps needing a real GPU / Bluetooth LE / API 30+, or network-only apps.
+* Self-test suite (`tests/selftest`, ~80K lines, runs on the ROM itself): **10,661 checks pass, 1 failed** (r131; the failed one was an outdated test, since corrected).
 * **Known open gaps:** no BLE GATT / HID stack, `android.icu` only partly implemented, MediaBrowser binder protocol, no `java.lang.invoke`, no GPU acceleration for GLES 2 apps (software rendering).
 
 ### How much of Android 10 is there? (measured, not claimed)
@@ -38,14 +39,20 @@ Numbers come from `scripts/api-tracker.py` (member lists of the Android 10 publi
 
 | What | Result |
 |---|---|
-| Android 10 public API members that exist in the ROM (methods, constructors, fields) | **83.8 %** of 52,697 (88.3 % of the 43,374 that make sense on this hardware; 88.5 % of those that corpus apps call) |
-| ... of which only a placeholder (compiles, returns a default value) | 10.7 % overall (10.8 % in scope); real behaviour for the rest |
-| Missing members | 5.5 % overall (0.9 % in scope); the rest are TV, eSIM, Wi-Fi Aware/RTT, MBMS, autofill, ICU4J, `invoke-polymorphic` and similar out-of-scope areas |
-| Behaviour compared with real Android 10 (6,550 members called with the same arguments on both systems) | **5,029 give the same result**, 70 differ, 102 are lenient (we accept input that Android 10 rejects, on purpose), 208 differ only in how an object prints, 479 could not be tested, 658 ran without a comparable result |
-| Public API methods/constructors whose exact parameter list is missing | 80 (down from 199 on 2026-12-17) |
-| What the 70 differences are | text formats, time-zone/ICU data, CPU count, missing system services (statsd), kept-on-purpose behaviour; the list is in `docs/HANDOFF.md` |
+| Android 10 public API members with real code (methods, constructors, fields) | **98.7 %** of 54,258 (99.0 % of the 43,451 in scope for this phone; 99.3 % of those that corpus apps call; compile-checked, not all device-tested) |
+| ... still a placeholder (compiles, returns a default value) | 0.9 % overall (1.0 % in scope); judged from the compiled bytecode and a member-by-member check against the Android 10 source |
+| Missing members | 0.4 % overall (0.1 % in scope); almost all are in areas this phone has no hardware or service for |
+| Behaviour compared with real Android 10 (14,847 members called with the same arguments on both systems) | **12,093 give the same result**, 416 differ, 173 are lenient (we accept input that Android 10 rejects, on purpose), 139 differ only in how an object prints, 1,225 could not be tested, 797 ran without a comparable result, 4 timed out |
+| Public API methods/constructors whose exact parameter list is missing | 4 in 4 classes (down from 199 on 2026-12-17) |
+| What the 416 differences are | the test got sharper on 2026-12-24, so 124 of them are new and not looked at yet; the others are mostly text formats, ICU data, missing system services and kept-on-purpose behaviour; list in `docs/api-tracker/BEHAVIOUR.md` |
 
 * **Experimental. Flashing can brick your phone. You do it at your own risk.** Back up EFS/NVM/modem first.
+
+### Features of Android 4.3 - 10 (not just APIs)
+
+![Feature tracker](docs/img/feature-tracker.svg)
+
+386 user, system and developer features, each checked against this ROM: list in `docs/feature-tracker/features.csv`, summary and what to do next in `docs/feature-tracker/SUMMARY.md` (statuses come from the source and docs, not from testing each one on a device).
 
 ## What is in this repository (and what is not)
 This repo is the **umbrella**: it does not contain the AOSP source. Our changes are kept as patches and re-applied to a fresh `repo sync`.

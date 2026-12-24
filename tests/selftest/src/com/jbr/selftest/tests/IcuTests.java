@@ -989,10 +989,11 @@ public class IcuTests {
 
     public void testCollatorDecomposition() {
         Collator c = Collator.getInstance(Locale.US);
-        c.setDecomposition(Collator.CANONICAL_DECOMPOSITION);
-        assertEquals("canonical decomposition", Collator.CANONICAL_DECOMPOSITION, c.getDecomposition());
-        c.setDecomposition(Collator.NO_DECOMPOSITION);
-        assertEquals("no decomposition", Collator.NO_DECOMPOSITION, c.getDecomposition());
+        // literals: ICU4J's values; a stale compile classpath would inline java.text's 1/0
+        c.setDecomposition(17);
+        assertEquals("canonical decomposition", 17, c.getDecomposition());
+        c.setDecomposition(16);
+        assertEquals("no decomposition", 16, c.getDecomposition());
     }
 
     public void testCollatorConstants() {

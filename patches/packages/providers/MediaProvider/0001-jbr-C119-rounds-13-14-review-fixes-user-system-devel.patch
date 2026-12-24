@@ -1,0 +1,175 @@
+From 11e7ae64363e6678b8301fb9d8159f030d977941 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Tue, 22 Dec 2026 19:15:37 +0300
+Subject: [PATCH] jbr [C119]: rounds 13-14: review fixes, user/system/developer
+ features, more APIs, RenderScript, ICU bridge, WebView hosting step 1
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Change-Id: I7a44665b80fac35f2143683cacd7c62b401abb61
+---
+ .../providers/media/MediaProvider.java        | 104 +++++++++++++++++-
+ 1 file changed, 102 insertions(+), 2 deletions(-)
+
+diff --git a/src/com/android/providers/media/MediaProvider.java b/src/com/android/providers/media/MediaProvider.java
+index 5e7762a..ba8ad69 100644
+--- a/src/com/android/providers/media/MediaProvider.java
++++ b/src/com/android/providers/media/MediaProvider.java
+@@ -102,7 +102,7 @@ import java.util.Locale;
+ import java.util.PriorityQueue;
+ import java.util.Stack;
+ 
+-import libcore.io.ErrnoException;
++import android.system.ErrnoException;
+ import libcore.io.Libcore;
+ 
+ /**
+@@ -2051,6 +2051,7 @@ public class MediaProvider extends ContentProvider {
+     public Cursor query(Uri uri, String[] projectionIn, String selection,
+             String[] selectionArgs, String sort) {
+         int table = URI_MATCHER.match(uri);
++        selection = jbrDownloadsWhere(uri, selection);
+         List<String> prependArgs = new ArrayList<String>();
+ 
+         // Log.v(TAG, "query: uri="+uri+", selection="+selection);
+@@ -3201,6 +3202,14 @@ public class MediaProvider extends ContentProvider {
+             return MediaStore.getMediaScannerUri();
+         }
+ 
++        final ContentValues asPassed = initialValues;
++        initialValues = jbrScopedValues(uri, initialValues);
++        if (initialValues != asPassed && initialValues.containsKey(MediaStore.MediaColumns.DATA)
++                && !initialValues.getAsString(MediaStore.MediaColumns.DATA).equals(
++                        asPassed.getAsString(MediaStore.MediaColumns.DATA))) {
++            ensureFileExists(initialValues.getAsString(MediaStore.MediaColumns.DATA));
++        }
++
+         String genre = null;
+         String path = null;
+         if (initialValues != null) {
+@@ -3752,6 +3761,7 @@ public class MediaProvider extends ContentProvider {
+ 
+     @Override
+     public int delete(Uri uri, String userWhere, String[] whereArgs) {
++        userWhere = jbrDownloadsWhere(uri, userWhere);
+         int count;
+         int match = URI_MATCHER.match(uri);
+ 
+@@ -3936,6 +3946,16 @@ public class MediaProvider extends ContentProvider {
+             String[] whereArgs) {
+         int count;
+         // Log.v(TAG, "update for uri="+uri+", initValues="+initialValues);
++        userWhere = jbrDownloadsWhere(uri, userWhere);
++        if (initialValues != null && (initialValues.containsKey(JBR_IS_PENDING)
++                || initialValues.containsKey(JBR_RELATIVE_PATH))) {
++            final Integer pending = initialValues.getAsInteger(JBR_IS_PENDING);
++            initialValues = new ContentValues(initialValues);
++            initialValues.remove(JBR_IS_PENDING);
++            initialValues.remove(JBR_RELATIVE_PATH);   // shortcut: a row is not moved after insert
++            if (pending != null && pending == 0) jbrScanPublished(uri, userWhere, whereArgs);
++            if (initialValues.size() == 0) return 1;
++        }
+         int match = URI_MATCHER.match(uri);
+         DatabaseHelper helper = getDatabaseForUri(uri);
+         if (helper == null) {
+@@ -4887,10 +4907,88 @@ public class MediaProvider extends ContentProvider {
+      * @param uri The requested URI
+      * @returns the database for the given URI
+      */
++    // jbr [compat API 29]: RELATIVE_PATH, IS_PENDING and the Downloads collection over the 4.2 files table.
++    // shortcut: pending rows are visible to other apps; relative_path cannot be queried.
++    private static final String JBR_IS_PENDING = "is_pending";
++    private static final String JBR_RELATIVE_PATH = "relative_path";
++
++    private static boolean jbrIsDownloads(Uri uri) {
++        return uri.getPathSegments().size() >= 2 && "downloads".equals(uri.getPathSegments().get(1));
++    }
++
++    /** Keeps queries, updates and deletes on the Downloads collection inside the Download folder. */
++    private static String jbrDownloadsWhere(Uri uri, String where) {
++        if (!jbrIsDownloads(uri)) return where;
++        String inside = MediaStore.MediaColumns.DATA + " LIKE " + DatabaseUtils.sqlEscapeString(
++                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
++                + "/%");
++        return TextUtils.isEmpty(where) ? inside : inside + " AND (" + where + ")";
++    }
++
++    private static ContentValues jbrScopedValues(Uri uri, ContentValues initialValues) {
++        final boolean downloads = jbrIsDownloads(uri);
++        if (initialValues == null || !(downloads || initialValues.containsKey(JBR_IS_PENDING)
++                || initialValues.containsKey(JBR_RELATIVE_PATH))) {
++            return initialValues;
++        }
++        final ContentValues values = new ContentValues(initialValues);
++        String dir = values.getAsString(JBR_RELATIVE_PATH);
++        values.remove(JBR_RELATIVE_PATH);
++        values.remove(JBR_IS_PENDING);
++        values.remove("download_uri");
++        values.remove("referer_uri");
++        if (!TextUtils.isEmpty(values.getAsString(MediaStore.MediaColumns.DATA))
++                || (dir == null && !downloads)) {
++            return values;
++        }
++        if (TextUtils.isEmpty(dir)) dir = Environment.DIRECTORY_DOWNLOADS;
++        String name = values.getAsString(MediaStore.MediaColumns.DISPLAY_NAME);
++        name = TextUtils.isEmpty(name) ? String.valueOf(System.currentTimeMillis())
++                : name.replace('/', '_');
++        final File root = Environment.getExternalStorageDirectory();
++        File file = new File(new File(root, dir), name);
++        final int dot = name.lastIndexOf('.');
++        final String stem = dot > 0 ? name.substring(0, dot) : name;
++        final String extension = dot > 0 ? name.substring(dot) : "";
++        for (int i = 1; file.exists(); i++) {
++            file = new File(file.getParentFile(), stem + " (" + i + ")" + extension);
++        }
++        try {
++            final String path = file.getCanonicalPath();
++            if (!path.startsWith(root.getCanonicalPath() + "/")) {
++                throw new IllegalArgumentException("relative_path leaves external storage");
++            }
++        } catch (java.io.IOException e) {
++            throw new IllegalArgumentException("bad relative_path: " + dir);
++        }
++        values.put(MediaStore.MediaColumns.DATA, file.getPath());
++        values.put(MediaStore.MediaColumns.DISPLAY_NAME, file.getName());
++        return values;
++    }
++
++    /** IS_PENDING cleared: let the scanner fill in size and metadata. */
++    private void jbrScanPublished(Uri uri, String where, String[] whereArgs) {
++        Cursor c = query(uri, new String[] { MediaStore.MediaColumns.DATA }, where, whereArgs, null);
++        if (c == null) return;
++        try {
++            while (c.moveToNext()) {
++                String path = c.getString(0);
++                if (path != null) {
++                    getContext().sendBroadcast(new Intent(
++                            Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, Uri.fromFile(new File(path))));
++                }
++            }
++        } finally {
++            c.close();
++        }
++    }
++
+     private DatabaseHelper getDatabaseForUri(Uri uri) {
+         synchronized (mDatabases) {
+             if (uri.getPathSegments().size() >= 1) {
+-                return mDatabases.get(uri.getPathSegments().get(0));
++                String volume = uri.getPathSegments().get(0);
++                if ("external_primary".equals(volume)) volume = EXTERNAL_DATABASE_NAME;   // API 29
++                return mDatabases.get(volume);
+             }
+         }
+         return null;
+@@ -5216,6 +5314,8 @@ public class MediaProvider extends ContentProvider {
+ 
+     static
+     {
++        URI_MATCHER.addURI("media", "*/downloads", FILES);        // jbr [compat API 29]
++        URI_MATCHER.addURI("media", "*/downloads/#", FILES_ID);
+         URI_MATCHER.addURI("media", "*/images/media", IMAGES_MEDIA);
+         URI_MATCHER.addURI("media", "*/images/media/#", IMAGES_MEDIA_ID);
+         URI_MATCHER.addURI("media", "*/images/thumbnails", IMAGES_THUMBNAILS);
+-- 
+2.56.1
+

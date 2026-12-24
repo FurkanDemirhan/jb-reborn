@@ -1,0 +1,412 @@
+#!/sbin/sh
+# JB-Reborn installer for the GT-I8200 (goldenve3g). The zip holds our system image with every Samsung file blanked;
+# this script finds those files (by sha1) on the phone itself, then writes the system and fills them in.
+# Runs as the update-binary of a custom recovery: update-binary API FD ZIP
+# Order: check device -> collect and verify ALL files in a staging folder -> check the zip -> write system ->
+# fill in -> verify -> write boot last. Nothing is written to the phone before every file is in staging.
+# Writes only SYSTEM and KERNEL (plus its staging folder). Never wipes anything, never touches EFS/NVM/modem.
+FD=$2; ZIP=$3
+T=${JBR_WORK:-/tmp/jbr-install}
+
+if [ -z "$JBR_IN_BB" ]; then
+    # our own busybox, so that every recovery behaves the same
+    mkdir -p "$T/bin" && unzip -o "$ZIP" tools/busybox tools/simg2img -d "$T" >/dev/null || exit 1
+    chmod 755 "$T/tools/busybox" "$T/tools/simg2img"
+    for a in awk basename cat chmod chown cp cut date dd df dirname grep head ln losetup ls mkdir mknod mount mv od \
+             readlink rm rmdir sed sha1sum sleep sort stat sync tail tar tr umount unzip wc find; do
+        "$T/tools/busybox" ln -sf "$T/tools/busybox" "$T/bin/$a"
+    done
+    "$T/tools/busybox" ln -sf "$T/tools/simg2img" "$T/bin/simg2img"
+    JBR_IN_BB=1; export JBR_IN_BB
+    exec "$T/tools/busybox" ash "$0" "$@"
+fi
+PATH=$T/bin:$PATH:/sbin:/system/bin
+
+# The defaults are the phone; the self-test sets some of these to fake ones.
+BYNAME=/dev/block/platform/sdhci-pxav3.2/by-name
+SYS_BYTES=${JBR_SYS_BYTES:-1594884096}
+CACHE_DEV=${JBR_CACHE_DEV:-/dev/block/mmcblk0p14}
+DATA_DEV=${JBR_DATA_DEV:-/dev/block/mmcblk0p16}
+CACHE=${JBR_CACHE:-/cache}
+DATA=${JBR_DATA:-/data}
+SD_DEVS=${JBR_SD_DEVS:-"/dev/block/mmcblk1p1 /dev/block/mmcblk1"}
+BATTERY=${JBR_BATTERY:-/sys/class/power_supply/battery}
+OVERRIDE=jbr-accept-other-versions
+LOG=$T/install.log
+TAB=$(printf '\t')
+
+part() { if [ -e "$BYNAME/$1" ]; then echo "$BYNAME/$1"; else echo "$2"; fi; }
+SYS_DEV=$(part SYSTEM /dev/block/mmcblk0p15)
+BOOT_DEV=$(part KERNEL /dev/block/mmcblk0p10)
+
+ui() {
+    echo "$*" >> "$LOG"
+    if [ -n "$FD" ]; then
+        echo "ui_print $*" >> /proc/self/fd/$FD
+        echo "ui_print" >> /proc/self/fd/$FD
+    else
+        echo "$*"
+    fi
+}
+
+RAW=; LOOP=; WRITING=
+cleanup() {
+    for m in "$T/oldsys" "$T/fw" "$T/newsys"; do umount "$m" 2>/dev/null; done
+    [ -n "$LOOP" ] && losetup -d "$LOOP" 2>/dev/null
+    [ -n "$RAW" ] && rm -f "$RAW"
+    umount "$T/sd" 2>/dev/null
+    sync
+}
+die() {
+    ui "ERROR: $*"
+    if [ -n "$WRITING" ]; then
+        ui "The system is only partly installed. DO NOT REBOOT into Android."
+        ui "Stay in recovery, fix the cause and install this zip again."
+        ui "Your files are kept in ${STAGE#$T/sd/} - do not wipe data or cache."
+    else
+        ui "Nothing on the phone was changed."
+    fi
+    cleanup
+    exit 1
+}
+trap 'die interrupted' INT TERM HUP
+
+mkdir -p "$T" || exit 1
+: > "$LOG"
+
+# size in bytes of a block device (sysfs counts 512-byte sectors)
+devsize() {
+    n=$(readlink -f "$1"); n=${n##*/}
+    awk '{ printf "%.0f\n", $1 * 512 }' "/sys/class/block/$n/size" 2>/dev/null
+}
+# mount points of a device, whatever name it was mounted with
+mounts_of() {
+    want=$(readlink -f "$1")
+    while read -r src dir rest; do
+        case "$src" in /*) [ "$(readlink -f "$src")" = "$want" ] && echo "$dir";; esac
+    done < /proc/mounts
+}
+mounted_on() { grep -q " $1 " /proc/mounts; }
+freebytes() { stat -f -c '%a %S' "$1" 2>/dev/null | awk '{ printf "%.0f\n", $1 * $2 }'; }
+hash_of() { sha1sum < "$1" | cut -d' ' -f1; }
+atleast() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 >= b + 0) }'; }   # 64-bit safe compare
+
+ui "JB-Reborn installer"
+
+# ---- a. device, partitions, battery
+prop() {
+    v=$(getprop "$1" 2>/dev/null)
+    [ -n "$v" ] || v=$(sed -n "s/^$1=//p" /default.prop 2>/dev/null | head -n 1)
+    echo "$v"
+}
+model=$(prop ro.product.model); device=$(prop ro.product.device)
+case "$model/$device" in
+    GT-I8200*|*/goldenve3g*|*/goldenvess3g*) ;;
+    *) die "this is not a GT-I8200 (model '$model', device '$device')";;
+esac
+[ "$(devsize "$SYS_DEV")" = "$SYS_BYTES" ] || die "SYSTEM partition has not the GT-I8200 size"
+[ -b "$BOOT_DEV" ] || die "no KERNEL partition"
+if [ -r "$BATTERY/capacity" ]; then
+    cap=$(cat "$BATTERY/capacity"); st=$(cat "$BATTERY/status" 2>/dev/null)
+    [ "$cap" -ge 25 ] || [ "$st" = Charging ] || [ "$st" = Full ] || die "battery at $cap%: charge to 25% first"
+fi
+
+# ---- the zip
+entry() { sed -n "s/^$1=//p" "$T/manifest.txt"; }
+unzip -o "$ZIP" samsung-files.txt blank-sha1.txt manifest.txt -d "$T" >/dev/null || die "cannot read the zip"
+LIST=$T/samsung-files.txt
+system_sha1=$(entry system_sha1); system_bytes=$(entry system_bytes)
+boot_sha1=$(entry boot_sha1); boot_bytes=$(entry boot_bytes)
+[ -s "$LIST" ] && [ -n "$system_sha1" ] && [ -n "$boot_sha1" ] || die "the zip is incomplete"
+atleast "$SYS_BYTES" "$system_bytes" || die "the system image does not fit the partition"
+
+# ---- storage: SD card, data, cache
+SD=
+for d in $SD_DEVS; do
+    [ -b "$d" ] || continue
+    SD=$(mounts_of "$d" | head -n 1)
+    [ -n "$SD" ] && break
+    mkdir -p "$T/sd"
+    if mount -t vfat "$d" "$T/sd" 2>/dev/null; then SD=$T/sd; break; fi
+done
+mounted_on "$CACHE" || { mkdir -p "$CACHE" 2>/dev/null; mount -t ext4 "$CACHE_DEV" "$CACHE" 2>/dev/null; }
+mounted_on "$DATA" || { mkdir -p "$DATA" 2>/dev/null; mount -t ext4 "$DATA_DEV" "$DATA" 2>/dev/null; }
+
+# where the user may have put files
+ROOTS=
+for r in "$SD" /sdcard /external_sd /storage/sdcard1 "$DATA/media" "$DATA/media/0"; do
+    [ -n "$r" ] && [ -d "$r" ] && ROOTS="$ROOTS $r"
+done
+
+# staging: reuse the folder of an earlier run, else the first place with room
+need_bytes=$(awk '{ s += $2 } END { printf "%.0f\n", s + 8 * 1024 * 1024 }' "$LIST")
+bases=
+[ -n "$SD" ] && bases=$SD
+mounted_on "$CACHE" && bases="$bases $CACHE"
+mounted_on "$DATA" && bases="$bases $DATA"
+STAGE=
+for b in $bases; do [ -d "$b/jbr-staging" ] && { STAGE=$b/jbr-staging; break; }; done
+if [ -z "$STAGE" ]; then
+    for b in $bases; do
+        atleast "$(freebytes "$b")" "$need_bytes" && { STAGE=$b/jbr-staging; break; }
+    done
+fi
+[ -n "$STAGE" ] || die "no room for $need_bytes bytes on SD card, cache or data"
+mkdir -p "$STAGE" || die "cannot create $STAGE"
+ui "Staging folder: $STAGE"
+
+# A run that stopped while writing: the installed system is ours and unfinished, so it is no source of
+# "other versions", and the data wipe question was already answered by the first run.
+partial=; [ -e "$STAGE/writing" ] && partial=1
+
+# keep only staged files that are still intact
+for f in "$STAGE"/*; do
+    n=${f##*/}
+    case "$n" in
+        *[!0-9a-f]*) ;;
+        *) [ -f "$f" ] && [ "$(hash_of "$f")" != "$n" ] && rm -f "$f";;
+    esac
+done
+
+# MISS = list lines not yet in staging
+MISS=$T/missing.txt
+refresh_missing() {
+    : > "$MISS"
+    while read -r sha size path; do
+        [ -n "$path" ] && [ ! -f "$STAGE/$sha" ] && echo "$sha $size $path" >> "$MISS"
+    done < "$LIST"
+}
+# stage SRC SHA : copy, check the copy, give it its name
+stage() {
+    cp "$1" "$STAGE/part" 2>/dev/null || die "cannot write to $STAGE (full?)"
+    if [ "$(hash_of "$STAGE/part")" = "$2" ]; then mv "$STAGE/part" "$STAGE/$2" || die "cannot write to $STAGE"; else rm -f "$STAGE/part"; fi
+}
+# a file with the right name but other content: remember it, it is used only with the override file
+other_version() {   # SRC path label
+    s=$(hash_of "$1")
+    grep -q "^$s\$" "$T/blank-sha1.txt" && return 0
+    [ -f "$STAGE/$s" ] || stage "$1" "$s"
+    z=$(stat -c %s "$STAGE/$s")
+    grep -q "^$s $z $2\$" "$STAGE/alternatives.txt" 2>/dev/null || echo "$s $z $2" >> "$STAGE/alternatives.txt"
+    echo "$2 ($3)" >> "$T/other.txt"
+}
+# scan DIR label keep_other : by path first, then any file with a matching size and sha1
+scan() {
+    [ -s "$MISS" ] || return 0
+    cp "$MISS" "$T/todo"
+    while read -r sha size path; do
+        [ -f "$STAGE/$sha" ] && continue
+        for f in "$1/${path#system/}" "$1/$path"; do
+            [ -f "$f" ] || continue
+            if [ "$(stat -c %s "$f")" = "$size" ] && [ "$(hash_of "$f")" = "$sha" ]; then
+                stage "$f" "$sha"
+            elif [ -n "$3" ]; then
+                other_version "$f" "$path" "$2"
+            fi
+            break
+        done
+    done < "$T/todo"
+    refresh_missing
+    [ -s "$MISS" ] || return 0
+    find "$1" -type f 2>/dev/null | while read -r f; do echo "$(stat -c %s "$f") $f"; done |
+        awk 'NR == FNR { want[$2] = 1; next } ($1 in want) { print $0 }' "$MISS" - > "$T/sizes"
+    while read -r size f; do
+        s=$(hash_of "$f")
+        grep -q "^$s $size " "$MISS" && [ ! -f "$STAGE/$s" ] && stage "$f" "$s"
+    done < "$T/sizes"
+    refresh_missing
+}
+# samsung-files.zip: only entries whose size matches are unpacked
+scan_zip() {
+    [ -s "$MISS" ] || return 0
+    unzip -l "$1" 2>/dev/null | awk 'NR == FNR { want[$2] = 1; next }
+        $1 ~ /^[0-9]+$/ && NF >= 4 && ($1 in want) { n = $0; sub(/^ *[0-9]+ +[^ ]+ +[^ ]+ +/, "", n); print $1 " " n }' "$MISS" - > "$T/sizes"
+    while read -r size name; do
+        unzip -p "$1" "$name" > "$T/one" 2>/dev/null || continue
+        s=$(hash_of "$T/one")
+        grep -q "^$s " "$MISS" && [ ! -f "$STAGE/$s" ] && stage "$T/one" "$s"
+    done < "$T/sizes"
+    rm -f "$T/one"
+    refresh_missing
+}
+
+: > "$T/other.txt"
+refresh_missing
+ui "Samsung files needed: $(wc -l < "$LIST"), still to find: $(wc -l < "$MISS")"
+
+# ---- b1. samsung-files folder or zip
+for r in $ROOTS; do
+    [ -d "$r/samsung-files" ] && [ -s "$MISS" ] && { ui "Looking in $r/samsung-files"; scan "$r/samsung-files" "samsung-files folder" ""; }
+    [ -f "$r/samsung-files.zip" ] && [ -s "$MISS" ] && { ui "Looking in $r/samsung-files.zip"; scan_zip "$r/samsung-files.zip"; }
+done
+
+# data that could not be mounted counts as data: better one wipe hint too many
+has_data() { ! mounted_on "$DATA" || [ -d "$DATA/system" ]; }
+
+# ---- b2. the installed system (read only)
+oldprop=; sysdir=$(mounts_of "$SYS_DEV" | head -n 1)
+if [ -z "$sysdir" ]; then
+    mkdir -p "$T/oldsys"
+    mount -t ext4 -o ro "$SYS_DEV" "$T/oldsys" 2>/dev/null && sysdir=$T/oldsys
+fi
+if [ -n "$sysdir" ]; then
+    [ -f "$sysdir/build.prop" ] && oldprop=$sysdir/build.prop
+    if [ -z "$partial" ]; then
+        # ---- d. data of another ROM? (decided before anything is written)
+        rm -f "$STAGE/wipe-needed"
+        if has_data && { [ -z "$oldprop" ] || ! grep -q '^ro\.jbr\.' "$oldprop"; }; then : > "$STAGE/wipe-needed"; fi
+    fi
+    [ -s "$MISS" ] && ui "Looking in the installed system"
+    if [ -n "$partial" ]; then scan "$sysdir" "installed system" ""; else scan "$sysdir" "installed system" 1; fi
+elif [ -z "$partial" ] && has_data; then
+    : > "$STAGE/wipe-needed"
+fi
+
+# ---- b3. official firmware on the card: CODE_*.tar.md5, or its system.img
+# The sparse image is unpacked to a file with holes on data (or in full on the card) and loop mounted:
+# it is read as a stream, so it never has to fit in RAM.
+firmware() {   # FILE MEMBER   (MEMBER empty: FILE is the image itself)
+    if [ -n "$2" ]; then tar -xOf "$1" "$2" 2>/dev/null | head -c 28 > "$T/hdr"; else head -c 28 "$1" > "$T/hdr"; fi
+    bytes=$(od -An -tu1 "$T/hdr" | tr '\n' ' ' | awk '$1 == 58 && $2 == 255 && $3 == 38 && $4 == 237 {
+        blk = $13 + 256 * ($14 + 256 * ($15 + 256 * $16)); n = $17 + 256 * ($18 + 256 * ($19 + 256 * $20)); printf "%.0f\n", blk * n }')
+    if [ -z "$bytes" ]; then   # not sparse: a plain image can be mounted where it is
+        [ -z "$2" ] || { ui "  $2 in this tar is not a sparse image, skipped"; return 1; }
+        image=$1
+    else
+        image=
+        for b in "$DATA" "$SD"; do
+            [ -n "$b" ] && [ -d "$b" ] && mounted_on_or_sd "$b" && atleast "$(freebytes "$b")" "$bytes" && { image=$b/jbr-fw.raw; break; }
+        done
+        [ -n "$image" ] || { ui "  not enough free space to unpack it ($bytes bytes on data or SD card)"; return 1; }
+        RAW=$image
+        ui "  unpacking (some minutes)"
+        if [ -n "$2" ]; then tar -xOf "$1" "$2" | simg2img - "$image" 2>>"$LOG"; else simg2img "$1" "$image" 2>>"$LOG"; fi ||
+            { ui "  unpacking failed: file damaged?"; rm -f "$image"; RAW=; return 1; }
+    fi
+    mkdir -p "$T/fw"
+    n=0
+    while [ $n -lt 8 ]; do
+        dev=/dev/block/loop$n; [ -b $dev ] || dev=/dev/loop$n; [ -b $dev ] || mknod $dev b 7 $n
+        if losetup -r $dev "$image" 2>/dev/null; then LOOP=$dev; break; fi
+        n=$((n + 1))
+    done
+    if [ -n "$LOOP" ] && mount -t ext4 -o ro "$LOOP" "$T/fw" 2>>"$LOG"; then
+        scan "$T/fw" "firmware on the card" 1
+        umount "$T/fw"
+    else
+        ui "  cannot mount this image"
+    fi
+    [ -n "$LOOP" ] && losetup -d "$LOOP" 2>/dev/null; LOOP=
+    [ -n "$RAW" ] && rm -f "$RAW"; RAW=
+}
+mounted_on_or_sd() { [ "$1" = "$SD" ] || mounted_on "$1"; }
+for r in $ROOTS; do
+    for f in "$r"/system.img "$r"/system.img.ext4 "$r"/samsung-files/system.img; do
+        [ -s "$MISS" ] && [ -f "$f" ] && { ui "Looking in $f"; firmware "$f" ""; }
+    done
+    for f in "$r"/*.tar.md5 "$r"/*.tar "$r"/samsung-files/*.tar.md5; do
+        [ -s "$MISS" ] && [ -f "$f" ] || continue
+        m=$(tar -tf "$f" 2>/dev/null | grep -x -e system.img -e system.img.ext4 | head -n 1)
+        [ -n "$m" ] && { ui "Looking in $f"; firmware "$f" "$m"; }
+    done
+done
+
+# ---- the plan: what goes where
+override=
+for r in $ROOTS; do [ -e "$r/$OVERRIDE" ] && override=1; done
+PLAN=$T/plan.txt
+: > "$PLAN"; : > "$T/notfound"; : > "$T/wrong"
+while read -r sha size path; do
+    [ -n "$path" ] || continue
+    if [ -f "$STAGE/$sha" ]; then
+        echo "$sha $size $path" >> "$PLAN"
+        continue
+    fi
+    alt=$(awk -v p="$path" '{ s = $1; z = $2; sub(/^[^ ]+ +[^ ]+ +/, ""); if ($0 == p) { print s " " z; exit } }' "$STAGE/alternatives.txt" 2>/dev/null)
+    if [ -z "$alt" ]; then
+        echo "$path" >> "$T/notfound"
+    else
+        echo "$path" >> "$T/wrong"
+        [ -f "$STAGE/${alt%% *}" ] && [ -n "$override" ] && echo "$alt $path" >> "$PLAN"
+    fi
+done < "$LIST"
+
+if [ -s "$T/notfound" ]; then
+    ui "Not found anywhere: $(wc -l < "$T/notfound") files, for example"
+    head -n 5 "$T/notfound" | while read -r p; do ui "  $p"; done
+fi
+if [ -s "$T/wrong" ]; then
+    ui "Other firmware version: $(wc -l < "$T/wrong") files, for example"
+    head -n 5 "$T/wrong" | while read -r p; do ui "  $p"; done
+fi
+if [ -n "$SD" ]; then cp "$T/notfound" "$SD/jbr-not-found.txt" 2>/dev/null; cp "$T/wrong" "$SD/jbr-other-version.txt" 2>/dev/null; fi
+[ -s "$T/notfound" ] && die "files are missing. Put the official firmware (CODE_*.tar.md5) or a samsung-files folder on the SD card."
+if [ -s "$T/wrong" ]; then
+    [ -n "$override" ] || die "your files are from another firmware version. Put the right CODE_*.tar.md5 on the SD card, or an empty file named $OVERRIDE to use yours anyway (untested)."
+    ui "Using your versions, because $OVERRIDE is on the card"
+fi
+
+# ---- everything we write is checked first
+ui "Checking the staged files"
+while read -r sha size path; do
+    [ "$(hash_of "$STAGE/$sha")" = "$sha" ] || die "staged copy of $path is damaged, run again"
+done < "$PLAN"
+ui "Checking the zip"
+[ "$(unzip -p "$ZIP" system.img | sha1sum | cut -d' ' -f1)" = "$system_sha1" ] || die "system.img in the zip is damaged"
+unzip -p "$ZIP" boot.img > "$T/boot.img" || die "cannot unpack boot.img (no room in /tmp?)"
+[ "$(hash_of "$T/boot.img")" = "$boot_sha1" ] || die "boot.img in the zip is damaged"
+[ "$(head -c 8 "$T/boot.img")" = "ANDROID!" ] && [ "$(stat -c %s "$T/boot.img")" = "$boot_bytes" ] || die "boot.img is not a boot image"
+
+cd /
+for m in $(mounts_of "$SYS_DEV"); do umount "$m" || die "cannot unmount $m"; done
+
+# ---- c. write
+WRITING=1
+: > "$STAGE/writing" || die "cannot write to $STAGE"
+sync
+ui "Writing the system (about 5 minutes)"
+unzip -p "$ZIP" system.img | simg2img - "$SYS_DEV" 2>>"$LOG" || die "writing the system failed"
+sync
+
+ui "Filling in the Samsung files"
+mkdir -p "$T/newsys"
+mount -t ext4 "$SYS_DEV" "$T/newsys" || die "cannot mount the new system"
+while read -r sha size path; do
+    f=$T/newsys/${path#system/}
+    [ -f "$f" ] && [ ! -L "$f" ] || die "$path is not in the system image"
+    mode=$(stat -c %a "$f"); owner=$(stat -c %u:%g "$f")
+    cat "$STAGE/$sha" > "$f" || die "cannot write $path"
+    chown "$owner" "$f" && chmod "$mode" "$f" || die "cannot set the rights of $path"
+done < "$PLAN"
+sync
+umount "$T/newsys" || die "cannot unmount the new system"
+
+ui "Verifying"
+sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null
+mount -t ext4 -o ro "$SYS_DEV" "$T/newsys" || die "cannot mount the new system"
+while read -r sha size path; do
+    [ "$(hash_of "$T/newsys/${path#system/}")" = "$sha" ] || die "$path differs after writing"
+done < "$PLAN"
+umount "$T/newsys"
+
+ui "Writing the kernel"
+ok=
+for try in 1 2; do
+    dd if="$T/boot.img" of="$BOOT_DEV" bs=4096 2>>"$LOG" || continue
+    sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null
+    [ "$(dd if="$BOOT_DEV" bs=2048 count=$((boot_bytes / 2048)) 2>/dev/null | sha1sum | cut -d' ' -f1)" = "$boot_sha1" ] && { ok=1; break; }
+done
+[ -n "$ok" ] || die "the kernel partition reads back wrong. Do not reboot; run the zip again."
+
+WRITING=
+wipe=; [ -e "$STAGE/wipe-needed" ] && wipe=1
+rm -rf "$STAGE"
+ui "Done. JB-Reborn is installed."
+if [ -n "$wipe" ]; then
+    ui ""
+    ui "IMPORTANT: your data is from another ROM."
+    ui "Before you reboot, choose 'wipe data' in the recovery menu."
+    ui "(The installer does not wipe anything by itself.)"
+fi
+cleanup
+exit 0

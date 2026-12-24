@@ -1,32 +1,42 @@
 /*
- * jbr [compat API 28]: hand-written overlay (overlay wins over scripts/api-stubgen-classes.py output).
- * Licensed under the Apache License, Version 2.0.
+ * Copyright (C) 2016 The Android Open Source Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
  */
 
 package android.telephony.mbms;
 
 import android.os.Parcel;
-import android.os.Parcelable;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Objects;
 import java.util.Set;
 
 /**
- * jbr [compat API 28]: describes one service of an MBMS session. Real value type. This ROM has no MBMS
- * middleware, so an app never receives one from the platform; apps can still construct and parcel it.
- * @hide
+ * Describes a cell-broadcast service. This class should not be instantiated directly -- use
+ * {@link StreamingServiceInfo} or {@link FileServiceInfo}
  */
-public class ServiceInfo implements Parcelable {
-    // arbitrary limit on the number of locale -> name pairs (same as the platform)
-    private static final int MAP_LIMIT = 1000;
+/** @hide jbr: Android 10 source */
+public class ServiceInfo {
+    // arbitrary limit on the number of locale -> name pairs we support
+    final static int MAP_LIMIT = 1000;
 
     private final Map<Locale, String> names;
     private final String className;
@@ -35,9 +45,11 @@ public class ServiceInfo implements Parcelable {
     private final Date sessionStartTime;
     private final Date sessionEndTime;
 
+    /** @hide */
     public ServiceInfo(Map<Locale, String> newNames, String newClassName, List<Locale> newLocales,
             String newServiceId, Date start, Date end) {
-        if (newNames == null || newClassName == null || newLocales == null || newServiceId == null
+        if (newNames == null || newClassName == null
+                || newLocales == null || newServiceId == null
                 || start == null || end == null) {
             throw new IllegalArgumentException("Bad ServiceInfo construction");
         }
@@ -45,128 +57,146 @@ public class ServiceInfo implements Parcelable {
             throw new RuntimeException("bad map length " + newNames.size());
         }
         if (newLocales.size() > MAP_LIMIT) {
-            throw new RuntimeException("bad list length " + newLocales.size());
+            throw new RuntimeException("bad locales length " + newLocales.size());
         }
-        names = new HashMap<Locale, String>(newNames);
+
+        names = new HashMap(newNames.size());
+        names.putAll(newNames);
         className = newClassName;
-        locales = new ArrayList<Locale>(newLocales);
+        locales = new ArrayList(newLocales);
         serviceId = newServiceId;
-        sessionStartTime = new Date(start.getTime());
-        sessionEndTime = new Date(end.getTime());
+        sessionStartTime = (Date)start.clone();
+        sessionEndTime = (Date)end.clone();
     }
 
-    private ServiceInfo(Parcel in) {
-        int nameCount = in.readInt();
-        if (nameCount < 0 || nameCount > MAP_LIMIT) {
-            throw new RuntimeException("bad map length " + nameCount);
+    /** @hide */
+    protected ServiceInfo(Parcel in) {
+        int mapCount = in.readInt();
+        if (mapCount > MAP_LIMIT || mapCount < 0) {
+            throw new RuntimeException("bad map length" + mapCount);
         }
-        Map<Locale, String> map = new HashMap<Locale, String>();
-        for (int i = 0; i < nameCount; i++) {
-            Locale locale = (Locale) in.readSerializable();
-            map.put(locale, in.readString());
+        names = new HashMap(mapCount);
+        while (mapCount-- > 0) {
+            Locale locale = (java.util.Locale) in.readSerializable();
+            String name = in.readString();
+            names.put(locale, name);
         }
-        names = map;
         className = in.readString();
-        int localeCount = in.readInt();
-        if (localeCount < 0 || localeCount > MAP_LIMIT) {
-            throw new RuntimeException("bad list length " + localeCount);
+        int localesCount = in.readInt();
+        if (localesCount > MAP_LIMIT || localesCount < 0) {
+            throw new RuntimeException("bad locale length " + localesCount);
         }
-        List<Locale> list = new ArrayList<Locale>();
-        for (int i = 0; i < localeCount; i++) {
-            list.add((Locale) in.readSerializable());
+        locales = new ArrayList<Locale>(localesCount);
+        while (localesCount-- > 0) {
+            Locale l = (java.util.Locale) in.readSerializable();
+            locales.add(l);
         }
-        locales = list;
         serviceId = in.readString();
-        sessionStartTime = new Date(in.readLong());
-        sessionEndTime = new Date(in.readLong());
+        sessionStartTime = (java.util.Date) in.readSerializable();
+        sessionEndTime = (java.util.Date) in.readSerializable();
     }
 
-    @Override
-    public int describeContents() {
-        return 0;
-    }
-
-    @Override
+    /** @hide */
     public void writeToParcel(Parcel dest, int flags) {
-        dest.writeInt(names.size());
-        for (Map.Entry<Locale, String> entry : names.entrySet()) {
-            dest.writeSerializable(entry.getKey());
-            dest.writeString(entry.getValue());
+        Set<Locale> keySet = names.keySet();
+        dest.writeInt(keySet.size());
+        for (Locale l : keySet) {
+            dest.writeSerializable(l);
+            dest.writeString(names.get(l));
         }
         dest.writeString(className);
-        dest.writeInt(locales.size());
-        for (Locale locale : locales) {
-            dest.writeSerializable(locale);
+        int localesCount = locales.size();
+        dest.writeInt(localesCount);
+        for (Locale l : locales) {
+            dest.writeSerializable(l);
         }
         dest.writeString(serviceId);
-        dest.writeLong(sessionStartTime.getTime());
-        dest.writeLong(sessionEndTime.getTime());
+        dest.writeSerializable(sessionStartTime);
+        dest.writeSerializable(sessionEndTime);
     }
 
-    public static final Parcelable.Creator<ServiceInfo> CREATOR = new Parcelable.Creator<ServiceInfo>() {
-        @Override
-        public ServiceInfo createFromParcel(Parcel in) {
-            return new ServiceInfo(in);
-        }
-
-        @Override
-        public ServiceInfo[] newArray(int size) {
-            return new ServiceInfo[size];
-        }
-    };
-
-    /** Returns the name of the service in the given locale; throws if there is none. */
+    /**
+     * Get the user-displayable name for this cell-broadcast service corresponding to the
+     * provided {@link Locale}.
+     * @param locale The {@link Locale} in which you want the name of the service. This must be a
+     *               value from the set returned by {@link #getNamedContentLocales()} -- an
+     *               {@link java.util.NoSuchElementException} may be thrown otherwise.
+     * @return The {@link CharSequence} providing the name of the service in the given
+     *         {@link Locale}
+     */
     public CharSequence getNameForLocale(Locale locale) {
-        String name = names.get(locale);
-        if (name == null) {
-            throw new NoSuchElementException("No name for locale " + locale);
+        if (!names.containsKey(locale)) {
+            throw new NoSuchElementException("Locale not supported");
         }
-        return name;
+        return names.get(locale);
     }
 
+    /**
+     * Return an unmodifiable set of the current {@link Locale}s that have a user-displayable name
+     * associated with them. The user-displayable name associated with any {@link Locale} in this
+     * set can be retrieved with {@link #getNameForLocale(Locale)}.
+     * @return An unmodifiable set of {@link Locale} objects corresponding to a user-displayable
+     * content name in that locale.
+     */
     public Set<Locale> getNamedContentLocales() {
-        return Collections.unmodifiableSet(new HashSet<Locale>(names.keySet()));
+        return Collections.unmodifiableSet(names.keySet());
     }
 
+    /**
+     * The class name for this service - used to categorize and filter
+     */
     public String getServiceClassName() {
         return className;
     }
 
+    /**
+     * The languages available for this service content
+     */
     public List<Locale> getLocales() {
-        return Collections.unmodifiableList(locales);
+        return locales;
     }
 
+    /**
+     * The carrier's identifier for the service.
+     */
     public String getServiceId() {
         return serviceId;
     }
 
+    /**
+     * The start time indicating when this service will be available.
+     */
     public Date getSessionStartTime() {
-        return new Date(sessionStartTime.getTime());
+        return sessionStartTime;
     }
 
+    /**
+     * The end time indicating when this session stops being available.
+     */
     public Date getSessionEndTime() {
-        return new Date(sessionEndTime.getTime());
+        return sessionEndTime;
     }
 
     @Override
     public boolean equals(Object o) {
-        if (this == o) {
-            return true;
+        if (this == o) return true;
+        if (o == null) {
+            return false;
         }
         if (!(o instanceof ServiceInfo)) {
             return false;
         }
-        ServiceInfo other = (ServiceInfo) o;
-        return names.equals(other.names)
-                && className.equals(other.className)
-                && locales.equals(other.locales)
-                && serviceId.equals(other.serviceId)
-                && sessionStartTime.equals(other.sessionStartTime)
-                && sessionEndTime.equals(other.sessionEndTime);
+        ServiceInfo that = (ServiceInfo) o;
+        return Objects.equals(names, that.names) &&
+                Objects.equals(className, that.className) &&
+                Objects.equals(locales, that.locales) &&
+                Objects.equals(serviceId, that.serviceId) &&
+                Objects.equals(sessionStartTime, that.sessionStartTime) &&
+                Objects.equals(sessionEndTime, that.sessionEndTime);
     }
 
     @Override
     public int hashCode() {
-        return serviceId.hashCode() * 31 + className.hashCode();
+        return Objects.hash(names, className, locales, serviceId, sessionStartTime, sessionEndTime);
     }
 }

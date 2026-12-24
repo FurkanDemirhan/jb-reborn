@@ -86,6 +86,8 @@ Then the ART image chain (host ART build -> target ART build -> `scripts/art/bui
 
 ## 6. Phase 5: flash (system first, boot last)
 
+> **Correction (2026-12-22):** "system first, boot last" holds only for the Dalvik build. The ART images need our ramdisk, so flash boot and system together, with a tested way back. Starting from another Android version: see [PORTING-FROM-OTHER-VERSIONS.md](PORTING-FROM-OTHER-VERSIONS.md).
+
 | SoC family | Tool | Notes |
 |---|---|---|
 | Samsung (Exynos/Marvell/older) | Heimdall / Odin | `heimdall print-pit`, `flash --SYSTEM system.img`, `--KERNEL boot.img` |

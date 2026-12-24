@@ -33,12 +33,36 @@ public class MeasureFormat extends UFormat {
     public static MeasureFormat getInstance(Locale locale, FormatWidth width, java.text.NumberFormat format) { return new MeasureFormat(locale, width, format); }
 
     public FormatWidth getWidth() { return mWidth; }
+    public NumberFormat getNumberFormat() {
+        return mNumbers instanceof NumberFormat ? (NumberFormat) ((NumberFormat) mNumbers).clone() : NumberFormat.wrap((java.text.NumberFormat) mNumbers.clone());
+    }
+    public static MeasureFormat getCurrencyFormat(ULocale locale) { return getCurrencyFormat(locale.toLocale()); }
+    public static MeasureFormat getCurrencyFormat() { return getCurrencyFormat(Locale.getDefault()); }
+    public static MeasureFormat getCurrencyFormat(Locale locale) { return new MeasureFormat(locale, FormatWidth.WIDE, NumberFormat.getCurrencyInstance(locale)); }
+    public StringBuilder formatMeasurePerUnit(Measure measure, MeasureUnit perUnit, StringBuilder appendTo, FieldPosition pos) {
+        return appendTo.append(formatMeasure(measure)).append(mWidth == FormatWidth.WIDE ? " per " : "/")
+                .append(mWidth == FormatWidth.WIDE ? perUnit.wideOne.trim() : perSymbol(perUnit));
+    }
+    /** CLDR en per-unit symbols of time units differ from their stand-alone short names ("m/s", not "m/sec"). */
+    private static String perSymbol(MeasureUnit u) {
+        if ("duration".equals(u.getType())) {
+            String s = u.getSubtype();
+            if (s.equals("minute")) return "min";
+            if (s.equals("second") || s.equals("hour") || s.equals("day") || s.equals("week") || s.equals("month") || s.equals("year")) return s.substring(0, 1);
+        }
+        return u.shortName.trim();
+    }
     public ULocale getLocale() { return ULocale.forLocale(mLocale); }
 
     public StringBuilder formatMeasure(Measure m, StringBuilder appendTo) { return appendTo.append(formatMeasure(m)); }
 
     private String formatMeasure(Measure m) {
         MeasureUnit u = m.getUnit();
+        if (u instanceof android.icu.util.Currency) {
+            java.text.NumberFormat money = java.text.NumberFormat.getCurrencyInstance(mLocale);
+            money.setCurrency(((android.icu.util.Currency) u).toJavaCurrency());
+            return money.format(m.getNumber());
+        }
         double d = m.getNumber().doubleValue();
         String num = mNumbers.format(m.getNumber());
         switch (mWidth) {

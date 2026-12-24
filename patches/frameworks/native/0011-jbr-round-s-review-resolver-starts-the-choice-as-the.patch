@@ -1,0 +1,73 @@
+From 23178ef78248c59011fc15a35749091fd89afe7d Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 07:20:29 +0300
+Subject: [PATCH] jbr [round s review]: resolver starts the choice as the
+ asking app, toolbar presenter reference, job work redelivery, blocked numbers
+ screen crash, ES 3.0 layer bounds and lock fixes
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I15e4aaf3f1359fde812098985d2d0552418d88de
+---
+ opengl/libs/EGL/eglApi.cpp                 | 11 +++++++----
+ opengl/libs/GLES3stub/gles3_emu.cpp        |  2 +-
+ opengl/libs/GLES3stub/shader_translate.inc |  4 +++-
+ 3 files changed, 11 insertions(+), 6 deletions(-)
+
+diff --git a/opengl/libs/EGL/eglApi.cpp b/opengl/libs/EGL/eglApi.cpp
+index 8d64fe2..a19d072 100644
+--- a/opengl/libs/EGL/eglApi.cpp
++++ b/opengl/libs/EGL/eglApi.cpp
+@@ -172,12 +172,15 @@ static void* gJbrLibrary = NULL;
+ 
+ static void* jbrLibrary() {
+     pthread_mutex_lock(&sExtensionMapMutex);
+-    if (!gJbrLibrary) {
+-        gJbrLibrary = dlopen("libGLESv3.so", RTLD_NOW);
+-        ALOGE_IF(!gJbrLibrary, "cannot load libGLESv3.so: %s", dlerror());
+-    }
+     void* lib = gJbrLibrary;
+     pthread_mutex_unlock(&sExtensionMapMutex);
++    if (lib) return lib;
++    // not under the mutex: a constructor run by another thread's dlopen may call eglGetProcAddress (lock order inversion)
++    lib = dlopen("libGLESv3.so", RTLD_NOW);   // reference counted: two threads get the same handle
++    ALOGE_IF(!lib, "cannot load libGLESv3.so: %s", dlerror());
++    pthread_mutex_lock(&sExtensionMapMutex);
++    gJbrLibrary = lib;
++    pthread_mutex_unlock(&sExtensionMapMutex);
+     return lib;
+ }
+ 
+diff --git a/opengl/libs/GLES3stub/gles3_emu.cpp b/opengl/libs/GLES3stub/gles3_emu.cpp
+index d0ebaf1..71382eb 100644
+--- a/opengl/libs/GLES3stub/gles3_emu.cpp
++++ b/opengl/libs/GLES3stub/gles3_emu.cpp
+@@ -1582,7 +1582,7 @@ API void glGetProgramiv(GLuint program, GLenum pname, GLint* params) {
+ API void glBeginTransformFeedback(GLenum) { failOp(); }
+ API void glEndTransformFeedback(void) { failOp(); }
+ API void glTransformFeedbackVaryings(GLuint, GLsizei, const GLchar* const*, GLenum) { failOp(); }
+-API void glGetTransformFeedbackVarying(GLuint, GLuint, GLsizei, GLsizei* length, GLsizei* size, GLenum* type, GLchar* name) { if (length) *length = 0; if (size) *size = 0; if (type) *type = 0; if (name) name[0] = 0; failOp(); }
++API void glGetTransformFeedbackVarying(GLuint, GLuint, GLsizei bufSize, GLsizei* length, GLsizei* size, GLenum* type, GLchar* name) { if (length) *length = 0; if (size) *size = 0; if (type) *type = 0; if (name && bufSize > 0) name[0] = 0; failOp(); }
+ API void glBindTransformFeedback(GLenum, GLuint id) { ES3(); if (id) failOp(); }   // only the default object exists
+ API void glDeleteTransformFeedbacks(GLsizei n, const GLuint*) { ES3(); if (n < 0) fail(GL_INVALID_VALUE); }   // no names exist: unused names are ignored
+ API void glGenTransformFeedbacks(GLsizei n, GLuint* ids) { for (GLsizei i = 0; i < n; i++) ids[i] = 0; failOp(); }
+diff --git a/opengl/libs/GLES3stub/shader_translate.inc b/opengl/libs/GLES3stub/shader_translate.inc
+index a81c51c..d3efebc 100644
+--- a/opengl/libs/GLES3stub/shader_translate.inc
++++ b/opengl/libs/GLES3stub/shader_translate.inc
+@@ -129,10 +129,12 @@ static void layoutStd140(const std::vector<Decl>& decls, const Structs& structs,
+         if (s != structs.end()) {
+             if (depth > 4) { err = "structs nested too deeply"; return; }
+             off = roundUp(off, 16);
+-            for (int e = 0; e < n && out.size() < 4096; e++) {
++            for (int e = 0; e < n && out.size() < 4096 && err.empty(); e++) {
++                const size_t before = out.size();
+                 snprintf(idx, sizeof(idx), "[%d]", e);
+                 layoutStd140(s->second, structs, prefix + d.name + (d.array ? idx : "") + ".", off, out, err, depth + 1);
+                 off = roundUp(off, 16);
++                if (out.size() == before) break;   // empty struct: 4096^depth iterations that emit nothing
+             }
+         } else {
+             Member m;
+-- 
+2.56.1
+

@@ -1,0 +1,264 @@
+From 44f2ea07f3870ce9c77b96e54c9125b897d5e7a0 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 12:15:08 +0300
+Subject: [PATCH] jbr [AC143]: bind call recorders next to the default dialer
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ibd02ba95a7445a48eedfe4a5a9c3c79094c6e73d
+---
+ AndroidManifest.xml                   |   3 +
+ src/com/android/phone/JbrTelecom.java | 152 ++++++++++++++++----------
+ 2 files changed, 96 insertions(+), 59 deletions(-)
+
+diff --git a/AndroidManifest.xml b/AndroidManifest.xml
+index b640ff6..cf17a95 100644
+--- a/AndroidManifest.xml
++++ b/AndroidManifest.xml
+@@ -91,6 +91,9 @@
+ 
+     <!-- jbr: the Phone process is the telecom server (Android 10 names, API 23/24) -->
+     <permission android:name="android.permission.BIND_INCALL_SERVICE" android:protectionLevel="signature" />
++    <!-- jbr [compat API 23]: system apps that follow or record calls -->
++    <permission android:name="android.permission.CONTROL_INCALL_EXPERIENCE" android:protectionLevel="signature|system" />
++    <permission android:name="android.permission.CAPTURE_AUDIO_OUTPUT" android:protectionLevel="signature|system" />
+     <permission android:name="android.permission.BIND_SCREENING_SERVICE" android:protectionLevel="signature" />
+     <uses-permission android:name="android.permission.BIND_INCALL_SERVICE" />
+     <uses-permission android:name="android.permission.BIND_SCREENING_SERVICE" />
+diff --git a/src/com/android/phone/JbrTelecom.java b/src/com/android/phone/JbrTelecom.java
+index cb625f4..82b51de 100644
+--- a/src/com/android/phone/JbrTelecom.java
++++ b/src/com/android/phone/JbrTelecom.java
+@@ -6,7 +6,9 @@ import android.content.ComponentName;
+ import android.content.Context;
+ import android.content.Intent;
+ import android.content.ServiceConnection;
++import android.content.pm.PackageManager;
+ import android.content.pm.ResolveInfo;
++import android.content.pm.ServiceInfo;
+ import android.net.Uri;
+ import android.os.Bundle;
+ import android.os.Handler;
+@@ -29,9 +31,10 @@ import java.util.Iterator;
+ import java.util.Map;
+ 
+ /**
+- * Minimal telecom server. Binds the InCallService / CallScreeningService of the default dialer, and
+- * only when the user made a third-party app the preferred dialer; otherwise it does nothing. The
+- * stock in-call screen stays in charge of the call (shortcut: it is not suppressed).
++ * Minimal telecom server. Binds the InCallService / CallScreeningService of the default dialer when
++ * the user made a third-party app the preferred dialer, and the InCallService of system apps that hold
++ * CONTROL_INCALL_EXPERIENCE (call recorders); without either it does nothing. The stock in-call screen
++ * stays in charge of the call (shortcut: it is not suppressed).
+  */
+ class JbrTelecom extends Handler {
+     private static final String TAG = "JbrTelecom";
+@@ -48,8 +51,7 @@ class JbrTelecom extends Handler {
+     private final Map<Connection, String> mIds = new IdentityHashMap<Connection, String>();
+     private int mNextId;
+ 
+-    private ServiceConnection mInCallConnection;
+-    private IInCallService mInCall;
++    private final ArrayList<InCallBinding> mInCall = new ArrayList<InCallBinding>();
+     private ServiceConnection mScreenConnection;
+ 
+     static void init(PhoneGlobals app, CallManager cm) {
+@@ -164,7 +166,7 @@ class JbrTelecom extends Handler {
+ 
+     private void update() {
+         final ArrayList<Connection> now = connections();
+-        if (mInCallConnection == null) {
++        if (mInCall.isEmpty()) {
+             if (now.isEmpty() || !bindInCall()) {
+                 if (now.isEmpty()) mIds.clear();
+                 return;
+@@ -194,65 +196,99 @@ class JbrTelecom extends Handler {
+                 it.remove();
+             }
+         }
+-        if (!alive && mInCall != null) {
++        if (!alive && inCallConnected()) {
+             unbindInCall();
+         }
+     }
+ 
+     private boolean send(Bundle call) {
+-        if (mInCall == null) return false;   // still binding: update() runs again on connect
+-        try {
+-            mInCall.updateCall(call);
+-            return true;
+-        } catch (RemoteException e) {
+-            return false;
++        boolean sent = false;   // false while still binding: update() runs again on connect
++        for (InCallBinding b : mInCall) {
++            if (b.service == null) continue;
++            try {
++                b.service.updateCall(call);
++                sent = true;
++            } catch (RemoteException e) {
++                // this service is gone, the others still get the call
++            }
++        }
++        return sent;
++    }
++
++    private boolean inCallConnected() {
++        for (InCallBinding b : mInCall) {
++            if (b.service != null) return true;
++        }
++        return false;
++    }
++
++    private class InCallBinding implements ServiceConnection {
++        IInCallService service;
++
++        public void onServiceConnected(ComponentName name, IBinder binder) {
++            if (!mInCall.contains(this)) return;
++            service = IInCallService.Stub.asInterface(binder);
++            try {
++                service.setInCallAdapter(mAdapter);
++            } catch (RemoteException e) {
++                return;
++            }
++            sendAudioState();
++            sendEmptyMessage(EVENT_CALLS);
++        }
++
++        public void onServiceDisconnected(ComponentName name) {
++            service = null;
+         }
+     }
+ 
+     private boolean bindInCall() {
+-        final String pkg = dialer();
+-        final ComponentName component = pkg == null ? null : find(pkg,
++        final String dialer = dialer();
++        final ComponentName main = dialer == null ? null : find(dialer,
+                 "android.telecom.InCallService", "android.permission.BIND_INCALL_SERVICE");
+-        if (component == null) return false;
+-        mInCallConnection = new ServiceConnection() {
+-            public void onServiceConnected(ComponentName name, IBinder service) {
+-                if (mInCallConnection != this) return;
+-                mInCall = IInCallService.Stub.asInterface(service);
+-                try {
+-                    mInCall.setInCallAdapter(mAdapter);
+-                    sendAudioState();
+-                } catch (RemoteException e) {
+-                    return;
+-                }
+-                sendEmptyMessage(EVENT_CALLS);
++        if (main != null) bindInCall(main);
++        // jbr [compat API 28]: services without a call screen; the permission is for system apps only
++        final PackageManager pm = mApp.getPackageManager();
++        for (ResolveInfo info : pm.queryIntentServices(new Intent("android.telecom.InCallService"), 0)) {
++            final ServiceInfo si = info.serviceInfo;
++            if (si != null && !si.packageName.equals(dialer)
++                    && "android.permission.BIND_INCALL_SERVICE".equals(si.permission)
++                    && pm.checkPermission("android.permission.CONTROL_INCALL_EXPERIENCE", si.packageName)
++                            == PackageManager.PERMISSION_GRANTED) {
++                bindInCall(new ComponentName(si.packageName, si.name));
+             }
++        }
++        return !mInCall.isEmpty();
++    }
+ 
+-            public void onServiceDisconnected(ComponentName name) {
+-                mInCall = null;
+-            }
+-        };
++    private void bindInCall(ComponentName component) {
++        final InCallBinding binding = new InCallBinding();
++        mInCall.add(binding);
+         try {
+             if (mApp.bindService(new Intent("android.telecom.InCallService").setComponent(component),
+-                    mInCallConnection, Context.BIND_AUTO_CREATE)) {
+-                return true;
++                    binding, Context.BIND_AUTO_CREATE)) {
++                return;
+             }
+         } catch (SecurityException e) {
+             Log.w(TAG, "cannot bind " + component, e);
+         }
+-        unbindInCall();
+-        return false;
++        mInCall.remove(binding);
++        unbind(binding);
++    }
++
++    private void unbind(InCallBinding binding) {
++        try {
++            mApp.unbindService(binding);
++        } catch (IllegalArgumentException e) {
++            // was not bound
++        }
+     }
+ 
+     private void unbindInCall() {
+-        if (mInCallConnection != null) {
+-            try {
+-                mApp.unbindService(mInCallConnection);
+-            } catch (IllegalArgumentException e) {
+-                // was not bound
+-            }
++        for (InCallBinding b : mInCall) {
++            unbind(b);
+         }
+-        mInCallConnection = null;
+-        mInCall = null;
++        mInCall.clear();
+     }
+ 
+     private void screen() {
+@@ -311,12 +347,18 @@ class JbrTelecom extends Handler {
+         return null;
+     }
+ 
+-    private void sendAudioState() throws RemoteException {
+-        if (mInCall == null) return;
+-        mInCall.callAudioStateChanged(PhoneUtils.getMute(),
+-                PhoneUtils.isSpeakerOn(mApp) ? CallAudioState.ROUTE_SPEAKER
+-                        : CallAudioState.ROUTE_EARPIECE,
+-                CallAudioState.ROUTE_EARPIECE | CallAudioState.ROUTE_SPEAKER);
++    private void sendAudioState() {
++        for (InCallBinding b : mInCall) {
++            if (b.service == null) continue;
++            try {
++                b.service.callAudioStateChanged(PhoneUtils.getMute(),
++                        PhoneUtils.isSpeakerOn(mApp) ? CallAudioState.ROUTE_SPEAKER
++                                : CallAudioState.ROUTE_EARPIECE,
++                        CallAudioState.ROUTE_EARPIECE | CallAudioState.ROUTE_SPEAKER);
++            } catch (RemoteException e) {
++                // service is gone
++            }
++        }
+     }
+ 
+     private void run(Runnable action) {
+@@ -398,11 +440,7 @@ class JbrTelecom extends Handler {
+             run(new Runnable() {
+                 public void run() {
+                     PhoneUtils.setMute(shouldMute);
+-                    try {
+-                        sendAudioState();
+-                    } catch (RemoteException e) {
+-                        // service is gone
+-                    }
++                    sendAudioState();
+                 }
+             });
+         }
+@@ -411,11 +449,7 @@ class JbrTelecom extends Handler {
+             run(new Runnable() {
+                 public void run() {
+                     PhoneUtils.turnOnSpeaker(mApp, route == CallAudioState.ROUTE_SPEAKER, true);
+-                    try {
+-                        sendAudioState();
+-                    } catch (RemoteException e) {
+-                        // service is gone
+-                    }
++                    sendAudioState();
+                 }
+             });
+         }
+-- 
+2.56.1
+

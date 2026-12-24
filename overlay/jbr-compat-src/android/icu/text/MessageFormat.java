@@ -1,7 +1,7 @@
 /*
  * jbr [compat API 24], hand-written: ICU MessageFormat syntax over java.text.
  * Supported: {0} / {name} arguments, number/date/time (+ styles/patterns), choice, plural (offset, =N, categories, #),
- * selectordinal, select, nested sub-messages, ICU apostrophe quoting (DOUBLE_OPTIONAL).  Not supported: parse(), spellout/ordinal/duration styles.
+ * selectordinal, select, nested sub-messages, ICU apostrophe quoting (DOUBLE_OPTIONAL).  parse() follows ICU (no plural/select). Not supported: spellout/ordinal/duration styles.
  */
 package android.icu.text;
 
@@ -29,9 +29,13 @@ public class MessageFormat extends UFormat {
         List<Node> sub = null;                        // unused placeholder for simple types
         List<String> keys; List<List<Node>> bodies;   // plural/select
         double offset;
+        java.text.Format custom; boolean hasCustom;  // setFormat/setFormats, by element
     }
 
     private String mPattern;
+    private PluralRules mRules;                       // PluralFormat's own rules
+    private NumberFormat mPoundFormat;                // PluralFormat.setNumberFormat
+    private Map<String, java.text.Format> mOverrides;  // setFormatByArgument*
     private List<Node> mNodes;
     private Locale mLocale;
     private boolean mNamed;
@@ -46,6 +50,34 @@ public class MessageFormat extends UFormat {
     public ULocale getULocale() { return ULocale.forLocale(mLocale); }
     public String toPattern() { return mPattern; }
     public boolean usesNamedArguments() { return mNamed; }
+
+    void jbrSetPluralRules(PluralRules rules) { mRules = rules; }
+    void jbrSetPoundFormat(NumberFormat format) { mPoundFormat = format; }
+
+    public java.util.Set<String> getArgumentNames() {
+        java.util.Set<String> names = new java.util.LinkedHashSet<String>();
+        collect(mNodes, names);
+        return names;
+    }
+    private static void collect(List<Node> nodes, java.util.Set<String> names) {
+        for (Node n : nodes) {
+            if (n.kind != T_ARG) continue;
+            names.add(n.name);
+            if (n.bodies != null) for (List<Node> body : n.bodies) collect(body, names);
+        }
+    }
+    public void setFormatByArgumentName(String argumentName, java.text.Format newFormat) {
+        if (mOverrides == null) mOverrides = new HashMap<String, java.text.Format>();
+        mOverrides.put(argumentName, newFormat);
+    }
+    public void setFormatByArgumentIndex(int argumentIndex, java.text.Format newFormat) { setFormatByArgumentName(Integer.toString(argumentIndex), newFormat); }
+    public void setFormatsByArgumentName(Map<String, java.text.Format> newFormats) {
+        for (Map.Entry<String, java.text.Format> e : newFormats.entrySet()) setFormatByArgumentName(e.getKey(), e.getValue());
+    }
+    public void setFormatsByArgumentIndex(java.text.Format[] newFormats) {
+        for (int i = 0; i < newFormats.length; i++) setFormatByArgumentIndex(i, newFormats[i]);
+    }
+    public java.text.Format getFormatByArgumentName(String argumentName) { return mOverrides == null ? null : mOverrides.get(argumentName); }
 
     public void applyPattern(String pattern) {
         mPattern = pattern; mNamed = false;
@@ -186,7 +218,7 @@ public class MessageFormat extends UFormat {
     private StringBuffer render(List<Node> nodes, Map<String, Object> args, Number pound, double offset, StringBuffer out) {
         for (Node n : nodes) {
             if (n.kind == T_TEXT) out.append(n.text);
-            else if (n.kind == T_POUND) out.append(pound == null ? "#" : java.text.NumberFormat.getInstance(mLocale).format(pound.doubleValue()));
+            else if (n.kind == T_POUND) out.append(pound == null ? "#" : mPoundFormat != null ? mPoundFormat.format(pound.doubleValue()) : java.text.NumberFormat.getInstance(mLocale).format(pound.doubleValue()));
             else renderArg(n, args, out);
         }
         return out;
@@ -195,6 +227,8 @@ public class MessageFormat extends UFormat {
     private void renderArg(Node n, Map<String, Object> args, StringBuffer out) {
         if (args == null || !args.containsKey(n.name)) { out.append('{').append(n.name).append('}'); return; }
         Object v = args.get(n.name);
+        if (n.hasCustom) { out.append(n.custom != null ? n.custom.format(v) : String.valueOf(v)); return; }
+        if (mOverrides != null && mOverrides.get(n.name) != null) { out.append(mOverrides.get(n.name).format(v)); return; }
         if (n.keys != null) {
             if (n.type.equals("select")) {
                 String k = String.valueOf(v); int idx = n.keys.indexOf(k);
@@ -209,7 +243,7 @@ public class MessageFormat extends UFormat {
                 if (k.startsWith("=")) { try { if (Double.parseDouble(k.substring(1)) == d) idx = i; } catch (NumberFormatException e) { } }
             }
             if (idx < 0) {
-                PluralRules r = PluralRules.forLocale(mLocale, n.type.equals("selectordinal") ? PluralRules.PluralType.ORDINAL : PluralRules.PluralType.CARDINAL);
+                PluralRules r = mRules != null ? mRules : PluralRules.forLocale(mLocale, n.type.equals("selectordinal") ? PluralRules.PluralType.ORDINAL : PluralRules.PluralType.CARDINAL);
                 idx = n.keys.indexOf(r.select(d - n.offset));
                 if (idx < 0) idx = n.keys.indexOf("other");
             }
@@ -224,19 +258,9 @@ public class MessageFormat extends UFormat {
         }
         String t = n.type, st = n.style == null ? "" : n.style;
         if (t.equals("number")) {
-            java.text.NumberFormat f;
-            if (st.equals("")) f = java.text.NumberFormat.getInstance(mLocale);
-            else if (st.equals("integer")) f = java.text.NumberFormat.getIntegerInstance(mLocale);
-            else if (st.equals("currency")) f = java.text.NumberFormat.getCurrencyInstance(mLocale);
-            else if (st.equals("percent")) f = java.text.NumberFormat.getPercentInstance(mLocale);
-            else f = new DecimalFormat(st, new java.text.DecimalFormatSymbols(mLocale));
-            out.append(f.format(v));
+            out.append(typedFormat(n).format(v));
         } else if (t.equals("date") || t.equals("time")) {
-            Date d = v instanceof Date ? (Date) v : new Date(((Number) v).longValue());
-            int style = st.equals("short") ? DateFormat.SHORT : st.equals("long") ? DateFormat.LONG : st.equals("full") ? DateFormat.FULL : DateFormat.MEDIUM;
-            DateFormat f = st.length() > 0 && !st.equals("short") && !st.equals("medium") && !st.equals("long") && !st.equals("full") ? new SimpleDateFormat(st, mLocale)
-                    : t.equals("date") ? DateFormat.getDateInstance(style, mLocale) : DateFormat.getTimeInstance(style, mLocale);
-            out.append(f.format(d));
+            out.append(typedFormat(n).format(v instanceof Date ? (Date) v : new Date(((Number) v).longValue())));
         } else if (t.equals("choice")) {
             out.append(new MessageFormat(new java.text.ChoiceFormat(st).format(((Number) v).doubleValue()), mLocale).format(args, new StringBuffer(), null));
         } else {                                                 // spellout/ordinal/duration and unknown types: plain
@@ -244,8 +268,153 @@ public class MessageFormat extends UFormat {
         }
     }
 
+    /** The formatter of a number, date, time or choice element; null for the others. */
+    private java.text.Format typedFormat(Node n) {
+        String t = n.type, st = n.style == null ? "" : n.style;
+        if (t == null) return null;
+        if (t.equals("number")) {
+            if (st.equals("")) return java.text.NumberFormat.getInstance(mLocale);
+            if (st.equals("integer")) return java.text.NumberFormat.getIntegerInstance(mLocale);
+            if (st.equals("currency")) return java.text.NumberFormat.getCurrencyInstance(mLocale);
+            if (st.equals("percent")) return java.text.NumberFormat.getPercentInstance(mLocale);
+            return new DecimalFormat(st, new java.text.DecimalFormatSymbols(mLocale));
+        }
+        if (t.equals("date") || t.equals("time")) {
+            if (st.length() > 0 && !st.equals("short") && !st.equals("medium") && !st.equals("long") && !st.equals("full")) {
+                return new SimpleDateFormat(st, mLocale);
+            }
+            int style = st.equals("short") ? DateFormat.SHORT : st.equals("long") ? DateFormat.LONG : st.equals("full") ? DateFormat.FULL : DateFormat.MEDIUM;
+            return t.equals("date") ? DateFormat.getDateInstance(style, mLocale) : DateFormat.getTimeInstance(style, mLocale);
+        }
+        return t.equals("choice") ? new java.text.ChoiceFormat(st) : null;
+    }
+
+    // ---- jbr [compat API 24]: the formats of the top level arguments ----
+    public static class Field extends java.text.Format.Field {
+        private static final long serialVersionUID = 1L;
+        protected Field(String name) { super(name); }
+        public static final Field ARGUMENT = new Field("message argument field");
+        @Override protected Object readResolve() throws java.io.InvalidObjectException {
+            if (getClass() == Field.class) return ARGUMENT;
+            throw new java.io.InvalidObjectException("a subclass of MessageFormat.Field must implement readResolve");
+        }
+    }
+
+    public MessagePattern.ApostropheMode getApostropheMode() { return MessagePattern.ApostropheMode.DOUBLE_OPTIONAL; }
+
+    private List<Node> arguments() {
+        List<Node> out = new ArrayList<Node>();
+        for (Node n : mNodes) if (n.kind == T_ARG) out.add(n);
+        return out;
+    }
+
+    /** As the public ICU classes, not the java.text ones used to render. */
+    private java.text.Format formatOf(Node n) {
+        if (n.hasCustom) return n.custom;
+        if (mOverrides != null && mOverrides.get(n.name) != null) return mOverrides.get(n.name);
+        java.text.Format f = typedFormat(n);
+        if (f instanceof java.text.NumberFormat && !(f instanceof java.text.ChoiceFormat)) return NumberFormat.wrap((java.text.NumberFormat) f);
+        if (f instanceof java.text.SimpleDateFormat) return new android.icu.text.DateFormat((java.text.SimpleDateFormat) f, mLocale);
+        return f;
+    }
+
+    public java.text.Format[] getFormats() {
+        List<Node> args = arguments();
+        java.text.Format[] out = new java.text.Format[args.size()];
+        for (int i = 0; i < out.length; i++) out[i] = formatOf(args.get(i));
+        return out;
+    }
+
+    public java.text.Format[] getFormatsByArgumentIndex() {
+        if (mNamed) throw new IllegalArgumentException("This method is not available in MessageFormat objects that use alphanumeric argument names.");
+        List<java.text.Format> out = new ArrayList<java.text.Format>();
+        for (Node n : arguments()) {
+            int i = Integer.parseInt(n.name);
+            while (out.size() <= i) out.add(null);
+            out.set(i, formatOf(n));
+        }
+        return out.toArray(new java.text.Format[out.size()]);
+    }
+
+    public void setFormat(int formatElementIndex, java.text.Format newFormat) {
+        List<Node> args = arguments();
+        if (formatElementIndex < 0 || formatElementIndex >= args.size()) throw new ArrayIndexOutOfBoundsException(formatElementIndex);
+        args.get(formatElementIndex).custom = newFormat;
+        args.get(formatElementIndex).hasCustom = true;
+    }
+
+    public void setFormats(java.text.Format[] newFormats) {
+        for (int i = 0, n = Math.min(newFormats.length, arguments().size()); i < n; i++) setFormat(i, newFormats[i]);
+    }
+
+    // ---- jbr [compat API 24]: parsing, as ICU does it: an argument without a format runs up to the next literal ----
+    public Map<String, Object> parseToMap(String source, ParsePosition pos) {
+        Map<String, Object> out = new HashMap<String, Object>();
+        int start = pos.getIndex(), at = start;
+        for (int i = 0; i < mNodes.size(); i++) {
+            Node n = mNodes.get(i);
+            if (n.kind == T_TEXT) {
+                if (!source.regionMatches(at, n.text, 0, n.text.length())) return failed(pos, start, at);
+                at += n.text.length();
+                continue;
+            }
+            if (n.keys != null) throw new UnsupportedOperationException("Parsing of plural/select/selectordinal argument is not supported.");
+            java.text.Format f = n.hasCustom ? n.custom : mOverrides != null && mOverrides.get(n.name) != null ? mOverrides.get(n.name) : typedFormat(n);
+            Object value;
+            if (f != null) {
+                ParsePosition p = new ParsePosition(at);
+                value = f.parseObject(source, p);
+                if (p.getIndex() == at) return failed(pos, start, at);
+                at = p.getIndex();
+            } else {
+                Node next = i + 1 < mNodes.size() ? mNodes.get(i + 1) : null;
+                int end = next != null && next.kind == T_TEXT ? source.indexOf(next.text, at) : source.length();
+                if (end < 0) return failed(pos, start, at);
+                value = source.substring(at, end);
+                at = end;
+                if (value.equals("{" + n.name + "}")) continue;
+            }
+            out.put(n.name, value);
+        }
+        pos.setIndex(at);
+        return out;
+    }
+
+    private static Map<String, Object> failed(ParsePosition pos, int start, int at) {
+        pos.setIndex(start);
+        pos.setErrorIndex(at);
+        return null;
+    }
+
+    public Map<String, Object> parseToMap(String source) throws java.text.ParseException {
+        ParsePosition pos = new ParsePosition(0);
+        Map<String, Object> out = parseToMap(source, pos);
+        if (pos.getIndex() == 0) throw new java.text.ParseException("MessageFormat parse error!", pos.getErrorIndex());
+        return out;
+    }
+
+    public Object[] parse(String source, ParsePosition pos) {
+        if (mNamed) throw new IllegalArgumentException("This method is not available in MessageFormat objects that use named argument.");
+        Map<String, Object> map = parseToMap(source, pos);
+        if (map == null) return null;
+        int max = -1;
+        for (Node n : arguments()) max = Math.max(max, Integer.parseInt(n.name));
+        Object[] out = new Object[max + 1];
+        for (Map.Entry<String, Object> e : map.entrySet()) out[Integer.parseInt(e.getKey())] = e.getValue();
+        return out;
+    }
+
+    public Object[] parse(String source) throws java.text.ParseException {
+        ParsePosition pos = new ParsePosition(0);
+        Object[] out = parse(source, pos);
+        if (pos.getIndex() == 0) throw new java.text.ParseException("MessageFormat parse error!", pos.getErrorIndex());
+        return out;
+    }
+
     @Override
-    public Object parseObject(String source, ParsePosition pos) { throw new UnsupportedOperationException("MessageFormat.parse is not supported on this platform"); }
+    public Object parseObject(String source, ParsePosition pos) {
+        return mNamed ? parseToMap(source, pos) : parse(source, pos);
+    }
 
     @Override
     public boolean equals(Object o) { return o instanceof MessageFormat && ((MessageFormat) o).mPattern.equals(mPattern) && ((MessageFormat) o).mLocale.equals(mLocale); }

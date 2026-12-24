@@ -1,0 +1,916 @@
+From 8a51271a65c7de187f158af23760527f386acf0d Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Tue, 22 Dec 2026 06:36:27 +0300
+Subject: [PATCH] jbr [C110]: placeholders that corpus apps call, implemented
+ (tracker batches): RenderNode recording, cancelPendingInputEvents, child
+ drawing order, connection owner uid, data enabled/roaming, default media
+ route, ...
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Change-Id: If38884dcc0fb747af069b639771be7e95baebef3
+---
+ core/java/android/app/Instrumentation.java    |  8 +-
+ core/java/android/content/Context.java        | 12 ++-
+ .../android/content/pm/ShortcutManager.java   |  3 +-
+ core/java/android/graphics/RenderNode.java    | 37 ++++++++--
+ .../InputMethodService.java                   | 14 +++-
+ .../android/media/browse/MediaBrowser.java    | 19 +++--
+ .../java/android/net/ConnectivityManager.java | 74 ++++++++++++++++++-
+ core/java/android/os/UserManager.java         |  6 +-
+ core/java/android/view/InputDevice.java       |  4 +-
+ core/java/android/view/View.java              |  7 +-
+ core/java/android/view/ViewGroup.java         | 19 ++++-
+ .../android/view/ViewPropertyAnimator.java    | 41 ++++++++--
+ .../android/view/WindowManagerGlobal.java     | 18 +++++
+ .../accessibility/AccessibilityNodeInfo.java  | 21 +++++-
+ .../AccessibilityWindowInfo.java              |  8 +-
+ .../view/inputmethod/BaseInputConnection.java |  6 +-
+ .../view/inspector/WindowInspector.java       |  8 +-
+ .../textclassifier/ConversationActions.java   | 11 ++-
+ core/java/android/widget/AbsSeekBar.java      | 10 ++-
+ core/java/android/widget/RemoteViews.java     | 34 +++++++--
+ .../android/internal/app/ActionBarImpl.java   | 12 +++
+ graphics/java/android/graphics/Canvas.java    | 16 +++-
+ .../java/android/graphics/SurfaceTexture.java | 18 ++++-
+ media/java/android/media/AudioManager.java    | 10 ++-
+ media/java/android/media/MediaRouter.java     |  4 +-
+ .../android/telephony/TelephonyManager.java   | 18 ++++-
+ wifi/java/android/net/wifi/WifiInfo.java      | 12 ++-
+ 27 files changed, 375 insertions(+), 75 deletions(-)
+
+diff --git a/core/java/android/app/Instrumentation.java b/core/java/android/app/Instrumentation.java
+index 1677dcbb..4e570510 100644
+--- a/core/java/android/app/Instrumentation.java
++++ b/core/java/android/app/Instrumentation.java
+@@ -1896,10 +1896,14 @@ public class Instrumentation {
+      */
+     public void addResults(android.os.Bundle p0) {  }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat]: as Android 10 (onCreate with the saved state). shortcut: the persistable state is dropped,
++     * 4.2.2 has no persistable state.
+      * @hide
+      */
+-    public void callActivityOnCreate(android.app.Activity p0, android.os.Bundle p1, android.os.PersistableBundle p2) {  }
++    public void callActivityOnCreate(android.app.Activity activity, android.os.Bundle icicle,
++            android.os.PersistableBundle persistentState) {
++        callActivityOnCreate(activity, icicle);
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/content/Context.java b/core/java/android/content/Context.java
+index 49592426..2f27b745 100644
+--- a/core/java/android/content/Context.java
++++ b/core/java/android/content/Context.java
+@@ -2941,10 +2941,18 @@ public abstract class Context {
+      */
+     public android.content.Context createContextForSplit(String p0) throws android.content.pm.PackageManager.NameNotFoundException { return this; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr compat (API 24): deletes the preferences file and its backup, as Android 10 does.
+      * @hide
+      */
+-    public boolean deleteSharedPreferences(String p0) { return false; }
++    public boolean deleteSharedPreferences(String name) {
++        // shortcut: the in-memory SharedPreferences cache in ContextImpl (android.app, not edited here) is not evicted,
++        // so getSharedPreferences(name) in this process keeps the old values until restart; upgrade with ContextImpl
++        java.io.File prefs = getSharedPrefsFile(name);
++        java.io.File backup = new java.io.File(prefs.getPath() + ".bak");
++        prefs.delete();
++        backup.delete();
++        return !(prefs.exists() || backup.exists());
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/content/pm/ShortcutManager.java b/core/java/android/content/pm/ShortcutManager.java
+index 9a2195e4..c959e032 100644
+--- a/core/java/android/content/pm/ShortcutManager.java
++++ b/core/java/android/content/pm/ShortcutManager.java
+@@ -27,7 +27,8 @@ import java.util.List;
+ public class ShortcutManager {
+     private static final String TAG = "ShortcutManager";
+     private static final String ACTION_INSTALL_SHORTCUT = "com.android.launcher.action.INSTALL_SHORTCUT";
+-    private static final int MAX_PER_ACTIVITY = 4;
++    // Android 10's default max_shortcuts (ShortcutService.DEFAULT_MAX_SHORTCUTS_PER_APP)
++    private static final int MAX_PER_ACTIVITY = 10;
+     private static final LinkedHashMap<String, ShortcutInfo> sDynamic = new LinkedHashMap<String, ShortcutInfo>();
+     private static final LinkedHashMap<String, ShortcutInfo> sPinned = new LinkedHashMap<String, ShortcutInfo>();
+     private final Context mContext;
+diff --git a/core/java/android/graphics/RenderNode.java b/core/java/android/graphics/RenderNode.java
+index b69d800d..19456bb7 100644
+--- a/core/java/android/graphics/RenderNode.java
++++ b/core/java/android/graphics/RenderNode.java
+@@ -1,9 +1,10 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/* Licensed under the Apache License, Version 2.0. */
+ 
+ package android.graphics;
+ 
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [compat]: Android API class added after 4.2.2. Recording draws into a bitmap (not a display list);
++ * Canvas.drawRenderNode draws that bitmap.
+  * @hide
+  */
+ public final class RenderNode {
+@@ -29,11 +30,37 @@ public final class RenderNode {
+     private android.graphics.Rect mClipRect;
+     private boolean mProjectBackwards = false;
+     private boolean mProjectionReceiver = false;
++    // jbr [compat]: the content recorded by beginRecording(), drawn by Canvas.drawRenderNode()
++    private android.graphics.Bitmap mJbrRecorded;
+     public RenderNode(String p0) { mName = p0; }
+-    public android.graphics.RecordingCanvas beginRecording(int p0, int p1) { return null; }
+-    public android.graphics.RecordingCanvas beginRecording() { return null; }
++    /**
++     * jbr [compat]: records by drawing into a software bitmap of this size (shortcut: not a display list).
++     * @hide
++     */
++    public android.graphics.RecordingCanvas beginRecording(int width, int height) {
++        if (mJbrRecorded != null) {
++            mJbrRecorded.recycle();
++        }
++        mJbrRecorded = android.graphics.Bitmap.createBitmap(Math.max(width, 1), Math.max(height, 1),
++                android.graphics.Bitmap.Config.ARGB_8888);
++        android.graphics.RecordingCanvas canvas = new android.graphics.RecordingCanvas();
++        canvas.setBitmap(mJbrRecorded);
++        return canvas;
++    }
++    /**
++     * jbr [compat]: as beginRecording(width, height) with the node's current size.
++     * @hide
++     */
++    public android.graphics.RecordingCanvas beginRecording() { return beginRecording(getWidth(), getHeight()); }
++    /** jbr [compat]: the bitmap written by the last recording, or null (used by Canvas.drawRenderNode). */
++    android.graphics.Bitmap jbrRecorded() { return mJbrRecorded; }
+     public long computeApproximateMemoryUsage() { return 256L; }
+-    public void discardDisplayList() {  }
++    public void discardDisplayList() {
++        if (mJbrRecorded != null) {
++            mJbrRecorded.recycle();
++            mJbrRecorded = null;
++        }
++    }
+     public void endRecording() {  }
+     public float getAlpha() { return mAlpha; }
+     public int getAmbientShadowColor() { return mAmbientShadowColor; }
+diff --git a/core/java/android/inputmethodservice/InputMethodService.java b/core/java/android/inputmethodservice/InputMethodService.java
+index 3770b869..c6b6eb3f 100644
+--- a/core/java/android/inputmethodservice/InputMethodService.java
++++ b/core/java/android/inputmethodservice/InputMethodService.java
+@@ -2482,16 +2482,22 @@ public class InputMethodService extends AbstractInputMethodService {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void switchInputMethod(String p0, android.view.inputmethod.InputMethodSubtype p1) {  }
++    public void switchInputMethod(String id, android.view.inputmethod.InputMethodSubtype subtype) {
++        mImm.setInputMethodAndSubtype(mToken, id, subtype);
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean switchToNextInputMethod(boolean p0) { return false; }
++    public boolean switchToNextInputMethod(boolean onlyCurrentIme) {
++        return mImm.switchToNextInputMethod(mToken, onlyCurrentIme);
++    }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr compat (API 29): "previous" is the last input method used, as on Android 10.
+      * @hide
+      */
+-    public boolean switchToPreviousInputMethod() { return false; }
++    public boolean switchToPreviousInputMethod() {
++        return mImm.switchToLastInputMethod(mToken);
++    }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/media/browse/MediaBrowser.java b/core/java/android/media/browse/MediaBrowser.java
+index d84d362e..e65044b0 100644
+--- a/core/java/android/media/browse/MediaBrowser.java
++++ b/core/java/android/media/browse/MediaBrowser.java
+@@ -1,4 +1,4 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/* Licensed under the Apache License, Version 2.0. */
+ 
+ package android.media.browse;
+ 
+@@ -50,13 +50,18 @@ public final class MediaBrowser {
+         };
+         public static final int FLAG_BROWSABLE = 1;
+         public static final int FLAG_PLAYABLE = 2;
+-        public MediaItem(android.media.MediaDescription p0, int p1) { }
++        private final android.media.MediaDescription mDescription;
++        private final int mFlags;
++        public MediaItem(android.media.MediaDescription description, int flags) {
++            mDescription = description;
++            mFlags = flags;
++        }
+         public int describeContents() { return 0; }
+-        public android.media.MediaDescription getDescription() { return null; }
+-        public int getFlags() { return 0; }
+-        public String getMediaId() { return null; }
+-        public boolean isBrowsable() { return false; }
+-        public boolean isPlayable() { return false; }
++        public android.media.MediaDescription getDescription() { return mDescription; }
++        public int getFlags() { return mFlags; }
++        public String getMediaId() { return mDescription == null ? null : mDescription.getMediaId(); }
++        public boolean isBrowsable() { return (mFlags & FLAG_BROWSABLE) != 0; }
++        public boolean isPlayable() { return (mFlags & FLAG_PLAYABLE) != 0; }
+         public void writeToParcel(android.os.Parcel p0, int p1) {  }
+     }
+     /**
+diff --git a/core/java/android/net/ConnectivityManager.java b/core/java/android/net/ConnectivityManager.java
+index c5ebee21..461a879f 100644
+--- a/core/java/android/net/ConnectivityManager.java
++++ b/core/java/android/net/ConnectivityManager.java
+@@ -1211,15 +1211,81 @@ public class ConnectivityManager {
+      */
+     public android.net.Network getBoundNetworkForProcess() { return sJbrBoundNetwork; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr compat (API 29): the uid that owns the socket with these endpoints, read from /proc/net.
++     * Returns -1 (Process.INVALID_UID) when no socket matches, as Android 10 does.
+      * @hide
+      */
+-    public int getConnectionOwnerUid(int p0, java.net.InetSocketAddress p1, java.net.InetSocketAddress p2) { return 0; }
++    public int getConnectionOwnerUid(int protocol, java.net.InetSocketAddress local, java.net.InetSocketAddress remote) {
++        String name = protocol == 6 ? "tcp" : protocol == 17 ? "udp" : null;   // IPPROTO_TCP / IPPROTO_UDP
++        if (name == null || local == null || remote == null) return -1;
++        // shortcut: only /proc/net/{tcp,udp} and their 6 variants are read; no connection-owner service on 4.2.2
++        String[] tables = { name, name + "6" };
++        for (String table : tables) {
++            boolean v6 = table.endsWith("6");
++            String l = jbrProcEndpoint(local, v6), r = jbrProcEndpoint(remote, v6);
++            if (l == null || r == null) continue;
++            java.io.BufferedReader in = null;
++            try {
++                in = new java.io.BufferedReader(new java.io.FileReader("/proc/net/" + table));
++                in.readLine();   // column header
++                String line;
++                while ((line = in.readLine()) != null) {
++                    String[] f = line.trim().split("\\s+");
++                    if (f.length > 7 && f[1].equalsIgnoreCase(l) && f[2].equalsIgnoreCase(r)) {
++                        return Integer.parseInt(f[7]);
++                    }
++                }
++            } catch (java.io.IOException e) {
++                // table missing on this kernel: try the next one
++            } catch (NumberFormatException e) {
++                // malformed row: try the next table
++            } finally {
++                if (in != null) {
++                    try { in.close(); } catch (java.io.IOException e) { }
++                }
++            }
++        }
++        return -1;
++    }
++
++    /** Formats an endpoint the way /proc/net writes it: 32-bit words in host (little-endian) order, then the port. */
++    private static String jbrProcEndpoint(java.net.InetSocketAddress a, boolean v6Table) {
++        InetAddress ip = a.getAddress();
++        if (ip == null) return null;
++        byte[] b = ip.getAddress();
++        if (!v6Table) {
++            if (b.length != 4) return null;
++        } else if (b.length == 4) {   // IPv4 sockets appear in the tcp6/udp6 tables as ::ffff:a.b.c.d
++            byte[] m = new byte[16];
++            m[10] = (byte) 0xFF; m[11] = (byte) 0xFF;
++            System.arraycopy(b, 0, m, 12, 4);
++            b = m;
++        }
++        StringBuilder sb = new StringBuilder();
++        for (int w = 0; w < b.length; w += 4) {
++            for (int i = 3; i >= 0; i--) sb.append(String.format("%02X", b[w + i] & 0xFF));
++        }
++        sb.append(String.format(":%04X", a.getPort()));
++        return sb.toString();
++    }
++
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr compat (API 29): the proxy of the default network, as Android 10 reports it. On 4.2.2 this is the
++     * proxy from {@link #getProxy()}, which already includes the global proxy when one is set.
+      * @hide
+      */
+-    public android.net.ProxyInfo getDefaultProxy() { return null; }
++    public android.net.ProxyInfo getDefaultProxy() {
++        ProxyProperties p = getProxy();
++        if (p == null || p.getHost() == null || p.getHost().length() == 0) return null;
++        java.util.List<String> excl = new java.util.ArrayList<String>();
++        String ex = p.getExclusionList();
++        if (ex != null) {
++            for (String s : ex.split(",")) {
++                if (s.trim().length() > 0) excl.add(s.trim());
++            }
++        }
++        return ProxyInfo.buildDirectProxy(p.getHost(), p.getPort(), excl);
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/os/UserManager.java b/core/java/android/os/UserManager.java
+index 97f60c2e..6727e5ce 100644
+--- a/core/java/android/os/UserManager.java
++++ b/core/java/android/os/UserManager.java
+@@ -469,7 +469,11 @@ public class UserManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public long getUserCreationTime(android.os.UserHandle p0) { return 0; }
++    public long getUserCreationTime(android.os.UserHandle userHandle) {
++        // shortcut: an unknown user reports 0 here; Android 10 throws for it
++        android.content.pm.UserInfo info = getUserInfo(userHandle.getIdentifier());
++        return info == null ? 0 : info.creationTime;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/view/InputDevice.java b/core/java/android/view/InputDevice.java
+index 1aef7c3a..f1d17aca 100755
+--- a/core/java/android/view/InputDevice.java
++++ b/core/java/android/view/InputDevice.java
+@@ -911,10 +911,10 @@ public final class InputDevice implements Parcelable {
+      */
+     public boolean isEnabled() { return false; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat]: true when every bit of the source is in this device's source mask, as Android 10 does.
+      * @hide
+      */
+-    public boolean supportsSource(int p0) { return false; }
++    public boolean supportsSource(int source) { return (mSources & source) == source; }
+     /**
+      * @hide
+      */
+diff --git a/core/java/android/view/View.java b/core/java/android/view/View.java
+index 99fa1c7e..d8d190ec 100644
+--- a/core/java/android/view/View.java
++++ b/core/java/android/view/View.java
+@@ -18894,10 +18894,13 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+      */
+     public void cancelDragAndDrop() {  }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat]: cancels a pending click and long press; ViewGroup forwards the call to its children.
+      * @hide
+      */
+-    public void cancelPendingInputEvents() {  }
++    public void cancelPendingInputEvents() {
++        removePerformClickCallback();
++        cancelLongPress();
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/view/ViewGroup.java b/core/java/android/view/ViewGroup.java
+index 65ab12aa..e24ca53c 100644
+--- a/core/java/android/view/ViewGroup.java
++++ b/core/java/android/view/ViewGroup.java
+@@ -6443,10 +6443,25 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager
+ 
+     // jbr-stubgen begin
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat]: the public form delegates to the protected child-count form, as in Android 10.
++     * @hide
++     */
++    public int getChildDrawingOrder(int drawingPosition) {
++        return getChildDrawingOrder(getChildCount(), drawingPosition);
++    }
++    /**
++     * jbr [compat]: cancels pending input on this group and on every child, as Android 10 does.
+      * @hide
+      */
+-    public int getChildDrawingOrder(int p0) { return 0; }
++    @Override
++    public void cancelPendingInputEvents() {
++        super.cancelPendingInputEvents();
++        final View[] children = mChildren;
++        final int count = mChildrenCount;
++        for (int i = 0; i < count; i++) {
++            children[i].cancelPendingInputEvents();
++        }
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/view/ViewPropertyAnimator.java b/core/java/android/view/ViewPropertyAnimator.java
+index 4bc7bfa5..30958efc 100644
+--- a/core/java/android/view/ViewPropertyAnimator.java
++++ b/core/java/android/view/ViewPropertyAnimator.java
+@@ -136,6 +136,9 @@ public class ViewPropertyAnimator {
+     private static final int X              = 0x0080;
+     private static final int Y              = 0x0100;
+     private static final int ALPHA          = 0x0200;
++    // jbr [compat API 21]: Z is stored by View (setTranslationZ/setZ). shortcut: not drawn, as 4.2.2 has no elevation or shadow
++    private static final int TRANSLATION_Z  = 0x0400;
++    private static final int Z              = 0x0800;
+ 
+     private static final int TRANSFORM_MASK = TRANSLATION_X | TRANSLATION_Y | SCALE_X | SCALE_Y |
+             ROTATION | ROTATION_X | ROTATION_Y | X | Y;
+@@ -901,6 +904,12 @@ public class ViewPropertyAnimator {
+                 info.mAlpha = value;
+                 if (displayList != null) displayList.setAlpha(value);
+                 break;
++            case TRANSLATION_Z:
++                mView.setTranslationZ(value);
++                break;
++            case Z:
++                mView.setZ(value);
++                break;
+         }
+     }
+ 
+@@ -933,6 +942,10 @@ public class ViewPropertyAnimator {
+                 return mView.mTop + info.mTranslationY;
+             case ALPHA:
+                 return info.mAlpha;
++            case TRANSLATION_Z:
++                return mView.getTranslationZ();
++            case Z:
++                return mView.getZ();
+         }
+         return 0;
+     }
+@@ -1122,24 +1135,36 @@ public class ViewPropertyAnimator {
+      */
+     public android.animation.TimeInterpolator getInterpolator() { return mInterpolatorSet ? mInterpolator : null; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat]: as Android 10, animates the translationZ value (stored, not drawn).
+      * @hide
+      */
+-    public android.view.ViewPropertyAnimator translationZ(float p0) { return this; }
++    public android.view.ViewPropertyAnimator translationZ(float value) {
++        animateProperty(TRANSLATION_Z, value);
++        return this;
++    }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat]: as Android 10, animates the translationZ value (stored, not drawn).
+      * @hide
+      */
+-    public android.view.ViewPropertyAnimator translationZBy(float p0) { return this; }
++    public android.view.ViewPropertyAnimator translationZBy(float value) {
++        animatePropertyBy(TRANSLATION_Z, value);
++        return this;
++    }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat]: as Android 10, animates the Z value (elevation + translationZ; stored, not drawn).
+      * @hide
+      */
+-    public android.view.ViewPropertyAnimator z(float p0) { return this; }
++    public android.view.ViewPropertyAnimator z(float value) {
++        animateProperty(Z, value);
++        return this;
++    }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat]: as Android 10, animates the Z value by an offset (stored, not drawn).
+      * @hide
+      */
+-    public android.view.ViewPropertyAnimator zBy(float p0) { return this; }
++    public android.view.ViewPropertyAnimator zBy(float value) {
++        animatePropertyBy(Z, value);
++        return this;
++    }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/view/WindowManagerGlobal.java b/core/java/android/view/WindowManagerGlobal.java
+index e8945aa4..4fb0c33f 100644
+--- a/core/java/android/view/WindowManagerGlobal.java
++++ b/core/java/android/view/WindowManagerGlobal.java
+@@ -385,6 +385,24 @@ public final class WindowManagerGlobal {
+         return -1;
+     }
+ 
++    /**
++     * jbr [compat]: the root views of every window in this process (source of WindowInspector, as in Android 10).
++     * @hide
++     */
++    public java.util.List<View> getWindowViews() {
++        java.util.ArrayList<View> result = new java.util.ArrayList<View>();
++        synchronized (mLock) {
++            if (mViews != null) {
++                for (View view : mViews) {
++                    if (view != null) {
++                        result.add(view);
++                    }
++                }
++            }
++        }
++        return result;
++    }
++
+     public void startTrimMemory(int level) {
+         if (HardwareRenderer.isAvailable()) {
+             // On low-end gfx devices we trim when memory is moderate;
+diff --git a/core/java/android/view/accessibility/AccessibilityNodeInfo.java b/core/java/android/view/accessibility/AccessibilityNodeInfo.java
+index bc8dc986..95297c5f 100644
+--- a/core/java/android/view/accessibility/AccessibilityNodeInfo.java
++++ b/core/java/android/view/accessibility/AccessibilityNodeInfo.java
+@@ -2434,10 +2434,27 @@ public class AccessibilityNodeInfo implements Parcelable {
+      */
+     public boolean isTextEntryKey() { return mJbrTextEntryKey; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat]: re-reads this node from the window, as Android 10 refresh() does.
++     * shortcut: the 4.2.2 client has no bypass-cache flag, so the whole node cache is cleared first.
+      * @hide
+      */
+-    public boolean refresh() { return false; }
++    public boolean refresh() {
++        enforceSealed();
++        if (!canPerformRequestOverConnection(mSourceNodeId)) {
++            return false;
++        }
++        AccessibilityInteractionClient client = AccessibilityInteractionClient.getInstance();
++        client.clearCache();
++        AccessibilityNodeInfo refreshedInfo = client.findAccessibilityNodeInfoByAccessibilityId(
++                mConnectionId, mWindowId, mSourceNodeId, 0);
++        if (refreshedInfo == null) {
++            return false;
++        }
++        enforceSealed();
++        // not recycled: the client keeps refreshedInfo in its node cache, and init() may share its fields
++        init(refreshedInfo);
++        return true;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/view/accessibility/AccessibilityWindowInfo.java b/core/java/android/view/accessibility/AccessibilityWindowInfo.java
+index c5d2f93a..e3701ec2 100644
+--- a/core/java/android/view/accessibility/AccessibilityWindowInfo.java
++++ b/core/java/android/view/accessibility/AccessibilityWindowInfo.java
+@@ -1,4 +1,4 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/* Licensed under the Apache License, Version 2.0. */
+ 
+ package android.view.accessibility;
+ 
+@@ -19,8 +19,10 @@ public final class AccessibilityWindowInfo implements android.os.Parcelable {
+     public static final int TYPE_SYSTEM = 3;
+     public int describeContents() { return 0; }
+     public android.view.accessibility.AccessibilityNodeInfo getAnchor() { return null; }
+-    public void getBoundsInScreen(android.graphics.Rect p0) {  }
+-    public android.view.accessibility.AccessibilityWindowInfo getChild(int p0) { return this; }
++    // jbr [compat]: this shell never holds bounds or children (no window-info IPC on 4.2.2); Android 10 gives empty bounds
++    // and no child for an unpopulated info (shortcut: null instead of IndexOutOfBoundsException)
++    public void getBoundsInScreen(android.graphics.Rect p0) { p0.setEmpty(); }
++    public android.view.accessibility.AccessibilityWindowInfo getChild(int p0) { return null; }
+     public int getChildCount() { return 0; }
+     public int getId() { return -1; }
+     public int getLayer() { return -1; }
+diff --git a/core/java/android/view/inputmethod/BaseInputConnection.java b/core/java/android/view/inputmethod/BaseInputConnection.java
+index 6c65594e..ab2bf5c2 100644
+--- a/core/java/android/view/inputmethod/BaseInputConnection.java
++++ b/core/java/android/view/inputmethod/BaseInputConnection.java
+@@ -765,10 +765,12 @@ public class BaseInputConnection implements InputConnection {
+ 
+     // jbr-stubgen begin
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat]: as Android 10, ends any composing text when the connection closes.
+      * @hide
+      */
+-    public void closeConnection() {  }
++    public void closeConnection() {
++        finishComposingText();
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/view/inspector/WindowInspector.java b/core/java/android/view/inspector/WindowInspector.java
+index b229ca42..c5effc35 100644
+--- a/core/java/android/view/inspector/WindowInspector.java
++++ b/core/java/android/view/inspector/WindowInspector.java
+@@ -1,11 +1,13 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/* Licensed under the Apache License, Version 2.0. */
+ 
+ package android.view.inspector;
+ 
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [compat]: Android API class added after 4.2.2; the root views come from WindowManagerGlobal.
+  * @hide
+  */
+ public final class WindowInspector {
+-    public static java.util.List<android.view.View> getGlobalWindowViews() { return java.util.Collections.emptyList(); }
++    public static java.util.List<android.view.View> getGlobalWindowViews() {
++        return android.view.WindowManagerGlobal.getInstance().getWindowViews();
++    }
+ }
+diff --git a/core/java/android/view/textclassifier/ConversationActions.java b/core/java/android/view/textclassifier/ConversationActions.java
+index b7f6b7a4..f4ed95b7 100644
+--- a/core/java/android/view/textclassifier/ConversationActions.java
++++ b/core/java/android/view/textclassifier/ConversationActions.java
+@@ -1,4 +1,4 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/* Licensed under the Apache License, Version 2.0. */
+ 
+ package android.view.textclassifier;
+ 
+@@ -83,6 +83,15 @@ public final class ConversationActions implements android.os.Parcelable {
+                 return this;
+             }
+ 
++            /**
++             * jbr [compat]: API 29 method, so apps link. shortcut: the reference time is not kept; only the ML
++             * classifier (absent on 4.2.2) reads it.
++             * @hide
++             */
++            public android.view.textclassifier.ConversationActions.Message.Builder setReferenceTime(java.time.ZonedDateTime referenceTime) {
++                return this;
++            }
++
+             public android.view.textclassifier.ConversationActions.Message build() {
+                 return new Message(mAuthor,
+                         mText == null ? null : new android.text.SpannedString(mText),
+diff --git a/core/java/android/widget/AbsSeekBar.java b/core/java/android/widget/AbsSeekBar.java
+index 85d05144..d7d0a2d4 100644
+--- a/core/java/android/widget/AbsSeekBar.java
++++ b/core/java/android/widget/AbsSeekBar.java
+@@ -672,10 +672,16 @@ public abstract class AbsSeekBar extends ProgressBar {
+      */
+     public android.graphics.PorterDuff.Mode getTickMarkTintMode() { return null; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat]: stores the flag and redraws, as Android 10 does. shortcut: 4.2.2 draws the track without a
++     * thumb gap, so the flag has no visible effect yet.
+      * @hide
+      */
+-    public void setSplitTrack(boolean p0) {  }
++    public void setSplitTrack(boolean splitTrack) {
++        mJbrSplitTrack = splitTrack;
++        invalidate();
++    }
++
++    private boolean mJbrSplitTrack;
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/widget/RemoteViews.java b/core/java/android/widget/RemoteViews.java
+index 0afaf9cb..4c3aa0ce 100644
+--- a/core/java/android/widget/RemoteViews.java
++++ b/core/java/android/widget/RemoteViews.java
+@@ -2481,10 +2481,22 @@ public class RemoteViews implements Parcelable, Filter {
+      * jbr [compat stub]. @hide
+      */
+     public static class RemoteResponse {
++        // jbr [compat]: setOnClickResponse maps these onto the 4.2.2 click setters
++        private android.app.PendingIntent mPendingIntent;
++        private android.content.Intent mFillIntent;
+         public RemoteResponse() { }
+-        public android.widget.RemoteViews.RemoteResponse addSharedElement(int p0, String p1) { return this; }
+-        public static android.widget.RemoteViews.RemoteResponse fromFillInIntent(android.content.Intent p0) { return null; }
+-        public static android.widget.RemoteViews.RemoteResponse fromPendingIntent(android.app.PendingIntent p0) { return null; }
++        /** shortcut: shared elements are not forwarded (no cross-activity scene transitions on 4.2.2) */
++        public android.widget.RemoteViews.RemoteResponse addSharedElement(int viewId, String sharedElementName) { return this; }
++        public static android.widget.RemoteViews.RemoteResponse fromFillInIntent(android.content.Intent fillIntent) {
++            RemoteResponse response = new RemoteResponse();
++            response.mFillIntent = fillIntent;
++            return response;
++        }
++        public static android.widget.RemoteViews.RemoteResponse fromPendingIntent(android.app.PendingIntent pendingIntent) {
++            RemoteResponse response = new RemoteResponse();
++            response.mPendingIntent = pendingIntent;
++            return response;
++        }
+     }
+     // jbr-stubgen-classes end
+ 
+@@ -2500,10 +2512,12 @@ public class RemoteViews implements Parcelable, Filter {
+      */
+     public void setAccessibilityTraversalBefore(int p0, int p1) {  }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat]: as Android 10, sets the chronometer's count-down flag through a reflective boolean action.
+      * @hide
+      */
+-    public void setChronometerCountDown(int p0, boolean p1) {  }
++    public void setChronometerCountDown(int viewId, boolean isCountDown) {
++        setBoolean(viewId, "setCountDown", isCountDown);
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -2520,9 +2534,15 @@ public class RemoteViews implements Parcelable, Filter {
+      */
+     public void setLightBackgroundLayoutId(int p0) {  }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat]: as Android 10, a pending intent response sets the click; a fill-in response sets the fill-in.
+      * @hide
+      */
+-    public void setOnClickResponse(int p0, android.widget.RemoteViews.RemoteResponse p1) {  }
++    public void setOnClickResponse(int viewId, android.widget.RemoteViews.RemoteResponse response) {
++        if (response.mPendingIntent != null) {
++            setOnClickPendingIntent(viewId, response.mPendingIntent);
++        } else if (response.mFillIntent != null) {
++            setOnClickFillInIntent(viewId, response.mFillIntent);
++        }
++    }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/com/android/internal/app/ActionBarImpl.java b/core/java/com/android/internal/app/ActionBarImpl.java
+index a477f98f..26765e17 100644
+--- a/core/java/com/android/internal/app/ActionBarImpl.java
++++ b/core/java/com/android/internal/app/ActionBarImpl.java
+@@ -1209,4 +1209,16 @@ public class ActionBarImpl extends ActionBar {
+     public void setHomeAsUpIndicator(int resId) {
+         setHomeAsUpIndicator(resId != 0 ? getThemedContext().getResources().getDrawable(resId) : null);
+     }
++
++    /**
++     * jbr [compat]: as Android 10, the elevation goes on the bar's container(s). shortcut: 4.2.2 draws no
++     * action-bar shadow, so the value is stored (View.getElevation) but not drawn.
++     */
++    @Override
++    public void setElevation(float elevation) {
++        mContainerView.setElevation(elevation);
++        if (mSplitView != null) {
++            mSplitView.setElevation(elevation);
++        }
++    }
+ }
+diff --git a/graphics/java/android/graphics/Canvas.java b/graphics/java/android/graphics/Canvas.java
+index bdedfc92..787c5c7e 100644
+--- a/graphics/java/android/graphics/Canvas.java
++++ b/graphics/java/android/graphics/Canvas.java
+@@ -1979,10 +1979,22 @@ public class Canvas {
+      */
+     public void drawOval(float p0, float p1, float p2, float p3, android.graphics.Paint p4) { drawOval(new RectF(p0, p1, p2, p3), p4); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat]: draws what RenderNode.beginRecording() recorded, at the node's left/top and with its alpha
++     * (shortcut: no matrix, clip or elevation).
+      * @hide
+      */
+-    public void drawRenderNode(android.graphics.RenderNode p0) {  }
++    public void drawRenderNode(android.graphics.RenderNode renderNode) {
++        android.graphics.Bitmap recorded = renderNode.jbrRecorded();
++        if (recorded == null) {
++            return;
++        }
++        Paint paint = null;
++        if (renderNode.getAlpha() < 1.0f) {
++            paint = new Paint();
++            paint.setAlpha(Math.round(renderNode.getAlpha() * 255.0f));
++        }
++        drawBitmap(recorded, renderNode.getLeft(), renderNode.getTop(), paint);
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/graphics/java/android/graphics/SurfaceTexture.java b/graphics/java/android/graphics/SurfaceTexture.java
+index 64c37d01..41f7589b 100644
+--- a/graphics/java/android/graphics/SurfaceTexture.java
++++ b/graphics/java/android/graphics/SurfaceTexture.java
+@@ -257,9 +257,13 @@ public class SurfaceTexture {
+      * time.
+      */
+     public void release() {
++        mJbrReleased = true;
+         nativeRelease();
+     }
+ 
++    /** jbr [compat]: set by release(); 4.2.2 has no native query for it. */
++    private boolean mJbrReleased;
++
+     protected void finalize() throws Throwable {
+         try {
+             nativeFinalize();
+@@ -367,19 +371,25 @@ public class SurfaceTexture {
+ 
+     // jbr-stubgen begin
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat]: true once release() has been called, as Android 10 reports.
+      * @hide
+      */
+-    public boolean isReleased() { return false; }
++    public boolean isReleased() { return mJbrReleased; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+     public void releaseTexImage() {  }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [compat]: callbacks go to the given handler's looper. shortcut: a null handler keeps the last looper
++     * (Android 10 would fall back to the creating looper), so the change is not undone.
+      * @hide
+      */
+-    public void setOnFrameAvailableListener(android.graphics.SurfaceTexture.OnFrameAvailableListener p0, android.os.Handler p1) {  }
++    public void setOnFrameAvailableListener(OnFrameAvailableListener listener, android.os.Handler handler) {
++        mOnFrameAvailableListener = listener;
++        if (handler != null) {
++            mEventHandler = new EventHandler(handler.getLooper());
++        }
++    }
+     // jbr-stubgen end
+ }
+diff --git a/media/java/android/media/AudioManager.java b/media/java/android/media/AudioManager.java
+index 596600cc..5b9cbdf6 100644
+--- a/media/java/android/media/AudioManager.java
++++ b/media/java/android/media/AudioManager.java
+@@ -2601,10 +2601,16 @@ public class AudioManager {
+      */
+     public int abandonAudioFocusRequest(android.media.AudioFocusRequest p0) { return abandonAudioFocus(p0.getOnAudioFocusChangeListener()); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr compat (API 19): there is no MediaSession on 4.2.2, so the key goes out as the legacy
++     * ACTION_MEDIA_BUTTON broadcast that media-button receivers listen for.
+      * @hide
+      */
+-    public void dispatchMediaKeyEvent(android.view.KeyEvent p0) {  }
++    public void dispatchMediaKeyEvent(android.view.KeyEvent keyEvent) {
++        // shortcut: Android 10 routes to the active session first; here only media-button receivers get it
++        android.content.Intent intent = new android.content.Intent(android.content.Intent.ACTION_MEDIA_BUTTON);
++        intent.putExtra(android.content.Intent.EXTRA_KEY_EVENT, keyEvent);
++        mContext.sendOrderedBroadcast(intent, null);
++    }
+     private static final java.util.concurrent.atomic.AtomicInteger sJbrNextSessionId = new java.util.concurrent.atomic.AtomicInteger(1000);
+     /**
+      * jbr [compat]: unique positive audio session ID.
+diff --git a/media/java/android/media/MediaRouter.java b/media/java/android/media/MediaRouter.java
+index 6a049ca2..3a78d4fa 100644
+--- a/media/java/android/media/MediaRouter.java
++++ b/media/java/android/media/MediaRouter.java
+@@ -2281,6 +2281,8 @@ public class MediaRouter {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.media.MediaRouter.RouteInfo getDefaultRoute() { return null; }
++    public android.media.MediaRouter.RouteInfo getDefaultRoute() {
++        return sStatic == null ? null : sStatic.mDefaultAudioVideo;
++    }
+     // jbr-stubgen end
+ }
+diff --git a/telephony/java/android/telephony/TelephonyManager.java b/telephony/java/android/telephony/TelephonyManager.java
+index 8f8a901c..0974d739 100755
+--- a/telephony/java/android/telephony/TelephonyManager.java
++++ b/telephony/java/android/telephony/TelephonyManager.java
+@@ -1619,12 +1619,24 @@ public class TelephonyManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean isDataEnabled() { return false; }
++    public boolean isDataEnabled() {
++        // jbr compat (API 24): the user's mobile-data switch, as ConnectivityManager stores it on 4.2.2
++        Context app = android.app.ActivityThread.currentApplication();
++        if (app == null) return false;
++        android.net.ConnectivityManager cm =
++                (android.net.ConnectivityManager) app.getSystemService(Context.CONNECTIVITY_SERVICE);
++        return cm != null && cm.getMobileDataEnabled();
++    }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr compat (API 24): reads the data-roaming setting from Settings.Global.
+      * @hide
+      */
+-    public boolean isDataRoamingEnabled() { return false; }
++    public boolean isDataRoamingEnabled() {
++        Context app = android.app.ActivityThread.currentApplication();
++        if (app == null) return false;
++        return android.provider.Settings.Global.getInt(app.getContentResolver(),
++                android.provider.Settings.Global.DATA_ROAMING, 0) != 0;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/wifi/java/android/net/wifi/WifiInfo.java b/wifi/java/android/net/wifi/WifiInfo.java
+index a4df2528..2551899a 100644
+--- a/wifi/java/android/net/wifi/WifiInfo.java
++++ b/wifi/java/android/net/wifi/WifiInfo.java
+@@ -432,11 +432,17 @@ public class WifiInfo implements Parcelable {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int getRxLinkSpeedMbps() { return 0; }
++    public int getRxLinkSpeedMbps() {
++        // shortcut: 4.2.2 reports one link speed (supplicant), used for both directions
++        return getLinkSpeed();
++    }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr compat (API 29): same single link speed as {@link #getRxLinkSpeedMbps()}.
+      * @hide
+      */
+-    public int getTxLinkSpeedMbps() { return 0; }
++    public int getTxLinkSpeedMbps() {
++        // shortcut: same single 4.2.2 link speed as Rx (no separate Tx figure from the supplicant)
++        return getLinkSpeed();
++    }
+     // jbr-stubgen end
+ }
+-- 
+2.56.1
+

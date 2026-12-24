@@ -248,4 +248,13 @@ public final class PlaybackParams implements Parcelable {
         dest.writeFloat(mPitch);
         dest.writeFloat(mSpeed);
     }
+
+    // jbr: the getters throw for a value the app did not set; these return the default, 1.0
+    float jbrSpeed() {
+        return mSpeed;
+    }
+
+    float jbrPitch() {
+        return mPitch;
+    }
 }

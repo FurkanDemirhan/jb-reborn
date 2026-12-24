@@ -1,0 +1,384 @@
+From bdf60037661e70a6b6ac4de78359a450e97ee460 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 24 Dec 2026 00:47:59 +0300
+Subject: [PATCH] RTL auto-mirroring, game rotation vector, keyboard shortcuts
+ helper, old downloads (AC166-AC169)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ie5e11bbb602e241c9af3e6e22909c040848e3c09
+---
+ data/etc/android.hardware.bluetooth_le.xml    | 19 +++++++
+ services/sensorservice/Fusion.cpp             | 14 ++++++
+ services/sensorservice/Fusion.h               |  3 ++
+ .../sensorservice/RotationVectorSensor.cpp    | 50 +++++++++++++++++++
+ services/sensorservice/RotationVectorSensor.h | 15 ++++++
+ services/sensorservice/SensorFusion.cpp       | 46 +++++++++++------
+ services/sensorservice/SensorFusion.h         | 14 +++++-
+ services/sensorservice/SensorService.cpp      | 10 +++-
+ 8 files changed, 155 insertions(+), 16 deletions(-)
+ create mode 100644 data/etc/android.hardware.bluetooth_le.xml
+
+diff --git a/data/etc/android.hardware.bluetooth_le.xml b/data/etc/android.hardware.bluetooth_le.xml
+new file mode 100644
+index 0000000..bf5a200
+--- /dev/null
++++ b/data/etc/android.hardware.bluetooth_le.xml
+@@ -0,0 +1,19 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- Copyright (C) 2013 The Android Open Source Project
++
++     Licensed under the Apache License, Version 2.0 (the "License");
++     you may not use this file except in compliance with the License.
++     You may obtain a copy of the License at
++
++          http://www.apache.org/licenses/LICENSE-2.0
++
++     Unless required by applicable law or agreed to in writing, software
++     distributed under the License is distributed on an "AS IS" BASIS,
++     WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++     See the License for the specific language governing permissions and
++     limitations under the License.
++-->
++<!-- Adds the feature indicating support for the Bluetooth Low Energy API -->
++<permissions>
++    <feature name="android.hardware.bluetooth_le" />
++</permissions>
+diff --git a/services/sensorservice/Fusion.cpp b/services/sensorservice/Fusion.cpp
+index b88a647..2e10539 100644
+--- a/services/sensorservice/Fusion.cpp
++++ b/services/sensorservice/Fusion.cpp
+@@ -156,6 +156,7 @@ public:
+ // -----------------------------------------------------------------------
+ 
+ Fusion::Fusion() {
++    mIgnoreMag = false;
+     Phi[0][1] = 0;
+     Phi[1][1] = 1;
+ 
+@@ -249,6 +250,17 @@ bool Fusion::checkInitComplete(int what, const vec3_t& d, float dT) {
+         }
+     }
+ 
++    if (mIgnoreMag && (mInitState & (ACC|GYRO)) == (ACC|GYRO)) {
++        // stand in for the field with any axis that is not (nearly) parallel to gravity
++        const vec3_t up(mData[0] * (1.0f/mCount[0]));
++        vec3_t ref(0.0f);
++        if (up.y < 0.9f && up.y > -0.9f) ref.y = 1;
++        else                             ref.z = -1;
++        mData[1] = ref;
++        mCount[1] = 1;
++        mInitState |= MAG;
++    }
++
+     if (mInitState == (MAG|ACC|GYRO)) {
+         // Average all the values we collected so far
+         mData[0] *= 1.0f/mCount[0];
+@@ -368,6 +380,8 @@ void Fusion::predict(const vec3_t& w, float dT) {
+     const vec4_t q  = x0;
+     const vec3_t b  = x1;
+     const vec3_t we = w - b;
++    // jbr: an exactly still sample divides by zero below and the attitude stays NaN for good
++    if (length_squared(we) < 1e-10f) return;
+     const vec4_t dq = getF(q)*((0.5f*dT)*we);
+     x0 = normalize_quat(q + dq);
+ 
+diff --git a/services/sensorservice/Fusion.h b/services/sensorservice/Fusion.h
+index 7062999..6623947 100644
+--- a/services/sensorservice/Fusion.h
++++ b/services/sensorservice/Fusion.h
+@@ -56,6 +56,8 @@ class Fusion {
+ public:
+     Fusion();
+     void init();
++    // jbr [compat API 18]: game rotation vector, no magnetometer: the heading starts anywhere. Call init() after it.
++    void ignoreMag() { mIgnoreMag = true; }
+     void handleGyro(const vec3_t& w, float dT);
+     status_t handleAcc(const vec3_t& a);
+     status_t handleMag(const vec3_t& m);
+@@ -71,6 +73,7 @@ private:
+     float mGyroRate;
+     vec<vec3_t, 3> mData;
+     size_t mCount[3];
++    bool mIgnoreMag;
+     enum { ACC=0x1, MAG=0x2, GYRO=0x4 };
+     bool checkInitComplete(int, const vec3_t& w, float d = 0);
+     void initFusion(const vec4_t& q0, float dT);
+diff --git a/services/sensorservice/RotationVectorSensor.cpp b/services/sensorservice/RotationVectorSensor.cpp
+index 5ea9568..c7d3812 100644
+--- a/services/sensorservice/RotationVectorSensor.cpp
++++ b/services/sensorservice/RotationVectorSensor.cpp
+@@ -77,6 +77,56 @@ Sensor RotationVectorSensor::getSensor() const {
+ 
+ // ---------------------------------------------------------------------------
+ 
++GameRotationVectorSensor::GameRotationVectorSensor()
++    : mSensorDevice(SensorDevice::getInstance()),
++      mSensorFusion(SensorFusion::getInstance())
++{
++}
++
++bool GameRotationVectorSensor::process(sensors_event_t* outEvent,
++        const sensors_event_t& event)
++{
++    if (event.type == SENSOR_TYPE_ACCELEROMETER) {
++        if (mSensorFusion.hasGameEstimate()) {
++            const vec4_t q(mSensorFusion.getGameAttitude());
++            *outEvent = event;
++            outEvent->data[0] = q.x;
++            outEvent->data[1] = q.y;
++            outEvent->data[2] = q.z;
++            outEvent->data[3] = q.w;
++            outEvent->sensor = '_grv';
++            outEvent->type = SENSOR_TYPE_GAME_ROTATION_VECTOR;
++            return true;
++        }
++    }
++    return false;
++}
++
++status_t GameRotationVectorSensor::activate(void* ident, bool enabled) {
++    return mSensorFusion.activate(this, enabled, true);
++}
++
++status_t GameRotationVectorSensor::setDelay(void* ident, int handle, int64_t ns) {
++    return mSensorFusion.setDelay(this, ns);
++}
++
++Sensor GameRotationVectorSensor::getSensor() const {
++    sensor_t hwSensor;
++    hwSensor.name       = "Game Rotation Vector Sensor";
++    hwSensor.vendor     = "Google Inc.";
++    hwSensor.version    = 1;
++    hwSensor.handle     = '_grv';
++    hwSensor.type       = SENSOR_TYPE_GAME_ROTATION_VECTOR;
++    hwSensor.maxRange   = 1;
++    hwSensor.resolution = 1.0f / (1<<24);
++    hwSensor.power      = mSensorFusion.getGamePowerUsage();
++    hwSensor.minDelay   = mSensorFusion.getMinDelay();
++    Sensor sensor(&hwSensor);
++    return sensor;
++}
++
++// ---------------------------------------------------------------------------
++
+ GyroDriftSensor::GyroDriftSensor()
+     : mSensorDevice(SensorDevice::getInstance()),
+       mSensorFusion(SensorFusion::getInstance())
+diff --git a/services/sensorservice/RotationVectorSensor.h b/services/sensorservice/RotationVectorSensor.h
+index bb97fe1..725fec4 100644
+--- a/services/sensorservice/RotationVectorSensor.h
++++ b/services/sensorservice/RotationVectorSensor.h
+@@ -46,6 +46,21 @@ public:
+     virtual bool isVirtual() const { return true; }
+ };
+ 
++// jbr [compat API 18]: rotation vector from accelerometer and gyroscope only
++class GameRotationVectorSensor : public SensorInterface {
++    SensorDevice& mSensorDevice;
++    SensorFusion& mSensorFusion;
++
++public:
++    GameRotationVectorSensor();
++    virtual bool process(sensors_event_t* outEvent,
++            const sensors_event_t& event);
++    virtual status_t activate(void* ident, bool enabled);
++    virtual status_t setDelay(void* ident, int handle, int64_t ns);
++    virtual Sensor getSensor() const;
++    virtual bool isVirtual() const { return true; }
++};
++
+ class GyroDriftSensor : public SensorInterface {
+     SensorDevice& mSensorDevice;
+     SensorFusion& mSensorFusion;
+diff --git a/services/sensorservice/SensorFusion.cpp b/services/sensorservice/SensorFusion.cpp
+index d23906d..73f5e6e 100644
+--- a/services/sensorservice/SensorFusion.cpp
++++ b/services/sensorservice/SensorFusion.cpp
+@@ -46,6 +46,8 @@ SensorFusion::SensorFusion()
+             }
+         }
+         mFusion.init();
++        mGameFusion.ignoreMag();
++        mGameFusion.init();
+     }
+ }
+ 
+@@ -60,46 +62,55 @@ void SensorFusion::process(const sensors_event_t& event) {
+             }
+         }
+         mGyroTime = event.timestamp;
+-        mFusion.handleGyro(vec3_t(event.data), 1.0f/mGyroRate);
++        if (mClients.size()) mFusion.handleGyro(vec3_t(event.data), 1.0f/mGyroRate);
++        if (mGameClients.size()) mGameFusion.handleGyro(vec3_t(event.data), 1.0f/mGyroRate);
+     } else if (event.type == SENSOR_TYPE_MAGNETIC_FIELD) {
+         const vec3_t mag(event.data);
+-        mFusion.handleMag(mag);
++        if (mClients.size()) mFusion.handleMag(mag);
+     } else if (event.type == SENSOR_TYPE_ACCELEROMETER) {
+         const vec3_t acc(event.data);
+-        mFusion.handleAcc(acc);
+-        mAttitude = mFusion.getAttitude();
++        if (mClients.size()) {
++            mFusion.handleAcc(acc);
++            mAttitude = mFusion.getAttitude();
++        }
++        if (mGameClients.size()) mGameFusion.handleAcc(acc);
+     }
+ }
+ 
+ template <typename T> inline T min(T a, T b) { return a<b ? a : b; }
+ template <typename T> inline T max(T a, T b) { return a>b ? a : b; }
+ 
+-status_t SensorFusion::activate(void* ident, bool enabled) {
++status_t SensorFusion::activate(void* ident, bool enabled, bool game) {
+ 
+     ALOGD_IF(DEBUG_CONNECTIONS,
+-            "SensorFusion::activate(ident=%p, enabled=%d)",
+-            ident, enabled);
++            "SensorFusion::activate(ident=%p, enabled=%d, game=%d)",
++            ident, enabled, game);
+ 
+-    const ssize_t idx = mClients.indexOf(ident);
++    SortedVector<void*>& clients(game ? mGameClients : mClients);
++    const ssize_t idx = clients.indexOf(ident);
+     if (enabled) {
+         if (idx < 0) {
+-            mClients.add(ident);
++            if (clients.size() == 0) {
++                // this filter was not fed: start over
++                if (game) mGameFusion.init();
++                else      mFusion.init();
++            }
++            clients.add(ident);
+         }
+     } else {
+         if (idx >= 0) {
+-            mClients.removeItemsAt(idx);
++            clients.removeItemsAt(idx);
+         }
+     }
+ 
+     mSensorDevice.activate(ident, mAcc.getHandle(), enabled);
+-    mSensorDevice.activate(ident, mMag.getHandle(), enabled);
++    if (!game) mSensorDevice.activate(ident, mMag.getHandle(), enabled);
+     mSensorDevice.activate(ident, mGyro.getHandle(), enabled);
+ 
+-    const bool newState = mClients.size() != 0;
++    const bool newState = mClients.size() != 0 || mGameClients.size() != 0;
+     if (newState != mEnabled) {
+         mEnabled = newState;
+         if (newState) {
+-            mFusion.init();
+             mGyroTime = 0;
+         }
+     }
+@@ -108,7 +119,9 @@ status_t SensorFusion::activate(void* ident, bool enabled) {
+ 
+ status_t SensorFusion::setDelay(void* ident, int64_t ns) {
+     mSensorDevice.setDelay(ident, mAcc.getHandle(), ns);
+-    mSensorDevice.setDelay(ident, mMag.getHandle(), ms2ns(20));
++    if (mClients.indexOf(ident) >= 0) {   // the game filter does not use the magnetometer
++        mSensorDevice.setDelay(ident, mMag.getHandle(), ms2ns(20));
++    }
+     mSensorDevice.setDelay(ident, mGyro.getHandle(), mTargetDelayNs);
+     return NO_ERROR;
+ }
+@@ -142,6 +155,11 @@ void SensorFusion::dump(String8& result, char* buffer, size_t SIZE) {
+             fusion.getBias().y,
+             fusion.getBias().z);
+     result.append(buffer);
++    snprintf(buffer, SIZE, "6-axis game fusion (%d clients), q=< %g, %g, %g, %g >\n",
++            mGameClients.size(),
++            mGameFusion.getAttitude().x, mGameFusion.getAttitude().y,
++            mGameFusion.getAttitude().z, mGameFusion.getAttitude().w);
++    result.append(buffer);
+ }
+ 
+ // ---------------------------------------------------------------------------
+diff --git a/services/sensorservice/SensorFusion.h b/services/sensorservice/SensorFusion.h
+index 4c99bcb..1e55194 100644
+--- a/services/sensorservice/SensorFusion.h
++++ b/services/sensorservice/SensorFusion.h
+@@ -28,6 +28,11 @@
+ 
+ #include "Fusion.h"
+ 
++// jbr [compat API 18]: 4.2.2 hardware/sensors.h does not have it
++#ifndef SENSOR_TYPE_GAME_ROTATION_VECTOR
++#define SENSOR_TYPE_GAME_ROTATION_VECTOR 15
++#endif
++
+ // ---------------------------------------------------------------------------
+ 
+ namespace android {
+@@ -49,6 +54,9 @@ class SensorFusion : public Singleton<SensorFusion> {
+     nsecs_t mGyroTime;
+     vec4_t mAttitude;
+     SortedVector<void*> mClients;
++    // jbr [compat API 18]: second filter without the magnetometer, fed only while it has clients
++    Fusion mGameFusion;
++    SortedVector<void*> mGameClients;
+ 
+     SensorFusion();
+ 
+@@ -62,10 +70,14 @@ public:
+     vec3_t getGyroBias() const { return mFusion.getBias(); }
+     float getEstimatedRate() const { return mGyroRate; }
+ 
+-    status_t activate(void* ident, bool enabled);
++    bool hasGameEstimate() const { return mGameFusion.hasEstimate(); }
++    vec4_t getGameAttitude() const { return mGameFusion.getAttitude(); }
++
++    status_t activate(void* ident, bool enabled, bool game = false);
+     status_t setDelay(void* ident, int64_t ns);
+ 
+     float getPowerUsage() const;
++    float getGamePowerUsage() const { return mAcc.getPowerUsage() + mGyro.getPowerUsage(); }
+     int32_t getMinDelay() const;
+ 
+     void dump(String8& result, char* buffer, size_t SIZE);
+diff --git a/services/sensorservice/SensorService.cpp b/services/sensorservice/SensorService.cpp
+index e3dcd02..416cbd0 100644
+--- a/services/sensorservice/SensorService.cpp
++++ b/services/sensorservice/SensorService.cpp
+@@ -80,7 +80,8 @@ void SensorService::onFirstRef()
+             uint32_t virtualSensorsNeeds =
+                     (1<<SENSOR_TYPE_GRAVITY) |
+                     (1<<SENSOR_TYPE_LINEAR_ACCELERATION) |
+-                    (1<<SENSOR_TYPE_ROTATION_VECTOR);
++                    (1<<SENSOR_TYPE_ROTATION_VECTOR) |
++                    (1<<SENSOR_TYPE_GAME_ROTATION_VECTOR);
+ 
+             mLastEventSeen.setCapacity(count);
+             for (ssize_t i=0 ; i<count ; i++) {
+@@ -95,6 +96,7 @@ void SensorService::onFirstRef()
+                     case SENSOR_TYPE_GRAVITY:
+                     case SENSOR_TYPE_LINEAR_ACCELERATION:
+                     case SENSOR_TYPE_ROTATION_VECTOR:
++                    case SENSOR_TYPE_GAME_ROTATION_VECTOR:
+                         virtualSensorsNeeds &= ~(1<<list[i].type);
+                         break;
+                 }
+@@ -118,6 +120,11 @@ void SensorService::onFirstRef()
+                 // these are optional
+                 registerVirtualSensor( new OrientationSensor() );
+                 registerVirtualSensor( new CorrectedGyroSensor(list, count) );
++
++                // jbr [compat API 18]: unless the HAL has its own
++                if (virtualSensorsNeeds & (1<<SENSOR_TYPE_GAME_ROTATION_VECTOR)) {
++                    registerVirtualSensor( new GameRotationVectorSensor() );
++                }
+             }
+ 
+             // build the sensor list returned to users
+@@ -144,6 +151,7 @@ void SensorService::onFirstRef()
+                     case SENSOR_TYPE_GRAVITY:
+                     case SENSOR_TYPE_LINEAR_ACCELERATION:
+                     case SENSOR_TYPE_ROTATION_VECTOR:
++                    case SENSOR_TYPE_GAME_ROTATION_VECTOR:
+                         if (strstr(mSensorList[i].getVendor().string(), "Google")) {
+                             mUserSensorListDebug.add(mSensorList[i]);
+                         }
+-- 
+2.56.1
+

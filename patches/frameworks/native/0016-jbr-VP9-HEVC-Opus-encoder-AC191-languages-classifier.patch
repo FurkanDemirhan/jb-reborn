@@ -1,0 +1,224 @@
+From c0f550b0b1aa790cc22a58b9c16f82df6700ee8e Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 24 Dec 2026 16:36:17 +0300
+Subject: [PATCH] jbr: VP9, HEVC, Opus encoder (AC191); languages, classifier,
+ colours, printing (AC195)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Icffee1a0ef7b67d4858c0e9e0573926e442bad79
+---
+ include/media/openmax/OMX_Video.h          |   2 +
+ services/surfaceflinger/SurfaceFlinger.cpp | 119 ++++++++++++++++++++-
+ services/surfaceflinger/SurfaceFlinger.h   |   4 +
+ 3 files changed, 120 insertions(+), 5 deletions(-)
+
+diff --git a/include/media/openmax/OMX_Video.h b/include/media/openmax/OMX_Video.h
+index 4f8485d..c53608d 100644
+--- a/include/media/openmax/OMX_Video.h
++++ b/include/media/openmax/OMX_Video.h
+@@ -86,6 +86,8 @@ typedef enum OMX_VIDEO_CODINGTYPE {
+     OMX_VIDEO_CodingAVC,        /**< H.264/AVC */
+     OMX_VIDEO_CodingMJPEG,      /**< Motion JPEG */
+     OMX_VIDEO_CodingVPX,        /**< Google VPX, formerly known as On2 VP8 */
++    OMX_VIDEO_CodingVP9,        /**< jbr [AC191]: Android 5 values */
++    OMX_VIDEO_CodingHEVC,       /**< jbr [AC191]: ITU H.265 */
+     OMX_VIDEO_CodingKhronosExtensions = 0x6F000000, /**< Reserved region for introducing Khronos Standard Extensions */ 
+     OMX_VIDEO_CodingVendorStartUnused = 0x7F000000, /**< Reserved region for introducing Vendor Extensions */
+     OMX_VIDEO_CodingMax = 0x7FFFFFFF
+diff --git a/services/surfaceflinger/SurfaceFlinger.cpp b/services/surfaceflinger/SurfaceFlinger.cpp
+index df96f1a..4c68318 100644
+--- a/services/surfaceflinger/SurfaceFlinger.cpp
++++ b/services/surfaceflinger/SurfaceFlinger.cpp
+@@ -99,6 +99,10 @@ SurfaceFlinger::SurfaceFlinger()
+         mDebugDisableTransformHint(0),
+         mJbrForceDark(0),
+         mJbrNightLight(0),
++        mJbrColorMode(0),
++        mJbrColorTex(0),
++        mJbrColorTexWidth(0),
++        mJbrColorTexHeight(0),
+         mDebugInSwapBuffers(0),
+         mLastSwapBufferTime(0),
+         mDebugInTransaction(0),
+@@ -953,7 +957,7 @@ void SurfaceFlinger::setUpHWComposer() {
+                         for (size_t i=0 ; cur!=end && i<count ; ++i, ++cur) {
+                             const sp<LayerBase>& layer(currentLayers[i]);
+                             layer->setGeometry(hw, *cur);
+-                            if (mDebugDisableHWC || mDebugRegion || mJbrForceDark || mJbrNightLight) {
++                            if (mDebugDisableHWC || mDebugRegion || mJbrForceDark || mJbrNightLight || mJbrColorMode) {
+                                 cur->setSkip(true);
+                             }
+                         }
+@@ -1511,7 +1515,7 @@ void SurfaceFlinger::doDisplayComposition(const sp<const DisplayDevice>& hw,
+     hw->swapRegion.orSelf(dirtyRegion);
+ 
+     uint32_t flags = hw->getFlags();
+-    if (mJbrForceDark || mJbrNightLight) {
++    if (mJbrForceDark || mJbrNightLight || mJbrColorMode) {
+         // jbr [C106]: force-dark invert quad spans the screen, so compose full bounds cleanly
+         dirtyRegion.set(hw->bounds());
+         hw->swapRegion = dirtyRegion;
+@@ -1654,6 +1658,9 @@ void SurfaceFlinger::doComposeSurfaces(const sp<const DisplayDevice>& hw, const
+     if (hasGlesComposition && CC_UNLIKELY(mJbrForceDark)) {
+         drawJbrForceDarkOverlay(hw);
+     }
++    if (hasGlesComposition && CC_UNLIKELY(mJbrColorMode || mJbrColorTex)) {
++        drawJbrColorMatrix(hw); // jbr [AC195]
++    }
+     if (hasGlesComposition && CC_UNLIKELY(mJbrNightLight)) {
+         drawJbrNightLightOverlay(hw);
+     }
+@@ -1709,6 +1716,105 @@ void SurfaceFlinger::drawJbrNightLightOverlay(const sp<const DisplayDevice>& hw)
+     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+ }
+ 
++// jbr [AC195]: colour correction (Android 5) and greyscale (wind down). Fixed-function GLES has no colour matrix, so the
++// finished frame is copied to a texture and redrawn through two combiner stages: stage 0 gives 0.5 + c/2, stage 1 is
++// DOT3 with 0.5 + row/(2*scale), which is dot(row, c) with negative weights allowed. One pass per output channel.
++void SurfaceFlinger::drawJbrColorMatrix(const sp<const DisplayDevice>& hw)
++{
++    // rows giving R', G', B': Machado 2009 simulation, error moved into the channels still seen
++    static const GLfloat kRows[4][3][3] = {
++        { { 0.2126f, 0.7152f, 0.0722f }, { 0.2126f, 0.7152f, 0.0722f }, { 0.2126f, 0.7152f, 0.0722f } },
++        { { 1.000f, 0.000f, 0.000f }, { 0.479f, 0.477f, 0.044f }, { 0.597f, -0.689f, 1.091f } },
++        { { 1.000f, 0.000f, 0.000f }, { 0.163f, 0.725f, 0.112f }, { 0.455f, -0.645f, 1.191f } },
++        { { 0.741f, -0.407f, 0.666f }, { 0.075f, 0.585f, 0.340f }, { 0.000f, 0.000f, 1.000f } },
++    };
++    const int mode = mJbrColorMode;
++    if (mode < 1 || mode > 4) {
++        glDeleteTextures(1, &mJbrColorTex);
++        mJbrColorTex = 0;
++        return;
++    }
++    const GLsizei w = hw->getWidth();
++    const GLsizei h = hw->getHeight();
++    while (glGetError() != GL_NO_ERROR) {
++    }
++    glActiveTexture(GL_TEXTURE0);
++    glDisable(GL_TEXTURE_EXTERNAL_OES);
++    if (mJbrColorTex == 0 || w > mJbrColorTexWidth || h > mJbrColorTexHeight) {
++        int tw = 1, th = 1;
++        while (tw < w || tw < mJbrColorTexWidth) tw <<= 1;
++        while (th < h || th < mJbrColorTexHeight) th <<= 1;
++        if (mJbrColorTex == 0) glGenTextures(1, &mJbrColorTex);
++        glBindTexture(GL_TEXTURE_2D, mJbrColorTex);
++        glTexParameterx(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++        glTexParameterx(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++        glTexParameterx(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        glTexParameterx(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, tw, th, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL);
++        mJbrColorTexWidth = tw;
++        mJbrColorTexHeight = th;
++    }
++    glBindTexture(GL_TEXTURE_2D, mJbrColorTex);
++    glEnable(GL_TEXTURE_2D);
++    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
++    glMatrixMode(GL_TEXTURE);
++    glLoadIdentity();
++    glMatrixMode(GL_MODELVIEW);
++
++    static const GLfloat kHalf[4] = { 1.0f, 1.0f, 1.0f, 0.5f };
++    glTexEnvx(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
++    glTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, kHalf);
++    glTexEnvx(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_INTERPOLATE);
++    glTexEnvx(GL_TEXTURE_ENV, GL_SRC0_RGB, GL_CONSTANT);
++    glTexEnvx(GL_TEXTURE_ENV, GL_SRC1_RGB, GL_TEXTURE);
++    glTexEnvx(GL_TEXTURE_ENV, GL_SRC2_RGB, GL_CONSTANT);
++    glTexEnvx(GL_TEXTURE_ENV, GL_OPERAND0_RGB, GL_SRC_COLOR);
++    glTexEnvx(GL_TEXTURE_ENV, GL_OPERAND1_RGB, GL_SRC_COLOR);
++    glTexEnvx(GL_TEXTURE_ENV, GL_OPERAND2_RGB, GL_SRC_ALPHA);
++    glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, 1.0f);
++
++    glActiveTexture(GL_TEXTURE1);
++    glBindTexture(GL_TEXTURE_2D, mJbrColorTex); // a unit only runs with a complete texture
++    glEnable(GL_TEXTURE_2D);
++    glTexEnvx(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
++    glTexEnvx(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_DOT3_RGB);
++    glTexEnvx(GL_TEXTURE_ENV, GL_SRC0_RGB, GL_PREVIOUS);
++    glTexEnvx(GL_TEXTURE_ENV, GL_SRC1_RGB, GL_CONSTANT);
++    glTexEnvx(GL_TEXTURE_ENV, GL_OPERAND0_RGB, GL_SRC_COLOR);
++    glTexEnvx(GL_TEXTURE_ENV, GL_OPERAND1_RGB, GL_SRC_COLOR);
++    const GLfloat scale = mode == 1 ? 1.0f : 2.0f; // weights up to 1.2 need the doubled range
++    glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, scale);
++
++    if (glGetError() == GL_NO_ERROR) { // a renderer without combiners shows the frame unchanged
++        const GLfloat u = GLfloat(w) / mJbrColorTexWidth;
++        const GLfloat v = GLfloat(h) / mJbrColorTexHeight;
++        const GLfloat vertices[4][2] = { { 0, 0 }, { 0, h }, { w, h }, { w, 0 } };
++        const GLfloat texCoords[4][2] = { { 0, 0 }, { 0, v }, { u, v }, { u, 0 } };
++        glDisable(GL_BLEND);
++        glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
++        glEnableClientState(GL_TEXTURE_COORD_ARRAY);
++        glTexCoordPointer(2, GL_FLOAT, 0, texCoords);
++        glVertexPointer(2, GL_FLOAT, 0, vertices);
++        const int passes = mode == 1 ? 1 : 3; // greyscale writes one value to all three channels
++        for (int i = 0; i < passes; i++) {
++            GLfloat row[4] = { 0, 0, 0, 1.0f };
++            for (int c = 0; c < 3; c++) {
++                row[c] = 0.5f + kRows[mode - 1][i][c] / (2.0f * scale);
++            }
++            glTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, row);
++            if (passes == 3) glColorMask(i == 0, i == 1, i == 2, GL_FALSE);
++            glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
++        }
++        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
++    }
++    glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, 1.0f);
++    glDisable(GL_TEXTURE_2D);
++    glActiveTexture(GL_TEXTURE0);
++    glTexEnvx(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
++    glDisable(GL_TEXTURE_2D);
++}
++
+ void SurfaceFlinger::drawWormhole(const sp<const DisplayDevice>& hw,
+         const Region& region) const
+ {
+@@ -2586,7 +2692,7 @@ status_t SurfaceFlinger::onTransact(
+     status_t err = BnSurfaceComposer::onTransact(code, data, reply, flags);
+     if (err == UNKNOWN_TRANSACTION || err == PERMISSION_DENIED) {
+         CHECK_INTERFACE(ISurfaceComposer, data, reply);
+-        if (code == 1014 || code == 1015) { // jbr [C106]: opt-in force-dark (1014) and night light (1015) toggles (system_server / root / hardware test)
++        if (code == 1014 || code == 1015 || code == 1016) { // 1016: jbr [AC195] colour matrix mode // jbr [C106]: opt-in force-dark (1014) and night light (1015) toggles (system_server / root / hardware test)
+             IPCThreadState* ipc = IPCThreadState::self();
+             const int uid = ipc->getCallingUid();
+             if (uid != AID_SYSTEM && uid != 0
+@@ -2595,8 +2701,11 @@ status_t SurfaceFlinger::onTransact(
+                         "can't access SurfaceFlinger pid=%d, uid=%d", ipc->getCallingPid(), uid);
+                 return PERMISSION_DENIED;
+             }
+-            const int on = data.readInt32() ? 1 : 0;
+-            if (code == 1014) {
++            const int value = data.readInt32();
++            const int on = value ? 1 : 0;
++            if (code == 1016) {
++                mJbrColorMode = value > 0 && value <= 4 ? value : 0;
++            } else if (code == 1014) {
+                 mJbrForceDark = on;
+             } else {
+                 mJbrNightLight = on;
+diff --git a/services/surfaceflinger/SurfaceFlinger.h b/services/surfaceflinger/SurfaceFlinger.h
+index 3f6354f..5c8a89a 100644
+--- a/services/surfaceflinger/SurfaceFlinger.h
++++ b/services/surfaceflinger/SurfaceFlinger.h
+@@ -373,6 +373,7 @@ private:
+             const Region& region) const;
+     void drawJbrForceDarkOverlay(const sp<const DisplayDevice>& hw) const; // jbr [C106]
+     void drawJbrNightLightOverlay(const sp<const DisplayDevice>& hw) const;
++    void drawJbrColorMatrix(const sp<const DisplayDevice>& hw); // jbr [AC195]
+     GLuint getProtectedTexName() const {
+         return mProtectedTexName;
+     }
+@@ -444,6 +445,9 @@ private:
+     int mDebugDisableTransformHint;
+     int mJbrForceDark; // jbr [C106]
+     int mJbrNightLight;
++    int mJbrColorMode; // jbr [AC195]: 0 off, 1 greyscale, 2 protanomaly, 3 deuteranomaly, 4 tritanomaly
++    GLuint mJbrColorTex; // copy of the finished frame, only while mJbrColorMode is set
++    int mJbrColorTexWidth, mJbrColorTexHeight;
+     volatile nsecs_t mDebugInSwapBuffers;
+     nsecs_t mLastSwapBufferTime;
+     volatile nsecs_t mDebugInTransaction;
+-- 
+2.56.1
+

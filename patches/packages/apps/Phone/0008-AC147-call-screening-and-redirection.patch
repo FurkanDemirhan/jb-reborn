@@ -1,0 +1,942 @@
+From fae48f5a3f52f4d2e94136d2c25c68ec278aa8ee Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 13:18:44 +0300
+Subject: [PATCH] AC147: call screening and redirection
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I69061dd0bebcc8d9a4f70b7e433b739e9d40302a
+---
+ AndroidManifest.xml                           |   3 +
+ res/values/strings.xml                        |   2 +
+ .../android/phone/CallFeaturesSetting.java    |   3 +-
+ src/com/android/phone/CallNotifier.java       |  64 ++++++-
+ src/com/android/phone/CdmaCallOptions.java    |   3 +-
+ src/com/android/phone/CellBroadcastSms.java   |   2 +-
+ src/com/android/phone/DataUsage.java          |   3 +-
+ src/com/android/phone/FdnSetting.java         |   3 +-
+ src/com/android/phone/GsmUmtsCallOptions.java |   3 +-
+ src/com/android/phone/JbrCallRedirect.java    | 158 ++++++++++++++++
+ src/com/android/phone/JbrTelecom.java         | 168 ++++++++++++++----
+ .../android/phone/MobileNetworkSettings.java  |   2 +-
+ src/com/android/phone/NetworkSetting.java     |   3 +-
+ .../phone/NoFragmentPreferenceActivity.java   |  24 +++
+ .../phone/OutgoingCallBroadcaster.java        |  15 ++
+ .../android/phone/RespondViaSmsManager.java   |   3 +-
+ .../TimeConsumingPreferenceActivity.java      |   3 +-
+ src/com/android/phone/sip/SipEditor.java      |   4 +-
+ src/com/android/phone/sip/SipSettings.java    |   3 +-
+ 19 files changed, 406 insertions(+), 63 deletions(-)
+ create mode 100644 src/com/android/phone/JbrCallRedirect.java
+ create mode 100644 src/com/android/phone/NoFragmentPreferenceActivity.java
+
+diff --git a/AndroidManifest.xml b/AndroidManifest.xml
+index cf17a95..07f221e 100644
+--- a/AndroidManifest.xml
++++ b/AndroidManifest.xml
+@@ -97,6 +97,9 @@
+     <permission android:name="android.permission.BIND_SCREENING_SERVICE" android:protectionLevel="signature" />
+     <uses-permission android:name="android.permission.BIND_INCALL_SERVICE" />
+     <uses-permission android:name="android.permission.BIND_SCREENING_SERVICE" />
++    <!-- jbr [compat API 29]: call redirection -->
++    <permission android:name="android.permission.BIND_CALL_REDIRECTION_SERVICE" android:protectionLevel="signature" />
++    <uses-permission android:name="android.permission.BIND_CALL_REDIRECTION_SERVICE" />
+ 
+     <!-- This tells the activity manager to not delay any of our activity
+          start requests, even if they happen immediately after the user
+diff --git a/res/values/strings.xml b/res/values/strings.xml
+index 9972192..89c3d5b 100755
+--- a/res/values/strings.xml
++++ b/res/values/strings.xml
+@@ -1483,4 +1483,6 @@
+     <!-- jbr [compat API 18]: which messaging app sends quick responses -->
+     <string name="jbr_respond_via_sms_app_title">Send quick responses with</string>
+     <string name="jbr_respond_via_sms_app_builtin">Built-in Messaging</string>
++    <!-- jbr [compat API 29]: call redirection -->
++    <string name="jbr_call_cancelled_by">Call cancelled by %s</string>
+ </resources>
+diff --git a/src/com/android/phone/CallFeaturesSetting.java b/src/com/android/phone/CallFeaturesSetting.java
+index ffed7b3..b53693e 100644
+--- a/src/com/android/phone/CallFeaturesSetting.java
++++ b/src/com/android/phone/CallFeaturesSetting.java
+@@ -44,7 +44,6 @@ import android.os.Vibrator;
+ import android.preference.CheckBoxPreference;
+ import android.preference.ListPreference;
+ import android.preference.Preference;
+-import android.preference.PreferenceActivity;
+ import android.preference.PreferenceGroup;
+ import android.preference.PreferenceManager;
+ import android.preference.PreferenceScreen;
+@@ -91,7 +90,7 @@ import java.util.Map;
+  *
+  * @see com.android.phone.MobileNetworkSettings
+  */
+-public class CallFeaturesSetting extends PreferenceActivity
++public class CallFeaturesSetting extends NoFragmentPreferenceActivity
+         implements DialogInterface.OnClickListener,
+         Preference.OnPreferenceChangeListener,
+         EditPhoneNumberPreference.OnDialogClosedListener,
+diff --git a/src/com/android/phone/CallNotifier.java b/src/com/android/phone/CallNotifier.java
+index 02d8b0a..f17e275 100755
+--- a/src/com/android/phone/CallNotifier.java
++++ b/src/com/android/phone/CallNotifier.java
+@@ -164,6 +164,11 @@ public class CallNotifier extends Handler
+     // jbr [compat API 24]: rejected as blocked and not yet logged
+     private final java.util.HashSet<Connection> mJbrBlocked = new java.util.HashSet<Connection>();
+     private static final int JBR_BLOCK_TIMEOUT_MS = 500;
++    // jbr [compat API 29]: held for the screening app, silenced by it, and rejected by it (verdict) but not yet logged
++    private Connection mJbrScreenPending;
++    private Connection mJbrSilenced;
++    private final java.util.HashMap<Connection, Integer> mJbrScreened =
++            new java.util.HashMap<Connection, Integer>();
+ 
+     // ToneGenerator instance for playing SignalInfo tones
+     private ToneGenerator mSignalInfoToneGenerator;
+@@ -260,7 +265,7 @@ public class CallNotifier extends Handler
+ 
+                     if ((pb.getState() == PhoneConstants.State.RINGING)
+                             && (mSilentRingerRequested == false)
+-                            && (mJbrBlockPending == null)) { // jbr: not before the lookup
++                            && (mJbrBlockPending == null) && (mJbrScreenPending == null)) { // jbr: not before
+                         if (DBG) log("RINGING... (PHONE_INCOMING_RING event)");
+                         mRinger.ring();
+                     } else {
+@@ -454,7 +459,7 @@ public class CallNotifier extends Handler
+ 
+         // jbr [compat API 24]: hold the ring until the block list has answered (or timed out)
+         if (!jbrStartBlockCheck(c)) {
+-            jbrPresentIncomingCall(c);
++            jbrScreenThenPresent(c);
+         }
+ 
+         if (VDBG) log("- onNewRingingConnection() done.");
+@@ -521,11 +526,49 @@ public class CallNotifier extends Handler
+         if (blocked) {
+             Log.i(LOG_TAG, "rejecting a call from a blocked number");
+             PhoneUtils.hangupRingingCall(c.getCall());
++        } else {
++            jbrScreenThenPresent(c);
++        }
++    }
++
++    /** jbr [compat API 29]: the ring waits for the call screening app, if the user has one. */
++    private void jbrScreenThenPresent(Connection c) {
++        if (JbrTelecom.screen(c)) {
++            mJbrScreenPending = c;
+         } else {
+             jbrPresentIncomingCall(c);
++            JbrTelecom.refresh();
+         }
+     }
+ 
++    /** jbr [compat API 29]: the screening app's verdict; 0 also when it did not answer in time. Main thread. */
++    void jbrFinishScreening(Connection c, int verdict) {
++        if (mJbrScreenPending != c) return;
++        mJbrScreenPending = null;
++        if (!c.isRinging()) return; // the caller gave up meanwhile
++        if ((verdict & JbrTelecom.REJECT) != 0) {
++            Log.i(LOG_TAG, "call rejected by the screening app");
++            mJbrScreened.put(c, verdict);
++            if (PhoneUtils.hangupRingingCall(c.getCall())) return;
++            mJbrScreened.remove(c);   // could not hang up: better that it rings
++        }
++        if ((verdict & JbrTelecom.SILENCE) != 0) {
++            mJbrSilenced = c;
++            silenceRinger();
++        }
++        jbrPresentIncomingCall(c);
++        JbrTelecom.refresh();
++    }
++
++    boolean jbrIsHeld(Connection c) {
++        return c == mJbrBlockPending || c == mJbrScreenPending;
++    }
++
++    private boolean jbrRingingIsSilenced() {
++        return mJbrSilenced != null
++                && mJbrSilenced == mCM.getFirstActiveRingingCall().getLatestConnection();
++    }
++
+     /** The rest of onNewRingingConnection(): ringer and in-call UI. */
+     private void jbrPresentIncomingCall(Connection c) {
+         // - don't ring for call waiting connections
+@@ -534,7 +577,7 @@ public class CallNotifier extends Handler
+             startIncomingCallQuery(c);
+         } else {
+             if (VDBG) log("- starting call waiting tone...");
+-            if (mCallWaitingTonePlayer == null) {
++            if (mCallWaitingTonePlayer == null && mJbrSilenced != c) { // jbr: screened as silent
+                 mCallWaitingTonePlayer = new InCallTonePlayer(InCallTonePlayer.TONE_CALL_WAITING);
+                 mCallWaitingTonePlayer.start();
+             }
+@@ -740,7 +783,7 @@ public class CallNotifier extends Handler
+ 
+         // Ring, either with the queried ringtone or default one.
+         if (VDBG) log("RINGING... (onCustomRingQueryComplete)");
+-        mRinger.ring();
++        if (!jbrRingingIsSilenced()) mRinger.ring();
+ 
+         // ...and display the incoming call to the user:
+         if (DBG) log("- showing incoming call (custom ring query complete)...");
+@@ -1233,7 +1276,10 @@ public class CallNotifier extends Handler
+                     PhoneNumberUtils.isLocalEmergencyNumber(number, mApplication);
+             // Set the "type" to be displayed in the call log (see constants in CallLog.Calls)
+             final int callLogType;
+-            if (mJbrBlocked.remove(c)) {
++            final Integer jbrScreened = mJbrScreened.remove(c);
++            if (mJbrSilenced == c) mJbrSilenced = null;
++            if (isEmergencyNumber && !c.isIncoming()) JbrTelecom.noteEmergencyCall();
++            if (mJbrBlocked.remove(c) || jbrScreened != null) {
+                 callLogType = 6; // jbr [compat API 24]: CallLog.Calls.BLOCKED_TYPE
+             } else if (c.isIncoming()) {
+                 callLogType = (cause == Connection.DisconnectCause.INCOMING_MISSED ?
+@@ -1282,7 +1328,8 @@ public class CallNotifier extends Handler
+                 // and never log OTASP calls.
+                 final boolean okToLogThisCall =
+                         (!isEmergencyNumber || okToLogEmergencyNumber)
+-                        && !isOtaspNumber;
++                        && !isOtaspNumber
++                        && (jbrScreened == null || (jbrScreened & JbrTelecom.SKIP_LOG) == 0); // jbr
+ 
+                 if (okToLogThisCall) {
+                     CallLogAsync.AddCallArgs args =
+@@ -1293,7 +1340,8 @@ public class CallNotifier extends Handler
+                 }
+             }
+ 
+-            if (callLogType == Calls.MISSED_TYPE) {
++            if (callLogType == Calls.MISSED_TYPE
++                    || (jbrScreened != null && (jbrScreened & JbrTelecom.SKIP_NOTIFICATION) == 0)) { // jbr
+                 // Show the "Missed call" notification.
+                 // (Note we *don't* do this if this was an incoming call that
+                 // the user deliberately rejected.)
+@@ -1422,7 +1470,7 @@ public class CallNotifier extends Handler
+         // for the WAITING state also.  We only allow the ringer for
+         // regular INCOMING calls.
+         if (DBG) log("- ringingCall state: " + ringingCall.getState());
+-        if (ringingCall.getState() == Call.State.INCOMING) {
++        if (ringingCall.getState() == Call.State.INCOMING && !jbrRingingIsSilenced()) {
+             mRinger.ring();
+         }
+     }
+diff --git a/src/com/android/phone/CdmaCallOptions.java b/src/com/android/phone/CdmaCallOptions.java
+index 8eecd27..555f646 100644
+--- a/src/com/android/phone/CdmaCallOptions.java
++++ b/src/com/android/phone/CdmaCallOptions.java
+@@ -26,11 +26,10 @@ import android.os.Handler;
+ import android.os.Message;
+ import android.preference.CheckBoxPreference;
+ import android.preference.Preference;
+-import android.preference.PreferenceActivity;
+ import android.preference.PreferenceScreen;
+ import android.util.Log;
+ 
+-public class CdmaCallOptions extends PreferenceActivity {
++public class CdmaCallOptions extends NoFragmentPreferenceActivity {
+     private static final String LOG_TAG = "CdmaCallOptions";
+     private final boolean DBG = (PhoneGlobals.DBG_LEVEL >= 2);
+ 
+diff --git a/src/com/android/phone/CellBroadcastSms.java b/src/com/android/phone/CellBroadcastSms.java
+index 7428321..60f8f91 100644
+--- a/src/com/android/phone/CellBroadcastSms.java
++++ b/src/com/android/phone/CellBroadcastSms.java
+@@ -35,7 +35,7 @@ import android.util.Log;
+ /**
+  * List of Phone-specific settings screens.
+  */
+-public class CellBroadcastSms extends PreferenceActivity
++public class CellBroadcastSms extends NoFragmentPreferenceActivity
+         implements Preference.OnPreferenceChangeListener{
+     // debug data
+     private static final String LOG_TAG = "CellBroadcastSms";
+diff --git a/src/com/android/phone/DataUsage.java b/src/com/android/phone/DataUsage.java
+index 5ee8d52..0b9514e 100644
+--- a/src/com/android/phone/DataUsage.java
++++ b/src/com/android/phone/DataUsage.java
+@@ -23,7 +23,6 @@ import android.content.Intent;
+ import android.content.IntentFilter;
+ import android.os.Bundle;
+ import android.preference.Preference;
+-import android.preference.PreferenceActivity;
+ import android.preference.PreferenceScreen;
+ import android.net.Uri;
+ import android.net.ThrottleManager;
+@@ -33,7 +32,7 @@ import android.util.Log;
+ /**
+  * Lists the data usage and throttle settings
+  */
+-public class DataUsage extends PreferenceActivity {
++public class DataUsage extends NoFragmentPreferenceActivity {
+ 
+     private Preference mCurrentUsagePref;
+     private Preference mTimeFramePref;
+diff --git a/src/com/android/phone/FdnSetting.java b/src/com/android/phone/FdnSetting.java
+index 283d612..6c1ab84 100644
+--- a/src/com/android/phone/FdnSetting.java
++++ b/src/com/android/phone/FdnSetting.java
+@@ -24,7 +24,6 @@ import android.os.Bundle;
+ import android.os.Handler;
+ import android.os.Message;
+ import android.util.Log;
+-import android.preference.PreferenceActivity;
+ import android.preference.PreferenceScreen;
+ import android.view.MenuItem;
+ import android.view.WindowManager;
+@@ -37,7 +36,7 @@ import com.android.internal.telephony.Phone;
+  * FDN settings UI for the Phone app.
+  * Rewritten to look and behave closer to the other preferences.
+  */
+-public class FdnSetting extends PreferenceActivity
++public class FdnSetting extends NoFragmentPreferenceActivity
+         implements EditPinPreference.OnPinEnteredListener, DialogInterface.OnCancelListener {
+ 
+     private static final String LOG_TAG = PhoneGlobals.LOG_TAG;
+diff --git a/src/com/android/phone/GsmUmtsCallOptions.java b/src/com/android/phone/GsmUmtsCallOptions.java
+index a9a1940..a0cc9cb 100644
+--- a/src/com/android/phone/GsmUmtsCallOptions.java
++++ b/src/com/android/phone/GsmUmtsCallOptions.java
+@@ -19,13 +19,12 @@ package com.android.phone;
+ import android.os.Bundle;
+ import android.preference.CheckBoxPreference;
+ import android.preference.Preference;
+-import android.preference.PreferenceActivity;
+ import android.preference.PreferenceScreen;
+ 
+ import com.android.internal.telephony.Phone;
+ import com.android.internal.telephony.PhoneConstants;
+ 
+-public class GsmUmtsCallOptions extends PreferenceActivity {
++public class GsmUmtsCallOptions extends NoFragmentPreferenceActivity {
+     private static final String LOG_TAG = "GsmUmtsCallOptions";
+     private final boolean DBG = (PhoneGlobals.DBG_LEVEL >= 2);
+ 
+diff --git a/src/com/android/phone/JbrCallRedirect.java b/src/com/android/phone/JbrCallRedirect.java
+new file mode 100644
+index 0000000..f482cb1
+--- /dev/null
++++ b/src/com/android/phone/JbrCallRedirect.java
+@@ -0,0 +1,158 @@
++/* Apache License, Version 2.0. */
++
++package com.android.phone;
++
++import android.content.ComponentName;
++import android.content.Context;
++import android.content.Intent;
++import android.content.ServiceConnection;
++import android.content.pm.PackageManager;
++import android.content.pm.ResolveInfo;
++import android.net.Uri;
++import android.os.Bundle;
++import android.os.Handler;
++import android.os.IBinder;
++import android.os.Message;
++import android.os.Messenger;
++import android.os.RemoteException;
++import android.provider.Settings;
++import android.telephony.PhoneNumberUtils;
++import android.util.Log;
++import android.widget.Toast;
++
++/**
++ * jbr [compat API 29]: asks the call redirection app the user picked (CallRedirectionService) about one
++ * outgoing call. No answer in 5 s, a crash or any failure places the call as dialled. Never for
++ * emergency numbers or MMI codes. Main thread only.
++ */
++final class JbrCallRedirect extends Handler implements ServiceConnection {
++    private static final String TAG = "JbrCallRedirect";
++    private static final int TIMEOUT = 0;
++    private static final int UNMODIFIED = 1;
++    private static final int REDIRECT = 2;
++    private static final int CANCEL = 3;
++    private static JbrCallRedirect sPending;
++
++    private final Context mContext;
++    private final Intent mIntent;
++    private final String mNumber;
++    private final Runnable mPlace;
++    private final String mPackage;
++    private boolean mDone;
++
++    private JbrCallRedirect(Context context, Intent intent, String number, Runnable place, String pkg) {
++        mContext = context;
++        mIntent = intent;
++        mNumber = number;
++        mPlace = place;
++        mPackage = pkg;
++    }
++
++    /** @return true if the redirection app now decides; {@code place} then runs later, unless it cancels. */
++    static boolean start(Context context, Intent intent, String number, Runnable place) {
++        try {
++            if (PhoneUtils.hasPhoneProviderExtras(intent) // already goes through a gateway
++                    || !PhoneUtils.isRoutableViaGateway(number)
++                    || PhoneNumberUtils.isPotentialLocalEmergencyNumber(number, context)) {
++                return false;
++            }
++            final String pkg = Settings.Secure.getString(context.getContentResolver(), "jbr_call_redirection_app");
++            if (pkg == null || pkg.length() == 0) return false;
++            ComponentName component = null;
++            for (ResolveInfo info : context.getPackageManager().queryIntentServices(
++                    new Intent("android.telecom.CallRedirectionService").setPackage(pkg), 0)) {
++                if (info.serviceInfo != null && "android.permission.BIND_CALL_REDIRECTION_SERVICE"
++                        .equals(info.serviceInfo.permission)) {
++                    component = new ComponentName(info.serviceInfo.packageName, info.serviceInfo.name);
++                    break;
++                }
++            }
++            if (component == null) return false;
++            // dialled again while an earlier call was still being decided: only the new one goes out
++            if (sPending != null) sPending.finish(false);
++            final JbrCallRedirect request = new JbrCallRedirect(context, intent, number, place, pkg);
++            if (!context.bindService(new Intent("android.telecom.CallRedirectionService").setComponent(component),
++                    request, Context.BIND_AUTO_CREATE)) {
++                request.unbind();
++                return false;
++            }
++            sPending = request;
++            request.sendEmptyMessageDelayed(TIMEOUT, 5000);
++            return true;
++        } catch (RuntimeException e) {
++            Log.w(TAG, "not redirecting", e);
++            return false;
++        }
++    }
++
++    public void onServiceConnected(ComponentName name, IBinder service) {
++        final Message request = Message.obtain(null, 1);
++        final Bundle data = new Bundle();
++        data.putParcelable("handle", Uri.fromParts("tel", mNumber, null));
++        request.setData(data);
++        request.replyTo = new Messenger(this);
++        try {
++            new Messenger(service).send(request);
++        } catch (RemoteException e) {
++            finish(true);
++        }
++    }
++
++    public void onServiceDisconnected(ComponentName name) {
++        finish(true);
++    }
++
++    @Override
++    public void handleMessage(Message msg) {
++        if (mDone) return;
++        try {
++            if (msg.what == CANCEL) {
++                toast(R.string.jbr_call_cancelled_by);
++                finish(false);
++                return;
++            }
++            // arg1: the app wants the user to confirm, which it was told is not possible: keep the call as dialled
++            if (msg.what == REDIRECT && msg.arg1 == 0) {
++                final Uri gateway = (Uri) msg.getData().getParcelable("gateway");
++                final String target = gateway == null || !"tel".equals(gateway.getScheme()) ? null
++                        : gateway.getSchemeSpecificPart();
++                if (target != null && target.length() > 0
++                        && !PhoneNumberUtils.isPotentialLocalEmergencyNumber(target, mContext)) {
++                    mIntent.putExtra(InCallScreen.EXTRA_GATEWAY_PROVIDER_PACKAGE, mPackage);
++                    mIntent.putExtra(InCallScreen.EXTRA_GATEWAY_URI, gateway.toString());
++                }
++            }
++        } catch (RuntimeException e) {
++            Log.w(TAG, "bad answer, calling as dialled", e);
++        }
++        finish(true);
++    }
++
++    private void toast(int text) {
++        CharSequence label = mPackage;
++        try {
++            final PackageManager pm = mContext.getPackageManager();
++            label = pm.getApplicationLabel(pm.getApplicationInfo(mPackage, 0));
++        } catch (PackageManager.NameNotFoundException e) {
++            // the package name will do
++        }
++        Toast.makeText(mContext, mContext.getString(text, label), Toast.LENGTH_LONG).show();
++    }
++
++    private void unbind() {
++        try {
++            mContext.unbindService(this);
++        } catch (IllegalArgumentException e) {
++            // was not bound
++        }
++    }
++
++    private void finish(boolean place) {
++        if (mDone) return;
++        mDone = true;
++        if (sPending == this) sPending = null;
++        removeCallbacksAndMessages(null);
++        unbind();
++        if (place) mPlace.run();
++    }
++}
+diff --git a/src/com/android/phone/JbrTelecom.java b/src/com/android/phone/JbrTelecom.java
+index 82b51de..dc3197e 100644
+--- a/src/com/android/phone/JbrTelecom.java
++++ b/src/com/android/phone/JbrTelecom.java
+@@ -10,11 +10,15 @@ import android.content.pm.PackageManager;
+ import android.content.pm.ResolveInfo;
+ import android.content.pm.ServiceInfo;
+ import android.net.Uri;
++import android.os.Binder;
+ import android.os.Bundle;
+ import android.os.Handler;
+ import android.os.IBinder;
+ import android.os.Message;
+ import android.os.RemoteException;
++import android.os.SystemClock;
++import android.provider.Settings;
++import android.telephony.PhoneNumberUtils;
+ import android.telecom.CallAudioState;
+ import android.telecom.TelecomManager;
+ import android.util.Log;
+@@ -31,7 +35,8 @@ import java.util.Iterator;
+ import java.util.Map;
+ 
+ /**
+- * Minimal telecom server. Binds the InCallService / CallScreeningService of the default dialer when
++ * Minimal telecom server. Binds the CallScreeningService of the app the user picked for it (else of a
++ * third-party default dialer), the InCallService of the default dialer when
+  * the user made a third-party app the preferred dialer, and the InCallService of system apps that hold
+  * CONTROL_INCALL_EXPERIENCE (call recorders); without either it does nothing. The stock in-call screen
+  * stays in charge of the call (shortcut: it is not suppressed).
+@@ -43,6 +48,14 @@ class JbrTelecom extends Handler {
+     private static final int EVENT_SCREEN_TIMEOUT = 3;
+     private static final int EVENT_ACTION = 4;
+     private static final int SCREEN_TIMEOUT_MS = 5000;
++    // jbr [compat API 29]: verdict bits given to CallNotifier.jbrFinishScreening()
++    static final int REJECT = 1;
++    static final int SILENCE = 2;
++    static final int SKIP_LOG = 4;
++    static final int SKIP_NOTIFICATION = 8;
++    // no screening for this long after an emergency call: that may be them calling back
++    private static final long EMERGENCY_CALLBACK_MS = 60 * 60 * 1000;
++    private static long sLastEmergencyCall = -EMERGENCY_CALLBACK_MS;
+ 
+     private static JbrTelecom sInstance;
+ 
+@@ -53,6 +66,9 @@ class JbrTelecom extends Handler {
+ 
+     private final ArrayList<InCallBinding> mInCall = new ArrayList<InCallBinding>();
+     private ServiceConnection mScreenConnection;
++    private Connection mScreening;   // the ringing call the screening app is deciding about
++    private String mScreenId;
++    private int mScreenUid;
+ 
+     static void init(PhoneGlobals app, CallManager cm) {
+         if (sInstance == null) {
+@@ -74,14 +90,11 @@ class JbrTelecom extends Handler {
+         try {
+             switch (msg.what) {
+                 case EVENT_RINGING:
+-                    screen();
+-                    update();
+-                    break;
+                 case EVENT_CALLS:
+                     update();
+                     break;
+                 case EVENT_SCREEN_TIMEOUT:
+-                    endScreening();
++                    finishScreening(0);
+                     break;
+                 case EVENT_ACTION:
+                     ((Runnable) msg.obj).run();
+@@ -177,6 +190,11 @@ class JbrTelecom extends Handler {
+             final int state = state(c);
+             String id = mIds.get(c);
+             if (state == android.telecom.Call.STATE_NEW) continue;
++            // jbr [compat API 29]: not announced while the block list or the screening app decides
++            if (mApp.notifier.jbrIsHeld(c)) {
++                alive = true;
++                continue;
++            }
+             if (state != android.telecom.Call.STATE_DISCONNECTED) {
+                 alive = true;
+                 if (id == null) {
+@@ -224,6 +242,7 @@ class JbrTelecom extends Handler {
+ 
+     private class InCallBinding implements ServiceConnection {
+         IInCallService service;
++        int uid = -1;
+ 
+         public void onServiceConnected(ComponentName name, IBinder binder) {
+             if (!mInCall.contains(this)) return;
+@@ -263,6 +282,11 @@ class JbrTelecom extends Handler {
+ 
+     private void bindInCall(ComponentName component) {
+         final InCallBinding binding = new InCallBinding();
++        try {
++            binding.uid = mApp.getPackageManager().getApplicationInfo(component.getPackageName(), 0).uid;
++        } catch (PackageManager.NameNotFoundException e) {
++            return;
++        }
+         mInCall.add(binding);
+         try {
+             if (mApp.bindService(new Intent("android.telecom.InCallService").setComponent(component),
+@@ -291,30 +315,74 @@ class JbrTelecom extends Handler {
+         mInCall.clear();
+     }
+ 
+-    private void screen() {
+-        final String pkg = dialer();
+-        final ComponentName component = pkg == null ? null : find(pkg,
+-                "android.telecom.CallScreeningService", "android.permission.BIND_SCREENING_SERVICE");
+-        if (component == null || mScreenConnection != null) return;
+-        final Call ringing = mCM.getFirstActiveRingingCall();
+-        final Connection c = ringing == null ? null : ringing.getLatestConnection();
+-        if (c == null) return;
+-        String id = mIds.get(c);
+-        if (id == null) {
+-            id = "jbr" + (++mNextId);
+-            mIds.put(c, id);
+-        }
+-        final Bundle data = snapshot(c, id, android.telecom.Call.STATE_RINGING);
++    static void noteEmergencyCall() {
++        sLastEmergencyCall = SystemClock.elapsedRealtime();
++    }
++
++    /** jbr: a held call may be announced to the InCallServices now. */
++    static void refresh() {
++        if (sInstance != null) sInstance.sendEmptyMessage(EVENT_CALLS);
++    }
++
++    /**
++     * jbr [compat API 29]: true if a screening app now decides about this ringing call;
++     * CallNotifier.jbrFinishScreening() then follows exactly once, within SCREEN_TIMEOUT_MS. Main thread.
++     */
++    static boolean screen(Connection c) {
++        try {
++            return sInstance != null && sInstance.startScreening(c);
++        } catch (RuntimeException e) {
++            Log.e(TAG, "screening not started, ringing", e);
++            if (sInstance != null) sInstance.endScreening();
++            return false;
++        }
++    }
++
++    private ComponentName screeningService() {
++        final String chosen = Settings.Secure.getString(mApp.getContentResolver(), "jbr_call_screening_app");
++        ComponentName service = null;
++        if (chosen != null && chosen.length() > 0) {
++            service = find(chosen, "android.telecom.CallScreeningService", "android.permission.BIND_SCREENING_SERVICE");
++        }
++        final String dialer = service == null ? dialer() : null;
++        if (dialer != null) {
++            service = find(dialer, "android.telecom.CallScreeningService", "android.permission.BIND_SCREENING_SERVICE");
++        }
++        return service;
++    }
++
++    private boolean startScreening(Connection c) {
++        if (mScreening != null) {
++            if (mScreening.isRinging()) return false;   // one at a time: a second caller just rings
++            finishScreening(0);
++        }
++        final String number = c.getAddress();
++        if (SystemClock.elapsedRealtime() - sLastEmergencyCall < EMERGENCY_CALLBACK_MS
++                || PhoneUtils.isPhoneInEcm(c.getCall().getPhone())
++                || (number != null && (PhoneNumberUtils.isEmergencyNumber(number)
++                        || PhoneNumberUtils.isLocalEmergencyNumber(number, mApp)))) {
++            return false;
++        }
++        final ComponentName component = screeningService();
++        if (component == null) return false;
++        try {
++            mScreenUid = mApp.getPackageManager().getApplicationInfo(component.getPackageName(), 0).uid;
++        } catch (PackageManager.NameNotFoundException e) {
++            return false;
++        }
++        mScreenId = "jbr" + (++mNextId);
++        final Bundle data = snapshot(c, mScreenId, android.telecom.Call.STATE_RINGING);
+         mScreenConnection = new ServiceConnection() {
+             public void onServiceConnected(ComponentName name, IBinder service) {
+                 try {
+                     IInCallService.Stub.asInterface(service).screenCall(data, mAdapter);
+                 } catch (RemoteException e) {
+-                    endScreening();
++                    finishIfCurrent(this);
+                 }
+             }
+ 
+             public void onServiceDisconnected(ComponentName name) {
++                finishIfCurrent(this);   // crashed: ring
+             }
+         };
+         boolean bound = false;
+@@ -324,12 +392,29 @@ class JbrTelecom extends Handler {
+         } catch (SecurityException e) {
+             Log.w(TAG, "cannot bind " + component, e);
+         }
++        if (!bound) {
++            endScreening();
++            return false;
++        }
++        mScreening = c;
+         sendEmptyMessageDelayed(EVENT_SCREEN_TIMEOUT, SCREEN_TIMEOUT_MS);
+-        if (!bound) endScreening();
++        return true;
++    }
++
++    private void finishIfCurrent(ServiceConnection connection) {
++        if (connection == mScreenConnection) finishScreening(0);
++    }
++
++    /** Ends the binding and, if a call was waiting for it, hands the verdict to CallNotifier. */
++    private void finishScreening(int verdict) {
++        final Connection c = mScreening;
++        endScreening();
++        if (c != null) mApp.notifier.jbrFinishScreening(c, verdict);
+     }
+ 
+     private void endScreening() {
+         removeMessages(EVENT_SCREEN_TIMEOUT);
++        mScreening = null;
+         if (mScreenConnection != null) {
+             try {
+                 mApp.unbindService(mScreenConnection);
+@@ -361,8 +446,19 @@ class JbrTelecom extends Handler {
+         }
+     }
+ 
+-    private void run(Runnable action) {
+-        sendMessage(obtainMessage(EVENT_ACTION, action));
++    /** From an InCallService only: the screening app gets the same adapter, but may only send its verdict. */
++    private void run(final Runnable action) {
++        final int uid = Binder.getCallingUid();
++        sendMessage(obtainMessage(EVENT_ACTION, new Runnable() {
++            public void run() {
++                for (InCallBinding b : mInCall) {
++                    if (b.uid == uid) {
++                        action.run();
++                        return;
++                    }
++                }
++            }
++        }));
+     }
+ 
+     // Handed only to the services this class binds; calls arrive on binder threads.
+@@ -471,20 +567,24 @@ class JbrTelecom extends Handler {
+ 
+         public void screeningResponse(final String callId, final boolean disallow,
+                 final boolean reject, final boolean silence) {
+-            run(new Runnable() {
++            final int uid = Binder.getCallingUid();
++            sendMessage(obtainMessage(EVENT_ACTION, new Runnable() {
+                 public void run() {
+-                    if (mScreenConnection == null) return;
+-                    final Connection c = byId(callId);
+-                    if (c != null && c.getCall().isRinging()) {
+-                        if (disallow && reject) {
+-                            PhoneUtils.hangupRingingCall(c.getCall());
+-                        } else if (disallow || silence) {
+-                            mApp.notifier.silenceRinger();
+-                        }
++                    // only the screening app, and only for the call it was asked about
++                    if (mScreening == null || uid != mScreenUid || callId == null
++                            || !callId.split("!")[0].equals(mScreenId)) {
++                        return;
+                     }
+-                    endScreening();
++                    int verdict = 0;
++                    if (disallow && reject) {
++                        verdict = REJECT | (callId.contains("!L") ? SKIP_LOG : 0)
++                                | (callId.contains("!N") ? SKIP_NOTIFICATION : 0);
++                    } else if (disallow || silence) {
++                        verdict = SILENCE;
++                    }
++                    finishScreening(verdict);
+                 }
+-            });
++            }));
+         }
+     };
+ }
+diff --git a/src/com/android/phone/MobileNetworkSettings.java b/src/com/android/phone/MobileNetworkSettings.java
+index a81d7c2..2420991 100644
+--- a/src/com/android/phone/MobileNetworkSettings.java
++++ b/src/com/android/phone/MobileNetworkSettings.java
+@@ -55,7 +55,7 @@ import android.view.MenuItem;
+  * Settings app.  It's not part of the "Call settings" hierarchy that's
+  * available from the Phone app (see CallFeaturesSetting for that.)
+  */
+-public class MobileNetworkSettings extends PreferenceActivity
++public class MobileNetworkSettings extends NoFragmentPreferenceActivity
+         implements DialogInterface.OnClickListener,
+         DialogInterface.OnDismissListener, Preference.OnPreferenceChangeListener{
+ 
+diff --git a/src/com/android/phone/NetworkSetting.java b/src/com/android/phone/NetworkSetting.java
+index a11ebab..3e7f99b 100644
+--- a/src/com/android/phone/NetworkSetting.java
++++ b/src/com/android/phone/NetworkSetting.java
+@@ -30,7 +30,6 @@ import android.os.IBinder;
+ import android.os.Message;
+ import android.os.RemoteException;
+ import android.preference.Preference;
+-import android.preference.PreferenceActivity;
+ import android.preference.PreferenceGroup;
+ import android.preference.PreferenceScreen;
+ import android.text.TextUtils;
+@@ -46,7 +45,7 @@ import java.util.List;
+ /**
+  * "Networks" settings UI for the Phone app.
+  */
+-public class NetworkSetting extends PreferenceActivity
++public class NetworkSetting extends NoFragmentPreferenceActivity
+         implements DialogInterface.OnCancelListener {
+ 
+     private static final String LOG_TAG = "phone";
+diff --git a/src/com/android/phone/NoFragmentPreferenceActivity.java b/src/com/android/phone/NoFragmentPreferenceActivity.java
+new file mode 100644
+index 0000000..323c83c
+--- /dev/null
++++ b/src/com/android/phone/NoFragmentPreferenceActivity.java
+@@ -0,0 +1,24 @@
++/* Apache License, Version 2.0. */
++
++package com.android.phone;
++
++import android.os.Bundle;
++import android.preference.PreferenceActivity;
++
++/**
++ * jbr [compat API 19]: base of the phone app's preference screens. None of them shows a fragment, but 4.2
++ * PreferenceActivity instantiates whatever a caller names in ":android:show_fragment".
++ */
++public class NoFragmentPreferenceActivity extends PreferenceActivity {
++    @Override
++    protected void onCreate(Bundle icicle) {
++        // dropped, not only refused: refusing throws, and that would take down the phone process
++        getIntent().removeExtra(EXTRA_SHOW_FRAGMENT);
++        super.onCreate(icicle);
++    }
++
++    @Override
++    protected boolean isValidFragment(String fragmentName) {
++        return false;
++    }
++}
+diff --git a/src/com/android/phone/OutgoingCallBroadcaster.java b/src/com/android/phone/OutgoingCallBroadcaster.java
+index dabffa2..3614a28 100644
+--- a/src/com/android/phone/OutgoingCallBroadcaster.java
++++ b/src/com/android/phone/OutgoingCallBroadcaster.java
+@@ -228,6 +228,21 @@ public class OutgoingCallBroadcaster extends Activity
+             if (VDBG) Log.v(TAG, "- uri: " + uri);
+             if (VDBG) Log.v(TAG, "- actual number to dial: '" + number + "'");
+ 
++            // jbr [compat API 29]: the user's call redirection app may send the call through a gateway or cancel it
++            if (Constants.SCHEME_TEL.equals(uri.getScheme())) {
++                final Context appContext = context.getApplicationContext();
++                final Intent callIntent = intent;
++                final Uri callUri = uri;
++                final String callNumber = number;
++                if (JbrCallRedirect.start(appContext, intent, number, new Runnable() {
++                    public void run() {
++                        startSipCallOptionHandler(appContext, callIntent, callUri, callNumber);
++                    }
++                })) {
++                    return;
++                }
++            }
++
+             startSipCallOptionHandler(context, intent, uri, number);
+         }
+     }
+diff --git a/src/com/android/phone/RespondViaSmsManager.java b/src/com/android/phone/RespondViaSmsManager.java
+index 8be6a06..e4fd74e 100644
+--- a/src/com/android/phone/RespondViaSmsManager.java
++++ b/src/com/android/phone/RespondViaSmsManager.java
+@@ -39,7 +39,6 @@ import android.os.SystemProperties;
+ import android.preference.EditTextPreference;
+ import android.preference.ListPreference;
+ import android.preference.Preference;
+-import android.preference.PreferenceActivity;
+ import android.telephony.PhoneNumberUtils;
+ import android.text.TextUtils;
+ import android.util.Log;
+@@ -438,7 +437,7 @@ public class RespondViaSmsManager {
+      * Settings activity under "Call settings" to let you manage the
+      * canned responses; see respond_via_sms_settings.xml
+      */
+-    public static class Settings extends PreferenceActivity
++    public static class Settings extends NoFragmentPreferenceActivity
+             implements Preference.OnPreferenceChangeListener {
+         @Override
+         protected void onCreate(Bundle icicle) {
+diff --git a/src/com/android/phone/TimeConsumingPreferenceActivity.java b/src/com/android/phone/TimeConsumingPreferenceActivity.java
+index 19c4dda..692fab7 100644
+--- a/src/com/android/phone/TimeConsumingPreferenceActivity.java
++++ b/src/com/android/phone/TimeConsumingPreferenceActivity.java
+@@ -7,7 +7,6 @@ import android.app.Dialog;
+ import android.app.ProgressDialog;
+ import android.content.DialogInterface;
+ import android.preference.Preference;
+-import android.preference.PreferenceActivity;
+ import android.util.Log;
+ import android.view.WindowManager;
+ 
+@@ -20,7 +19,7 @@ interface  TimeConsumingPreferenceListener {
+     public void onException(Preference preference, CommandException exception);
+ }
+ 
+-public class TimeConsumingPreferenceActivity extends PreferenceActivity
++public class TimeConsumingPreferenceActivity extends NoFragmentPreferenceActivity
+                         implements TimeConsumingPreferenceListener,
+                         DialogInterface.OnCancelListener {
+     private static final String LOG_TAG = "TimeConsumingPreferenceActivity";
+diff --git a/src/com/android/phone/sip/SipEditor.java b/src/com/android/phone/sip/SipEditor.java
+index 8145c94..182b964 100644
+--- a/src/com/android/phone/sip/SipEditor.java
++++ b/src/com/android/phone/sip/SipEditor.java
+@@ -16,6 +16,7 @@
+ 
+ package com.android.phone.sip;
+ 
++import com.android.phone.NoFragmentPreferenceActivity;
+ import com.android.internal.telephony.CallManager;
+ import com.android.internal.telephony.Phone;
+ import com.android.internal.telephony.PhoneConstants;
+@@ -33,7 +34,6 @@ import android.preference.CheckBoxPreference;
+ import android.preference.EditTextPreference;
+ import android.preference.ListPreference;
+ import android.preference.Preference;
+-import android.preference.PreferenceActivity;
+ import android.preference.PreferenceGroup;
+ import android.text.TextUtils;
+ import android.util.Log;
+@@ -51,7 +51,7 @@ import java.util.Arrays;
+ /**
+  * The activity class for editing a new or existing SIP profile.
+  */
+-public class SipEditor extends PreferenceActivity
++public class SipEditor extends NoFragmentPreferenceActivity
+         implements Preference.OnPreferenceChangeListener {
+     private static final int MENU_SAVE = Menu.FIRST;
+     private static final int MENU_DISCARD = Menu.FIRST + 1;
+diff --git a/src/com/android/phone/sip/SipSettings.java b/src/com/android/phone/sip/SipSettings.java
+index d58386c..62524b1 100644
+--- a/src/com/android/phone/sip/SipSettings.java
++++ b/src/com/android/phone/sip/SipSettings.java
+@@ -16,6 +16,7 @@
+ 
+ package com.android.phone.sip;
+ 
++import com.android.phone.NoFragmentPreferenceActivity;
+ import com.android.internal.telephony.CallManager;
+ import com.android.internal.telephony.Phone;
+ import com.android.internal.telephony.PhoneConstants;
+@@ -58,7 +59,7 @@ import java.util.Map;
+ /**
+  * The PreferenceActivity class for managing sip profile preferences.
+  */
+-public class SipSettings extends PreferenceActivity {
++public class SipSettings extends NoFragmentPreferenceActivity {
+     public static final String SIP_SHARED_PREFERENCES = "SIP_PREFERENCES";
+ 
+     private static final int MENU_ADD_ACCOUNT = Menu.FIRST;
+-- 
+2.56.1
+

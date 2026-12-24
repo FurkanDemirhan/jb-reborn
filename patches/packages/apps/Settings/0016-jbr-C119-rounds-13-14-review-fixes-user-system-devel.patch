@@ -1,0 +1,377 @@
+From 21d673db0126607f6c4eba218c76d85cbac56cda Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Tue, 22 Dec 2026 19:15:37 +0300
+Subject: [PATCH] jbr [C119]: rounds 13-14: review fixes, user/system/developer
+ features, more APIs, RenderScript, ICU bridge, WebView hosting step 1
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Change-Id: Ib3c96f9a5e41ac84702d73c405bd89b40bdba084
+---
+ AndroidManifest.xml                           |  17 +++
+ src/com/android/settings/JbrFeaturePrefs.java |  35 ++++++
+ .../settings/JbrNotificationAccess.java       | 103 ++++++++++++++++++
+ src/com/android/settings/JbrQsOrder.java      |  65 +++++++++++
+ src/com/android/settings/JbrSettings.java     |  18 ++-
+ .../settings/fuelgauge/PowerUsageSummary.java |   9 ++
+ 6 files changed, 243 insertions(+), 4 deletions(-)
+ create mode 100644 src/com/android/settings/JbrNotificationAccess.java
+ create mode 100644 src/com/android/settings/JbrQsOrder.java
+
+diff --git a/AndroidManifest.xml b/AndroidManifest.xml
+index dfecef4..290fb3a 100644
+--- a/AndroidManifest.xml
++++ b/AndroidManifest.xml
+@@ -109,6 +109,7 @@
+                 <action android:name="android.settings.WIRELESS_SETTINGS" />
+                 <action android:name="android.settings.AIRPLANE_MODE_SETTINGS" />
+                 <action android:name="android.settings.NFC_SETTINGS" />
++                <action android:name="android.settings.panel.action.NFC" />
+                 <category android:name="android.intent.category.DEFAULT" />
+                 <category android:name="android.intent.category.VOICE_LAUNCH" />
+             </intent-filter>
+@@ -129,6 +130,8 @@
+             <intent-filter>
+                 <action android:name="android.intent.action.MAIN" />
+                 <action android:name="android.settings.WIFI_SETTINGS" />
++                <action android:name="android.settings.panel.action.INTERNET_CONNECTIVITY" />
++                <action android:name="android.settings.panel.action.WIFI" />
+                 <category android:name="android.intent.category.DEFAULT" />
+                 <category android:name="android.intent.category.VOICE_LAUNCH" />
+                 <category android:name="com.android.settings.SHORTCUT" />
+@@ -560,6 +563,7 @@
+                 <action android:name="android.intent.action.MAIN" />
+                 <action android:name="com.android.settings.SOUND_SETTINGS" />
+                 <action android:name="android.settings.SOUND_SETTINGS" />
++                <action android:name="android.settings.panel.action.VOLUME" />
+                 <category android:name="android.intent.category.DEFAULT" />
+                 <category android:name="android.intent.category.VOICE_LAUNCH" />
+                 <category android:name="com.android.settings.SHORTCUT" />
+@@ -1536,6 +1540,19 @@
+             </intent-filter>
+         </activity>
+ 
++        <!-- jbr: notification access (API 18) -->
++        <activity android:name="JbrNotificationAccess" android:label="Notification access"
++            android:theme="@android:style/Theme.Holo">
++            <intent-filter>
++                <action android:name="android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS" />
++                <category android:name="android.intent.category.DEFAULT" />
++            </intent-filter>
++        </activity>
++
++        <!-- jbr: order of the chosen Quick Settings tiles -->
++        <activity android:name="JbrQsOrder" android:label="Tile order"
++            android:theme="@android:style/Theme.Holo" />
++
+         <!-- jbr [r12]: confirm device credential for apps (API 21) -->
+         <activity android:name="JbrConfirmCredential" android:label="Confirm your screen lock"
+             android:theme="@android:style/Theme.Translucent.NoTitleBar"
+diff --git a/src/com/android/settings/JbrFeaturePrefs.java b/src/com/android/settings/JbrFeaturePrefs.java
+index 648f6a3..098f976 100644
+--- a/src/com/android/settings/JbrFeaturePrefs.java
++++ b/src/com/android/settings/JbrFeaturePrefs.java
+@@ -67,6 +67,8 @@ final class JbrFeaturePrefs {
+         schedule(c, "jbr_night_light_schedule", "Night Light schedule");
+         displaySize(c);
+         toggle(c, "jbr_battery_percent", "Battery percentage", "Show the charge in percent next to the status bar battery icon.");
++        toggle(c, "jbr_battery_estimate", "Battery time estimate", "Time left, or until full, in Settings > Battery "
++                + "and the Quick Settings battery tile. Appears after the level has changed a couple of times.");
+         toggle(c, "jbr_text_magnifier", "Text magnifier", "Enlarge the text under your finger while you drag a cursor or selection handle.");
+ 
+         c = category("Apps and menus");
+@@ -75,6 +77,24 @@ final class JbrFeaturePrefs {
+         toggle(c, "jbr_power_screenshot", "Screenshot in power menu", "Adds \"Screenshot\" to the menu of the power button.");
+         schedule(c, "jbr_dnd_schedule", "Do not disturb schedule");
+ 
++        c = category("Notification apps");
++        toggle(c, "jbr_alert_rate_limit", "Limit alert sounds", "At most one sound or vibration per second from each app.");
++        Preference access = new Preference(mActivity);
++        access.setTitle("Notification access");
++        access.setSummary("Apps that may read and dismiss your notifications (watches, media controls).");
++        access.setIntent(new Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS"));
++        c.addPreference(access);
++
++        c = category("Background and system");
++        toggle(c, "jbr_app_standby", "App standby", "On battery, apps unused for two days wait with their alarms and syncs.");
++        toggle(c, "jbr_alarm_batching", "Batch app alarms", "Newer apps' inexact alarms wake the phone together.");
++        toggle(c, "jbr_clipboard_focus", "Private clipboard", "Only the app on screen and the keyboard can read what you copied.");
++        toggle(c, "jbr_wifi_random_mac", "Random Wi-Fi address", "A new hardware address each time Wi-Fi is turned on. "
++                + "Networks that filter by address will not recognise the phone.");
++        propToggle(c, "persist.sys.jbr.fast_install", "Fast app installs", "Do not compile apps while installing; they run slower.");
++        propToggle(c, "persist.sys.jbr.low_ram", "Low-memory mode", "Tell apps this is a low-memory device, so they use less.");
++        propToggle(c, "persist.sys.jbr.rescue", "Boot loop rescue", "After five failed starts, start in safe mode.");
++
+         c = category("Reset");
+         action(c, "Reset network settings", "Forget Wi-Fi networks and paired Bluetooth devices, lift the background data limit.",
+                 new Runnable() { public void run() { confirmNetworkReset(); } });
+@@ -106,6 +126,21 @@ final class JbrFeaturePrefs {
+         c.addPreference(p);
+     }
+ 
++    private void propToggle(PreferenceCategory c, final String property, String title, String summary) {
++        CheckBoxPreference p = new CheckBoxPreference(mActivity);
++        p.setTitle(title);
++        p.setSummary(summary);
++        p.setPersistent(false);
++        p.setChecked(SystemProperties.getBoolean(property, false));
++        p.setOnPreferenceChangeListener(new Preference.OnPreferenceChangeListener() {
++            public boolean onPreferenceChange(Preference pref, Object value) {
++                SystemProperties.set(property, Boolean.TRUE.equals(value) ? "1" : "0");
++                return true;
++            }
++        });
++        c.addPreference(p);
++    }
++
+     private interface Choice { void chosen(String value); }
+ 
+     private void list(PreferenceCategory c, String title, final CharSequence[] labels, final CharSequence[] values,
+diff --git a/src/com/android/settings/JbrNotificationAccess.java b/src/com/android/settings/JbrNotificationAccess.java
+new file mode 100644
+index 0000000..8b9805f
+--- /dev/null
++++ b/src/com/android/settings/JbrNotificationAccess.java
+@@ -0,0 +1,103 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package com.android.settings;
++
++import android.app.AlertDialog;
++import android.app.ListActivity;
++import android.content.ComponentName;
++import android.content.DialogInterface;
++import android.content.Intent;
++import android.content.pm.ResolveInfo;
++import android.os.Bundle;
++import android.provider.Settings;
++import android.view.View;
++import android.widget.ArrayAdapter;
++import android.widget.ListView;
++import android.widget.TextView;
++
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.LinkedHashSet;
++import java.util.List;
++import java.util.Set;
++
++/**
++ * jbr: Android 4.3 "Notification access". Nothing is enabled until the user ticks it here; system_server
++ * (JbrNotificationListeners) watches the setting. shortcut: English-only literal strings, as in JbrSettings.
++ */
++public class JbrNotificationAccess extends ListActivity {
++    private static final String SETTING = "enabled_notification_listeners";   // same key as Android, apps read it
++
++    private final List<ComponentName> mServices = new ArrayList<ComponentName>();
++
++    @Override
++    public void onCreate(Bundle savedInstanceState) {
++        super.onCreate(savedInstanceState);
++        getWindow().getDecorView().setFilterTouchesWhenObscured(true);
++        List<String> labels = new ArrayList<String>();
++        for (ResolveInfo r : getPackageManager().queryIntentServices(
++                new Intent("android.service.notification.NotificationListenerService"), 0)) {
++            if (!"android.permission.BIND_NOTIFICATION_LISTENER_SERVICE".equals(r.serviceInfo.permission)) continue;
++            mServices.add(new ComponentName(r.serviceInfo.packageName, r.serviceInfo.name));
++            CharSequence app = r.serviceInfo.applicationInfo.loadLabel(getPackageManager());
++            CharSequence service = r.loadLabel(getPackageManager());
++            labels.add(app.toString().contentEquals(service) ? app.toString() : app + "\n" + service);
++        }
++        TextView empty = new TextView(this);
++        empty.setText("No installed app asks for notification access.");
++        empty.setPadding(24, 24, 24, 24);
++        addContentView(empty, new android.view.ViewGroup.LayoutParams(-1, -2));
++        getListView().setEmptyView(empty);
++        getListView().setChoiceMode(ListView.CHOICE_MODE_MULTIPLE);
++        setListAdapter(new ArrayAdapter<String>(this, android.R.layout.simple_list_item_multiple_choice, labels));
++        Set<ComponentName> enabled = enabled();
++        for (int i = 0; i < mServices.size(); i++) getListView().setItemChecked(i, enabled.contains(mServices.get(i)));
++    }
++
++    private Set<ComponentName> enabled() {
++        Set<ComponentName> set = new LinkedHashSet<ComponentName>();
++        String flat = Settings.Secure.getString(getContentResolver(), SETTING);
++        if (flat != null) {
++            for (String s : Arrays.asList(flat.split(":"))) {
++                ComponentName c = ComponentName.unflattenFromString(s);
++                if (c != null) set.add(c);
++            }
++        }
++        return set;
++    }
++
++    private void save(ComponentName component, boolean on) {
++        Set<ComponentName> set = enabled();
++        if (on) set.add(component); else set.remove(component);
++        StringBuilder flat = new StringBuilder();
++        for (ComponentName c : set) flat.append(flat.length() == 0 ? "" : ":").append(c.flattenToString());
++        Settings.Secure.putString(getContentResolver(), SETTING, flat.toString());
++    }
++
++    @Override
++    protected void onListItemClick(final ListView list, View v, final int position, long id) {
++        final ComponentName component = mServices.get(position);
++        if (!list.isItemChecked(position)) {
++            save(component, false);
++            return;
++        }
++        list.setItemChecked(position, false);   // ticked again only after the confirmation
++        new AlertDialog.Builder(this)
++                .setTitle("Allow notification access?")
++                .setMessage("This app will be able to read all notifications, including message texts and codes, "
++                        + "and to dismiss them.")
++                .setPositiveButton(android.R.string.ok, new DialogInterface.OnClickListener() {
++                    public void onClick(DialogInterface dialog, int which) {
++                        list.setItemChecked(position, true);
++                        save(component, true);
++                    }
++                })
++                .setNegativeButton(android.R.string.cancel, null)
++                .show();
++    }
++}
+diff --git a/src/com/android/settings/JbrQsOrder.java b/src/com/android/settings/JbrQsOrder.java
+new file mode 100644
+index 0000000..209b6ed
+--- /dev/null
++++ b/src/com/android/settings/JbrQsOrder.java
+@@ -0,0 +1,65 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package com.android.settings;
++
++import android.app.ListActivity;
++import android.os.Bundle;
++import android.provider.Settings;
++import android.view.View;
++import android.widget.ArrayAdapter;
++import android.widget.ListView;
++import android.widget.Toast;
++
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.Collections;
++import java.util.List;
++
++/**
++ * jbr: Android 6.0 tile reordering. SystemUI already draws the tiles in the order of Settings.System "jbr_qs_tiles";
++ * a tap here moves a tile up one place. shortcut: no drag handle (4.2 has no drag-sort list widget).
++ */
++public class JbrQsOrder extends ListActivity {
++    private final List<String> mIds = new ArrayList<String>();
++    private ArrayAdapter<String> mAdapter;
++
++    @Override
++    public void onCreate(Bundle savedInstanceState) {
++        super.onCreate(savedInstanceState);
++        String tiles = Settings.System.getString(getContentResolver(), JbrSettings.KEY_QS_TILES);
++        // without a chosen list the panel shows some tiles only while active; saving an order would pin them all
++        if (tiles == null || tiles.trim().length() == 0) {
++            Toast.makeText(this, "Choose the tiles first", Toast.LENGTH_SHORT).show();
++            finish();
++            return;
++        }
++        mIds.addAll(Arrays.asList(tiles.split(",")));
++        mAdapter = new ArrayAdapter<String>(this, android.R.layout.simple_list_item_1);
++        for (String id : mIds) mAdapter.add(label(id));
++        setListAdapter(mAdapter);
++        Toast.makeText(this, "Tap a tile to move it up", Toast.LENGTH_SHORT).show();
++    }
++
++    private static String label(String id) {
++        int i = Arrays.asList(JbrSettings.QS_IDS).indexOf(id);
++        return i < 0 ? id : JbrSettings.QS_LABELS[i];
++    }
++
++    @Override
++    protected void onListItemClick(ListView list, View v, int position, long rowId) {
++        if (position == 0) return;
++        Collections.swap(mIds, position, position - 1);
++        mAdapter.setNotifyOnChange(false);
++        mAdapter.clear();
++        for (String id : mIds) mAdapter.add(label(id));
++        mAdapter.notifyDataSetChanged();
++        StringBuilder sb = new StringBuilder();
++        for (String id : mIds) sb.append(sb.length() == 0 ? "" : ",").append(id);
++        Settings.System.putString(getContentResolver(), JbrSettings.KEY_QS_TILES, sb.toString());
++    }
++}
+diff --git a/src/com/android/settings/JbrSettings.java b/src/com/android/settings/JbrSettings.java
+index 14c255f..567e3b4 100644
+--- a/src/com/android/settings/JbrSettings.java
++++ b/src/com/android/settings/JbrSettings.java
+@@ -47,12 +47,12 @@ public class JbrSettings extends PreferenceFragment implements Preference.OnPref
+ 
+     /** jbr [C50]: Settings.System key read by SystemUI QuickSettings: comma list of tile ids in order; unset = all tiles. */
+     public static final String KEY_QS_TILES = "jbr_qs_tiles";
+-    // ids = the names SystemUI gives its tiles (C50), stock order; shortcut: no drag-to-reorder UI, order is the stock one
++    // ids = the names SystemUI gives its tiles (C50), stock order; the saved list is drawn in its own order (JbrQsOrder)
+     // jbr [C69]: + "time" (the clock tile vanished once a list was saved); a picked tile is always shown (SystemUI C69)
+-    private static final String[] QS_IDS = { "user", "brightness", "time", "settings", "wifi", "rssi", "rotationLock", "battery", "batterysaver",
++    static final String[] QS_IDS = { "user", "brightness", "time", "settings", "wifi", "rssi", "rotationLock", "battery", "batterysaver",
+             "airplane", "flashlight", "dnd", "bluetooth", "alarm", "location", "wifiDisplay", "ime", "bugreport",
+             "nightlight", "invert", "hotspot", "datasaver" };
+-    private static final String[] QS_LABELS = { "User", "Brightness", "Clock", "Settings", "Wi-Fi", "Mobile data", "Auto-rotate",
++    static final String[] QS_LABELS = { "User", "Brightness", "Clock", "Settings", "Wi-Fi", "Mobile data", "Auto-rotate",
+             "Battery", "Battery saver", "Airplane mode", "Flashlight", "Do not disturb", "Bluetooth", "Alarm", "Location", "Wireless display", "Input method", "Bug report",
+             "Night Light", "Invert colors", "Hotspot", "Data saver" };
+     private MultiSelectListPreference mQsTiles;
+@@ -144,6 +144,11 @@ public class JbrSettings extends PreferenceFragment implements Preference.OnPref
+         mQsTiles.setPersistent(false);
+         mQsTiles.setOnPreferenceChangeListener(this);
+         qs.addPreference(mQsTiles);
++        Preference order = new Preference(getActivity());
++        order.setTitle("Tile order");
++        order.setSummary("Move the chosen tiles around.");
++        order.setIntent(new android.content.Intent().setClass(getActivity(), JbrQsOrder.class));
++        qs.addPreference(order);
+ 
+         PreferenceCategory notifs = new PreferenceCategory(getActivity());   // jbr [C107]
+         notifs.setTitle("Notifications");
+@@ -408,7 +413,12 @@ public class JbrSettings extends PreferenceFragment implements Preference.OnPref
+             @SuppressWarnings("unchecked") Set<String> chosen = (Set<String>) newValue;
+             if (chosen.isEmpty()) return false;   // an empty panel is never wanted; keep the old choice
+             StringBuilder sb = new StringBuilder();
+-            for (String id : QS_IDS) if (chosen.contains(id)) sb.append(sb.length() == 0 ? "" : ",").append(id);
++            // keep the user's order (JbrQsOrder); newly ticked tiles go to the end in stock order
++            java.util.LinkedHashSet<String> ordered = new java.util.LinkedHashSet<String>();
++            String old = Settings.System.getString(cr, KEY_QS_TILES);
++            if (old != null) for (String id : old.split(",")) if (chosen.contains(id)) ordered.add(id);
++            for (String id : QS_IDS) if (chosen.contains(id)) ordered.add(id);
++            for (String id : ordered) sb.append(sb.length() == 0 ? "" : ",").append(id);
+             Settings.System.putString(cr, KEY_QS_TILES, sb.toString());
+             return true;
+         }
+diff --git a/src/com/android/settings/fuelgauge/PowerUsageSummary.java b/src/com/android/settings/fuelgauge/PowerUsageSummary.java
+index 0a6e2ab..0eab364 100644
+--- a/src/com/android/settings/fuelgauge/PowerUsageSummary.java
++++ b/src/com/android/settings/fuelgauge/PowerUsageSummary.java
+@@ -128,6 +128,15 @@ public class PowerUsageSummary extends PreferenceFragment implements Runnable {
+                         intent);
+                 String batterySummary = context.getResources().getString(
+                         R.string.power_usage_level_and_status, batteryLevel, batteryStatus);
++                // jbr: estimate written by SystemUI (opt-in, Settings > JB-Reborn)
++                long left = android.provider.Settings.System.getLong(context.getContentResolver(), "jbr_battery_eta", 0)
++                        - android.os.SystemClock.elapsedRealtime();
++                if (left > 60000 && android.provider.Settings.System.getInt(context.getContentResolver(),
++                        "jbr_battery_estimate", 0) == 1) {
++                    boolean plugged = intent.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) != 0;
++                    batterySummary += " (" + (left / 3600000) + " h " + (left / 60000 % 60) + " min "
++                            + (plugged ? "until full)" : "left)");
++                }
+                 mBatteryStatusPref.setTitle(batterySummary);
+             }
+         }
+-- 
+2.56.1
+

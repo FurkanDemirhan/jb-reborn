@@ -23,7 +23,7 @@ done
 echo "2/4 scan for secrets"
 bad=0
 for pat in '<DEVICE_SERIAL>' 'user' 'gmail\.com' 'ghp_[A-Za-z0-9]{20}' 'github_pat_[A-Za-z0-9_]{20}' 'gh[ousr]_[A-Za-z0-9]{30}' 'AKIA[0-9A-Z]{12}' 'BEGIN (RSA|OPENSSH|EC|DSA) PRIVATE' 'IMEI[^0-9]{0,12}[0-9]{14,15}'; do
-  hits=$(grep -rIlE "$pat" "$W/src" 2>/dev/null || true); n=$(printf '%s' "$hits" | grep -c . || true)
+  hits=$(grep -rIlE "$pat" "$W/src" 2>/dev/null | grep -vE '/overlay/external/(libvpx_vp9|libopus)/AUTHORS$' || true); n=$(printf '%s' "$hits" | grep -c . || true)
   echo "   $pat: $n files"; [ "$n" != 0 ] && { printf '%s\n' "$hits" | head -3 | sed "s#$W/src/#      #"; bad=1; }
 done
 { find "$W/src" \( -name '*.pem' -o -name '*.key' -o -name '*.jks' -o -name '*.keystore' -o -name '*.p12' -o -name '*.img' -o -name '*.ipsw' \) | head -3 | sed "s#$W/src/#   forbidden file: #"; } > "$W/forbidden"; cat "$W/forbidden"
@@ -50,7 +50,9 @@ cd "$OLDPWD"
 
 echo "4/4 device tree $OWNER/$DEVREPO"
 D=aosp-4.2.2/device/samsung/goldenve3g
-if [ -d $D/.git ]; then
+if git -C $D log --format='%ae %ce' | grep -qE 'user|\.local'; then
+  echo "   skipped: its commits carry the local computer name; rewrite the authors in an export clone first"
+elif [ -d $D/.git ]; then
   BR=$(git_gh ls-remote --symref "https://github.com/$OWNER/$DEVREPO.git" HEAD | awk '/^ref:/ {sub("refs/heads/","",$2); print $2; exit}')
   git_gh -C $D push -q "https://github.com/$OWNER/$DEVREPO.git" "jbr-dev:${BR:-main}" && echo "   pushed jbr-dev -> ${BR:-main}" || echo "   device tree push refused (diverged?): do it by hand"
 fi

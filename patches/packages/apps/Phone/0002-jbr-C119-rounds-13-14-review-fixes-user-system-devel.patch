@@ -1,0 +1,535 @@
+From 2493d01cf471ea9571a2a297ce868d2ffe9474fa Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Tue, 22 Dec 2026 19:15:37 +0300
+Subject: [PATCH] jbr [C119]: rounds 13-14: review fixes, user/system/developer
+ features, more APIs, RenderScript, ICU bridge, WebView hosting step 1
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Change-Id: I025c9dd8a66c8c3d5b28f5faee41b23afdce6749
+---
+ AndroidManifest.xml                           |   6 +
+ src/com/android/phone/JbrTelecom.java         | 438 ++++++++++++++++++
+ src/com/android/phone/PhoneGlobals.java       |   3 +
+ .../android/phone/PhoneInterfaceManager.java  |   9 +
+ 4 files changed, 456 insertions(+)
+ create mode 100644 src/com/android/phone/JbrTelecom.java
+
+diff --git a/AndroidManifest.xml b/AndroidManifest.xml
+index b2d9733..4b3d5b7 100644
+--- a/AndroidManifest.xml
++++ b/AndroidManifest.xml
+@@ -87,6 +87,12 @@
+     <uses-permission android:name="com.android.smspush.WAPPUSH_MANAGER_BIND" />
+     <uses-permission android:name="android.permission.MANAGE_USERS" />
+ 
++    <!-- jbr: the Phone process is the telecom server (Android 10 names, API 23/24) -->
++    <permission android:name="android.permission.BIND_INCALL_SERVICE" android:protectionLevel="signature" />
++    <permission android:name="android.permission.BIND_SCREENING_SERVICE" android:protectionLevel="signature" />
++    <uses-permission android:name="android.permission.BIND_INCALL_SERVICE" />
++    <uses-permission android:name="android.permission.BIND_SCREENING_SERVICE" />
++
+     <!-- This tells the activity manager to not delay any of our activity
+          start requests, even if they happen immediately after the user
+          presses home. -->
+diff --git a/src/com/android/phone/JbrTelecom.java b/src/com/android/phone/JbrTelecom.java
+new file mode 100644
+index 0000000..a57cc3b
+--- /dev/null
++++ b/src/com/android/phone/JbrTelecom.java
+@@ -0,0 +1,438 @@
++/* Apache License, Version 2.0. */
++
++package com.android.phone;
++
++import android.content.ComponentName;
++import android.content.Context;
++import android.content.Intent;
++import android.content.ServiceConnection;
++import android.content.pm.ResolveInfo;
++import android.net.Uri;
++import android.os.Bundle;
++import android.os.Handler;
++import android.os.IBinder;
++import android.os.Message;
++import android.os.RemoteException;
++import android.telecom.CallAudioState;
++import android.telecom.TelecomManager;
++import android.util.Log;
++
++import com.android.internal.telecom.IInCallAdapter;
++import com.android.internal.telecom.IInCallService;
++import com.android.internal.telephony.Call;
++import com.android.internal.telephony.CallManager;
++import com.android.internal.telephony.Connection;
++
++import java.util.ArrayList;
++import java.util.IdentityHashMap;
++import java.util.Iterator;
++import java.util.Map;
++
++/**
++ * Minimal telecom server. Binds the InCallService / CallScreeningService of the default dialer, and
++ * only when the user made a third-party app the preferred dialer; otherwise it does nothing. The
++ * stock in-call screen stays in charge of the call (shortcut: it is not suppressed).
++ */
++class JbrTelecom extends Handler {
++    private static final String TAG = "JbrTelecom";
++    private static final int EVENT_CALLS = 1;
++    private static final int EVENT_RINGING = 2;
++    private static final int EVENT_SCREEN_TIMEOUT = 3;
++    private static final int EVENT_ACTION = 4;
++    private static final int SCREEN_TIMEOUT_MS = 5000;
++
++    private static JbrTelecom sInstance;
++
++    private final PhoneGlobals mApp;
++    private final CallManager mCM;
++    private final Map<Connection, String> mIds = new IdentityHashMap<Connection, String>();
++    private int mNextId;
++
++    private ServiceConnection mInCallConnection;
++    private IInCallService mInCall;
++    private ServiceConnection mScreenConnection;
++
++    static void init(PhoneGlobals app, CallManager cm) {
++        if (sInstance == null) {
++            sInstance = new JbrTelecom(app, cm);
++        }
++    }
++
++    private JbrTelecom(PhoneGlobals app, CallManager cm) {
++        mApp = app;
++        mCM = cm;
++        cm.registerForPreciseCallStateChanged(this, EVENT_CALLS, null);
++        cm.registerForDisconnect(this, EVENT_CALLS, null);
++        cm.registerForNewRingingConnection(this, EVENT_RINGING, null);
++    }
++
++    @Override
++    public void handleMessage(Message msg) {
++        try {
++            switch (msg.what) {
++                case EVENT_RINGING:
++                    screen();
++                    update();
++                    break;
++                case EVENT_CALLS:
++                    update();
++                    break;
++                case EVENT_SCREEN_TIMEOUT:
++                    endScreening();
++                    break;
++                case EVENT_ACTION:
++                    ((Runnable) msg.obj).run();
++                    break;
++            }
++        } catch (RuntimeException e) {
++            // never take the Phone process down because of a third-party binding
++            Log.e(TAG, "event " + msg.what, e);
++        }
++    }
++
++    /** The third-party default dialer, or null. */
++    private String dialer() {
++        final TelecomManager telecom = new TelecomManager(mApp);
++        final String dialer = telecom.getDefaultDialerPackage();
++        if (dialer == null || dialer.equals(telecom.getSystemDialerPackage())
++                || dialer.equals(mApp.getPackageName())) {
++            return null;
++        }
++        return dialer;
++    }
++
++    private ComponentName find(String pkg, String action, String permission) {
++        for (ResolveInfo info : mApp.getPackageManager().queryIntentServices(
++                new Intent(action).setPackage(pkg), 0)) {
++            if (info.serviceInfo != null && permission.equals(info.serviceInfo.permission)) {
++                return new ComponentName(info.serviceInfo.packageName, info.serviceInfo.name);
++            }
++        }
++        return null;
++    }
++
++    private ArrayList<Connection> connections() {
++        final ArrayList<Call> calls = new ArrayList<Call>();
++        calls.addAll(mCM.getRingingCalls());
++        calls.addAll(mCM.getForegroundCalls());
++        calls.addAll(mCM.getBackgroundCalls());
++        final ArrayList<Connection> result = new ArrayList<Connection>();
++        for (Call call : calls) {
++            result.addAll(call.getConnections());
++        }
++        return result;
++    }
++
++    private static int state(Connection c) {
++        switch (c.getState()) {
++            case ACTIVE: return android.telecom.Call.STATE_ACTIVE;
++            case HOLDING: return android.telecom.Call.STATE_HOLDING;
++            case DIALING:
++            case ALERTING: return android.telecom.Call.STATE_DIALING;
++            case INCOMING:
++            case WAITING: return android.telecom.Call.STATE_RINGING;
++            case DISCONNECTING: return android.telecom.Call.STATE_DISCONNECTING;
++            case DISCONNECTED: return android.telecom.Call.STATE_DISCONNECTED;
++            default: return android.telecom.Call.STATE_NEW;
++        }
++    }
++
++    private Bundle snapshot(Connection c, String id, int state) {
++        final Bundle b = new Bundle();
++        b.putString("id", id);
++        b.putInt("state", state);
++        final String number = c.getAddress();
++        if (number != null && c.getNumberPresentation() == 1 /* ALLOWED */) {
++            b.putParcelable("handle", Uri.fromParts("tel", number, null));
++        }
++        b.putInt("presentation", c.getNumberPresentation());
++        b.putBoolean("incoming", c.isIncoming());
++        b.putLong("creationTime", c.getCreateTime());
++        b.putLong("connectTime", c.getConnectTime());
++        b.putInt("cause", state != android.telecom.Call.STATE_DISCONNECTED ? 0
++                : c.getDisconnectCause() == Connection.DisconnectCause.LOCAL ? 2
++                : c.getDisconnectCause() == Connection.DisconnectCause.INCOMING_MISSED ? 5
++                : c.getDisconnectCause() == Connection.DisconnectCause.INCOMING_REJECTED ? 6
++                : c.getDisconnectCause() == Connection.DisconnectCause.BUSY ? 7 : 3);
++        // HOLD | SUPPORT_HOLD | MUTE
++        b.putInt("capabilities", 1 | 2 | 64);
++        return b;
++    }
++
++    private void update() {
++        final ArrayList<Connection> now = connections();
++        if (mInCallConnection == null) {
++            if (now.isEmpty() || !bindInCall()) {
++                if (now.isEmpty()) mIds.clear();
++                return;
++            }
++        }
++        boolean alive = false;
++        for (Connection c : now) {
++            final int state = state(c);
++            String id = mIds.get(c);
++            if (state == android.telecom.Call.STATE_NEW) continue;
++            if (state != android.telecom.Call.STATE_DISCONNECTED) {
++                alive = true;
++                if (id == null) {
++                    id = "jbr" + (++mNextId);
++                    mIds.put(c, id);
++                }
++            }
++            if (id != null && !send(snapshot(c, id, state))) return;
++            if (state == android.telecom.Call.STATE_DISCONNECTED) mIds.remove(c);
++        }
++        // connections the telephony layer already dropped
++        for (Iterator<Map.Entry<Connection, String>> it = mIds.entrySet().iterator(); it.hasNext();) {
++            final Map.Entry<Connection, String> entry = it.next();
++            if (!now.contains(entry.getKey())) {
++                send(snapshot(entry.getKey(), entry.getValue(),
++                        android.telecom.Call.STATE_DISCONNECTED));
++                it.remove();
++            }
++        }
++        if (!alive && mInCall != null) {
++            unbindInCall();
++        }
++    }
++
++    private boolean send(Bundle call) {
++        if (mInCall == null) return false;   // still binding: update() runs again on connect
++        try {
++            mInCall.updateCall(call);
++            return true;
++        } catch (RemoteException e) {
++            return false;
++        }
++    }
++
++    private boolean bindInCall() {
++        final String pkg = dialer();
++        final ComponentName component = pkg == null ? null : find(pkg,
++                "android.telecom.InCallService", "android.permission.BIND_INCALL_SERVICE");
++        if (component == null) return false;
++        mInCallConnection = new ServiceConnection() {
++            public void onServiceConnected(ComponentName name, IBinder service) {
++                if (mInCallConnection != this) return;
++                mInCall = IInCallService.Stub.asInterface(service);
++                try {
++                    mInCall.setInCallAdapter(mAdapter);
++                    sendAudioState();
++                } catch (RemoteException e) {
++                    return;
++                }
++                sendEmptyMessage(EVENT_CALLS);
++            }
++
++            public void onServiceDisconnected(ComponentName name) {
++                mInCall = null;
++            }
++        };
++        try {
++            if (mApp.bindService(new Intent("android.telecom.InCallService").setComponent(component),
++                    mInCallConnection, Context.BIND_AUTO_CREATE)) {
++                return true;
++            }
++        } catch (SecurityException e) {
++            Log.w(TAG, "cannot bind " + component, e);
++        }
++        unbindInCall();
++        return false;
++    }
++
++    private void unbindInCall() {
++        if (mInCallConnection != null) {
++            try {
++                mApp.unbindService(mInCallConnection);
++            } catch (IllegalArgumentException e) {
++                // was not bound
++            }
++        }
++        mInCallConnection = null;
++        mInCall = null;
++    }
++
++    private void screen() {
++        final String pkg = dialer();
++        final ComponentName component = pkg == null ? null : find(pkg,
++                "android.telecom.CallScreeningService", "android.permission.BIND_SCREENING_SERVICE");
++        if (component == null || mScreenConnection != null) return;
++        final Call ringing = mCM.getFirstActiveRingingCall();
++        final Connection c = ringing == null ? null : ringing.getLatestConnection();
++        if (c == null) return;
++        String id = mIds.get(c);
++        if (id == null) {
++            id = "jbr" + (++mNextId);
++            mIds.put(c, id);
++        }
++        final Bundle data = snapshot(c, id, android.telecom.Call.STATE_RINGING);
++        mScreenConnection = new ServiceConnection() {
++            public void onServiceConnected(ComponentName name, IBinder service) {
++                try {
++                    IInCallService.Stub.asInterface(service).screenCall(data, mAdapter);
++                } catch (RemoteException e) {
++                    endScreening();
++                }
++            }
++
++            public void onServiceDisconnected(ComponentName name) {
++            }
++        };
++        boolean bound = false;
++        try {
++            bound = mApp.bindService(new Intent("android.telecom.CallScreeningService")
++                    .setComponent(component), mScreenConnection, Context.BIND_AUTO_CREATE);
++        } catch (SecurityException e) {
++            Log.w(TAG, "cannot bind " + component, e);
++        }
++        sendEmptyMessageDelayed(EVENT_SCREEN_TIMEOUT, SCREEN_TIMEOUT_MS);
++        if (!bound) endScreening();
++    }
++
++    private void endScreening() {
++        removeMessages(EVENT_SCREEN_TIMEOUT);
++        if (mScreenConnection != null) {
++            try {
++                mApp.unbindService(mScreenConnection);
++            } catch (IllegalArgumentException e) {
++                // was not bound
++            }
++            mScreenConnection = null;
++        }
++    }
++
++    private Connection byId(String id) {
++        for (Map.Entry<Connection, String> entry : mIds.entrySet()) {
++            if (entry.getValue().equals(id)) return entry.getKey();
++        }
++        return null;
++    }
++
++    private void sendAudioState() throws RemoteException {
++        if (mInCall == null) return;
++        mInCall.callAudioStateChanged(PhoneUtils.getMute(),
++                PhoneUtils.isSpeakerOn(mApp) ? CallAudioState.ROUTE_SPEAKER
++                        : CallAudioState.ROUTE_EARPIECE,
++                CallAudioState.ROUTE_EARPIECE | CallAudioState.ROUTE_SPEAKER);
++    }
++
++    private void run(Runnable action) {
++        sendMessage(obtainMessage(EVENT_ACTION, action));
++    }
++
++    // Handed only to the services this class binds; calls arrive on binder threads.
++    private final IInCallAdapter.Stub mAdapter = new IInCallAdapter.Stub() {
++        public void answerCall(final String callId, int videoState) {
++            run(new Runnable() {
++                public void run() {
++                    final Connection c = byId(callId);
++                    if (c != null && c.getCall().isRinging()) PhoneUtils.answerCall(c.getCall());
++                }
++            });
++        }
++
++        public void rejectCall(final String callId) {
++            run(new Runnable() {
++                public void run() {
++                    final Connection c = byId(callId);
++                    if (c != null && c.getCall().isRinging()) {
++                        PhoneUtils.hangupRingingCall(c.getCall());
++                    }
++                }
++            });
++        }
++
++        public void disconnectCall(final String callId) {
++            run(new Runnable() {
++                public void run() {
++                    final Connection c = byId(callId);
++                    if (c == null) return;
++                    if (c.getCall().isRinging()) {
++                        PhoneUtils.hangupRingingCall(c.getCall());
++                    } else {
++                        PhoneUtils.hangup(c.getCall());
++                    }
++                }
++            });
++        }
++
++        public void holdCall(final String callId) {
++            swap(callId, Call.State.ACTIVE);
++        }
++
++        public void unholdCall(final String callId) {
++            swap(callId, Call.State.HOLDING);
++        }
++
++        private void swap(final String callId, final Call.State from) {
++            run(new Runnable() {
++                public void run() {
++                    final Connection c = byId(callId);
++                    if (c != null && c.getState() == from) {
++                        PhoneUtils.switchHoldingAndActive(mCM.getFirstActiveBgCall());
++                    }
++                }
++            });
++        }
++
++        public void playDtmfTone(String callId, final int digit) {
++            run(new Runnable() {
++                public void run() {
++                    mCM.startDtmf((char) digit);
++                }
++            });
++        }
++
++        public void stopDtmfTone(String callId) {
++            run(new Runnable() {
++                public void run() {
++                    mCM.stopDtmf();
++                }
++            });
++        }
++
++        public void mute(final boolean shouldMute) {
++            run(new Runnable() {
++                public void run() {
++                    PhoneUtils.setMute(shouldMute);
++                    try {
++                        sendAudioState();
++                    } catch (RemoteException e) {
++                        // service is gone
++                    }
++                }
++            });
++        }
++
++        public void setAudioRoute(final int route) {
++            run(new Runnable() {
++                public void run() {
++                    PhoneUtils.turnOnSpeaker(mApp, route == CallAudioState.ROUTE_SPEAKER, true);
++                    try {
++                        sendAudioState();
++                    } catch (RemoteException e) {
++                        // service is gone
++                    }
++                }
++            });
++        }
++
++        public void screeningResponse(final String callId, final boolean disallow,
++                final boolean reject, final boolean silence) {
++            run(new Runnable() {
++                public void run() {
++                    if (mScreenConnection == null) return;
++                    final Connection c = byId(callId);
++                    if (c != null && c.getCall().isRinging()) {
++                        if (disallow && reject) {
++                            PhoneUtils.hangupRingingCall(c.getCall());
++                        } else if (disallow || silence) {
++                            mApp.notifier.silenceRinger();
++                        }
++                    }
++                    endScreening();
++                }
++            });
++        }
++    };
++}
+diff --git a/src/com/android/phone/PhoneGlobals.java b/src/com/android/phone/PhoneGlobals.java
+index acfdd7e..81e67d0 100644
+--- a/src/com/android/phone/PhoneGlobals.java
++++ b/src/com/android/phone/PhoneGlobals.java
+@@ -535,6 +535,9 @@ public class PhoneGlobals extends ContextWrapper
+             // in.)
+             notifier = CallNotifier.init(this, phone, ringer, new CallLogAsync());
+ 
++            // jbr: InCallService / CallScreeningService of a user-chosen default dialer
++            JbrTelecom.init(this, mCM);
++
+             // register for ICC status
+             IccCard sim = phone.getIccCard();
+             if (sim != null) {
+diff --git a/src/com/android/phone/PhoneInterfaceManager.java b/src/com/android/phone/PhoneInterfaceManager.java
+index a603391..f89d5d3 100644
+--- a/src/com/android/phone/PhoneInterfaceManager.java
++++ b/src/com/android/phone/PhoneInterfaceManager.java
+@@ -617,6 +617,7 @@ public class PhoneInterfaceManager extends ITelephony.Stub {
+         if (checkIfCallerIsSelfOrForegoundUser()) {
+             if (DBG_LOC) log("getCellLocation: is active user");
+             Bundle data = new Bundle();
++            if (isLocationRevoked()) return data;   // TelephonyManager turns this into null
+             mPhone.getCellLocation().fillInNotifierBundle(data);
+             return data;
+         } else {
+@@ -658,6 +659,7 @@ public class PhoneInterfaceManager extends ITelephony.Stub {
+             if (DBG_LOC) log("getNeighboringCellInfo: is active user");
+ 
+             ArrayList<NeighboringCellInfo> cells = null;
++            if (isLocationRevoked()) return new ArrayList<NeighboringCellInfo>();
+ 
+             try {
+                 cells = (ArrayList<NeighboringCellInfo>) sendRequest(
+@@ -688,6 +690,7 @@ public class PhoneInterfaceManager extends ITelephony.Stub {
+ 
+         if (checkIfCallerIsSelfOrForegoundUser()) {
+             if (DBG_LOC) log("getAllCellInfo: is active user");
++            if (isLocationRevoked()) return new ArrayList<CellInfo>();
+             return mPhone.getAllCellInfo();
+         } else {
+             if (DBG_LOC) log("getAllCellInfo: suppress non-active user");
+@@ -699,6 +702,12 @@ public class PhoneInterfaceManager extends ITelephony.Stub {
+     // Internal helper methods.
+     //
+ 
++    /** jbr: cell identity reveals the location (JbrAppPerms). Call on the binder thread, with the caller's identity. */
++    private boolean isLocationRevoked() {
++        return com.android.internal.app.JbrAppPerms.isRevoked(mApp, Binder.getCallingUid(),
++                com.android.internal.app.JbrAppPerms.LOCATION);
++    }
++
+     private boolean checkIfCallerIsSelfOrForegoundUser() {
+         boolean ok;
+ 
+-- 
+2.56.1
+

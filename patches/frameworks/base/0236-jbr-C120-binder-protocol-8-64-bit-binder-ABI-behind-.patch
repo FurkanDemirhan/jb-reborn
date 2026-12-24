@@ -1,0 +1,301 @@
+From 0d844e02a704ddb1725de27e0ae3c9ebefb38600 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Tue, 22 Dec 2026 19:33:43 +0300
+Subject: [PATCH] jbr [C120]: binder protocol 8 (64-bit binder ABI) behind
+ TARGET_USES_64_BIT_BINDER, off by default
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Change-Id: Ieaea66e73a4ac86a0abb521996774aee152c5106
+---
+ cmds/servicemanager/binder.c          | 79 +++++++++++++++------------
+ cmds/servicemanager/binder.h          | 30 ++++++----
+ cmds/servicemanager/service_manager.c |  2 +-
+ 3 files changed, 65 insertions(+), 46 deletions(-)
+
+diff --git a/cmds/servicemanager/binder.c b/cmds/servicemanager/binder.c
+index 1985756a..164e703b 100644
+--- a/cmds/servicemanager/binder.c
++++ b/cmds/servicemanager/binder.c
+@@ -41,18 +41,18 @@ void hexdump(void *_data, unsigned len)
+ void binder_dump_txn(struct binder_txn *txn)
+ {
+     struct binder_object *obj;
+-    unsigned *offs = txn->offs;
+-    unsigned count = txn->offs_size / 4;
++    binder_off_t *offs = (void*) (uintptr_t) txn->offs;
++    unsigned count = txn->offs_size / sizeof(binder_off_t);
+ 
+     fprintf(stderr,"  target %p  cookie %p  code %08x  flags %08x\n",
+-            txn->target, txn->cookie, txn->code, txn->flags);
++            (void*) (uintptr_t) txn->target, (void*) (uintptr_t) txn->cookie, txn->code, txn->flags);
+     fprintf(stderr,"  pid %8d  uid %8d  data %8d  offs %8d\n",
+-            txn->sender_pid, txn->sender_euid, txn->data_size, txn->offs_size);
+-    hexdump(txn->data, txn->data_size);
++            txn->sender_pid, txn->sender_euid, (unsigned) txn->data_size, (unsigned) txn->offs_size);
++    hexdump((void*) (uintptr_t) txn->data, txn->data_size);
+     while (count--) {
+-        obj = (void*) (((char*) txn->data) + *offs++);
++        obj = (void*) (((char*) (uintptr_t) txn->data) + *offs++);
+         fprintf(stderr,"  - type %08x  flags %08x  ptr %p  cookie %p\n",
+-                obj->type, obj->flags, obj->pointer, obj->cookie);
++                obj->type, obj->flags, (void*) (uintptr_t) obj->pointer, (void*) (uintptr_t) obj->cookie);
+     }
+ }
+ 
+@@ -164,13 +164,13 @@ void binder_send_reply(struct binder_state *bs,
+ {
+     struct {
+         uint32_t cmd_free;
+-        void *buffer;
++        binder_ptr_t buffer;
+         uint32_t cmd_reply;
+         struct binder_txn txn;
+     } __attribute__((packed)) data;
+ 
+     data.cmd_free = BC_FREE_BUFFER;
+-    data.buffer = buffer_to_free;
++    data.buffer = (binder_ptr_t) (uintptr_t) buffer_to_free;
+     data.cmd_reply = BC_REPLY;
+     data.txn.target = 0;
+     data.txn.cookie = 0;
+@@ -179,14 +179,14 @@ void binder_send_reply(struct binder_state *bs,
+         data.txn.flags = TF_STATUS_CODE;
+         data.txn.data_size = sizeof(int);
+         data.txn.offs_size = 0;
+-        data.txn.data = &status;
++        data.txn.data = (binder_ptr_t) (uintptr_t) &status;
+         data.txn.offs = 0;
+     } else {
+         data.txn.flags = 0;
+         data.txn.data_size = reply->data - reply->data0;
+         data.txn.offs_size = ((char*) reply->offs) - ((char*) reply->offs0);
+-        data.txn.data = reply->data0;
+-        data.txn.offs = reply->offs0;
++        data.txn.data = (binder_ptr_t) (uintptr_t) reply->data0;
++        data.txn.offs = (binder_ptr_t) (uintptr_t) reply->offs0;
+     }
+     binder_write(bs, &data, sizeof(data));
+ }
+@@ -214,7 +214,7 @@ int binder_parse(struct binder_state *bs, struct binder_io *bio,
+ #if TRACE
+             fprintf(stderr,"  %08x %08x\n", ptr[0], ptr[1]);
+ #endif
+-            ptr += 2;
++            ptr += sizeof(struct binder_ptr_cookie) / sizeof(uint32_t);
+             break;
+         case BR_TRANSACTION: {
+             struct binder_txn *txn = (void *) ptr;
+@@ -232,7 +232,7 @@ int binder_parse(struct binder_state *bs, struct binder_io *bio,
+                 bio_init(&reply, rdata, sizeof(rdata), 4);
+                 bio_init_from_txn(&msg, txn);
+                 res = func(bs, txn, &msg, &reply);
+-                binder_send_reply(bs, &reply, txn->data, res);
++                binder_send_reply(bs, &reply, (void*) (uintptr_t) txn->data, res);
+             }
+             ptr += sizeof(*txn) / sizeof(uint32_t);
+             break;
+@@ -255,7 +255,8 @@ int binder_parse(struct binder_state *bs, struct binder_io *bio,
+             break;
+         }
+         case BR_DEAD_BINDER: {
+-            struct binder_death *death = (void*) *ptr++;
++            struct binder_death *death = (void*) (uintptr_t) *(binder_ptr_t*) ptr;
++            ptr += sizeof(binder_ptr_t) / sizeof(uint32_t);
+             death->func(bs, death->ptr);
+             break;
+         }
+@@ -292,11 +293,16 @@ void binder_release(struct binder_state *bs, void *ptr)
+ 
+ void binder_link_to_death(struct binder_state *bs, void *ptr, struct binder_death *death)
+ {
+-    uint32_t cmd[3];
+-    cmd[0] = BC_REQUEST_DEATH_NOTIFICATION;
+-    cmd[1] = (uint32_t) ptr;
+-    cmd[2] = (uint32_t) death;
+-    binder_write(bs, cmd, sizeof(cmd));
++    struct {
++        uint32_t cmd;
++        uint32_t handle;
++        binder_ptr_t cookie;
++    } __attribute__((packed)) data;
++
++    data.cmd = BC_REQUEST_DEATH_NOTIFICATION;
++    data.handle = (uint32_t) ptr;
++    data.cookie = (binder_ptr_t) (uintptr_t) death;
++    binder_write(bs, &data, sizeof(data));
+ }
+ 
+ 
+@@ -309,7 +315,7 @@ int binder_call(struct binder_state *bs,
+     struct {
+         uint32_t cmd;
+         struct binder_txn txn;
+-    } writebuf;
++    } __attribute__((packed)) writebuf;
+     unsigned readbuf[32];
+ 
+     if (msg->flags & BIO_F_OVERFLOW) {
+@@ -318,13 +324,13 @@ int binder_call(struct binder_state *bs,
+     }
+ 
+     writebuf.cmd = BC_TRANSACTION;
+-    writebuf.txn.target = target;
++    writebuf.txn.target = (binder_ptr_t) (uintptr_t) target;
+     writebuf.txn.code = code;
+     writebuf.txn.flags = 0;
+     writebuf.txn.data_size = msg->data - msg->data0;
+     writebuf.txn.offs_size = ((char*) msg->offs) - ((char*) msg->offs0);
+-    writebuf.txn.data = msg->data0;
+-    writebuf.txn.offs = msg->offs0;
++    writebuf.txn.data = (binder_ptr_t) (uintptr_t) msg->data0;
++    writebuf.txn.offs = (binder_ptr_t) (uintptr_t) msg->offs0;
+ 
+     bwr.write_size = sizeof(writebuf);
+     bwr.write_consumed = 0;
+@@ -393,17 +399,17 @@ void binder_loop(struct binder_state *bs, binder_handler func)
+ 
+ void bio_init_from_txn(struct binder_io *bio, struct binder_txn *txn)
+ {
+-    bio->data = bio->data0 = txn->data;
+-    bio->offs = bio->offs0 = txn->offs;
++    bio->data = bio->data0 = (void*) (uintptr_t) txn->data;
++    bio->offs = bio->offs0 = (void*) (uintptr_t) txn->offs;
+     bio->data_avail = txn->data_size;
+-    bio->offs_avail = txn->offs_size / 4;
++    bio->offs_avail = txn->offs_size / sizeof(binder_off_t);
+     bio->flags = BIO_F_SHARED;
+ }
+ 
+ void bio_init(struct binder_io *bio, void *data,
+               uint32_t maxdata, uint32_t maxoffs)
+ {
+-    uint32_t n = maxoffs * sizeof(uint32_t);
++    uint32_t n = maxoffs * sizeof(binder_off_t);
+ 
+     if (n > maxdata) {
+         bio->flags = BIO_F_OVERFLOW;
+@@ -438,10 +444,13 @@ void binder_done(struct binder_state *bs,
+                  struct binder_io *reply)
+ {
+     if (reply->flags & BIO_F_SHARED) {
+-        uint32_t cmd[2];
+-        cmd[0] = BC_FREE_BUFFER;
+-        cmd[1] = (uint32_t) reply->data0;
+-        binder_write(bs, cmd, sizeof(cmd));
++        struct {
++            uint32_t cmd;
++            binder_ptr_t buffer;
++        } __attribute__((packed)) data;
++        data.cmd = BC_FREE_BUFFER;
++        data.buffer = (binder_ptr_t) (uintptr_t) reply->data0;
++        binder_write(bs, &data, sizeof(data));
+         reply->flags = 0;
+     }
+ }
+@@ -479,7 +488,7 @@ void bio_put_obj(struct binder_io *bio, void *ptr)
+ 
+     obj->flags = 0x7f | FLAT_BINDER_FLAG_ACCEPTS_FDS;
+     obj->type = BINDER_TYPE_BINDER;
+-    obj->pointer = ptr;
++    obj->pointer = (binder_ptr_t) (uintptr_t) ptr;
+     obj->cookie = 0;
+ }
+ 
+@@ -497,7 +506,7 @@ void bio_put_ref(struct binder_io *bio, void *ptr)
+ 
+     obj->flags = 0x7f | FLAT_BINDER_FLAG_ACCEPTS_FDS;
+     obj->type = BINDER_TYPE_HANDLE;
+-    obj->pointer = ptr;
++    obj->pointer = (binder_ptr_t) (uintptr_t) ptr;
+     obj->cookie = 0;
+ }
+ 
+@@ -610,7 +619,7 @@ void *bio_get_ref(struct binder_io *bio)
+         return 0;
+ 
+     if (obj->type == BINDER_TYPE_HANDLE)
+-        return obj->pointer;
++        return (void*) (uintptr_t) obj->pointer;
+ 
+     return 0;
+ }
+diff --git a/cmds/servicemanager/binder.h b/cmds/servicemanager/binder.h
+index d8c51ef6..b487a90b 100644
+--- a/cmds/servicemanager/binder.h
++++ b/cmds/servicemanager/binder.h
+@@ -9,39 +9,49 @@
+ 
+ struct binder_state;
+ 
++/* jbr: binder_object and binder_txn mirror flat_binder_object and binder_transaction_data.
++ * Protocol 7 (BINDER_IPC_32BIT): 32-bit fields. Protocol 8: 64-bit pointers, sizes and offsets. */
++#ifdef BINDER_IPC_32BIT
++typedef void *binder_ptr_t;
++typedef uint32_t binder_off_t;
++#else
++typedef uint64_t binder_ptr_t;
++typedef uint64_t binder_off_t;
++#endif
++
+ struct binder_object
+ {
+     uint32_t type;
+     uint32_t flags;
+-    void *pointer;
+-    void *cookie;
++    binder_ptr_t pointer;
++    binder_ptr_t cookie;
+ };
+ 
+ struct binder_txn
+ {
+-    void *target;
+-    void *cookie;
++    binder_ptr_t target;
++    binder_ptr_t cookie;
+     uint32_t code;
+     uint32_t flags;
+ 
+     uint32_t sender_pid;
+     uint32_t sender_euid;
+ 
+-    uint32_t data_size;
+-    uint32_t offs_size;
+-    void *data;
+-    void *offs;
++    binder_off_t data_size;
++    binder_off_t offs_size;
++    binder_ptr_t data;
++    binder_ptr_t offs;
+ };
+ 
+ struct binder_io
+ {
+     char *data;            /* pointer to read/write from */
+-    uint32_t *offs;        /* array of offsets */
++    binder_off_t *offs;    /* array of offsets */
+     uint32_t data_avail;   /* bytes available in data buffer */
+     uint32_t offs_avail;   /* entries available in offsets array */
+ 
+     char *data0;           /* start of data buffer */
+-    uint32_t *offs0;       /* start of offsets buffer */
++    binder_off_t *offs0;   /* start of offsets buffer */
+     uint32_t flags;
+     uint32_t unused;
+ };
+diff --git a/cmds/servicemanager/service_manager.c b/cmds/servicemanager/service_manager.c
+index 3314dc3a..2535f90b 100644
+--- a/cmds/servicemanager/service_manager.c
++++ b/cmds/servicemanager/service_manager.c
+@@ -213,7 +213,7 @@ int svcmgr_handler(struct binder_state *bs,
+ //    ALOGI("target=%p code=%d pid=%d uid=%d\n",
+ //         txn->target, txn->code, txn->sender_pid, txn->sender_euid);
+ 
+-    if (txn->target != svcmgr_handle)
++    if ((void*) (uintptr_t) txn->target != svcmgr_handle)
+         return -1;
+ 
+     // Equivalent to Parcel::enforceInterface(), reading the RPC
+-- 
+2.56.1
+

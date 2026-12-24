@@ -511,3 +511,50 @@ new = old + "  if (resolved == nullptr && type == kSuper && klass->IsInterface()
 assert s.count(old) == 1
 open(p, "w").write(s.replace(old, new, 1))
 PY
+
+# jbr [A93]: dex2oat aborted at class.cc:83 (Cromite, >1 compiler thread). The compiler first initializes a class with (statics=false, parents=false); [A83] does not run then. If the super class is not initialized yet
+#  (another thread is still on it) it retries with parents=true, [A83] tries to initialize a default-method interface that needs <clinit>, gets false WITHOUT an exception and marks the class erroneous: CHECK fails.
+#  Like Android 7: without statics, a class cannot be initialized while such an interface is not (it stays verified; the runtime initializes both later).
+python3 - "$A" <<'PY'
+import sys
+p = sys.argv[1] + "/runtime/class_linker.cc"
+s = open(p).read()
+anchor = "      if (dex_class_def->static_values_off_ != 0) {\n        return false;\n      }\n    }\n  }\n"
+assert s.count(anchor) == 1
+code = r'''  if (!can_init_statics && !klass->IsInterface()) {   // jbr [A93]
+    for (int32_t jbr_i = 0; jbr_i < klass->GetIfTableCount(); ++jbr_i) {
+      mirror::Class* jbr_if = klass->GetIfTable()->GetInterface(jbr_i);
+      if (jbr_if->IsInitialized()) {
+        continue;
+      }
+      for (size_t jbr_m = 0, jbr_n = jbr_if->NumVirtualMethods(); jbr_m < jbr_n; ++jbr_m) {
+        if (!jbr_if->GetVirtualMethod(jbr_m)->IsAbstract()) {
+          return false;
+        }
+      }
+    }
+  }
+'''
+open(p, "w").write(s.replace(anchor, anchor + code, 1))
+PY
+
+# jbr [AC198]: after a new system.img the root-owned dalvik-cache files are stale. An app can neither use nor delete them, and 5.1 then returns without any dex file
+#  (ClassNotFoundException on the Application class). Run from the apk/jar (interpreted) instead; PackageManager replaces the cache file when it compiles the package.
+python3 - "$A" <<'PY'
+import sys
+p = sys.argv[1] + "/runtime/class_linker.cc"
+s = open(p).read()
+old = "      if (obsolete_file_cleanup_failed) {\n        return false;\n      }\n"
+new = r'''      if (obsolete_file_cleanup_failed) {
+        std::string error_msg;   // jbr [AC198]
+        if (DexFile::Open(dex_location, dex_location, &error_msg, dex_files)) {
+          LOG(WARNING) << "jbr [AC198]: stale oat cache, running from dex: " << dex_location;
+        } else {
+          error_msgs->push_back(error_msg);
+        }
+        return false;
+      }
+'''
+assert s.count(old) == 1
+open(p, "w").write(s.replace(old, new, 1))
+PY

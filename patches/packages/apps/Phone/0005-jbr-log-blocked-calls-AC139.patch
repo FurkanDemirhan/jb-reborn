@@ -1,0 +1,78 @@
+From 73265e58e660229c281810071a4e2ddfd56453c2 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 09:09:09 +0300
+Subject: [PATCH] jbr: log blocked calls (AC139)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Iaa91b102e1b53d583e5a111da8de95e2e7e4c3db
+---
+ src/com/android/phone/CallNotifier.java         | 8 +++++++-
+ src/com/android/phone/RespondViaSmsManager.java | 7 ++-----
+ 2 files changed, 9 insertions(+), 6 deletions(-)
+
+diff --git a/src/com/android/phone/CallNotifier.java b/src/com/android/phone/CallNotifier.java
+index 98576fa..02d8b0a 100755
+--- a/src/com/android/phone/CallNotifier.java
++++ b/src/com/android/phone/CallNotifier.java
+@@ -161,6 +161,8 @@ public class CallNotifier extends Handler
+ 
+     // jbr [compat API 24]: the ringing connection waiting for the blocked number lookup, or null
+     private Connection mJbrBlockPending;
++    // jbr [compat API 24]: rejected as blocked and not yet logged
++    private final java.util.HashSet<Connection> mJbrBlocked = new java.util.HashSet<Connection>();
+     private static final int JBR_BLOCK_TIMEOUT_MS = 500;
+ 
+     // ToneGenerator instance for playing SignalInfo tones
+@@ -467,6 +469,7 @@ public class CallNotifier extends Handler
+         try {
+             final String number = c.getAddress();
+             if (TextUtils.isEmpty(number)
++                    || "1".equals(SystemProperties.get("persist.radio.jbr_noblock")) // empty list
+                     || mJbrBlockPending != null // never orphan a held call
+                     || c.getNumberPresentation() != PhoneConstants.PRESENTATION_ALLOWED
+                     || PhoneUtils.isPhoneInEcm(c.getCall().getPhone())
+@@ -513,6 +516,7 @@ public class CallNotifier extends Handler
+     private void jbrFinishBlockCheck(Connection c, boolean blocked) {
+         if (mJbrBlockPending != c) return;
+         mJbrBlockPending = null;
++        if (blocked) mJbrBlocked.add(c); // even if it gave up: no missed call notification
+         if (!c.isRinging()) return; // the caller gave up meanwhile
+         if (blocked) {
+             Log.i(LOG_TAG, "rejecting a call from a blocked number");
+@@ -1229,7 +1233,9 @@ public class CallNotifier extends Handler
+                     PhoneNumberUtils.isLocalEmergencyNumber(number, mApplication);
+             // Set the "type" to be displayed in the call log (see constants in CallLog.Calls)
+             final int callLogType;
+-            if (c.isIncoming()) {
++            if (mJbrBlocked.remove(c)) {
++                callLogType = 6; // jbr [compat API 24]: CallLog.Calls.BLOCKED_TYPE
++            } else if (c.isIncoming()) {
+                 callLogType = (cause == Connection.DisconnectCause.INCOMING_MISSED ?
+                                Calls.MISSED_TYPE : Calls.INCOMING_TYPE);
+             } else {
+diff --git a/src/com/android/phone/RespondViaSmsManager.java b/src/com/android/phone/RespondViaSmsManager.java
+index 0d601df..8be6a06 100644
+--- a/src/com/android/phone/RespondViaSmsManager.java
++++ b/src/com/android/phone/RespondViaSmsManager.java
+@@ -407,16 +407,13 @@ public class RespondViaSmsManager {
+ 
+     /**
+      * jbr [compat API 18]: the RESPOND_VIA_MESSAGE service of the app picked in the quick response
+-     * settings (or of the default SMS app), or null to use the stock path.
++     * settings, or null to use the stock path.
+      */
+     private static ComponentName jbrRespondService(Context context) {
+         // jbr [compat API 18]: Secure, or any WRITE_SETTINGS app could name itself and get the messages
+         String app = android.provider.Settings.Secure.getString(context.getContentResolver(),
+                 JBR_APP_SETTING);
+-        if (TextUtils.isEmpty(app)) {
+-            app = android.provider.Settings.Secure.getString(context.getContentResolver(),
+-                    "sms_default_application");
+-        }
++        // jbr [compat API 18]: no choice means "Built-in Messaging", as the settings list says
+         if (TextUtils.isEmpty(app)) return null;
+         for (ResolveInfo info : jbrRespondServices(context, app)) {
+             return new ComponentName(info.serviceInfo.packageName, info.serviceInfo.name);
+-- 
+2.56.1
+

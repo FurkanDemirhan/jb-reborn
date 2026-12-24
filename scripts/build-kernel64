@@ -1,0 +1,39 @@
+#!/bin/bash
+# Host script: arm64 QEMU test kernel (binder protocol 8, 32-bit userspace) -> artifacts/qemu64/{Image,.config}. See docs/QEMU-ARM64.md.
+# Same 3.18.140 tree as the 32-bit harness (last mainline with staging 'logger'; binder has no 32-bit protocol on 64-bit kernels).
+set -e
+R=$(cd "$(dirname "$0")/.." && pwd); mkdir -p "$R/artifacts/qemu64"
+exec docker run --rm -i --name jbr-k64-build --cpus 4 --platform linux/arm64 \
+  -v jbr-k64-work:/work -v "$R/kernel:/in:ro" -v "$R/artifacts/qemu64:/out" ubuntu:16.04 bash -es <<'IN'
+apt-get update -qq; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc libc6-dev make bc xz-utils >/dev/null
+S=/work/linux-3.18.140
+[ -d $S ] || { rm -rf /work/tmp; mkdir /work/tmp; tar -C /work/tmp -xf /in/linux-3.18.140.tar.xz; mv /work/tmp/linux-3.18.140 $S; }
+cd $S
+# 3.18 has no CP15 barrier emulation: leave SCTLR_EL1.CP15BEN (bit 5) on so old ARMv6/v7 app code does not SIGILL.
+sed -i 's/\.word\t0x0405d11d\t/.word\t0x0405d13d\t/' arch/arm64/mm/proc.S
+# Android kernels show the AArch32 /proc/cpuinfo features (neon, vfp) to 32-bit tasks; mainline 3.18 only with PER_LINUX32.
+sed -i 's/if (personality(current->personality) == PER_LINUX32) {/if (test_thread_flag(TIF_32BIT) || personality(current->personality) == PER_LINUX32) {/' arch/arm64/kernel/setup.c
+grep -q 0x0405d13d arch/arm64/mm/proc.S; grep -q 'TIF_32BIT) ||' arch/arm64/kernel/setup.c
+# 3.18 emits the compat syscall table sequentially (.quad) and slot 383 is only a comment, so getrandom (384) and everything
+# after it lands one slot low: 32-bit getrandom() ran memfd_create and BoringSSL apps aborted in RAND_bytes.
+grep -q '^__SYSCALL(383,' arch/arm64/include/asm/unistd32.h || sed -i '/383 for seccomp/a __SYSCALL(383, sys_ni_syscall)' arch/arm64/include/asm/unistd32.h
+grep -q '^__SYSCALL(383,' arch/arm64/include/asm/unistd32.h
+make -s O=/work/out defconfig
+cat > /tmp/arm64.fragment <<F
+CONFIG_COMPAT=y
+CONFIG_ARM64_4K_PAGES=y
+CONFIG_RTC_DRV_PL031=y
+CONFIG_FB_VIRTUAL=y
+CONFIG_HW_RANDOM=y
+CONFIG_HW_RANDOM_VIRTIO=y
+F
+./scripts/kconfig/merge_config.sh -m -O /work/out /work/out/.config /in/android-qemu.fragment /tmp/arm64.fragment >/dev/null
+make -s O=/work/out olddefconfig
+for o in COMPAT ANDROID_BINDER_IPC ASHMEM ANDROID_LOGGER ANDROID_LOW_MEMORY_KILLER SW_SYNC VIRTIO_BLK VIRTIO_MMIO EXT4_FS FB_VIRTUAL HW_RANDOM_VIRTIO; do
+  grep -q "^CONFIG_$o=y" /work/out/.config || { echo "missing CONFIG_$o"; exit 1; }
+done
+! grep -q '^CONFIG_ANDROID_BINDER_IPC_32BIT=y' /work/out/.config
+make -s O=/work/out -j4 Image
+cp /work/out/arch/arm64/boot/Image /work/out/.config /out/
+gcc --version | head -1; dpkg-query -W -f '${Package} ${Version} ${Installed-Size} kB\n' gcc-5 libc6-dev make; ls -l /out
+IN

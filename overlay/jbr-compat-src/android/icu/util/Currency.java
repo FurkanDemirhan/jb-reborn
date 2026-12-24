@@ -5,15 +5,40 @@ package android.icu.util;
 
 import java.util.Locale;
 
-public class Currency implements java.io.Serializable {
+public class Currency extends MeasureUnit {
     private static final long serialVersionUID = 1L;
     public static final int SYMBOL_NAME = 0, LONG_NAME = 1, PLURAL_LONG_NAME = 2;
     private final java.util.Currency mC;
-    private Currency(java.util.Currency c) { mC = c; }
+    /** jbr [compat API 24]: only STANDARD digits and rounding are applied on this ROM. */
+    public enum CurrencyUsage { STANDARD, CASH }
+    private Currency(java.util.Currency c) { super("currency", c.getCurrencyCode()); mC = c; }
     public static Currency getInstance(String code) { return new Currency(java.util.Currency.getInstance(code)); }
     public static Currency getInstance(Locale l) { return new Currency(java.util.Currency.getInstance(l)); }
     public static Currency getInstance(ULocale l) { return getInstance(l.toLocale()); }
     public String getCurrencyCode() { return mC.getCurrencyCode(); }
+    public static Currency fromJavaCurrency(java.util.Currency currency) { return currency == null ? null : new Currency(currency); }
+    public java.util.Currency toJavaCurrency() { return mC; }
+    public static java.util.Set<Currency> getAvailableCurrencies() {
+        java.util.Set<Currency> s = new java.util.HashSet<Currency>();
+        for (java.util.Currency c : java.util.Currency.getAvailableCurrencies()) s.add(new Currency(c));
+        return s;
+    }
+    /** The currency in use now; the system ICU bridge has no history, so the date is not consulted. Null when the region has none. */
+    public static String[] getAvailableCurrencyCodes(ULocale loc, java.util.Date d) { return getAvailableCurrencyCodes(loc.toLocale(), d); }
+    public static String[] getAvailableCurrencyCodes(Locale loc, java.util.Date d) {
+        String code = loc.getCountry().length() == 0 ? null : libcore.icu.ICU.getCurrencyCode(loc.getCountry());
+        return code == null || code.equals("XXX") || code.equals("None") ? null : new String[] { code };
+    }
+    public static Locale[] getAvailableLocales() { return java.util.Locale.getAvailableLocales(); }
+    public static ULocale[] getAvailableULocales() { return ULocale.getAvailableLocales(); }
+    public static final String[] getKeywordValuesForLocale(String key, ULocale locale, boolean commonlyUsed) {
+        if (!"currency".equals(key)) return new String[0];
+        if (commonlyUsed) {
+            String[] codes = getAvailableCurrencyCodes(locale, new java.util.Date());
+            return codes == null ? new String[0] : codes;
+        }
+        return libcore.icu.ICU.getAvailableCurrencyCodes();
+    }
     public String getSubtype() { return mC.getCurrencyCode(); }
     private static final java.util.HashMap<String, Integer> NUMERIC_CODES = new java.util.HashMap<String, Integer>();
     static {

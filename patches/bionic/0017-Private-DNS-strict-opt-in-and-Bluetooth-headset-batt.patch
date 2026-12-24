@@ -1,0 +1,143 @@
+From fdf1f689060587d786dffeae18b32ae4ebf087bf Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 24 Dec 2026 11:15:06 +0300
+Subject: [PATCH] Private DNS (strict, opt-in) and Bluetooth headset battery
+ (AC176, AC177)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I8489cb850b01a6df96428363b811c056938e296a
+---
+ libc/netbsd/resolv/jbr_private_dns.h | 76 ++++++++++++++++++++++++++++
+ libc/netbsd/resolv/res_send.c        | 26 ++++++++++
+ 2 files changed, 102 insertions(+)
+ create mode 100644 libc/netbsd/resolv/jbr_private_dns.h
+
+diff --git a/libc/netbsd/resolv/jbr_private_dns.h b/libc/netbsd/resolv/jbr_private_dns.h
+new file mode 100644
+index 0000000..b85f277
+--- /dev/null
++++ b/libc/netbsd/resolv/jbr_private_dns.h
+@@ -0,0 +1,76 @@
++/*
++ * jbr [compat API 28]: Private DNS, strict mode. While the property names a server, every query of this resolver goes to the
++ * DNS-over-TLS forwarder in system_server (com.android.internal.net.JbrPrivateDns) on 127.0.0.1, on a port below 1024 so
++ * that no app can take it. No answer, or an error answer, fails the lookup: no path leads back to the network's DNS servers.
++ */
++#ifndef JBR_PRIVATE_DNS_H
++#define JBR_PRIVATE_DNS_H
++
++#include <netinet/in.h>
++#include <poll.h>
++#include <string.h>
++#include <strings.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#define JBR_PRIVATE_DNS_PROPERTY "persist.sys.jbr.private_dns"
++#define JBR_PRIVATE_DNS_PORT 853
++#define JBR_PRIVATE_DNS_TIMEOUT_MS 12000
++
++/* Whether the first question of this query asks for exactly this name: the server's own, which cannot come through itself. */
++static int
++jbr_qname_is(const unsigned char *msg, int len, const char *name)
++{
++	int i = 12;
++
++	if (len < 13 || (msg[4] == 0 && msg[5] == 0))
++		return 0;
++	while (i < len && msg[i] != 0) {
++		int label = msg[i++];
++
++		if (label > 63 || i + label > len || strlen(name) < (size_t)label ||
++		    strncasecmp(name, (const char *)msg + i, label) != 0)
++			return 0;
++		name += label;
++		i += label;
++		if (i < len && msg[i] != 0 && *name++ != '.')
++			return 0;
++	}
++	return i < len && *name == '\0';
++}
++
++/* Length of the reply put in ans, or -1. Only NOERROR and NXDOMAIN are replies; a longer one is cut and marked so. */
++static int
++jbr_private_dns_exchange(const unsigned char *buf, int buflen, unsigned char *ans, int anssiz, int port, int timeout_ms)
++{
++	struct sockaddr_in sa;
++	struct pollfd pfd;
++	int fd, n = -1;
++
++	if (buflen < 12 || anssiz < 12)
++		return -1;
++	fd = socket(AF_INET, SOCK_DGRAM, 0);
++	if (fd < 0)
++		return -1;
++	memset(&sa, 0, sizeof(sa));
++	sa.sin_family = AF_INET;
++	sa.sin_port = htons(port);
++	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++	if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0 && send(fd, buf, buflen, 0) == buflen) {
++		pfd.fd = fd;
++		pfd.events = POLLIN;
++		if (TEMP_FAILURE_RETRY(poll(&pfd, 1, timeout_ms)) == 1)
++			n = recv(fd, ans, anssiz, MSG_TRUNC);	/* the real length, even if longer */
++	}
++	close(fd);
++	if (n < 12 || ans[0] != buf[0] || ans[1] != buf[1] || (ans[2] & 0x80) == 0 ||
++	    ((ans[3] & 0x0f) != 0 && (ans[3] & 0x0f) != 3))
++		return -1;
++	if (n > anssiz) {
++		ans[2] |= 0x02;		/* TC */
++		n = anssiz;
++	}
++	return n;
++}
++
++#endif
+diff --git a/libc/netbsd/resolv/res_send.c b/libc/netbsd/resolv/res_send.c
+index f3ee539..f905ad9 100644
+--- a/libc/netbsd/resolv/res_send.c
++++ b/libc/netbsd/resolv/res_send.c
+@@ -112,6 +112,8 @@ __RCSID("$NetBSD: res_send.c,v 1.9 2006/01/24 17:41:25 christos Exp $");
+ #include <string.h>
+ #include <time.h>
+ #include <unistd.h>
++#include <sys/system_properties.h>
++#include "jbr_private_dns.h"	/* jbr */
+ 
+ #include <isc/eventlib.h>
+ 
+@@ -398,6 +400,30 @@ res_nsend(res_state statp,
+         }
+ #endif
+ 
++	/* jbr [compat API 28]: Private DNS replaces the whole send loop below; a failure fails the query */
++	{
++		char jbr_host[PROP_VALUE_MAX];
++
++		if (__system_property_get(JBR_PRIVATE_DNS_PROPERTY, jbr_host) > 0 &&
++		    !jbr_qname_is(buf, buflen, jbr_host)) {
++			n = jbr_private_dns_exchange(buf, buflen, ans, anssiz,
++			    JBR_PRIVATE_DNS_PORT, JBR_PRIVATE_DNS_TIMEOUT_MS);
++			if (n < 0) {
++				errno = ETIMEDOUT;
++				goto fail;
++			}
++#if USE_RESOLV_CACHE
++			if (cache_status == RESOLV_CACHE_NOTFOUND) {
++				if (ans[2] & 0x02)	/* cut: do not keep it */
++					_resolv_cache_query_failed(cache, buf, buflen);
++				else
++					_resolv_cache_add(cache, buf, buflen, ans, n);
++			}
++#endif
++			return n;
++		}
++	}
++
+ 	/*
+ 	 * If the ns_addr_list in the resolver context has changed, then
+ 	 * invalidate our cached copy and the associated timing data.
+-- 
+2.56.1
+

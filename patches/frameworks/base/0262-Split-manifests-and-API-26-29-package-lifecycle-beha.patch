@@ -1,0 +1,2195 @@
+From 5950675c5b1d85ce33b29a7cd1777cd126d3cd98 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 24 Dec 2026 14:36:42 +0300
+Subject: [PATCH] Split manifests and API 26-29 package/lifecycle behaviour
+ (AC181), XML attributes of API 18-29 (AC182)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I8e2dcf60988ac24a3e7f5144d891b64c0e4aa25a
+---
+ core/java/android/app/ActivityManager.java    |   7 +
+ core/java/android/app/ActivityThread.java     |  59 ++++--
+ core/java/android/app/Application.java        |  39 +++-
+ core/java/android/app/ContextImpl.java        |  27 +++
+ core/java/android/app/Instrumentation.java    |  29 ++-
+ core/java/android/app/LoadedApk.java          |  42 ++++
+ core/java/android/app/PendingIntent.java      |   2 +
+ core/java/android/content/Context.java        |   6 +
+ core/java/android/content/ContextWrapper.java |   6 +
+ .../android/content/pm/ApplicationInfo.java   |  12 +-
+ core/java/android/content/pm/PackageInfo.java |   3 +
+ .../android/content/pm/PackageManager.java    |   4 +-
+ .../android/content/pm/PackageParser.java     | 198 +++++++++++++++---
+ core/java/android/content/pm/SigningInfo.java |  28 ++-
+ .../android/hardware/ConsumerIrManager.java   |   4 +-
+ core/java/android/net/IpSecManager.java       |   8 +-
+ core/java/android/view/View.java              | 182 ++++++++++++++++
+ core/java/android/view/ViewGroup.java         |  21 +-
+ core/java/android/widget/AbsSeekBar.java      |  30 ++-
+ core/java/android/widget/CheckedTextView.java |  20 +-
+ core/java/android/widget/CompoundButton.java  |  20 +-
+ core/java/android/widget/GridView.java        |   3 +-
+ .../android/widget/HorizontalScrollView.java  |  11 +-
+ core/java/android/widget/ImageView.java       |  18 +-
+ core/java/android/widget/JbrTints.java        |   1 +
+ core/java/android/widget/LinearLayout.java    |   7 +-
+ core/java/android/widget/ListView.java        |  14 +-
+ core/java/android/widget/ProgressBar.java     |  33 +++
+ core/java/android/widget/ScrollView.java      |  11 +-
+ core/java/android/widget/Switch.java          |  28 +++
+ core/java/android/widget/TextView.java        | 115 +++++++++-
+ core/java/android/widget/Toolbar.java         |  22 ++
+ .../android/graphics/drawable/Drawable.java   |   5 +
+ .../server/am/ActivityManagerService.java     |  14 +-
+ .../server/am/PendingIntentRecord.java        |   6 +-
+ .../server/pm/PackageManagerService.java      | 128 +++++------
+ 36 files changed, 1004 insertions(+), 159 deletions(-)
+
+diff --git a/core/java/android/app/ActivityManager.java b/core/java/android/app/ActivityManager.java
+index 123ea986..11eb68a1 100644
+--- a/core/java/android/app/ActivityManager.java
++++ b/core/java/android/app/ActivityManager.java
+@@ -475,6 +475,11 @@ public class ActivityManager {
+          */
+         public ComponentName topActivity;
+ 
++        /**
++         * jbr [AC181]: the root activity of the task (API 29), or null without activities.
++         */
++        public ComponentName baseActivity;
++
+         /**
+          * jbr [compat API 21]: what Activity.setTaskDescription gave.
+          * @hide
+@@ -503,6 +508,7 @@ public class ActivityManager {
+             dest.writeInt(taskId);
+             dest.writeInt(numActivities);
+             ComponentName.writeToParcel(topActivity, dest);
++            ComponentName.writeToParcel(baseActivity, dest);   // jbr [AC181]
+             // jbr [compat API 21]
+             if (taskDescription != null) {
+                 dest.writeInt(1);
+@@ -525,6 +531,7 @@ public class ActivityManager {
+             taskId = source.readInt();
+             numActivities = source.readInt();
+             topActivity = ComponentName.readFromParcel(source);
++            baseActivity = ComponentName.readFromParcel(source);   // jbr [AC181]
+             taskDescription = source.readInt() != 0
+                     ? TaskDescription.CREATOR.createFromParcel(source) : null;
+         }
+diff --git a/core/java/android/app/ActivityThread.java b/core/java/android/app/ActivityThread.java
+index 3ea01ac4..562f7263 100644
+--- a/core/java/android/app/ActivityThread.java
++++ b/core/java/android/app/ActivityThread.java
+@@ -2379,7 +2379,7 @@ public final class ActivityThread {
+             java.lang.ClassLoader cl = packageInfo.getClassLoader();
+             data.intent.setExtrasClassLoader(cl);
+             data.setExtrasClassLoader(cl);
+-            receiver = (BroadcastReceiver)cl.loadClass(component).newInstance();
++            receiver = packageInfo.getAppFactory().instantiateReceiver(cl, component, data.intent);   // jbr [AC181]
+         } catch (Exception e) {
+             if (DEBUG_BROADCAST) Slog.i(TAG,
+                     "Finishing failed broadcast to " + data.intent.getComponent());
+@@ -2537,7 +2537,7 @@ public final class ActivityThread {
+         Service service = null;
+         try {
+             java.lang.ClassLoader cl = packageInfo.getClassLoader();
+-            service = (Service) cl.loadClass(data.info.name).newInstance();
++            service = packageInfo.getAppFactory().instantiateService(cl, data.info.name, data.intent);   // jbr [AC181]
+         } catch (Exception e) {
+             if (!mInstrumentation.onException(service, e)) {
+                 throw new RuntimeException(
+@@ -2764,6 +2764,7 @@ public final class ActivityThread {
+                     r.pendingResults = null;
+                 }
+                 r.activity.performResume();
++                Application.jbrDispatchPrePost(Application.JBR_POST_RESUMED, r.activity, null);   // jbr [AC181]
+ 
+                 EventLog.writeEvent(LOG_ON_RESUME_CALLED,
+                         UserHandle.myUserId(), r.activity.getComponentName().getClassName());
+@@ -3123,7 +3124,6 @@ public final class ActivityThread {
+     private void performStopActivityInner(ActivityClientRecord r,
+             StopInfo info, boolean keepShown, boolean saveState) {
+         if (localLOGV) Slog.v(TAG, "Performing stop of " + r);
+-        Bundle state = null;
+         if (r != null) {
+             if (!keepShown && r.stopped) {
+                 if (r.activity.mFinished) {
+@@ -3156,15 +3156,12 @@ public final class ActivityThread {
+             }
+ 
+             // Next have the activity save its current state and managed dialogs...
+-            if (!r.activity.mFinished && saveState) {
+-                if (r.state == null) {
+-                    state = new Bundle();
+-                    state.setAllowFds(false);
+-                    mInstrumentation.callActivityOnSaveInstanceState(r.activity, state);
+-                    r.state = state;
+-                } else {
+-                    state = r.state;
+-                }
++            // jbr [AC182]: apps targeting 28+ are asked after onStop, as Android 9+. While the window stays
++            // shown there is no onStop, and the state is reported right away, so it is saved here as before.
++            final boolean shouldSave = !r.activity.mFinished && saveState && r.state == null;
++            final boolean saveAfterStop = !keepShown && jbrSavesAfterStop(r);
++            if (shouldSave && !saveAfterStop) {
++                jbrSaveState(r);
+             }
+ 
+             if (!keepShown) {
+@@ -3182,10 +3179,26 @@ public final class ActivityThread {
+                 r.stopped = true;
+             }
+ 
++            if (shouldSave && saveAfterStop) {   // jbr [AC182]
++                jbrSaveState(r);
++            }
++
+             r.paused = true;
+         }
+     }
+ 
++    // jbr [AC182]
++    private static boolean jbrSavesAfterStop(ActivityClientRecord r) {
++        return r.activity.getApplicationInfo().targetSdkVersion >= 28 /* P */;
++    }
++
++    private void jbrSaveState(ActivityClientRecord r) {
++        final Bundle state = new Bundle();
++        state.setAllowFds(false);
++        mInstrumentation.callActivityOnSaveInstanceState(r.activity, state);
++        r.state = state;
++    }
++
+     private void updateVisibility(ActivityClientRecord r, boolean show) {
+         View v = r.activity.mDecor;
+         if (v != null) {
+@@ -3695,9 +3708,20 @@ public final class ActivityThread {
+             performPauseActivity(r.token, false, r.isPreHoneycomb());
+         }
+         if (r.state == null && !r.stopped && !r.isPreHoneycomb()) {
+-            r.state = new Bundle();
+-            r.state.setAllowFds(false);
+-            mInstrumentation.callActivityOnSaveInstanceState(r.activity, r.state);
++            if (jbrSavesAfterStop(r)) {   // jbr [AC182]: onStop first; handleDestroyActivity skips it then
++                try {
++                    r.activity.performStop();
++                } catch (Exception e) {
++                    if (!mInstrumentation.onException(r.activity, e)) {
++                        throw new RuntimeException(
++                                "Unable to stop activity "
++                                + r.intent.getComponent().toShortString()
++                                + ": " + e.toString(), e);
++                    }
++                }
++                r.stopped = true;
++            }
++            jbrSaveState(r);
+         }
+ 
+         handleDestroyActivity(r.token, false, configChanges, true);
+@@ -4924,8 +4948,9 @@ public final class ActivityThread {
+             }
+             try {
+                 final java.lang.ClassLoader cl = c.getClassLoader();
+-                localProvider = (ContentProvider)cl.
+-                    loadClass(info.name).newInstance();
++                final LoadedApk jbrApk = peekPackageInfo(info.applicationInfo.packageName, true);   // jbr [AC181]
++                localProvider = (jbrApk != null ? jbrApk.getAppFactory() : AppComponentFactory.DEFAULT)
++                        .instantiateProvider(cl, info.name);
+                 provider = localProvider.getIContentProvider();
+                 if (provider == null) {
+                     Slog.e(TAG, "Failed to instantiate class " +
+diff --git a/core/java/android/app/Application.java b/core/java/android/app/Application.java
+index 434a79e2..f75d8f13 100644
+--- a/core/java/android/app/Application.java
++++ b/core/java/android/app/Application.java
+@@ -57,8 +57,8 @@ public class Application extends ContextWrapper implements ComponentCallbacks2 {
+         void onActivityStopped(Activity activity);
+         void onActivitySaveInstanceState(Activity activity, Bundle outState);
+         void onActivityDestroyed(Activity activity);
+-        // jbr [compat API 29]: abstract on purpose (Java 7 interface, no default methods). Declared so
+-        // callers resolve; the framework does not dispatch the pre/post events yet.
++        // jbr [compat API 29]: abstract on purpose (Java 7 interface, no default methods). Dispatched by
++        // jbrDispatchPrePost (AC181), which tolerates implementations without them.
+         void onActivityPreCreated(Activity activity, Bundle savedInstanceState);
+         void onActivityPostCreated(Activity activity, Bundle savedInstanceState);
+         void onActivityPreStarted(Activity activity);
+@@ -164,6 +164,41 @@ public class Application extends ContextWrapper implements ComponentCallbacks2 {
+         mLoadedApk = ContextImpl.getImpl(context).mPackageInfo;
+     }
+ 
++    static final int JBR_PRE_CREATED = 0, JBR_POST_CREATED = 1, JBR_PRE_STARTED = 2, JBR_POST_STARTED = 3,
++            JBR_PRE_RESUMED = 4, JBR_POST_RESUMED = 5, JBR_PRE_PAUSED = 6, JBR_POST_PAUSED = 7, JBR_PRE_STOPPED = 8,
++            JBR_POST_STOPPED = 9, JBR_PRE_SAVE = 10, JBR_POST_SAVE = 11, JBR_PRE_DESTROYED = 12, JBR_POST_DESTROYED = 13;
++
++    /** jbr [AC181]: the API 29 pre/post lifecycle events, for apps targeting 29 (older ones cannot implement them). */
++    static void jbrDispatchPrePost(int event, Activity activity, Bundle state) {
++        final Application app = activity.getApplication();
++        if (app == null || app.getApplicationInfo().targetSdkVersion < 29) return;
++        final Object[] callbacks = app.collectActivityLifecycleCallbacks();
++        if (callbacks == null) return;
++        for (Object o : callbacks) {
++            final ActivityLifecycleCallbacks c = (ActivityLifecycleCallbacks) o;
++            try {
++                switch (event) {
++                    case JBR_PRE_CREATED: c.onActivityPreCreated(activity, state); break;
++                    case JBR_POST_CREATED: c.onActivityPostCreated(activity, state); break;
++                    case JBR_PRE_STARTED: c.onActivityPreStarted(activity); break;
++                    case JBR_POST_STARTED: c.onActivityPostStarted(activity); break;
++                    case JBR_PRE_RESUMED: c.onActivityPreResumed(activity); break;
++                    case JBR_POST_RESUMED: c.onActivityPostResumed(activity); break;
++                    case JBR_PRE_PAUSED: c.onActivityPrePaused(activity); break;
++                    case JBR_POST_PAUSED: c.onActivityPostPaused(activity); break;
++                    case JBR_PRE_STOPPED: c.onActivityPreStopped(activity); break;
++                    case JBR_POST_STOPPED: c.onActivityPostStopped(activity); break;
++                    case JBR_PRE_SAVE: c.onActivityPreSaveInstanceState(activity, state); break;
++                    case JBR_POST_SAVE: c.onActivityPostSaveInstanceState(activity, state); break;
++                    case JBR_PRE_DESTROYED: c.onActivityPreDestroyed(activity); break;
++                    case JBR_POST_DESTROYED: c.onActivityPostDestroyed(activity); break;
++                }
++            } catch (AbstractMethodError e) {
++                // this callback does not implement the event
++            }
++        }
++    }
++
+     /* package */ void dispatchActivityCreated(Activity activity, Bundle savedInstanceState) {
+         Object[] callbacks = collectActivityLifecycleCallbacks();
+         if (callbacks != null) {
+diff --git a/core/java/android/app/ContextImpl.java b/core/java/android/app/ContextImpl.java
+index 7cfe25e1..9043d79c 100644
+--- a/core/java/android/app/ContextImpl.java
++++ b/core/java/android/app/ContextImpl.java
+@@ -600,6 +600,22 @@ class ContextImpl extends Context {
+                 public Object createService(ContextImpl ctx) {
+                     return new android.telephony.euicc.EuiccManager(ctx.getOuterContext());
+                 }});
++        // jbr [AC182]: names Android 10 knows; each answers as on a device without the hardware or feature
++        registerService("consumer_ir", new ServiceFetcher() {
++                public Object createService(ContextImpl ctx) { return new android.hardware.ConsumerIrManager(); }});
++        registerService("ipsec", new ServiceFetcher() {
++                public Object createService(ContextImpl ctx) { return new android.net.IpSecManager(); }});
++        registerService("companiondevice", new ServiceFetcher() {
++                public Object createService(ContextImpl ctx) { return new android.companion.CompanionDeviceManager(); }});
++        registerService("systemhealth", new ServiceFetcher() {
++                public Object createService(ContextImpl ctx) { return new android.os.health.SystemHealthManager(); }});
++        registerService("hardware_properties", new ServiceFetcher() {
++                public Object createService(ContextImpl ctx) { return new android.os.HardwarePropertiesManager(); }});
++        registerService("fingerprint", new ServiceFetcher() {   // Android 10: null without a sensor for targets 26+
++                public Object createService(ContextImpl ctx) {
++                    return ctx.getApplicationInfo().targetSdkVersion >= 26 /* O */
++                            ? null : new android.hardware.fingerprint.FingerprintManager();
++                }});
+         registerService("appwidget", new ServiceFetcher() {
+                 public Object createService(ContextImpl ctx) { return android.appwidget.AppWidgetManager.getInstance(ctx.getOuterContext()); }});
+         registerService("print", new ServiceFetcher() {
+@@ -1857,6 +1873,17 @@ class ContextImpl extends Context {
+             "Application package " + packageName + " not found");
+     }
+ 
++    /** jbr [AC181]: code and resources of all splits are loaded with the base, so a new context of this package serves. */
++    @Override
++    public Context createContextForSplit(String splitName) throws PackageManager.NameNotFoundException {
++        final android.content.pm.ApplicationInfo ai = getApplicationInfo();   // null for the system context
++        final String[] names = ai != null ? ai.splitNames : null;
++        if (names == null || !java.util.Arrays.asList(names).contains(splitName)) {
++            throw new PackageManager.NameNotFoundException("Split name '" + splitName + "' not found");
++        }
++        return createConfigurationContext(new Configuration());
++    }
++
+     @Override
+     public Context createConfigurationContext(Configuration overrideConfiguration) {
+         if (overrideConfiguration == null) {
+diff --git a/core/java/android/app/Instrumentation.java b/core/java/android/app/Instrumentation.java
+index baf8e042..e7e97d5f 100644
+--- a/core/java/android/app/Instrumentation.java
++++ b/core/java/android/app/Instrumentation.java
+@@ -1044,7 +1044,17 @@ public class Instrumentation {
+     public Application newApplication(ClassLoader cl, String className, Context context)
+             throws InstantiationException, IllegalAccessException, 
+             ClassNotFoundException {
+-        return newApplication(cl.loadClass(className), context);
++        // jbr [AC181]: through the app's AppComponentFactory
++        final Application app = jbrFactory(context.getPackageName()).instantiateApplication(cl, className);
++        app.attach(context);
++        return app;
++    }
++
++    /** jbr [AC181] */
++    private AppComponentFactory jbrFactory(String packageName) {
++        final ActivityThread thread = ActivityThread.currentActivityThread();
++        final LoadedApk apk = thread != null && packageName != null ? thread.peekPackageInfo(packageName, true) : null;
++        return apk != null ? apk.getAppFactory() : AppComponentFactory.DEFAULT;
+     }
+     
+     /**
+@@ -1130,7 +1140,9 @@ public class Instrumentation {
+             Intent intent)
+             throws InstantiationException, IllegalAccessException,
+             ClassNotFoundException {
+-        return (Activity)cl.loadClass(className).newInstance();
++        final String packageName = intent != null && intent.getComponent() != null
++                ? intent.getComponent().getPackageName() : ActivityThread.currentPackageName();
++        return jbrFactory(packageName).instantiateActivity(cl, className, intent);   // jbr [AC181]
+     }
+ 
+     /**
+@@ -1156,7 +1168,9 @@ public class Instrumentation {
+             }
+         }
+         
++        Application.jbrDispatchPrePost(Application.JBR_PRE_CREATED, activity, icicle);   // jbr [AC181]
+         activity.performCreate(icicle);
++        Application.jbrDispatchPrePost(Application.JBR_POST_CREATED, activity, icicle);   // jbr [AC181]
+         
+         if (mActivityMonitors != null) {
+             synchronized (mSync) {
+@@ -1186,7 +1200,9 @@ public class Instrumentation {
+ //          }
+ //      }
+       
++      Application.jbrDispatchPrePost(Application.JBR_PRE_DESTROYED, activity, null);   // jbr [AC181]
+       activity.performDestroy();
++      Application.jbrDispatchPrePost(Application.JBR_POST_DESTROYED, activity, null);   // jbr [AC181]
+       
+       if (mActivityMonitors != null) {
+           synchronized (mSync) {
+@@ -1240,7 +1256,9 @@ public class Instrumentation {
+      * @param activity The activity being started.
+      */
+     public void callActivityOnStart(Activity activity) {
++        Application.jbrDispatchPrePost(Application.JBR_PRE_STARTED, activity, null);   // jbr [AC181]
+         activity.onStart();
++        Application.jbrDispatchPrePost(Application.JBR_POST_STARTED, activity, null);   // jbr [AC181]
+     }
+ 
+     /**
+@@ -1261,6 +1279,7 @@ public class Instrumentation {
+      */
+     public void callActivityOnResume(Activity activity) {
+         activity.mResumed = true;
++        Application.jbrDispatchPrePost(Application.JBR_PRE_RESUMED, activity, null);   // jbr [AC181]
+         activity.onResume();
+         
+         if (mActivityMonitors != null) {
+@@ -1281,7 +1300,9 @@ public class Instrumentation {
+      * @param activity The activity being stopped.
+      */
+     public void callActivityOnStop(Activity activity) {
++        Application.jbrDispatchPrePost(Application.JBR_PRE_STOPPED, activity, null);   // jbr [AC181]
+         activity.onStop();
++        Application.jbrDispatchPrePost(Application.JBR_POST_STOPPED, activity, null);   // jbr [AC181]
+     }
+ 
+     /**
+@@ -1292,7 +1313,9 @@ public class Instrumentation {
+      * @param outState The bundle to pass to the call.
+      */
+     public void callActivityOnSaveInstanceState(Activity activity, Bundle outState) {
++        Application.jbrDispatchPrePost(Application.JBR_PRE_SAVE, activity, outState);   // jbr [AC181]
+         activity.performSaveInstanceState(outState);
++        Application.jbrDispatchPrePost(Application.JBR_POST_SAVE, activity, outState);   // jbr [AC181]
+     }
+ 
+     /**
+@@ -1302,7 +1325,9 @@ public class Instrumentation {
+      * @param activity The activity being paused.
+      */
+     public void callActivityOnPause(Activity activity) {
++        Application.jbrDispatchPrePost(Application.JBR_PRE_PAUSED, activity, null);   // jbr [AC181]
+         activity.performPause();
++        Application.jbrDispatchPrePost(Application.JBR_POST_PAUSED, activity, null);   // jbr [AC181]
+     }
+     
+     /**
+diff --git a/core/java/android/app/LoadedApk.java b/core/java/android/app/LoadedApk.java
+index dd55c499..2ff0030b 100644
+--- a/core/java/android/app/LoadedApk.java
++++ b/core/java/android/app/LoadedApk.java
+@@ -176,6 +176,26 @@ public final class LoadedApk {
+         return mPackageName;
+     }
+ 
++    private AppComponentFactory mAppComponentFactory;   // jbr [AC181]
++
++    /** jbr [AC181]: the app's android:appComponentFactory (API 28), or the default one, also when it cannot be created. */
++    AppComponentFactory getAppFactory() {
++        AppComponentFactory factory = mAppComponentFactory;
++        if (factory != null) return factory;
++        factory = AppComponentFactory.DEFAULT;
++        final String name = mApplicationInfo != null ? mApplicationInfo.appComponentFactory : null;
++        if (name != null && mIncludeCode) {
++            try {
++                factory = (AppComponentFactory) getClassLoader().loadClass(name).newInstance();
++            } catch (Exception e) {
++                Slog.e("ActivityThread", "Unable to instantiate appComponentFactory " + name, e);
++            } catch (LinkageError e) {
++                Slog.e("ActivityThread", "Unable to instantiate appComponentFactory " + name, e);
++            }
++        }
++        return mAppComponentFactory = factory;
++    }
++
+     public ApplicationInfo getApplicationInfo() {
+         return mApplicationInfo;
+     }
+@@ -1119,6 +1139,28 @@ public final class LoadedApk {
+             // If there is a new service, it is now connected.
+             if (service != null) {
+                 mConnection.onServiceConnected(name, service);
++            } else if (old == null) {
++                jbrNullBinding(name);   // jbr [AC181]
++            }
++        }
++
++        /**
++         * jbr [AC181]: ServiceConnection.onNullBinding (API 28: onBind() returned null). Reflection, because this tree has no
++         * default methods and a new interface method would break every implementor. shortcut: a service that dies before
++         * it was ever connected also reports this.
++         */
++        private void jbrNullBinding(ComponentName name) {
++            try {
++                final java.lang.reflect.Method m = mConnection.getClass().getMethod("onNullBinding", ComponentName.class);
++                m.setAccessible(true);
++                m.invoke(mConnection, name);
++            } catch (NoSuchMethodException e) {
++            } catch (IllegalAccessException e) {
++                Slog.w("ActivityThread", "onNullBinding", e);
++            } catch (java.lang.reflect.InvocationTargetException e) {
++                if (e.getCause() instanceof RuntimeException) throw (RuntimeException) e.getCause();
++                if (e.getCause() instanceof Error) throw (Error) e.getCause();
++                throw new RuntimeException(e.getCause());
+             }
+         }
+ 
+diff --git a/core/java/android/app/PendingIntent.java b/core/java/android/app/PendingIntent.java
+index 77269972..04ff5929 100644
+--- a/core/java/android/app/PendingIntent.java
++++ b/core/java/android/app/PendingIntent.java
+@@ -121,6 +121,8 @@ public final class PendingIntent implements Parcelable {
+      * extras even if they are not explicitly given to it.
+      */
+     public static final int FLAG_UPDATE_CURRENT = 1<<27;
++    /** jbr [AC181]: the intent passed to send() is not filled in and its flags are not changed (API 23). @hide */
++    public static final int FLAG_IMMUTABLE = 1<<26;
+ 
+     /**
+      * Exception thrown when trying to send through a PendingIntent that
+diff --git a/core/java/android/content/Context.java b/core/java/android/content/Context.java
+index 7581033d..e5f0155c 100644
+--- a/core/java/android/content/Context.java
++++ b/core/java/android/content/Context.java
+@@ -1939,6 +1939,12 @@ public abstract class Context {
+         if (c.equals("android.app.slice.SliceManager")) return SLICE_SERVICE;
+         if (c.equals("android.print.PrintManager")) return "print";
+         if (c.equals("android.media.projection.MediaProjectionManager")) return "media_projection";
++        if (c.equals("android.hardware.ConsumerIrManager")) return "consumer_ir";   // jbr [AC182]: up to here
++        if (c.equals("android.net.IpSecManager")) return "ipsec";
++        if (c.equals("android.companion.CompanionDeviceManager")) return "companiondevice";
++        if (c.equals("android.os.health.SystemHealthManager")) return "systemhealth";
++        if (c.equals("android.os.HardwarePropertiesManager")) return "hardware_properties";
++        if (c.equals("android.hardware.fingerprint.FingerprintManager")) return "fingerprint";
+         return null;
+     }
+ 
+diff --git a/core/java/android/content/ContextWrapper.java b/core/java/android/content/ContextWrapper.java
+index c3933d9f..b152594f 100644
+--- a/core/java/android/content/ContextWrapper.java
++++ b/core/java/android/content/ContextWrapper.java
+@@ -610,6 +610,12 @@ public class ContextWrapper extends Context {
+     }
+ 
+     // jbr [compat API 24]
++    @Override
++    public Context createContextForSplit(String splitName)
++            throws android.content.pm.PackageManager.NameNotFoundException {   // jbr [AC181]
++        return mBase.createContextForSplit(splitName);
++    }
++
+     @Override
+     public Context createDeviceProtectedStorageContext() {
+         return mBase.createDeviceProtectedStorageContext();
+diff --git a/core/java/android/content/pm/ApplicationInfo.java b/core/java/android/content/pm/ApplicationInfo.java
+index f6d53774..4d7e8348 100644
+--- a/core/java/android/content/pm/ApplicationInfo.java
++++ b/core/java/android/content/pm/ApplicationInfo.java
+@@ -572,6 +572,8 @@ public class ApplicationInfo extends PackageItemInfo implements Parcelable {
+         splitPublicSourceDirs = orig.splitPublicSourceDirs;
+         deviceProtectedDataDir = orig.deviceProtectedDataDir;
+         minSdkVersion = orig.minSdkVersion;
++        appComponentFactory = orig.appComponentFactory;   // jbr [AC181]
++        category = orig.category;
+     }
+ 
+ 
+@@ -616,6 +618,8 @@ public class ApplicationInfo extends PackageItemInfo implements Parcelable {
+         dest.writeStringArray(splitPublicSourceDirs);
+         dest.writeString(deviceProtectedDataDir);
+         dest.writeInt(minSdkVersion);
++        dest.writeString(appComponentFactory);   // jbr [AC181]
++        dest.writeInt(category);
+     }
+ 
+     public static final Parcelable.Creator<ApplicationInfo> CREATOR
+@@ -659,6 +663,8 @@ public class ApplicationInfo extends PackageItemInfo implements Parcelable {
+         splitPublicSourceDirs = source.readStringArray();
+         deviceProtectedDataDir = source.readString();
+         minSdkVersion = source.readInt();
++        appComponentFactory = source.readString();   // jbr [AC181]
++        category = source.readInt();
+     }
+ 
+     /**
+@@ -796,15 +802,15 @@ public class ApplicationInfo extends PackageItemInfo implements Parcelable {
+      */
+     public boolean isVirtualPreload() { return false; }
+     /**
+-     * jbr [compat stub]: API 18-29 field, default value only.
++     * jbr [AC181]: android:appComponentFactory.
+      * @hide
+      */
+     public String appComponentFactory;
+     /**
+-     * jbr [compat stub]: API 18-29 field, default value only.
++     * jbr [AC181]: android:appCategory.
+      * @hide
+      */
+-    public int category;
++    public int category = -1;   // jbr [AC181]: CATEGORY_UNDEFINED
+     /**
+      * jbr [compat stub]: API 18-29 field, default value only.
+      * @hide
+diff --git a/core/java/android/content/pm/PackageInfo.java b/core/java/android/content/pm/PackageInfo.java
+index aa54b813..d3e04be1 100644
+--- a/core/java/android/content/pm/PackageInfo.java
++++ b/core/java/android/content/pm/PackageInfo.java
+@@ -259,6 +259,8 @@ public class PackageInfo implements Parcelable {
+         dest.writeTypedArray(reqFeatures, parcelableFlags);
+         dest.writeInt(installLocation);
+         dest.writeStringArray(splitNames);   // jbr [sBEHS]
++        dest.writeInt(signingInfo != null ? 1 : 0);   // jbr [AC181]
++        if (signingInfo != null) signingInfo.writeToParcel(dest, parcelableFlags);
+     }
+ 
+     public static final Parcelable.Creator<PackageInfo> CREATOR
+@@ -298,6 +300,7 @@ public class PackageInfo implements Parcelable {
+         reqFeatures = source.createTypedArray(FeatureInfo.CREATOR);
+         installLocation = source.readInt();
+         splitNames = source.readStringArray();   // jbr [sBEHS]
++        if (source.readInt() != 0) signingInfo = SigningInfo.CREATOR.createFromParcel(source);   // jbr [AC181]
+     }
+ 
+ 
+diff --git a/core/java/android/content/pm/PackageManager.java b/core/java/android/content/pm/PackageManager.java
+index edc773e8..d643b00f 100644
+--- a/core/java/android/content/pm/PackageManager.java
++++ b/core/java/android/content/pm/PackageManager.java
+@@ -100,6 +100,8 @@ public abstract class PackageManager {
+      * signatures included in the package.
+      */
+     public static final int GET_SIGNATURES          = 0x00000040;
++    /** jbr [AC181]: PackageInfo.signingInfo (API 28). @hide */
++    public static final int GET_SIGNING_CERTIFICATES = 0x08000000;
+ 
+     /**
+      * {@link ResolveInfo} flag: return the IntentFilter that
+@@ -2385,7 +2387,7 @@ public abstract class PackageManager {
+         if (pkg == null) {
+             return null;
+         }
+-        if ((flags & GET_SIGNATURES) != 0) {
++        if ((flags & (GET_SIGNATURES | GET_SIGNING_CERTIFICATES)) != 0) {   // jbr [AC181]
+             packageParser.collectCertificates(pkg, 0);
+         }
+         PackageUserState state = new PackageUserState();
+diff --git a/core/java/android/content/pm/PackageParser.java b/core/java/android/content/pm/PackageParser.java
+index 25ce9d69..a132cc31 100644
+--- a/core/java/android/content/pm/PackageParser.java
++++ b/core/java/android/content/pm/PackageParser.java
+@@ -50,6 +50,7 @@ import java.security.cert.CertificateEncodingException;
+ import java.security.spec.EncodedKeySpec;
+ import java.security.spec.InvalidKeySpecException;
+ import java.security.spec.X509EncodedKeySpec;
++import java.util.Set;
+ import java.util.ArrayList;
+ import java.util.Enumeration;
+ import java.util.HashSet;
+@@ -430,6 +431,9 @@ public class PackageParser {
+                 }
+             }
+         }
++        if ((flags&PackageManager.GET_SIGNING_CERTIFICATES) != 0 && p.mSignatures != null) {   // jbr [AC181]
++            pi.signingInfo = new SigningInfo(p.mSignatures);
++        }
+         if ((flags&PackageManager.GET_SIGNATURES) != 0) {
+            int N = (p.mSignatures != null) ? p.mSignatures.length : 0;
+            if (N > 0) {
+@@ -1094,36 +1098,7 @@ public class PackageParser {
+                 XmlUtils.skipCurrentTag(parser);
+ 
+             } else if (tagName.equals("uses-feature")) {
+-                FeatureInfo fi = new FeatureInfo();
+-                sa = res.obtainAttributes(attrs,
+-                        com.android.internal.R.styleable.AndroidManifestUsesFeature);
+-                // Note: don't allow this value to be a reference to a resource
+-                // that may change.
+-                fi.name = sa.getNonResourceString(
+-                        com.android.internal.R.styleable.AndroidManifestUsesFeature_name);
+-                if (fi.name == null) {
+-                    fi.reqGlEsVersion = sa.getInt(
+-                            com.android.internal.R.styleable.AndroidManifestUsesFeature_glEsVersion,
+-                            FeatureInfo.GL_ES_VERSION_UNDEFINED);
+-                }
+-                if (sa.getBoolean(
+-                        com.android.internal.R.styleable.AndroidManifestUsesFeature_required,
+-                        true)) {
+-                    fi.flags |= FeatureInfo.FLAG_REQUIRED;
+-                }
+-                sa.recycle();
+-                if (pkg.reqFeatures == null) {
+-                    pkg.reqFeatures = new ArrayList<FeatureInfo>();
+-                }
+-                pkg.reqFeatures.add(fi);
+-                
+-                if (fi.name == null) {
+-                    ConfigurationInfo cPref = new ConfigurationInfo();
+-                    cPref.reqGlEsVersion = fi.reqGlEsVersion;
+-                    pkg.configPreferences.add(cPref);
+-                }
+-
+-                XmlUtils.skipCurrentTag(parser);
++                parseUsesFeature(pkg, res, parser, attrs);
+ 
+             } else if (tagName.equals("uses-sdk")) {
+                 if (SDK_VERSION > 0) {
+@@ -1729,6 +1704,107 @@ public class PackageParser {
+         return a;
+     }
+ 
++    /**
++     * jbr [AC181]: adds what the manifest of a split declares to the parsed base: the elements inside <application> (as
++     * Android 10's parseSplitApplication: components, meta-data, uses-library) and uses-feature. Other elements,
++     * uses-permission included, are ignored as Android 10 does. The split must have the package name and version code of the
++     * base and a split name not in seen. All or nothing: returns the split name, or null with base unchanged.
++     * The signature is the caller's job. requireLibs false (boot scan): required libraries of the split become optional, so
++     * that a missing one cannot remove the whole package.
++     */
++    public String jbrMergeSplit(Package base, File split, Set<String> seen, DisplayMetrics metrics, int flags,
++            boolean requireLibs) {
++        final ArrayList<?>[] lists = { base.activities, base.receivers, base.providers, base.services };
++        final int[] sizes = new int[lists.length];
++        for (int i = 0; i < lists.length; i++) sizes[i] = lists[i].size();
++        final Bundle metaData = base.mAppMetaData;
++        final ArrayList<FeatureInfo> features = base.reqFeatures;
++        final ArrayList<String> libs = base.usesLibraries, optionalLibs = base.usesOptionalLibraries;
++        final int configs = base.configPreferences.size();
++        base.mAppMetaData = metaData == null ? null : new Bundle(metaData);
++        base.reqFeatures = features == null ? null : new ArrayList<FeatureInfo>(features);
++        base.usesLibraries = libs == null ? null : new ArrayList<String>(libs);
++        base.usesOptionalLibraries = optionalLibs == null ? null : new ArrayList<String>(optionalLibs);
++        mParseActivityArgs = null;
++        mParseServiceArgs = null;
++        mParseProviderArgs = null;
++        mArchiveSourcePath = split.getPath();
++
++        AssetManager assets = null;
++        XmlResourceParser parser = null;
++        boolean ok = false;
++        try {
++            assets = new AssetManager();
++            assets.addAssetPath(base.mScanPath);
++            final int cookie = assets.addAssetPath(split.getPath());
++            if (cookie == 0) return null;
++            final Resources res = new Resources(assets, metrics, null);
++            assets.setConfiguration(0, 0, null, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++                    Build.VERSION.RESOURCES_SDK_INT);
++            parser = assets.openXmlResourceParser(cookie, ANDROID_MANIFEST_FILENAME);
++
++            int type;
++            do {
++                type = parser.next();
++            } while (type != XmlPullParser.START_TAG && type != XmlPullParser.END_DOCUMENT);
++            final String name = parser.getAttributeValue(null, "split");
++            final TypedArray sa = res.obtainAttributes(parser, com.android.internal.R.styleable.AndroidManifest);
++            final int versionCode = sa.getInteger(com.android.internal.R.styleable.AndroidManifest_versionCode, 0);
++            sa.recycle();
++            if (type != XmlPullParser.START_TAG || !"manifest".equals(parser.getName()) || name == null
++                    || name.length() == 0 || seen.contains(name)
++                    || !base.applicationInfo.packageName.equals(parser.getAttributeValue(null, "package"))
++                    || versionCode != base.mVersionCode) {
++                Slog.w(TAG, "jbr: not a split of " + base.packageName + " " + base.mVersionCode + ": " + split);
++                return null;
++            }
++
++            final String[] outError = new String[1];
++            final int depth = parser.getDepth();
++            boolean application = false;
++            while ((type = parser.next()) != XmlPullParser.END_DOCUMENT
++                    && (type != XmlPullParser.END_TAG || parser.getDepth() > depth)) {
++                if (type != XmlPullParser.START_TAG) continue;
++                if (!application && "application".equals(parser.getName())) {
++                    application = true;
++                    if (!parseApplicationChildren(base, res, parser, parser, flags, outError)) {
++                        Slog.w(TAG, "jbr: bad split " + split + ": " + outError[0]);
++                        return null;
++                    }
++                } else if ("uses-feature".equals(parser.getName())) {
++                    parseUsesFeature(base, res, parser, parser);
++                } else {
++                    XmlUtils.skipCurrentTag(parser);
++                }
++            }
++            ok = true;
++            return name;
++        } catch (Exception e) {
++            Slog.w(TAG, "jbr: cannot parse split " + split, e);
++            return null;
++        } finally {
++            if (parser != null) parser.close();
++            if (assets != null) assets.close();
++            if (!ok) {
++                for (int i = 0; i < lists.length; i++) {
++                    while (lists[i].size() > sizes[i]) lists[i].remove(lists[i].size() - 1);
++                }
++                base.mAppMetaData = metaData;
++                base.reqFeatures = features;
++                base.usesLibraries = libs;
++                base.usesOptionalLibraries = optionalLibs;
++                while (base.configPreferences.size() > configs) base.configPreferences.remove(configs);
++            } else if (base.usesLibraries != null) {
++                for (int i = base.usesLibraries.size() - 1; !requireLibs && i >= (libs == null ? 0 : libs.size()); i--) {
++                    final String lib = base.usesLibraries.remove(i);
++                    if (base.usesOptionalLibraries == null) base.usesOptionalLibraries = new ArrayList<String>();
++                    if (!base.usesOptionalLibraries.contains(lib)) base.usesOptionalLibraries.add(lib);
++                }
++                if (base.usesOptionalLibraries != null) base.usesOptionalLibraries.removeAll(base.usesLibraries);
++            }
++        }
++    }
++
+     private boolean parseApplication(Package owner, Resources res,
+             XmlPullParser parser, AttributeSet attrs, int flags, String[] outError)
+         throws XmlPullParserException, IOException {
+@@ -1916,11 +1992,36 @@ public class PackageParser {
+ 
+         sa.recycle();
+ 
++        // jbr [AC181]: android:appComponentFactory (API 28) and android:appCategory (26), by attribute id (no new framework
++        // resources). A bad factory name is ignored: it must not reject an installed app at boot.
++        for (int i = attrs.getAttributeCount() - 1; i >= 0; i--) {
++            final int attr = attrs.getAttributeNameResource(i);
++            if (attr == 0x0101057a) {
++                final String factory = attrs.getAttributeValue(i);
++                if (factory != null && !factory.startsWith("@")) {
++                    ai.appComponentFactory = buildClassName(pkgName, factory, new String[1]);
++                }
++            } else if (attr == 0x01010545) {
++                ai.category = attrs.getAttributeIntValue(i, -1);
++            }
++        }
++
+         if (outError[0] != null) {
+             mParseError = PackageManager.INSTALL_PARSE_FAILED_MANIFEST_MALFORMED;
+             return false;
+         }
+ 
++        owner.jbrHardwareAccelerated = hardwareAccelerated;   // jbr [AC181]
++        return parseApplicationChildren(owner, res, parser, attrs, flags, outError);
++    }
++
++    /** jbr [AC181]: the elements inside <application>, also used for the <application> of a split. */
++    private boolean parseApplicationChildren(Package owner, Resources res,
++            XmlPullParser parser, AttributeSet attrs, int flags, String[] outError)
++        throws XmlPullParserException, IOException {
++        final boolean hardwareAccelerated = owner.jbrHardwareAccelerated;
++        TypedArray sa;
++
+         final int innerDepth = parser.getDepth();
+ 
+         int type;
+@@ -2044,6 +2145,40 @@ public class PackageParser {
+         return true;
+     }
+ 
++    private void parseUsesFeature(Package pkg, Resources res, XmlPullParser parser, AttributeSet attrs)
++            throws XmlPullParserException, IOException {
++        FeatureInfo fi = new FeatureInfo();
++        TypedArray sa = res.obtainAttributes(attrs,
++                com.android.internal.R.styleable.AndroidManifestUsesFeature);
++        // Note: don't allow this value to be a reference to a resource
++        // that may change.
++        fi.name = sa.getNonResourceString(
++                com.android.internal.R.styleable.AndroidManifestUsesFeature_name);
++        if (fi.name == null) {
++            fi.reqGlEsVersion = sa.getInt(
++                    com.android.internal.R.styleable.AndroidManifestUsesFeature_glEsVersion,
++                    FeatureInfo.GL_ES_VERSION_UNDEFINED);
++        }
++        if (sa.getBoolean(
++                com.android.internal.R.styleable.AndroidManifestUsesFeature_required,
++                true)) {
++            fi.flags |= FeatureInfo.FLAG_REQUIRED;
++        }
++        sa.recycle();
++        if (pkg.reqFeatures == null) {
++            pkg.reqFeatures = new ArrayList<FeatureInfo>();
++        }
++        pkg.reqFeatures.add(fi);
++        
++        if (fi.name == null) {
++            ConfigurationInfo cPref = new ConfigurationInfo();
++            cPref.reqGlEsVersion = fi.reqGlEsVersion;
++            pkg.configPreferences.add(cPref);
++        }
++
++        XmlUtils.skipCurrentTag(parser);
++    }
++
+     private boolean parsePackageItemInfo(Package owner, PackageItemInfo outInfo,
+             String[] outError, String tag, TypedArray sa,
+             int nameRes, int labelRes, int iconRes, int logoRes) {
+@@ -3294,6 +3429,9 @@ public class PackageParser {
+ 
+         public int installLocation;
+ 
++        // jbr [AC181]: <application android:hardwareAccelerated> of the base, the default for activities of splits
++        public boolean jbrHardwareAccelerated;
++
+         /**
+          * Digest suitable for comparing whether this package's manifest is the
+          * same as another.
+diff --git a/core/java/android/content/pm/SigningInfo.java b/core/java/android/content/pm/SigningInfo.java
+index e1ff81e9..83272d62 100644
+--- a/core/java/android/content/pm/SigningInfo.java
++++ b/core/java/android/content/pm/SigningInfo.java
+@@ -1,24 +1,32 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/* Generated by scripts/api-stubgen-classes.py, then implemented by hand (jbr [AC181]). Licensed under the Apache License, Version 2.0. */
+ 
+ package android.content.pm;
+ 
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [AC181]: the signing certificates of a package (API 28). No key rotation here (no APK signature scheme v3), so the
++ * history is the current signers, as Android 10 reports for an app signed without a lineage.
+  * @hide
+  */
+ public final class SigningInfo implements android.os.Parcelable {
+     public static final android.os.Parcelable.Creator<android.content.pm.SigningInfo> CREATOR =
+             new android.os.Parcelable.Creator<android.content.pm.SigningInfo>() {
+-        public android.content.pm.SigningInfo createFromParcel(android.os.Parcel in) { return new SigningInfo(); }
++        public android.content.pm.SigningInfo createFromParcel(android.os.Parcel in) {
++            return new SigningInfo(in.createTypedArray(Signature.CREATOR));
++        }
+         public android.content.pm.SigningInfo[] newArray(int size) { return new android.content.pm.SigningInfo[size]; }
+     };
+-    public SigningInfo() { }
+-    public SigningInfo(android.content.pm.SigningInfo p0) { }
++    private final Signature[] mSigners;   // null: unknown
++
++    public SigningInfo() { mSigners = null; }
++    public SigningInfo(android.content.pm.SigningInfo orig) { mSigners = orig.mSigners; }
++    /** @hide */
++    public SigningInfo(Signature[] signers) { mSigners = signers == null ? null : signers.clone(); }
+     public int describeContents() { return 0; }
+-    // Android 10 default: the signing details are UNKNOWN, which has no signatures (null).
+-    public android.content.pm.Signature[] getApkContentsSigners() { return null; }
+-    public android.content.pm.Signature[] getSigningCertificateHistory() { return null; }
+-    public boolean hasMultipleSigners() { return false; }
++    public android.content.pm.Signature[] getApkContentsSigners() { return mSigners == null ? null : mSigners.clone(); }
++    public android.content.pm.Signature[] getSigningCertificateHistory() {
++        return hasMultipleSigners() ? null : getApkContentsSigners();
++    }
++    public boolean hasMultipleSigners() { return mSigners != null && mSigners.length > 1; }
+     public boolean hasPastSigningCertificates() { return false; }
+-    public void writeToParcel(android.os.Parcel p0, int p1) {  }
++    public void writeToParcel(android.os.Parcel dest, int flags) { dest.writeTypedArray(mSigners, flags); }
+ }
+diff --git a/core/java/android/hardware/ConsumerIrManager.java b/core/java/android/hardware/ConsumerIrManager.java
+index a0fc18e5..affa9ec9 100644
+--- a/core/java/android/hardware/ConsumerIrManager.java
++++ b/core/java/android/hardware/ConsumerIrManager.java
+@@ -5,9 +5,9 @@ package android.hardware;
+  * @hide
+  */
+ public final class ConsumerIrManager {
+-    public android.hardware.ConsumerIrManager.CarrierFrequencyRange[] getCarrierFrequencies() { return new android.hardware.ConsumerIrManager.CarrierFrequencyRange[0]; }
++    public android.hardware.ConsumerIrManager.CarrierFrequencyRange[] getCarrierFrequencies() { throw new UnsupportedOperationException("IR emitter not available"); }   // jbr [AC182]: as Android 10
+     public boolean hasIrEmitter() { return false; }
+-    public void transmit(int p0, int[] p1) {  }
++    public void transmit(int p0, int[] p1) { throw new UnsupportedOperationException("IR emitter not available"); }   // jbr [AC182]
+     /**
+      * jbr [compat stub]. @hide
+      */
+diff --git a/core/java/android/net/IpSecManager.java b/core/java/android/net/IpSecManager.java
+index 6b9fc3a1..9a809138 100644
+--- a/core/java/android/net/IpSecManager.java
++++ b/core/java/android/net/IpSecManager.java
+@@ -9,13 +9,13 @@ package android.net;
+ public final class IpSecManager {
+     public static final int DIRECTION_IN = 0;
+     public static final int DIRECTION_OUT = 1;
+-    public android.net.IpSecManager.SecurityParameterIndex allocateSecurityParameterIndex(java.net.InetAddress p0) throws android.net.IpSecManager.ResourceUnavailableException { return null; }
+-    public android.net.IpSecManager.SecurityParameterIndex allocateSecurityParameterIndex(java.net.InetAddress p0, int p1) throws android.net.IpSecManager.ResourceUnavailableException, android.net.IpSecManager.SpiUnavailableException { return null; }
++    public android.net.IpSecManager.SecurityParameterIndex allocateSecurityParameterIndex(java.net.InetAddress p0) throws android.net.IpSecManager.ResourceUnavailableException { throw new ResourceUnavailableException(); }   // jbr [AC182]
++    public android.net.IpSecManager.SecurityParameterIndex allocateSecurityParameterIndex(java.net.InetAddress p0, int p1) throws android.net.IpSecManager.ResourceUnavailableException, android.net.IpSecManager.SpiUnavailableException { throw new ResourceUnavailableException(); }   // jbr [AC182]
+     public void applyTransportModeTransform(java.net.Socket p0, int p1, android.net.IpSecTransform p2) throws java.io.IOException {  }
+     public void applyTransportModeTransform(java.net.DatagramSocket p0, int p1, android.net.IpSecTransform p2) throws java.io.IOException {  }
+     public void applyTransportModeTransform(java.io.FileDescriptor p0, int p1, android.net.IpSecTransform p2) throws java.io.IOException {  }
+-    public android.net.IpSecManager.UdpEncapsulationSocket openUdpEncapsulationSocket(int p0) throws java.io.IOException, android.net.IpSecManager.ResourceUnavailableException { return null; }
+-    public android.net.IpSecManager.UdpEncapsulationSocket openUdpEncapsulationSocket() throws java.io.IOException, android.net.IpSecManager.ResourceUnavailableException { return null; }
++    public android.net.IpSecManager.UdpEncapsulationSocket openUdpEncapsulationSocket(int p0) throws java.io.IOException, android.net.IpSecManager.ResourceUnavailableException { throw new ResourceUnavailableException(); }   // jbr [AC182]
++    public android.net.IpSecManager.UdpEncapsulationSocket openUdpEncapsulationSocket() throws java.io.IOException, android.net.IpSecManager.ResourceUnavailableException { throw new ResourceUnavailableException(); }   // jbr [AC182]
+     public void removeTransportModeTransforms(java.net.Socket p0) throws java.io.IOException {  }
+     public void removeTransportModeTransforms(java.net.DatagramSocket p0) throws java.io.IOException {  }
+     public void removeTransportModeTransforms(java.io.FileDescriptor p0) throws java.io.IOException {  }
+diff --git a/core/java/android/view/View.java b/core/java/android/view/View.java
+index e710860a..7d98ba9a 100644
+--- a/core/java/android/view/View.java
++++ b/core/java/android/view/View.java
+@@ -3227,6 +3227,10 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+      *        access the current theme, resources, etc.
+      */
+     public View(Context context) {
++        if (!sJbrMeasureCompatDone && context != null) {   // jbr [AC182]: as Android 10, once per process
++            sUseZeroUnspecifiedMeasureSpec = context.getApplicationInfo().targetSdkVersion < 23;
++            sJbrMeasureCompatDone = true;
++        }
+         mContext = context;
+         mResources = context != null ? context.getResources() : null;
+         mViewFlags = SOUND_EFFECTS_ENABLED | HAPTIC_FEEDBACK_ENABLED;
+@@ -3657,6 +3661,19 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+             setBackground(background);
+         }
+ 
++        // jbr [AC182]: attributes added after API 17 (null when the app targets 17 or older, or none is set)
++        final TypedArray jbr = jbrXmlAttrs(context, attrs, JBR_VIEW_ATTRS, defStyle, defStyleRes);
++        if (jbr != null && padding < 0) {   // padding beats paddingHorizontal/Vertical, those beat the single sides
++            final int horizontal = jbr.getDimensionPixelSize(JBR_PADDING_HORIZONTAL, -1);
++            if (horizontal >= 0) {
++                leftPadding = rightPadding = horizontal;
++                mUserPaddingLeftInitial = mUserPaddingRightInitial = horizontal;
++                leftPaddingDefined = rightPaddingDefined = true;
++            }
++            final int vertical = jbr.getDimensionPixelSize(JBR_PADDING_VERTICAL, -1);
++            if (vertical >= 0) topPadding = bottomPadding = vertical;
++        }
++
+         if (padding >= 0) {
+             leftPadding = padding;
+             topPadding = padding;
+@@ -3735,9 +3752,165 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+             setScrollContainer(true);
+         }
+ 
++        if (jbr != null) {   // jbr [AC182]: after the background is set, so the tint reaches it
++            jbrApplyViewAttrs(context, jbr, targetSdkVersion);
++            jbr.recycle();
++        }
++
+         computeOpaqueFlags();
+     }
+ 
++    // jbr [AC182]: Android 10 public attribute ids. The array must stay sorted (obtainStyledAttributes).
++    private static final int[] JBR_VIEW_ATTRS = {
++        0x01010109 /* foreground */, 0x01010200 /* foregroundGravity */, 0x010103ee /* accessibilityLiveRegion */,
++        0x010103fa /* translationZ */, 0x010103fb /* tintMode (ImageView) */, 0x01010400 /* transitionName */,
++        0x01010401 /* transitionGroup */, 0x01010436 /* nestedScrollingEnabled */, 0x01010440 /* elevation */,
++        0x01010448 /* stateListAnimator */, 0x0101046b /* backgroundTint */, 0x0101046c /* backgroundTintMode */,
++        0x0101046d /* foregroundTint */, 0x0101046e /* foregroundTintMode */, 0x0101048f /* touchscreenBlocksFocus */,
++        0x010104b8 /* outlineProvider */, 0x010104d1 /* accessibilityTraversalBefore */,
++        0x010104d2 /* accessibilityTraversalAfter */, 0x010104e6 /* scrollIndicators */,
++        0x010104e7 /* contextClickable */, 0x01010521 /* forceHasOverlappingRendering */, 0x01010534 /* tooltipText */,
++        0x0101053d /* paddingHorizontal */, 0x0101053e /* paddingVertical */, 0x01010540 /* keyboardNavigationCluster */,
++        0x01010542 /* nextClusterForward */, 0x01010544 /* focusedByDefault */, 0x01010556 /* autofillHints */,
++        0x01010558 /* importantForAutofill */, 0x01010562 /* defaultFocusHighlightEnabled */,
++        0x01010574 /* screenReaderFocusable */, 0x0101057c /* accessibilityPaneTitle */,
++        0x01010580 /* accessibilityHeading */, 0x0101058c /* forceDarkAllowed */ };
++    private static final int JBR_PADDING_HORIZONTAL = java.util.Arrays.binarySearch(JBR_VIEW_ATTRS, 0x0101053d);
++    private static final int JBR_PADDING_VERTICAL = java.util.Arrays.binarySearch(JBR_VIEW_ATTRS, 0x0101053e);
++
++    private static boolean sJbrMeasureCompatDone;
++    /** jbr [AC182]: true (the 4.2 way) for apps targeting below 23, see makeSafeMeasureSpec. */
++    static boolean sUseZeroUnspecifiedMeasureSpec = true;
++
++    /** @hide jbr [AC182] */
++    public static boolean sJbrZeroUnspecified() { return sUseZeroUnspecifiedMeasureSpec; }
++
++    /** jbr [AC182]: ImageView's android:tintMode, read here because View resolves the same style. 0 = unset. */
++    private int mJbrXmlTintMode;
++
++    /** @hide jbr [AC182] */
++    public int jbrXmlTintMode() { return mJbrXmlTintMode; }
++
++    /** @hide jbr [AC182]: null when the app targets 17 or older or sets none of the (sorted) ids. */
++    public static TypedArray jbrXmlAttrs(Context context, AttributeSet attrs, int[] ids, int defStyle, int defStyleRes) {
++        if (context.getApplicationInfo().targetSdkVersion < 18) return null;
++        final TypedArray a = context.obtainStyledAttributes(attrs, ids, defStyle, defStyleRes);
++        if (a.getIndexCount() == 0) {
++            a.recycle();
++            return null;
++        }
++        return a;
++    }
++
++    /** @hide jbr [AC182]: the android:*TintMode enum. */
++    public static android.graphics.PorterDuff.Mode jbrTintMode(int value) {
++        switch (value) {
++            case 3: return android.graphics.PorterDuff.Mode.SRC_OVER;
++            case 9: return android.graphics.PorterDuff.Mode.SRC_ATOP;
++            case 14: return android.graphics.PorterDuff.Mode.MULTIPLY;
++            case 15: return android.graphics.PorterDuff.Mode.SCREEN;
++            case 16: return android.graphics.PorterDuff.Mode.ADD;
++            default: return android.graphics.PorterDuff.Mode.SRC_IN;
++        }
++    }
++
++    private void jbrApplyViewAttrs(Context context, TypedArray a, int targetSdkVersion) {
++        final int count = a.getIndexCount();
++        for (int i = 0; i < count; i++) {
++            final int attr = a.getIndex(i);
++            // These attributes were ignored until now: a value 4.2 cannot load must not start failing inflation.
++            try {
++                switch (JBR_VIEW_ATTRS[attr]) {
++                    case 0x01010109:   // FrameLayout reads its own, after its fields exist
++                        if (targetSdkVersion >= 23 && !(this instanceof android.widget.FrameLayout)) {
++                            setForeground(a.getDrawable(attr));
++                        }
++                        break;
++                    case 0x01010200:
++                        if (targetSdkVersion >= 23 && !(this instanceof android.widget.FrameLayout)) {
++                            setForegroundGravity(a.getInt(attr, Gravity.NO_GRAVITY));
++                        }
++                        break;
++                    case 0x010103ee: setAccessibilityLiveRegion(a.getInt(attr, 0)); break;
++                    case 0x010103fa: setTranslationZ(a.getDimension(attr, 0)); break;
++                    case 0x010103fb: mJbrXmlTintMode = a.getInt(attr, 0); break;
++                    case 0x01010400: setTransitionName(a.getString(attr)); break;
++                    case 0x01010401:
++                        if (this instanceof ViewGroup) ((ViewGroup) this).setTransitionGroup(a.getBoolean(attr, false));
++                        break;
++                    case 0x01010436: setNestedScrollingEnabled(a.getBoolean(attr, false)); break;
++                    case 0x01010440: setElevation(a.getDimension(attr, 0)); break;
++                    case 0x01010448: {
++                        final int id = a.getResourceId(attr, 0);
++                        if (id != 0) {
++                            setStateListAnimator(android.animation.AnimatorInflater.loadStateListAnimator(context, id));
++                        }
++                        break;
++                    }
++                    case 0x0101046b: setBackgroundTintList(a.getColorStateList(attr)); break;
++                    case 0x0101046c: setBackgroundTintMode(jbrTintMode(a.getInt(attr, 5))); break;
++                    case 0x0101046d:
++                        if (targetSdkVersion >= 23 || this instanceof android.widget.FrameLayout) {
++                            setForegroundTintList(a.getColorStateList(attr));
++                        }
++                        break;
++                    case 0x0101046e:
++                        if (targetSdkVersion >= 23 || this instanceof android.widget.FrameLayout) {
++                            setForegroundTintMode(jbrTintMode(a.getInt(attr, 5)));
++                        }
++                        break;
++                    case 0x0101048f:
++                        if (this instanceof ViewGroup) {
++                            ((ViewGroup) this).setTouchscreenBlocksFocus(a.getBoolean(attr, false));
++                        }
++                        break;
++                    case 0x010104b8:
++                        switch (a.getInt(attr, 0)) {
++                            case 0: setOutlineProvider(ViewOutlineProvider.BACKGROUND); break;
++                            case 1: setOutlineProvider(null); break;
++                            case 2: setOutlineProvider(ViewOutlineProvider.BOUNDS); break;
++                            case 3: setOutlineProvider(ViewOutlineProvider.PADDED_BOUNDS); break;
++                        }
++                        break;
++                    case 0x010104d1: setAccessibilityTraversalBefore(a.getResourceId(attr, NO_ID)); break;
++                    case 0x010104d2: setAccessibilityTraversalAfter(a.getResourceId(attr, NO_ID)); break;
++                    case 0x010104e6: setScrollIndicators(a.getInt(attr, 0)); break;
++                    case 0x010104e7: setContextClickable(a.getBoolean(attr, false)); break;
++                    case 0x01010521: forceHasOverlappingRendering(a.getBoolean(attr, true)); break;
++                    case 0x01010534: setTooltipText(a.getText(attr)); break;
++                    case 0x01010540: setKeyboardNavigationCluster(a.getBoolean(attr, true)); break;
++                    case 0x01010542: setNextClusterForwardId(a.getResourceId(attr, NO_ID)); break;
++                    case 0x01010544: setFocusedByDefault(a.getBoolean(attr, true)); break;
++                    case 0x01010556: {
++                        final int id = a.getResourceId(attr, 0);
++                        CharSequence[] array = null;
++                        if (id != 0 && "array".equals(context.getResources().getResourceTypeName(id))) {
++                            array = context.getResources().getTextArray(id);
++                        }
++                        final String[] hints;
++                        if (array != null) {
++                            hints = new String[array.length];
++                            for (int k = 0; k < array.length; k++) hints[k] = array[k].toString().trim();
++                        } else {
++                            final String raw = a.getString(attr);
++                            hints = raw == null ? null : raw.trim().split("\\s*,\\s*");
++                        }
++                        if (hints != null) setAutofillHints(hints);
++                        break;
++                    }
++                    case 0x01010558: setImportantForAutofill(a.getInt(attr, 0)); break;
++                    case 0x01010562: setDefaultFocusHighlightEnabled(a.getBoolean(attr, true)); break;
++                    case 0x01010574: setScreenReaderFocusable(a.getBoolean(attr, false)); break;
++                    case 0x0101057c: setAccessibilityPaneTitle(a.getString(attr)); break;
++                    case 0x01010580: setAccessibilityHeading(a.getBoolean(attr, false)); break;
++                    case 0x0101058c: setForceDarkAllowed(a.getBoolean(attr, true)); break;
++                }
++            } catch (RuntimeException e) {
++                Log.w(VIEW_LOG_TAG, "jbr: attribute 0x" + Integer.toHexString(JBR_VIEW_ATTRS[attr]) + " ignored", e);
++            }
++        }
++    }
++
+     /**
+      * Non-public constructor for use in testing
+      */
+@@ -14188,6 +14361,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+         if (mJbrBackgroundTint == null) {
+             bg.clearColorFilter();
+         } else {
++            bg.mutate();   // jbr [AC182]: the colour filter must not leak to views sharing the drawable state
+             bg.setColorFilter(mJbrBackgroundTint.getColorForState(getDrawableState(), mJbrBackgroundTint.getDefaultColor()),
+                     mJbrBackgroundTintMode != null ? mJbrBackgroundTintMode : android.graphics.PorterDuff.Mode.SRC_IN);
+         }
+@@ -14517,6 +14691,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+         if (d != null && d.isStateful()) {
+             d.setState(getDrawableState());
+         }
++        if (mJbrBackgroundTint != null && mJbrBackgroundTint.isStateful()) applyJbrBackgroundTint();   // jbr [AC182]
+     }
+ 
+     /**
+@@ -14780,6 +14955,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+             }
+             background.setVisible(getVisibility() == VISIBLE, false);
+             mBackground = background;
++            if (mJbrBackgroundTint != null) applyJbrBackgroundTint();   // jbr [AC182]
+ 
+             if ((mPrivateFlags & PFLAG_SKIP_DRAW) != 0) {
+                 mPrivateFlags &= ~PFLAG_SKIP_DRAW;
+@@ -17532,6 +17708,12 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+          */
+         public static final int AT_MOST     = 2 << MODE_SHIFT;
+ 
++        /** @hide jbr [AC182]: an UNSPECIFIED spec carries no size hint for apps targeting below 23, as Android 10. */
++        public static int makeSafeMeasureSpec(int size, int mode) {
++            if (sUseZeroUnspecifiedMeasureSpec && mode == UNSPECIFIED) return 0;
++            return makeMeasureSpec(size, mode);
++        }
++
+         /**
+          * Creates a measure specification based on the supplied size and mode.
+          *
+diff --git a/core/java/android/view/ViewGroup.java b/core/java/android/view/ViewGroup.java
+index 6c2bcb12..17336a70 100644
+--- a/core/java/android/view/ViewGroup.java
++++ b/core/java/android/view/ViewGroup.java
+@@ -4962,12 +4962,12 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager
+             } else if (childDimension == LayoutParams.MATCH_PARENT) {
+                 // Child wants to be our size... find out how big it should
+                 // be
+-                resultSize = 0;
++                resultSize = View.sUseZeroUnspecifiedMeasureSpec ? 0 : size;   // jbr [AC182]
+                 resultMode = MeasureSpec.UNSPECIFIED;
+             } else if (childDimension == LayoutParams.WRAP_CONTENT) {
+                 // Child wants to determine its own size.... find out how
+                 // big it should be
+-                resultSize = 0;
++                resultSize = View.sUseZeroUnspecifiedMeasureSpec ? 0 : size;   // jbr [AC182]
+                 resultMode = MeasureSpec.UNSPECIFIED;
+             }
+             break;
+@@ -5840,6 +5840,19 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager
+                         R.styleable.ViewGroup_MarginLayout_layout_marginEnd, DEFAULT_RELATIVE);
+             }
+ 
++            // jbr [AC182]: layout_marginHorizontal/Vertical (layout_margin beats them, they beat the single sides)
++            final TypedArray jbr = margin >= 0 ? null : View.jbrXmlAttrs(c, attrs, JBR_MARGIN_ATTRS, 0, 0);
++            if (jbr != null) {
++                final int horizontal = jbr.getDimensionPixelSize(0, -1);
++                if (horizontal >= 0) {
++                    leftMargin = rightMargin = horizontal;
++                    startMargin = endMargin = DEFAULT_RELATIVE;
++                }
++                final int vertical = jbr.getDimensionPixelSize(1, -1);
++                if (vertical >= 0) topMargin = bottomMargin = vertical;
++                jbr.recycle();
++            }
++
+             initialLeftMargin = leftMargin;
+             initialRightMargin = rightMargin;
+ 
+@@ -6504,10 +6517,14 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager
+             children[i].cancelPendingInputEvents();
+         }
+     }
++    // jbr [AC182]: layout_marginHorizontal, layout_marginVertical
++    private static final int[] JBR_MARGIN_ATTRS = { 0x0101053b, 0x0101053c };
++
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
++    // jbr [AC182]: no initializers on the next two, View's constructor sets them from XML
+     private boolean mJbrTouchscreenBlocksFocus;
+     private boolean mJbrTransitionGroup;
+     private int mJbrNestedScrollAxes;
+diff --git a/core/java/android/widget/AbsSeekBar.java b/core/java/android/widget/AbsSeekBar.java
+index ca48c71d..fe16aac2 100644
+--- a/core/java/android/widget/AbsSeekBar.java
++++ b/core/java/android/widget/AbsSeekBar.java
+@@ -89,8 +89,35 @@ public abstract class AbsSeekBar extends ProgressBar {
+         a.recycle();
+ 
+         mScaledTouchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
++
++        // jbr [AC182]: splitTrack and tickMark are stored, not drawn
++        final TypedArray jbr = jbrXmlAttrs(context, attrs, JBR_SEEK_ATTRS, defStyle, defStyleRes);
++        if (jbr != null) {
++            if (mThumb != null) mThumb.setState(getDrawableState());   // so a state list tint picks the right colour
++            final int count = jbr.getIndexCount();
++            for (int i = 0; i < count; i++) {
++                final int attr = jbr.getIndex(i);
++                try {
++                    switch (JBR_SEEK_ATTRS[attr]) {
++                        case 0x0101044c: setSplitTrack(jbr.getBoolean(attr, false)); break;
++                        case 0x01010471: setThumbTintList(jbr.getColorStateList(attr)); break;
++                        case 0x01010472: setThumbTintMode(jbrTintMode(jbr.getInt(attr, 5))); break;
++                        case 0x0101050a: setTickMark(jbr.getDrawable(attr)); break;
++                        case 0x0101050b: setTickMarkTintList(jbr.getColorStateList(attr)); break;
++                        case 0x0101050c: setTickMarkTintMode(jbrTintMode(jbr.getInt(attr, 5))); break;
++                    }
++                } catch (RuntimeException e) {
++                    android.util.Log.w("AbsSeekBar", "jbr: attribute ignored", e);
++                }
++            }
++            jbr.recycle();
++        }
+     }
+ 
++    // jbr [AC182]: splitTrack, thumbTint, thumbTintMode, tickMark, tickMarkTint, tickMarkTintMode
++    private static final int[] JBR_SEEK_ATTRS = { 0x0101044c, 0x01010471, 0x01010472, 0x0101050a, 0x0101050b,
++            0x0101050c };
++
+     /**
+      * Sets the thumb that will be drawn at the end of the progress meter within the SeekBar.
+      * <p>
+@@ -223,7 +250,8 @@ public abstract class AbsSeekBar extends ProgressBar {
+             progressDrawable.setAlpha(isEnabled() ? NO_ALPHA : (int) (NO_ALPHA * mDisabledAlpha));
+         }
+         
+-        if (mThumb != null && mThumb.isStateful()) {
++        if (mThumb != null && (mThumb.isStateful()
++                || mJbrThumbTint != null && mJbrThumbTint.isStateful())) {   // jbr [AC182]
+             int[] state = getDrawableState();
+             mThumb.setState(state);
+         }
+diff --git a/core/java/android/widget/CheckedTextView.java b/core/java/android/widget/CheckedTextView.java
+index e0ce41e6..b7272469 100644
+--- a/core/java/android/widget/CheckedTextView.java
++++ b/core/java/android/widget/CheckedTextView.java
+@@ -50,6 +50,8 @@ public class CheckedTextView extends TextView implements Checkable {
+         R.attr.state_checked
+     };
+ 
++    private static final int[] JBR_CHECK_ATTRS = { 0x010104a7, 0x010104a8 };   // jbr [AC182]
++
+     public CheckedTextView(Context context) {
+         this(context, null);
+     }
+@@ -78,6 +80,19 @@ public class CheckedTextView extends TextView implements Checkable {
+         setChecked(checked);
+ 
+         a.recycle();
++
++        // jbr [AC182]: tint, tint mode
++        final TypedArray jbr = jbrXmlAttrs(context, attrs, JBR_CHECK_ATTRS, defStyle, defStyleRes);
++        if (jbr != null) {
++            if (mCheckMarkDrawable != null) mCheckMarkDrawable.setState(getDrawableState());
++            try {
++                if (jbr.hasValue(1)) setCheckMarkTintMode(jbrTintMode(jbr.getInt(1, 5)));
++                if (jbr.hasValue(0)) setCheckMarkTintList(jbr.getColorStateList(0));
++            } catch (RuntimeException e) {
++                android.util.Log.w("CheckedTextView", "jbr: attribute ignored", e);
++            }
++            jbr.recycle();
++        }
+     }
+ 
+     public void toggle() {
+@@ -376,7 +391,10 @@ public class CheckedTextView extends TextView implements Checkable {
+      */
+     public void setCheckMarkTintList(android.content.res.ColorStateList tint) {
+         mJbrCheckTintList = tint;
+-        if (mCheckMarkDrawable != null) mCheckMarkDrawable.setTintList(tint);
++        if (mCheckMarkDrawable != null) {
++            mCheckMarkDrawable.mutate();   // jbr [AC182]: do not tint other users of the same resource
++            mCheckMarkDrawable.setTintList(tint);
++        }
+     }
+     /**
+      * jbr [compat stub]: API 18-29 method, stored tint mode.
+diff --git a/core/java/android/widget/CompoundButton.java b/core/java/android/widget/CompoundButton.java
+index 4269276d..b025d4ca 100644
+--- a/core/java/android/widget/CompoundButton.java
++++ b/core/java/android/widget/CompoundButton.java
+@@ -56,6 +56,8 @@ public abstract class CompoundButton extends Button implements Checkable {
+         R.attr.state_checked
+     };
+ 
++    private static final int[] JBR_BUTTON_ATTRS = { 0x0101046f, 0x01010470 };   // jbr [AC182]
++
+     public CompoundButton(Context context) {
+         this(context, null);
+     }
+@@ -86,6 +88,19 @@ public abstract class CompoundButton extends Button implements Checkable {
+         setChecked(checked);
+ 
+         a.recycle();
++
++        // jbr [AC182]: tint, tint mode
++        final TypedArray jbr = jbrXmlAttrs(context, attrs, JBR_BUTTON_ATTRS, defStyle, defStyleRes);
++        if (jbr != null) {
++            if (mButtonDrawable != null) mButtonDrawable.setState(getDrawableState());
++            try {
++                if (jbr.hasValue(1)) setButtonTintMode(jbrTintMode(jbr.getInt(1, 5)));
++                if (jbr.hasValue(0)) setButtonTintList(jbr.getColorStateList(0));
++            } catch (RuntimeException e) {
++                android.util.Log.w("CompoundButton", "jbr: attribute ignored", e);
++            }
++            jbr.recycle();
++        }
+     }
+ 
+     public void toggle() {
+@@ -479,7 +494,10 @@ public abstract class CompoundButton extends Button implements Checkable {
+      */
+     public void setButtonTintList(android.content.res.ColorStateList tint) {
+         mJbrButtonTintList = tint;
+-        if (mButtonDrawable != null) mButtonDrawable.setTintList(tint);
++        if (mButtonDrawable != null) {
++            mButtonDrawable.mutate();   // jbr [AC182]: do not tint other users of the same resource
++            mButtonDrawable.setTintList(tint);
++        }
+     }
+     /**
+      * jbr [compat API 21]: stores the tint mode and applies it to the button drawable.
+diff --git a/core/java/android/widget/GridView.java b/core/java/android/widget/GridView.java
+index 02cebbc0..3088764c 100644
+--- a/core/java/android/widget/GridView.java
++++ b/core/java/android/widget/GridView.java
+@@ -1053,7 +1053,8 @@ public class GridView extends AbsListView {
+             p.forceAdd = true;
+ 
+             int childHeightSpec = getChildMeasureSpec(
+-                    MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED), 0, p.height);
++                    MeasureSpec.makeSafeMeasureSpec(MeasureSpec.getSize(heightMeasureSpec),   // jbr [AC182]
++                            MeasureSpec.UNSPECIFIED), 0, p.height);
+             int childWidthSpec = getChildMeasureSpec(
+                     MeasureSpec.makeMeasureSpec(mColumnWidth, MeasureSpec.EXACTLY), 0, p.width);
+             child.measure(childWidthSpec, childHeightSpec);
+diff --git a/core/java/android/widget/HorizontalScrollView.java b/core/java/android/widget/HorizontalScrollView.java
+index ff28b2df..2ff62aaa 100644
+--- a/core/java/android/widget/HorizontalScrollView.java
++++ b/core/java/android/widget/HorizontalScrollView.java
+@@ -1215,7 +1215,9 @@ public class HorizontalScrollView extends FrameLayout {
+         childHeightMeasureSpec = getChildMeasureSpec(parentHeightMeasureSpec, mPaddingTop
+                 + mPaddingBottom, lp.height);
+ 
+-        childWidthMeasureSpec = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED);
++        childWidthMeasureSpec = MeasureSpec.makeSafeMeasureSpec(   // jbr [AC182]
++                Math.max(0, MeasureSpec.getSize(parentWidthMeasureSpec) - (mPaddingLeft + mPaddingRight)),
++                MeasureSpec.UNSPECIFIED);
+ 
+         child.measure(childWidthMeasureSpec, childHeightMeasureSpec);
+     }
+@@ -1228,8 +1230,11 @@ public class HorizontalScrollView extends FrameLayout {
+         final int childHeightMeasureSpec = getChildMeasureSpec(parentHeightMeasureSpec,
+                 mPaddingTop + mPaddingBottom + lp.topMargin + lp.bottomMargin
+                         + heightUsed, lp.height);
+-        final int childWidthMeasureSpec = MeasureSpec.makeMeasureSpec(
+-                lp.leftMargin + lp.rightMargin, MeasureSpec.UNSPECIFIED);
++        final int jbrUsed = mPaddingLeft + mPaddingRight + lp.leftMargin + lp.rightMargin + widthUsed;
++        final int childWidthMeasureSpec = View.sJbrZeroUnspecified()   // jbr [AC182]
++                ? MeasureSpec.makeMeasureSpec(lp.leftMargin + lp.rightMargin, MeasureSpec.UNSPECIFIED)
++                : MeasureSpec.makeMeasureSpec(Math.max(0, MeasureSpec.getSize(parentWidthMeasureSpec) - jbrUsed),
++                        MeasureSpec.UNSPECIFIED);
+ 
+         child.measure(childWidthMeasureSpec, childHeightMeasureSpec);
+     }
+diff --git a/core/java/android/widget/ImageView.java b/core/java/android/widget/ImageView.java
+index ef88a563..fdf693d8 100644
+--- a/core/java/android/widget/ImageView.java
++++ b/core/java/android/widget/ImageView.java
+@@ -148,9 +148,20 @@ public class ImageView extends View {
+             setScaleType(sScaleTypeArray[index]);
+         }
+ 
+-        int tint = a.getInt(com.android.internal.R.styleable.ImageView_tint, 0);
+-        if (tint != 0) {
+-            setColorFilter(tint);
++        // jbr [AC182]: apps targeting 18+ may use a colour state list and tintMode (default SRC_ATOP, as Android 10)
++        if (context.getApplicationInfo().targetSdkVersion >= 18
++                && a.hasValue(com.android.internal.R.styleable.ImageView_tint)) {
++            if (jbrXmlTintMode() != 0) setImageTintMode(jbrTintMode(jbrXmlTintMode()));
++            try {
++                setImageTintList(a.getColorStateList(com.android.internal.R.styleable.ImageView_tint));
++            } catch (RuntimeException e) {   // e.g. ?attr inside a colour state list, which 4.2 cannot load
++                android.util.Log.w("ImageView", "jbr: tint ignored", e);
++            }
++        } else {
++            int tint = a.getInt(com.android.internal.R.styleable.ImageView_tint, 0);
++            if (tint != 0) {
++                setColorFilter(tint);
++            }
+         }
+         
+         int alpha = a.getInt(com.android.internal.R.styleable.ImageView_drawableAlpha, 255);
+@@ -962,6 +973,7 @@ public class ImageView extends View {
+         if (d != null && d.isStateful()) {
+             d.setState(getDrawableState());
+         }
++        if (mJbrTintList != null && mJbrTintList.isStateful()) applyJbrTint();   // jbr [AC182]
+     }
+ 
+     @Override 
+diff --git a/core/java/android/widget/JbrTints.java b/core/java/android/widget/JbrTints.java
+index 183708f8..7dc32418 100644
+--- a/core/java/android/widget/JbrTints.java
++++ b/core/java/android/widget/JbrTints.java
+@@ -28,6 +28,7 @@ final class JbrTints {
+     /** Leaves the drawable's own colour filter alone until a tint list is set. */
+     static void apply(Drawable drawable, ColorStateList tint, PorterDuff.Mode mode) {
+         if (drawable == null || tint == null) return;
++        drawable.mutate();   // jbr [AC182]: do not tint other users of the same resource
+         if (mode != null) drawable.setTintMode(mode);
+         drawable.setTintList(tint);
+     }
+diff --git a/core/java/android/widget/LinearLayout.java b/core/java/android/widget/LinearLayout.java
+index a7323edc..5a3f7bf4 100644
+--- a/core/java/android/widget/LinearLayout.java
++++ b/core/java/android/widget/LinearLayout.java
+@@ -1035,8 +1035,11 @@ public class LinearLayout extends ViewGroup {
+                 // use as much space as it wants because we can shrink things
+                 // later (and re-measure).
+                 if (baselineAligned) {
+-                    final int freeSpec = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED);
+-                    child.measure(freeSpec, freeSpec);
++                    final int freeWidthSpec = MeasureSpec.makeSafeMeasureSpec(   // jbr [AC182]
++                            MeasureSpec.getSize(widthMeasureSpec), MeasureSpec.UNSPECIFIED);
++                    final int freeHeightSpec = MeasureSpec.makeSafeMeasureSpec(
++                            MeasureSpec.getSize(heightMeasureSpec), MeasureSpec.UNSPECIFIED);
++                    child.measure(freeWidthSpec, freeHeightSpec);
+                 }
+             } else {
+                 int oldWidth = Integer.MIN_VALUE;
+diff --git a/core/java/android/widget/ListView.java b/core/java/android/widget/ListView.java
+index aa55678c..9a03f1cc 100644
+--- a/core/java/android/widget/ListView.java
++++ b/core/java/android/widget/ListView.java
+@@ -1134,7 +1134,7 @@ public class ListView extends AbsListView {
+                 heightMode == MeasureSpec.UNSPECIFIED)) {
+             final View child = obtainView(0, mIsScrap);
+ 
+-            measureScrapChild(child, 0, widthMeasureSpec);
++            measureScrapChild(child, 0, widthMeasureSpec, heightSize);
+ 
+             childWidth = child.getMeasuredWidth();
+             childHeight = child.getMeasuredHeight();
+@@ -1167,7 +1167,7 @@ public class ListView extends AbsListView {
+         mWidthMeasureSpec = widthMeasureSpec;        
+     }
+ 
+-    private void measureScrapChild(View child, int position, int widthMeasureSpec) {
++    private void measureScrapChild(View child, int position, int widthMeasureSpec, int heightHint) {
+         LayoutParams p = (LayoutParams) child.getLayoutParams();
+         if (p == null) {
+             p = (AbsListView.LayoutParams) generateDefaultLayoutParams();
+@@ -1183,7 +1183,7 @@ public class ListView extends AbsListView {
+         if (lpHeight > 0) {
+             childHeightSpec = MeasureSpec.makeMeasureSpec(lpHeight, MeasureSpec.EXACTLY);
+         } else {
+-            childHeightSpec = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED);
++            childHeightSpec = MeasureSpec.makeSafeMeasureSpec(heightHint, MeasureSpec.UNSPECIFIED);   // jbr [AC182]
+         }
+         child.measure(childWidthSpec, childHeightSpec);
+     }
+@@ -1250,7 +1250,7 @@ public class ListView extends AbsListView {
+         for (i = startPosition; i <= endPosition; ++i) {
+             child = obtainView(i, isScrap);
+ 
+-            measureScrapChild(child, i, widthMeasureSpec);
++            measureScrapChild(child, i, widthMeasureSpec, maxHeight);
+ 
+             if (i > 0) {
+                 // Count the divider for all but one child
+@@ -1909,7 +1909,8 @@ public class ListView extends AbsListView {
+             if (lpHeight > 0) {
+                 childHeightSpec = MeasureSpec.makeMeasureSpec(lpHeight, MeasureSpec.EXACTLY);
+             } else {
+-                childHeightSpec = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED);
++                childHeightSpec = MeasureSpec.makeSafeMeasureSpec(getMeasuredHeight(),   // jbr [AC182]
++                        MeasureSpec.UNSPECIFIED);
+             }
+             child.measure(childWidthSpec, childHeightSpec);
+         } else {
+@@ -2603,7 +2604,8 @@ public class ListView extends AbsListView {
+         if (lpHeight > 0) {
+             childHeightSpec = MeasureSpec.makeMeasureSpec(lpHeight, MeasureSpec.EXACTLY);
+         } else {
+-            childHeightSpec = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED);
++            childHeightSpec = MeasureSpec.makeSafeMeasureSpec(getMeasuredHeight(),   // jbr [AC182]
++                        MeasureSpec.UNSPECIFIED);
+         }
+         child.measure(childWidthSpec, childHeightSpec);
+     }
+diff --git a/core/java/android/widget/ProgressBar.java b/core/java/android/widget/ProgressBar.java
+index 54aa7b3e..1c8f5017 100644
+--- a/core/java/android/widget/ProgressBar.java
++++ b/core/java/android/widget/ProgressBar.java
+@@ -306,6 +306,13 @@ public class ProgressBar extends View {
+                 R.styleable.ProgressBar_indeterminate, mIndeterminate));
+ 
+         a.recycle();
++
++        // jbr [AC182]: stored as the app's XML says; the tints (except secondary) and min are not drawn yet
++        final TypedArray jbr = jbrXmlAttrs(context, attrs, JBR_PROGRESS_ATTRS, defStyle, styleRes);
++        if (jbr != null) {
++            jbrApplyProgressAttrs(jbr);
++            jbr.recycle();
++        }
+     }
+ 
+     /**
+@@ -1321,6 +1328,32 @@ public class ProgressBar extends View {
+ 
+ 
+ 
++
++    // jbr [AC182]: progressTint..indeterminateTintMode, min
++    private static final int[] JBR_PROGRESS_ATTRS = { 0x01010463, 0x01010464, 0x01010465, 0x01010466, 0x01010467,
++            0x01010468, 0x01010469, 0x0101046a, 0x01010539 };
++
++    private void jbrApplyProgressAttrs(TypedArray a) {
++        final int count = a.getIndexCount();
++        for (int i = 0; i < count; i++) {
++            final int attr = a.getIndex(i);
++            try {
++                switch (JBR_PROGRESS_ATTRS[attr]) {
++                    case 0x01010463: setProgressTintList(a.getColorStateList(attr)); break;
++                    case 0x01010464: setProgressTintMode(jbrTintMode(a.getInt(attr, 5))); break;
++                    case 0x01010465: setProgressBackgroundTintList(a.getColorStateList(attr)); break;
++                    case 0x01010466: setProgressBackgroundTintMode(jbrTintMode(a.getInt(attr, 5))); break;
++                    case 0x01010467: setSecondaryProgressTintList(a.getColorStateList(attr)); break;
++                    case 0x01010468: setSecondaryProgressTintMode(jbrTintMode(a.getInt(attr, 5))); break;
++                    case 0x01010469: setIndeterminateTintList(a.getColorStateList(attr)); break;
++                    case 0x0101046a: setIndeterminateTintMode(jbrTintMode(a.getInt(attr, 5))); break;
++                    case 0x01010539: setMin(a.getInt(attr, 0)); break;
++                }
++            } catch (RuntimeException e) {
++                android.util.Log.w("ProgressBar", "jbr: attribute ignored", e);
++            }
++        }
++    }
+ 
+     private int mJbrMin;
+     private android.content.res.ColorStateList mJbrIndetTint, mJbrProgTint, mJbrBgTint, mJbrSecTint;
+diff --git a/core/java/android/widget/ScrollView.java b/core/java/android/widget/ScrollView.java
+index 57f1b770..514d782b 100644
+--- a/core/java/android/widget/ScrollView.java
++++ b/core/java/android/widget/ScrollView.java
+@@ -1203,7 +1203,9 @@ public class ScrollView extends FrameLayout {
+         childWidthMeasureSpec = getChildMeasureSpec(parentWidthMeasureSpec, mPaddingLeft
+                 + mPaddingRight, lp.width);
+ 
+-        childHeightMeasureSpec = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED);
++        childHeightMeasureSpec = MeasureSpec.makeSafeMeasureSpec(   // jbr [AC182]
++                Math.max(0, MeasureSpec.getSize(parentHeightMeasureSpec) - (mPaddingTop + mPaddingBottom)),
++                MeasureSpec.UNSPECIFIED);
+ 
+         child.measure(childWidthMeasureSpec, childHeightMeasureSpec);
+     }
+@@ -1216,8 +1218,11 @@ public class ScrollView extends FrameLayout {
+         final int childWidthMeasureSpec = getChildMeasureSpec(parentWidthMeasureSpec,
+                 mPaddingLeft + mPaddingRight + lp.leftMargin + lp.rightMargin
+                         + widthUsed, lp.width);
+-        final int childHeightMeasureSpec = MeasureSpec.makeMeasureSpec(
+-                lp.topMargin + lp.bottomMargin, MeasureSpec.UNSPECIFIED);
++        final int jbrUsed = mPaddingTop + mPaddingBottom + lp.topMargin + lp.bottomMargin + heightUsed;
++        final int childHeightMeasureSpec = View.sJbrZeroUnspecified()   // jbr [AC182]
++                ? MeasureSpec.makeMeasureSpec(lp.topMargin + lp.bottomMargin, MeasureSpec.UNSPECIFIED)
++                : MeasureSpec.makeMeasureSpec(Math.max(0, MeasureSpec.getSize(parentHeightMeasureSpec) - jbrUsed),
++                        MeasureSpec.UNSPECIFIED);
+ 
+         child.measure(childWidthMeasureSpec, childHeightMeasureSpec);
+     }
+diff --git a/core/java/android/widget/Switch.java b/core/java/android/widget/Switch.java
+index b761ca6e..bcc2d9e3 100644
+--- a/core/java/android/widget/Switch.java
++++ b/core/java/android/widget/Switch.java
+@@ -113,6 +113,10 @@ public class Switch extends CompoundButton {
+         R.attr.state_checked
+     };
+ 
++    // jbr [AC182]: splitTrack, thumbTint, thumbTintMode, showText, trackTint, trackTintMode
++    private static final int[] JBR_SWITCH_ATTRS = { 0x0101044c, 0x01010471, 0x01010472, 0x010104ad, 0x010104d9,
++            0x010104da };
++
+     /**
+      * Construct a new Switch with default styling.
+      *
+@@ -176,6 +180,30 @@ public class Switch extends CompoundButton {
+         }
+         a.recycle();
+ 
++        // jbr [AC182]: splitTrack is stored, not drawn
++        final TypedArray jbr = jbrXmlAttrs(context, attrs, JBR_SWITCH_ATTRS, defStyle, defStyleRes);
++        if (jbr != null) {
++            if (mThumbDrawable != null) mThumbDrawable.setState(getDrawableState());
++            if (mTrackDrawable != null) mTrackDrawable.setState(getDrawableState());
++            final int count = jbr.getIndexCount();
++            for (int i = 0; i < count; i++) {
++                final int attr = jbr.getIndex(i);
++                try {
++                    switch (JBR_SWITCH_ATTRS[attr]) {
++                        case 0x0101044c: setSplitTrack(jbr.getBoolean(attr, false)); break;
++                        case 0x01010471: setThumbTintList(jbr.getColorStateList(attr)); break;
++                        case 0x01010472: setThumbTintMode(jbrTintMode(jbr.getInt(attr, 5))); break;
++                        case 0x010104ad: setShowText(jbr.getBoolean(attr, true)); break;
++                        case 0x010104d9: setTrackTintList(jbr.getColorStateList(attr)); break;
++                        case 0x010104da: setTrackTintMode(jbrTintMode(jbr.getInt(attr, 5))); break;
++                    }
++                } catch (RuntimeException e) {
++                    android.util.Log.w("Switch", "jbr: attribute ignored", e);
++                }
++            }
++            jbr.recycle();
++        }
++
+         ViewConfiguration config = ViewConfiguration.get(context);
+         mTouchSlop = config.getScaledTouchSlop();
+         mMinFlingVelocity = config.getScaledMinimumFlingVelocity();
+diff --git a/core/java/android/widget/TextView.java b/core/java/android/widget/TextView.java
+index d2a9a15c..8a327da7 100644
+--- a/core/java/android/widget/TextView.java
++++ b/core/java/android/widget/TextView.java
+@@ -639,6 +639,7 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
+         if (ap != -1) {
+             appearance = theme.obtainStyledAttributes(
+                     ap, com.android.internal.R.styleable.TextAppearance);
++            jbrApplyTextAppearance(context, ap);   // jbr [AC182]: the view's own attributes override it below
+         }
+         if (appearance != null) {
+             int n = appearance.getIndexCount();
+@@ -1269,6 +1270,100 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
+         if (getImportantForAccessibility() == IMPORTANT_FOR_ACCESSIBILITY_AUTO) {
+             setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
+         }
++
++        // jbr [AC182]: attributes added after API 17, last so text size and padding are final
++        final TypedArray jbr = jbrXmlAttrs(context, attrs, JBR_TEXT_ATTRS, defStyle, defStyleRes);
++        if (jbr != null) {
++            jbrApplyTextAttrs(jbr, false);
++            jbr.recycle();
++        }
++    }
++
++    // jbr [AC182]: Android 10 public attribute ids, sorted
++    private static final int[] JBR_TEXT_ATTRS = {
++        0x0101045d /* elegantTextHeight */, 0x010104b6 /* letterSpacing */, 0x010104b7 /* fontFeatureSettings */,
++        0x010104d6 /* drawableTint */, 0x010104d7 /* drawableTintMode */, 0x010104dd /* breakStrategy */,
++        0x010104de /* hyphenationFrequency */, 0x01010535 /* autoSizeTextType */,
++        0x01010536 /* autoSizeStepGranularity */, 0x01010537 /* autoSizePresetSizes */,
++        0x01010538 /* autoSizeMinTextSize */, 0x01010546 /* autoSizeMaxTextSize */,
++        0x01010567 /* justificationMode */, 0x0101057b /* fallbackLineSpacing */,
++        0x0101057d /* firstBaselineToTopHeight */, 0x0101057e /* lastBaselineToBottomHeight */,
++        0x0101057f /* lineHeight */ };
++
++    private void jbrApplyTextAppearance(Context context, int resid) {
++        if (context.getApplicationInfo().targetSdkVersion < 18) return;
++        final TypedArray a = context.obtainStyledAttributes(resid, JBR_TEXT_ATTRS);
++        jbrApplyTextAttrs(a, true);
++        a.recycle();
++    }
++
++    /** appearanceOnly: the subset Android 10 reads from a textAppearance style. */
++    private void jbrApplyTextAttrs(TypedArray a, boolean appearanceOnly) {
++        final int count = a.getIndexCount();
++        for (int i = 0; i < count; i++) {
++            final int attr = a.getIndex(i);
++            final int id = JBR_TEXT_ATTRS[attr];
++            if (appearanceOnly && id != 0x0101045d && id != 0x010104b6 && id != 0x010104b7 && id != 0x0101057b) {
++                continue;
++            }
++            try {
++                switch (id) {
++                    case 0x0101045d: setElegantTextHeight(a.getBoolean(attr, false)); break;
++                    case 0x010104b6: setLetterSpacing(a.getFloat(attr, 0)); break;
++                    case 0x010104b7: setFontFeatureSettings(a.getString(attr)); break;
++                    case 0x010104d6: {
++                        final int mode = a.getInt(jbrTextIndex(0x010104d7), 0);
++                        if (mode != 0) mJbrCompoundTintMode = jbrTintMode(mode);
++                        setCompoundDrawableTintList(a.getColorStateList(attr));
++                        break;
++                    }
++                    case 0x010104dd: setBreakStrategy(a.getInt(attr, 0)); break;
++                    case 0x010104de: setHyphenationFrequency(a.getInt(attr, 0)); break;
++                    case 0x01010535: jbrSetAutoSize(a, a.getInt(attr, 0)); break;
++                    case 0x01010567: setJustificationMode(a.getInt(attr, 0)); break;
++                    case 0x0101057b: setFallbackLineSpacing(a.getBoolean(attr, true)); break;
++                    case 0x0101057d: {
++                        final int height = a.getDimensionPixelSize(attr, -1);
++                        if (height >= 0) setFirstBaselineToTopHeight(height);
++                        break;
++                    }
++                    case 0x0101057e: {
++                        final int height = a.getDimensionPixelSize(attr, -1);
++                        if (height >= 0) setLastBaselineToBottomHeight(height);
++                        break;
++                    }
++                    case 0x0101057f: {
++                        final int height = a.getDimensionPixelSize(attr, -1);
++                        if (height >= 0) setLineHeight(height);
++                        break;
++                    }
++                }
++            } catch (RuntimeException e) {
++                Log.w(LOG_TAG, "jbr: attribute 0x" + Integer.toHexString(id) + " ignored", e);
++            }
++        }
++    }
++
++    private static int jbrTextIndex(int id) {
++        return java.util.Arrays.binarySearch(JBR_TEXT_ATTRS, id);
++    }
++
++    private void jbrSetAutoSize(TypedArray a, int type) {
++        if (type != 1 /* uniform */) return;
++        final int presets = a.getResourceId(jbrTextIndex(0x01010537), 0);
++        if (presets != 0) {
++            final TypedArray values = getResources().obtainTypedArray(presets);
++            final int[] sizes = new int[values.length()];
++            for (int k = 0; k < sizes.length; k++) sizes[k] = values.getDimensionPixelSize(k, 0);
++            values.recycle();
++            setAutoSizeTextTypeUniformWithPresetSizes(sizes, TypedValue.COMPLEX_UNIT_PX);
++            return;
++        }
++        mAutoSizeTextType = type;
++        mJbrAutoSizeMin = a.getDimensionPixelSize(jbrTextIndex(0x01010538), 0);   // 0: jbrAutoSizeText's default
++        mJbrAutoSizeMax = a.getDimensionPixelSize(jbrTextIndex(0x01010546), 0);
++        mJbrAutoSizeGran = a.getDimensionPixelSize(jbrTextIndex(0x01010536), 0);
++        requestLayout();
+     }
+ 
+     private void setTypefaceFromAttrs(String familyName, int typefaceIndex, int styleIndex) {
+@@ -1947,6 +2042,7 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
+ 
+         invalidate();
+         requestLayout();
++        if (mJbrCompoundTintList != null) applyJbrCompoundTint();   // jbr [AC182]: new drawables too
+     }
+ 
+     /**
+@@ -2117,6 +2213,7 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
+         resolveDrawables();
+         invalidate();
+         requestLayout();
++        if (mJbrCompoundTintList != null) applyJbrCompoundTint();   // jbr [AC182]: new drawables too
+     }
+ 
+     /**
+@@ -2293,6 +2390,7 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
+      * from the specified TextAppearance resource.
+      */
+     public void setTextAppearance(Context context, int resid) {
++        jbrApplyTextAppearance(context, resid);   // jbr [AC182]
+         TypedArray appearance =
+             context.obtainStyledAttributes(resid,
+                                            com.android.internal.R.styleable.TextAppearance);
+@@ -3352,6 +3450,7 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
+                 dr.mDrawableEnd.setState(state);
+             }
+         }
++        if (mJbrCompoundTintList != null && mJbrCompoundTintList.isStateful()) applyJbrCompoundTint();   // jbr [AC182]
+     }
+ 
+     @Override
+@@ -9486,6 +9585,8 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
+                 dr.mDrawableStart, dr.mDrawableEnd };
+         for (Drawable d : ds) {
+             if (d == null) continue;
++            d.mutate();   // jbr [AC182]: do not tint other users of the same resource
++            d.setState(getDrawableState());
+             d.setTintList(mJbrCompoundTintList);
+             d.setTintMode(mJbrCompoundTintMode != null ? mJbrCompoundTintMode : android.graphics.PorterDuff.Mode.SRC_IN);
+         }
+@@ -9514,7 +9615,12 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setFirstBaselineToTopHeight(int p0) { mJbrFirstBaselineTop = p0; }
++    public void setFirstBaselineToTopHeight(int p0) {   // jbr [AC182]: as Android 10
++        mJbrFirstBaselineTop = p0;
++        final Paint.FontMetricsInt fm = getPaint().getFontMetricsInt();
++        final int top = getIncludeFontPadding() ? fm.top : fm.ascent;
++        if (p0 > Math.abs(top)) setPadding(getPaddingLeft(), p0 + top, getPaddingRight(), getPaddingBottom());
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -9544,7 +9650,12 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setLastBaselineToBottomHeight(int p0) { mJbrLastBaselineBottom = p0; }
++    public void setLastBaselineToBottomHeight(int p0) {   // jbr [AC182]: as Android 10
++        mJbrLastBaselineBottom = p0;
++        final Paint.FontMetricsInt fm = getPaint().getFontMetricsInt();
++        final int bottom = getIncludeFontPadding() ? fm.bottom : fm.descent;
++        if (p0 > Math.abs(bottom)) setPadding(getPaddingLeft(), getPaddingTop(), getPaddingRight(), p0 - bottom);
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/widget/Toolbar.java b/core/java/android/widget/Toolbar.java
+index 29212b59..5abac9c4 100644
+--- a/core/java/android/widget/Toolbar.java
++++ b/core/java/android/widget/Toolbar.java
+@@ -80,6 +80,11 @@ public class Toolbar extends ViewGroup {
+     boolean mJbrWrapWidth;   // set by ActionMenuView
+     private final ArrayList<View> mTmpCustom = new ArrayList<View>();
+ 
++    // jbr [AC182]: collapseContentDescription, logoDescription, titleMarginStart/End/Top/Bottom, collapseIcon,
++    // contentInsetEndWithActions
++    private static final int[] JBR_TOOLBAR_ATTRS = { 0x010104d0, 0x010104e9, 0x010104f9, 0x010104fa, 0x010104fb,
++            0x010104fc, 0x010104ff, 0x01010523 };
++
+     public Toolbar(Context context) { this(context, null); }
+     public Toolbar(Context context, AttributeSet attrs) { this(context, attrs, 0x010104af /* toolbarStyle, unresolved on 4.2 = defaults */); }
+     public Toolbar(Context context, AttributeSet attrs, int defStyleAttr) { this(context, attrs, defStyleAttr, 0); }
+@@ -122,6 +127,23 @@ public class Toolbar extends ViewGroup {
+         } finally {
+             a.recycle();
+         }
++
++        // jbr [AC182]: the Toolbar attributes not read above
++        final TypedArray jbr = jbrXmlAttrs(context, attrs, JBR_TOOLBAR_ATTRS, defStyleAttr, defStyleRes);
++        if (jbr != null) {
++            final CharSequence collapseDesc = jbr.getText(0);
++            if (collapseDesc != null) setCollapseContentDescription(collapseDesc);
++            final CharSequence logoDesc = jbr.getText(1);
++            if (logoDesc != null) setLogoDescription(logoDesc);
++            mTitleMarginStart = jbr.getDimensionPixelOffset(2, mTitleMarginStart);
++            mTitleMarginEnd = jbr.getDimensionPixelOffset(3, mTitleMarginEnd);
++            mTitleMarginTop = jbr.getDimensionPixelOffset(4, mTitleMarginTop);
++            mTitleMarginBottom = jbr.getDimensionPixelOffset(5, mTitleMarginBottom);
++            final Drawable collapse = jbr.getDrawable(6);
++            if (collapse != null) setCollapseIcon(collapse);
++            mInsetEndWithActions = jbr.getDimensionPixelOffset(7, mInsetEndWithActions);
++            jbr.recycle();
++        }
+     }
+ 
+     // ---- title / subtitle --------------------------------------------------------------------------------------------
+diff --git a/graphics/java/android/graphics/drawable/Drawable.java b/graphics/java/android/graphics/drawable/Drawable.java
+index 1270b0c4..722699f9 100644
+--- a/graphics/java/android/graphics/drawable/Drawable.java
++++ b/graphics/java/android/graphics/drawable/Drawable.java
+@@ -464,6 +464,11 @@ public abstract class Drawable {
+     public boolean setState(final int[] stateSet) {
+         if (!Arrays.equals(mStateSet, stateSet)) {
+             mStateSet = stateSet;
++            if (mJbrTintList != null && mJbrTintList.isStateful()) {   // jbr [AC182]: the tint follows the state
++                applyJbrTint();
++                onStateChange(stateSet);
++                return true;
++            }
+             return onStateChange(stateSet);
+         }
+         return false;
+diff --git a/services/java/com/android/server/am/ActivityManagerService.java b/services/java/com/android/server/am/ActivityManagerService.java
+index 5c507072..7facae31 100644
+--- a/services/java/com/android/server/am/ActivityManagerService.java
++++ b/services/java/com/android/server/am/ActivityManagerService.java
+@@ -5963,7 +5963,7 @@ public final class ActivityManagerService extends ActivityManagerNative
+                     rti.persistentId = tr.taskId;
+                     rti.taskId = tr.taskId;
+                     rti.numActivities = tr.numActivities;
+-                    rti.topActivity = tr.realActivity; // shortcut: root activity, not the top one
++                    jbrFillTaskActivities(rti, tr);   // jbr [AC181]
+                     rti.baseIntent = new Intent(
+                             tr.intent != null ? tr.intent : tr.affinityIntent);
+                     if (!detailed) {
+@@ -6000,6 +6000,16 @@ public final class ActivityManagerService extends ActivityManagerNative
+         }
+     }
+ 
++    /** jbr [AC181]: baseActivity/topActivity of a task, null without activities (as Android 10). */
++    private void jbrFillTaskActivities(ActivityManager.RecentTaskInfo rti, TaskRecord tr) {
++        for (int i = mMainStack.mHistory.size() - 1; i >= 0; i--) {
++            final ActivityRecord r = (ActivityRecord) mMainStack.mHistory.get(i);
++            if (r.task != tr || r.finishing) continue;
++            if (rti.topActivity == null) rti.topActivity = r.intent.getComponent();
++            rti.baseActivity = r.intent.getComponent();
++        }
++    }
++
+     private TaskRecord taskForIdLocked(int id) {
+         final int N = mRecentTasks.size();
+         for (int i=0; i<N; i++) {
+@@ -6037,7 +6047,7 @@ public final class ActivityManagerService extends ActivityManagerNative
+                         rti.persistentId = tr.taskId;
+                         rti.taskId = tr.taskId;
+                         rti.numActivities = tr.numActivities;
+-                        rti.topActivity = tr.realActivity; // shortcut: root activity
++                        jbrFillTaskActivities(rti, tr);   // jbr [AC181]
+                         rti.baseIntent = new Intent(
+                                 tr.intent != null ? tr.intent : tr.affinityIntent);
+                         rti.origActivity = tr.origActivity;
+diff --git a/services/java/com/android/server/am/PendingIntentRecord.java b/services/java/com/android/server/am/PendingIntentRecord.java
+index 8ee303f3..d3924806 100644
+--- a/services/java/com/android/server/am/PendingIntentRecord.java
++++ b/services/java/com/android/server/am/PendingIntentRecord.java
+@@ -206,7 +206,9 @@ class PendingIntentRecord extends IIntentSender.Stub {
+                 }
+                 Intent finalIntent = key.requestIntent != null
+                         ? new Intent(key.requestIntent) : new Intent();
+-                if (intent != null) {
++                // jbr [AC181]: FLAG_IMMUTABLE: neither fillIn nor flag changes by the sender
++                final boolean immutable = (key.flags&PendingIntent.FLAG_IMMUTABLE) != 0;
++                if (intent != null && !immutable) {
+                     int changes = finalIntent.fillIn(intent, key.flags);
+                     if ((changes&Intent.FILL_IN_DATA) == 0) {
+                         resolvedType = key.requestResolvedType;
+@@ -214,7 +216,7 @@ class PendingIntentRecord extends IIntentSender.Stub {
+                 } else {
+                     resolvedType = key.requestResolvedType;
+                 }
+-                flagsMask &= ~Intent.IMMUTABLE_FLAGS;
++                flagsMask &= immutable ? 0 : ~Intent.IMMUTABLE_FLAGS;
+                 flagsValues &= flagsMask;
+                 finalIntent.setFlags((finalIntent.getFlags()&~flagsMask) | flagsValues);
+                 
+diff --git a/services/java/com/android/server/pm/PackageManagerService.java b/services/java/com/android/server/pm/PackageManagerService.java
+index 042a832c..467f8c4b 100644
+--- a/services/java/com/android/server/pm/PackageManagerService.java
++++ b/services/java/com/android/server/pm/PackageManagerService.java
+@@ -1640,6 +1640,14 @@ public class PackageManagerService extends IPackageManager.Stub {
+                     && p.mAppMetaData != null && p.mAppMetaData.get("fake-signature") instanceof String) {
+                 pi.signatures = new Signature[] { new Signature((String) p.mAppMetaData.get("fake-signature")) };
+             }
++            // jbr [AC181]: the same spoofed signature through signingInfo
++            if ((flags & PackageManager.GET_SIGNING_CERTIFICATES) != 0 && p.requestedPermissions != null
++                    && p.requestedPermissions.contains("android.permission.FAKE_PACKAGE_SIGNATURE")
++                    && gp.grantedPermissions.contains("android.permission.FAKE_PACKAGE_SIGNATURE")
++                    && p.mAppMetaData != null && p.mAppMetaData.get("fake-signature") instanceof String) {
++                pi.signingInfo = new android.content.pm.SigningInfo(
++                        new Signature[] { new Signature((String) p.mAppMetaData.get("fake-signature")) });
++            }
+         }
+         return pi;
+     }
+@@ -3396,6 +3404,7 @@ public class PackageManagerService extends IPackageManager.Stub {
+         codePath = pkg.mScanPath;
+         // Set application objects path explicitly.
+         setApplicationInfoPaths(pkg, codePath, resPath);
++        jbrLoadSplits(pkg, parseFlags, false);   // jbr [AC181]
+         // Note that we invoke the following method only if we are about to unpack an application
+         PackageParser.Package scannedPkg = scanPackageLI(pkg, parseFlags, scanMode
+                 | SCAN_UPDATE_SIGNATURE, currentTime, user);
+@@ -4528,7 +4537,7 @@ public class PackageManagerService extends IPackageManager.Stub {
+             pkgSetting.setTimeStamp(scanFileTime);
+         }
+ 
+-        jbrFillAppInfo(pkg);   // jbr [sBEHS]
++        pkg.applicationInfo.deviceProtectedDataDir = pkg.applicationInfo.dataDir;   // jbr [sBEHS]: one storage area
+         return pkg;
+     }
+ 
+@@ -7162,6 +7171,7 @@ public class PackageManagerService extends IPackageManager.Stub {
+                 }
+                 // Delete application's code and resources
+                 sourceFile.delete();
++                if (sourceDir.endsWith(".apk")) jbrDeleteTree(jbrSplitDir(sourceDir));   // jbr [AC181]
+             }
+             if (publicSourceDir != null && !publicSourceDir.equals(sourceDir)) {
+                 final File publicSourceFile = new File(publicSourceDir);
+@@ -8020,6 +8030,8 @@ public class PackageManagerService extends IPackageManager.Stub {
+         // Set application objects path explicitly after the rename
+         setApplicationInfoPaths(pkg, args.getCodePath(), args.getResourcePath());
+         pkg.applicationInfo.nativeLibraryDir = args.getNativeLibraryPath();
++        jbrStageSplits(args.packageURI, pkg);   // jbr [C60, AC181]: before the scan, which must see their components
++        jbrLoadSplits(pkg, parseFlags, true);
+         if (replace) {
+             replacePackageLI(pkg, parseFlags, scanMode, args.user,
+                     installerPackageName, res);
+@@ -8034,70 +8046,65 @@ public class PackageManagerService extends IPackageManager.Stub {
+             }
+         }
+         if (res.returnCode == PackageManager.INSTALL_SUCCEEDED) {
+-            jbrInstallSplits(args.packageURI, pkg);   // jbr [C60]
++            jbrFinishSplits(pkg);
+         }
+     }
+ 
+-    /** jbr [C60]: split APKs listed in the install URI -> /data/app/<pkg>-N.splits/ + their native libraries. */
+-    private void jbrInstallSplits(Uri uri, PackageParser.Package pkg) {
++    /** jbr [C60]: split APKs listed in the install URI -> /data/app/<pkg>-N.splits/, only those signed like the base. */
++    private void jbrStageSplits(Uri uri, PackageParser.Package pkg) {
+         final String base = pkg.applicationInfo.sourceDir;
+         if (base == null || !base.endsWith(".apk") || isForwardLocked(pkg) || isExternal(pkg)) return;
+-        final File dir = new File(base.substring(0, base.length() - 4) + ".splits");
+-        final File[] siblings = dir.getParentFile().listFiles();
+-        if (siblings != null) {
+-            for (File f : siblings) {   // stale splits of older installs of this package
+-                if (!f.equals(dir) && f.isDirectory() && f.getName().startsWith(pkg.packageName + "-")
+-                        && f.getName().endsWith(".splits")) {
+-                    jbrDeleteTree(f);
+-                }
+-            }
+-        }
+-        final String list = uri != null && "file".equals(uri.getScheme()) ? uri.getQueryParameter("jbr_splits") : null;
++        final File dir = jbrSplitDir(base);
+         jbrDeleteTree(dir);   // jbr [sBEHS]: also without new splits, a reused base name must not keep old ones
+-        if (list == null || list.length() == 0) {
+-            jbrFillAppInfo(pkg);
+-            return;
+-        }
++        final String list = uri != null && "file".equals(uri.getScheme()) ? uri.getQueryParameter("jbr_splits") : null;
++        if (list == null || list.length() == 0) return;
+         if (!dir.mkdirs()) {
+             Slog.w(TAG, "jbr: cannot create " + dir);
+             return;
+         }
+         FileUtils.setPermissions(dir.getPath(), 0755, -1, -1);
+-        final File libDir = pkg.applicationInfo.nativeLibraryDir != null ? new File(pkg.applicationInfo.nativeLibraryDir) : null;
+         for (String path : list.split(":")) {
+             final File src = new File(path);
+             if (!src.isFile() || !path.endsWith(".apk")) continue;
+-            if (!jbrSplitSignedLikeBase(src, pkg)) {
+-                Slog.w(TAG, "jbr: split " + src.getName() + " of " + pkg.packageName + " skipped (signature differs / unreadable)");
+-                continue;
+-            }
+             final File dst = new File(dir, src.getName());
+             if (!FileUtils.copyFile(src, dst)) {
+                 Slog.w(TAG, "jbr: copying split " + src + " failed");
++                dst.delete();
+                 continue;
+             }
+             FileUtils.setPermissions(dst.getPath(), 0644, -1, -1);
+-            if (libDir != null) {
+-                if (!libDir.isDirectory() && libDir.mkdirs()) FileUtils.setPermissions(libDir.getPath(), 0755, -1, -1);
+-                final int r = NativeLibraryHelper.copyNativeBinariesIfNeededLI(dst, libDir);
+-                if (r != PackageManager.INSTALL_SUCCEEDED) Slog.w(TAG, "jbr: native libs of split " + dst.getName() + ": " + r);
++            // the copy is checked, the source may still change
++            if (!jbrSplitSignedLikeBase(dst, pkg)) {
++                Slog.w(TAG, "jbr: split " + src.getName() + " of " + pkg.packageName + " skipped (signature differs / unreadable)");
++                dst.delete();
+             }
+-            Slog.i(TAG, "jbr: installed split " + dst.getName() + " for " + pkg.packageName);
+         }
+-        jbrFillAppInfo(pkg);
+     }
+ 
+-    /** jbr [sBEHS]: the ApplicationInfo fields of installed splits (ordered by split name, as Android does). */
+-    private static void jbrFillAppInfo(PackageParser.Package pkg) {
++    /**
++     * jbr [sBEHS, AC181]: merges the manifests of the installed splits into the freshly parsed base and fills the split fields
++     * of ApplicationInfo (ordered by split name, as Android does). Called once per parse, before the scan. A split that is
++     * not one of this base or does not parse contributes nothing (and is deleted at install time). No certificate check
++     * here: only the system can write the directory and jbrStageSplits checked what it put there.
++     */
++    private void jbrLoadSplits(PackageParser.Package pkg, int parseFlags, boolean install) {
+         final ApplicationInfo ai = pkg.applicationInfo;
+-        ai.deviceProtectedDataDir = ai.dataDir;   // one storage area, see createDeviceProtectedStorageContext
+         ai.splitNames = ai.splitSourceDirs = ai.splitPublicSourceDirs = null;
+         if (ai.sourceDir == null || !ai.sourceDir.endsWith(".apk")) return;
+-        final File[] files = new File(ai.sourceDir.substring(0, ai.sourceDir.length() - 4) + ".splits").listFiles();
++        final File[] files = jbrSplitDir(ai.sourceDir).listFiles();
+         if (files == null) return;
++        Arrays.sort(files);
+         final TreeMap<String, String> splits = new TreeMap<String, String>();
+         for (File f : files) {
+-            if (f.getName().endsWith(".apk")) splits.put(jbrSplitName(f), f.getPath());
++            if (!f.getName().endsWith(".apk")) continue;
++            final PackageParser pp = new PackageParser(f.getPath());
++            pp.setSeparateProcesses(mSeparateProcesses);
++            final String name = pp.jbrMergeSplit(pkg, f, splits.keySet(), mMetrics, parseFlags, install);
++            if (name != null) {
++                splits.put(name, f.getPath());
++            } else if (install) {
++                f.delete();
++            }
+         }
+         if (splits.isEmpty()) return;
+         ai.splitNames = splits.keySet().toArray(new String[splits.size()]);
+@@ -8105,36 +8112,39 @@ public class PackageManagerService extends IPackageManager.Stub {
+         ai.splitPublicSourceDirs = ai.splitSourceDirs;
+     }
+ 
+-    /** The manifest's split attribute; the file name if it cannot be read. */
+-    private static String jbrSplitName(File apk) {
+-        final AssetManager assets = new AssetManager();
+-        try {
+-            final XmlResourceParser parser = assets.openXmlResourceParser(assets.addAssetPath(apk.getPath()), "AndroidManifest.xml");
+-            try {
+-                int type;
+-                do {
+-                    type = parser.next();
+-                } while (type != XmlPullParser.START_TAG && type != XmlPullParser.END_DOCUMENT);
+-                final String name = parser.getAttributeValue(null, "split");
+-                if (name != null) return name;
+-            } finally {
+-                parser.close();
++    /** jbr [C60]: after a successful install: native libraries of the splits, split directories of older installs. */
++    private void jbrFinishSplits(PackageParser.Package pkg) {
++        final ApplicationInfo ai = pkg.applicationInfo;
++        if (ai.sourceDir == null || !ai.sourceDir.endsWith(".apk") || isForwardLocked(pkg) || isExternal(pkg)) return;
++        final File dir = jbrSplitDir(ai.sourceDir);
++        final File[] siblings = dir.getParentFile().listFiles();
++        if (siblings != null) {
++            for (File f : siblings) {
++                if (!f.equals(dir) && f.isDirectory() && f.getName().startsWith(pkg.packageName + "-")
++                        && f.getName().endsWith(".splits")) {
++                    jbrDeleteTree(f);
++                }
+             }
+-        } catch (IOException e) {
+-            Slog.w(TAG, "jbr: cannot read " + apk, e);
+-        } catch (XmlPullParserException e) {
+-            Slog.w(TAG, "jbr: cannot read " + apk, e);
+-        } finally {
+-            assets.close();
+         }
+-        return apk.getName();
++        if (ai.splitSourceDirs == null || ai.nativeLibraryDir == null) return;
++        final File libDir = new File(ai.nativeLibraryDir);
++        for (String split : ai.splitSourceDirs) {
++            if (!libDir.isDirectory() && libDir.mkdirs()) FileUtils.setPermissions(libDir.getPath(), 0755, -1, -1);
++            final int r = NativeLibraryHelper.copyNativeBinariesIfNeededLI(new File(split), libDir);
++            if (r != PackageManager.INSTALL_SUCCEEDED) Slog.w(TAG, "jbr: native libs of split " + split + ": " + r);
++            Slog.i(TAG, "jbr: installed split " + split + " for " + pkg.packageName);
++        }
++    }
++
++    private static File jbrSplitDir(String baseApk) {
++        return new File(baseApk.substring(0, baseApk.length() - 4) + ".splits");
+     }
+ 
+     private boolean jbrSplitSignedLikeBase(File f, PackageParser.Package pkg) {
+         try {
+-            final PackageParser pp = new PackageParser(f.getPath());
+-            final PackageParser.Package sp = pp.parsePackage(f, f.getPath(), mMetrics, 0);
+-            if (sp == null || !pkg.packageName.equals(sp.packageName) || !pp.collectCertificates(sp, 0)) return false;
++            // signature only: package name, version code and split name are checked by jbrMergeSplit
++            final PackageParser.Package sp = new PackageParser.Package(pkg.packageName);
++            if (!new PackageParser(f.getPath()).collectCertificates(sp, 0)) return false;
+             return pkg.mSignatures != null && compareSignatures(pkg.mSignatures, sp.mSignatures) == PackageManager.SIGNATURE_MATCH;
+         } catch (RuntimeException e) {
+             Slog.w(TAG, "jbr: cannot verify split " + f, e);
+-- 
+2.56.1
+

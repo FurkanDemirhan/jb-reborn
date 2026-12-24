@@ -1,0 +1,662 @@
+From dfb4773ec33e6d7694ac8773c38ddd16b865ce8f Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 24 Dec 2026 16:04:33 +0300
+Subject: [PATCH] jbr: r129 (AC183, AC187, AC192)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Iadb02f37d752d3ece4709942597516c203b90a0e
+---
+ AndroidManifest.xml                           |  26 +++
+ res/layout/installed_app_details.xml          |   7 +
+ res/values/strings.xml                        |   5 +-
+ .../android/settings/JbrAppNotifications.java | 198 ++++++++++++++++++
+ src/com/android/settings/JbrDefaultApps.java  |  68 +++++-
+ src/com/android/settings/JbrRequestRole.java  |  30 +++
+ src/com/android/settings/JbrSettings.java     |   5 +
+ src/com/android/settings/JbrZenSettings.java  | 100 +++++++++
+ .../applications/InstalledAppDetails.java     |  25 +++
+ 9 files changed, 458 insertions(+), 6 deletions(-)
+ create mode 100644 src/com/android/settings/JbrAppNotifications.java
+ create mode 100644 src/com/android/settings/JbrZenSettings.java
+
+diff --git a/AndroidManifest.xml b/AndroidManifest.xml
+index 6f3cfac..80c1e39 100644
+--- a/AndroidManifest.xml
++++ b/AndroidManifest.xml
+@@ -1558,6 +1558,26 @@
+             </intent-filter>
+         </activity>
+ 
++        <!-- jbr [AC192]: an app's notification settings and channels (API 26) -->
++        <activity android:name="JbrAppNotifications" android:label="App notifications"
++            android:theme="@android:style/Theme.Holo" android:excludeFromRecents="true">
++            <intent-filter>
++                <action android:name="android.settings.APP_NOTIFICATION_SETTINGS" />
++                <action android:name="android.settings.CHANNEL_NOTIFICATION_SETTINGS" />
++                <category android:name="android.intent.category.DEFAULT" />
++            </intent-filter>
++        </activity>
++
++        <!-- jbr [AC192]: Do not disturb mode and priority categories -->
++        <activity android:name="JbrZenSettings" android:label="Do not disturb"
++            android:theme="@android:style/Theme.Holo">
++            <intent-filter>
++                <action android:name="android.settings.ZEN_MODE_SETTINGS" />
++                <action android:name="android.settings.ZEN_MODE_PRIORITY_SETTINGS" />
++                <category android:name="android.intent.category.DEFAULT" />
++            </intent-filter>
++        </activity>
++
+         <!-- jbr: order of the chosen Quick Settings tiles -->
+         <activity android:name="JbrQsOrder" android:label="Tile order"
+             android:theme="@android:style/Theme.Holo" />
+@@ -1604,6 +1624,12 @@
+                 <action android:name="android.app.role.action.REQUEST_ROLE" />
+                 <category android:name="android.intent.category.DEFAULT" />
+             </intent-filter>
++            <!-- jbr [compat API 26] -->
++            <intent-filter>
++                <action android:name="android.settings.REQUEST_SET_AUTOFILL_SERVICE" />
++                <category android:name="android.intent.category.DEFAULT" />
++                <data android:scheme="package" />
++            </intent-filter>
+         </activity>
+ 
+         <!-- jbr [compat API 28]: shown over an app whose timer ran out or that focus mode pauses (JbrAppTimers) -->
+diff --git a/res/layout/installed_app_details.xml b/res/layout/installed_app_details.xml
+index b7f8f15..9f5805c 100644
+--- a/res/layout/installed_app_details.xml
++++ b/res/layout/installed_app_details.xml
+@@ -62,6 +62,13 @@
+                 android:layout_marginTop="4dip"
+                 android:text="@string/app_notifications_switch_label" />
+ 
++            <!-- jbr [AC192]: only for apps that have notification channels -->
++            <Button android:id="@+id/jbr_notification_channels"
++                android:layout_width="wrap_content"
++                android:layout_height="wrap_content"
++                android:layout_gravity="start"
++                android:visibility="gone" />
++
+         </LinearLayout>
+ 
+         <TextView
+diff --git a/res/values/strings.xml b/res/values/strings.xml
+index d871a30..9f39d38 100644
+--- a/res/values/strings.xml
++++ b/res/values/strings.xml
+@@ -4426,7 +4426,7 @@
+         <item>Screen time, app timers and focus mode</item>
+     </string-array>
+     <string name="jbr_default_apps_title">Default apps</string>
+-    <string name="jbr_default_apps_summary">Home screen, browser, phone, SMS and call screening apps.</string>
++    <string name="jbr_default_apps_summary">Home screen, browser, phone, SMS, call screening and autofill apps.</string>
+     <string name="jbr_default_home">Home app</string>
+     <string name="jbr_default_browser">Browser app</string>
+     <string name="jbr_default_phone">Phone app</string>
+@@ -4458,6 +4458,9 @@
+     <string name="jbr_print_failed">The PDF could not be saved.</string>
+     <string name="jbr_default_screening">Call screening app</string>
+     <string name="jbr_default_redirection">Call redirection app</string>
++    <!-- jbr [compat API 26] -->
++    <string name="jbr_default_autofill">Autofill service</string>
++    <string name="jbr_autofill_warning">Make sure you trust this app.\n\n%1$s uses what\'s on your screen to determine what can be autofilled.</string>
+     <string name="jbr_default_call_none">None</string>
+     <string name="jbr_request_role_message">Use %1$s as your %2$s?</string>
+     <string name="jbr_default_none">Not chosen (ask when needed)</string>
+diff --git a/src/com/android/settings/JbrAppNotifications.java b/src/com/android/settings/JbrAppNotifications.java
+new file mode 100644
+index 0000000..c8b65da
+--- /dev/null
++++ b/src/com/android/settings/JbrAppNotifications.java
+@@ -0,0 +1,198 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package com.android.settings;
++
++import android.app.INotificationManager;
++import android.app.NotificationChannel;
++import android.app.NotificationChannelGroup;
++import android.app.NotificationManager;
++import android.content.Context;
++import android.content.Intent;
++import android.content.pm.ApplicationInfo;
++import android.content.pm.PackageManager;
++import android.net.Uri;
++import android.os.Bundle;
++import android.os.RemoteException;
++import android.os.ServiceManager;
++import android.os.UserHandle;
++import android.preference.CheckBoxPreference;
++import android.preference.ListPreference;
++import android.preference.Preference;
++import android.preference.PreferenceActivity;
++import android.preference.PreferenceCategory;
++import android.preference.PreferenceGroup;
++import android.preference.PreferenceScreen;
++import android.provider.Settings;
++
++import java.util.ArrayList;
++import java.util.HashMap;
++
++/**
++ * jbr [AC192]: notification settings of one app (ACTION_APP_NOTIFICATION_SETTINGS, ACTION_CHANNEL_NOTIFICATION_SETTINGS):
++ * the app-wide switch and each channel under its group. shortcut: English-only literal strings, as in JbrSettings.
++ */
++public class JbrAppNotifications extends PreferenceActivity implements Preference.OnPreferenceChangeListener {
++    // the values of the Android 8 constants; apps for 5.0-7.1 send "app_package"
++    private static final String EXTRA_PACKAGE = "android.provider.extra.APP_PACKAGE";
++    private static final String EXTRA_PACKAGE_OLD = "app_package";
++    private static final String EXTRA_CHANNEL = "android.provider.extra.CHANNEL_ID";
++
++    private static final CharSequence[] LABELS = { "Silent", "Allow", "Block" };
++    private static final CharSequence[] VALUES = { "silent", "allow", "block" };
++
++    private final INotificationManager mService = INotificationManager.Stub.asInterface(
++            ServiceManager.getService(Context.NOTIFICATION_SERVICE));
++    private final HashMap<String, NotificationChannel> mChannels = new HashMap<String, NotificationChannel>();
++    private String mPackage;
++
++    @Override
++    protected void onCreate(Bundle state) {
++        super.onCreate(state);
++        getWindow().getDecorView().setFilterTouchesWhenObscured(true);   // exported: any app can open it
++        mPackage = getIntent().getStringExtra(EXTRA_PACKAGE);
++        if (mPackage == null) mPackage = getIntent().getStringExtra(EXTRA_PACKAGE_OLD);
++        ApplicationInfo info = null;
++        try {
++            if (mPackage != null) info = getPackageManager().getApplicationInfo(mPackage, 0);
++        } catch (PackageManager.NameNotFoundException e) {
++            // handled below
++        }
++        if (info == null) {
++            finish();
++            return;
++        }
++        setTitle(getPackageManager().getApplicationLabel(info));
++
++        final PreferenceScreen screen = getPreferenceManager().createPreferenceScreen(this);
++        setPreferenceScreen(screen);
++
++        if (!"android".equals(mPackage)) {
++            final CheckBoxPreference all = new CheckBoxPreference(this);
++            all.setKey("jbr_all");
++            all.setPersistent(false);
++            all.setTitle(R.string.app_notifications_switch_label);
++            try {
++                all.setChecked(mService.areNotificationsEnabledForPackage(mPackage));
++            } catch (RemoteException e) {
++                all.setChecked(true);
++            }
++            all.setOnPreferenceChangeListener(this);
++            screen.addPreference(all);
++        }
++        final Preference appInfo = new Preference(this);
++        appInfo.setTitle("App info");
++        appInfo.setIntent(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
++                Uri.fromParts("package", mPackage, null)));
++        screen.addPreference(appInfo);
++
++        final ChannelPreference asked = addChannels(screen, getIntent().getStringExtra(EXTRA_CHANNEL));
++        if (asked != null && state == null) asked.open();
++    }
++
++    /** Returns the preference of channel {@code wanted}, if there is one. */
++    private ChannelPreference addChannels(PreferenceScreen screen, String wanted) {
++        final Bundle all;
++        try {
++            all = mService.jbrChannels(mPackage, UserHandle.myUserId(), NotificationManager.JBR_CHANNEL_LIST,
++                    new Bundle());
++        } catch (RemoteException e) {
++            return null;
++        }
++        final ArrayList<NotificationChannel> channels = all.getParcelableArrayList("channels");
++        if (channels == null || channels.isEmpty()) {
++            final Preference none = new Preference(this);
++            none.setSummary("This app has no notification categories.");
++            none.setSelectable(false);
++            screen.addPreference(none);
++            return null;
++        }
++        final HashMap<String, PreferenceCategory> categories = new HashMap<String, PreferenceCategory>();
++        final ArrayList<NotificationChannelGroup> groups = all.getParcelableArrayList("groups");
++        if (groups != null) {
++            for (NotificationChannelGroup g : groups) {
++                categories.put(g.getId(), category(screen, g.getName()));
++            }
++        }
++        PreferenceGroup rest = null;
++        ChannelPreference asked = null;
++        for (NotificationChannel c : channels) {
++            PreferenceGroup parent = c.getGroup() == null ? null : categories.get(c.getGroup());
++            if (parent == null) {
++                if (rest == null) rest = category(screen, categories.isEmpty() ? "Categories" : "Other");
++                parent = rest;
++            }
++            mChannels.put(c.getId(), c);
++            final ChannelPreference p = new ChannelPreference(this);
++            p.setKey(c.getId());
++            p.setPersistent(false);
++            p.setTitle(c.getName() != null ? c.getName() : c.getId());
++            p.setDialogTitle(p.getTitle());
++            p.setEntries(LABELS);
++            p.setEntryValues(VALUES);
++            show(p, c);
++            p.setOnPreferenceChangeListener(this);
++            parent.addPreference(p);
++            if (c.getId().equals(wanted)) asked = p;
++        }
++        return asked;
++    }
++
++    private PreferenceCategory category(PreferenceScreen screen, CharSequence title) {
++        final PreferenceCategory c = new PreferenceCategory(this);
++        c.setTitle(title);
++        screen.addPreference(c);
++        return c;
++    }
++
++    private static int choice(int importance) {
++        if (importance == NotificationManager.IMPORTANCE_NONE) return 2;
++        return importance == NotificationManager.IMPORTANCE_MIN || importance == NotificationManager.IMPORTANCE_LOW ? 0 : 1;
++    }
++
++    private static void show(ListPreference p, NotificationChannel c) {
++        final int choice = choice(c.getImportance());
++        p.setValue(VALUES[choice].toString());
++        final String description = c.getDescription();
++        p.setSummary(description == null || description.length() == 0 ? LABELS[choice]
++                : LABELS[choice] + "\n" + description);
++    }
++
++    public boolean onPreferenceChange(Preference preference, Object value) {
++        try {
++            if ("jbr_all".equals(preference.getKey()) && preference instanceof CheckBoxPreference) {
++                mService.setNotificationsEnabledForPackage(mPackage, (Boolean) value);
++                return true;
++            }
++            final NotificationChannel c = mChannels.get(preference.getKey());
++            final int choice = ((ListPreference) preference).findIndexOfValue((String) value);
++            // choosing what already applies must not pin it (a MIN channel stays MIN, a HIGH one stays HIGH)
++            if (c == null || choice < 0 || choice == choice(c.getImportance())) return false;
++            final int importance = choice == 0 ? NotificationManager.IMPORTANCE_LOW
++                    : choice == 1 ? NotificationManager.IMPORTANCE_DEFAULT : NotificationManager.IMPORTANCE_NONE;
++            final Bundle arg = new Bundle();
++            arg.putString("id", c.getId());
++            arg.putInt("importance", importance);
++            mService.jbrChannels(mPackage, UserHandle.myUserId(), NotificationManager.JBR_CHANNEL_SET_IMPORTANCE, arg);
++            c.setImportance(importance);
++            show((ListPreference) preference, c);
++        } catch (RemoteException e) {
++            // system process is dead if we're here.
++        }
++        return false;   // show() already set the value
++    }
++
++    private static final class ChannelPreference extends ListPreference {
++        ChannelPreference(Context context) {
++            super(context);
++        }
++
++        void open() {
++            showDialog(null);
++        }
++    }
++}
+diff --git a/src/com/android/settings/JbrDefaultApps.java b/src/com/android/settings/JbrDefaultApps.java
+index 5028ba6..a0934fe 100644
+--- a/src/com/android/settings/JbrDefaultApps.java
++++ b/src/com/android/settings/JbrDefaultApps.java
+@@ -1,6 +1,8 @@
+ package com.android.settings;
+ 
++import android.app.AlertDialog;
+ import android.content.ComponentName;
++import android.content.DialogInterface;
+ import android.content.Intent;
+ import android.content.IntentFilter;
+ import android.content.pm.PackageManager;
+@@ -12,6 +14,7 @@ import android.preference.Preference;
+ import android.preference.PreferenceActivity;
+ import android.preference.PreferenceScreen;
+ import android.provider.Settings;
++import android.view.ContextThemeWrapper;
+ 
+ import java.util.ArrayList;
+ import java.util.LinkedHashMap;
+@@ -35,14 +38,18 @@ public class JbrDefaultApps extends PreferenceActivity {
+     // jbr [compat API 29]: from here on a role is a service the Phone app binds, named in Settings.Secure
+     static final int SCREENING = 4;
+     static final int REDIRECTION = 5;
++    // jbr [compat API 26]: the setting holds the service's component, and choosing one is confirmed
++    static final int AUTOFILL = 6;
+     static final int[] TITLES = { R.string.jbr_default_home, R.string.jbr_default_browser,
+             R.string.jbr_default_phone, R.string.jbr_default_sms,
+-            R.string.jbr_default_screening, R.string.jbr_default_redirection };
++            R.string.jbr_default_screening, R.string.jbr_default_redirection, R.string.jbr_default_autofill };
+     private static final String[] SERVICES = {
+-            "android.telecom.CallScreeningService", "android.telecom.CallRedirectionService" };
++            "android.telecom.CallScreeningService", "android.telecom.CallRedirectionService",
++            "android.service.autofill.AutofillService" };
+     private static final String[] PERMISSIONS = { "android.permission.BIND_SCREENING_SERVICE",
+-            "android.permission.BIND_CALL_REDIRECTION_SERVICE" };
+-    private static final String[] KEYS = { "jbr_call_screening_app", "jbr_call_redirection_app" };
++            "android.permission.BIND_CALL_REDIRECTION_SERVICE", "android.permission.BIND_AUTOFILL_SERVICE" };
++    private static final String[] KEYS = { "jbr_call_screening_app", "jbr_call_redirection_app",
++            "autofill_service" };
+ 
+     @Override
+     public void onCreate(Bundle savedInstanceState) {
+@@ -107,6 +114,10 @@ public class JbrDefaultApps extends PreferenceActivity {
+     String current(int role) {
+         if (role >= SCREENING) {
+             String chosen = Settings.Secure.getString(getContentResolver(), KEYS[role - SCREENING]);
++            if (role == AUTOFILL && chosen != null) {
++                ComponentName service = ComponentName.unflattenFromString(chosen);
++                return service == null ? null : service.getPackageName();
++            }
+             return chosen == null || chosen.length() == 0 ? null : chosen;
+         }
+         if (role == SMS) {
+@@ -143,7 +154,16 @@ public class JbrDefaultApps extends PreferenceActivity {
+             p.setEnabled(any);
+             p.setOnPreferenceChangeListener(new Preference.OnPreferenceChangeListener() {
+                 public boolean onPreferenceChange(Preference preference, Object value) {
+-                    choose(role, (String) value);
++                    final String picked = (String) value;
++                    if (role == AUTOFILL && picked.length() > 0 && !picked.equals(current(role))) {
++                        confirmAutofill(picked, candidates(role).get(picked), new Runnable() {
++                            public void run() {
++                                show();
++                            }
++                        }, null);
++                        return false;
++                    }
++                    choose(role, picked);
+                     show();
+                     return false;
+                 }
+@@ -153,7 +173,45 @@ public class JbrDefaultApps extends PreferenceActivity {
+         setPreferenceScreen(screen);
+     }
+ 
++    /** jbr [compat API 26]: as Android 10, a warning before an app may read screens and fill them in. */
++    void confirmAutofill(final String packageName, CharSequence label, final Runnable chosen,
++            final Runnable dismissed) {
++        final AlertDialog dialog = new AlertDialog.Builder(new ContextThemeWrapper(this, android.R.style.Theme_Holo))
++                .setIcon(android.R.drawable.ic_dialog_alert)
++                .setTitle(R.string.jbr_default_autofill)
++                .setMessage(getString(R.string.jbr_autofill_warning, label))
++                .setPositiveButton(android.R.string.ok, new DialogInterface.OnClickListener() {
++                    public void onClick(DialogInterface d, int which) {
++                        choose(AUTOFILL, packageName);
++                        chosen.run();
++                    }
++                })
++                .setNegativeButton(android.R.string.cancel, null)
++                .create();
++        if (dismissed != null) {
++            dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
++                public void onDismiss(DialogInterface d) {
++                    dismissed.run();
++                }
++            });
++        }
++        dialog.show();
++        dialog.getWindow().getDecorView().setFilterTouchesWhenObscured(true);
++    }
++
+     void choose(int role, String packageName) {
++        if (role == AUTOFILL) {
++            String service = "";
++            for (ResolveInfo r : getPackageManager().queryIntentServices(
++                    new Intent(SERVICES[role - SCREENING]), 0)) {
++                if (PERMISSIONS[role - SCREENING].equals(r.serviceInfo.permission)
++                        && r.serviceInfo.packageName.equals(packageName)) {
++                    service = new ComponentName(packageName, r.serviceInfo.name).flattenToString();
++                }
++            }
++            Settings.Secure.putString(getContentResolver(), KEYS[role - SCREENING], service);
++            return;
++        }
+         if (role >= SCREENING) {
+             Settings.Secure.putString(getContentResolver(), KEYS[role - SCREENING], packageName);
+             return;
+diff --git a/src/com/android/settings/JbrRequestRole.java b/src/com/android/settings/JbrRequestRole.java
+index 020e28a..0dcd772 100644
+--- a/src/com/android/settings/JbrRequestRole.java
++++ b/src/com/android/settings/JbrRequestRole.java
+@@ -18,6 +18,7 @@ import java.util.Map;
+ /**
+  * jbr [compat API 29]: the consent dialog behind RoleManager.createRequestRoleIntent(). Only the app that
+  * asked (startActivityForResult) can get the role; RESULT_OK means it holds it.
++ * Also Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE (data "package:name", API 26).
+  */
+ public class JbrRequestRole extends JbrDefaultApps {
+     private static final String[] ROLES = { "android.app.role.HOME", "android.app.role.BROWSER",
+@@ -28,6 +29,10 @@ public class JbrRequestRole extends JbrDefaultApps {
+     public void onCreate(Bundle savedInstanceState) {
+         super.onCreate(savedInstanceState);
+         final String caller = getCallingPackage();
++        if ("android.settings.REQUEST_SET_AUTOFILL_SERVICE".equals(getIntent().getAction())) {
++            requestAutofill(caller);
++            return;
++        }
+         final String name = getIntent().getStringExtra("android.intent.extra.ROLE_NAME");
+         int found = -1;
+         for (int i = 0; i < ROLES.length; i++) {
+@@ -66,6 +71,31 @@ public class JbrRequestRole extends JbrDefaultApps {
+         dialog.getWindow().getDecorView().setFilterTouchesWhenObscured(true);
+     }
+ 
++    // only the calling app can ask to become the service
++    private void requestAutofill(String caller) {
++        final android.net.Uri data = getIntent().getData();
++        final CharSequence label = caller == null || data == null
++                || !caller.equals(data.getSchemeSpecificPart()) ? null : candidates(AUTOFILL).get(caller);
++        if (label == null) {
++            finish();
++            return;
++        }
++        if (caller.equals(current(AUTOFILL))) {
++            setResult(RESULT_OK);
++            finish();
++            return;
++        }
++        confirmAutofill(caller, label, new Runnable() {
++            public void run() {
++                setResult(RESULT_OK);
++            }
++        }, new Runnable() {
++            public void run() {
++                finish();
++            }
++        });
++    }
++
+     @Override
+     void show() {
+         // the preference list of the parent screen is not shown here
+diff --git a/src/com/android/settings/JbrSettings.java b/src/com/android/settings/JbrSettings.java
+index fef9ee3..b69a589 100644
+--- a/src/com/android/settings/JbrSettings.java
++++ b/src/com/android/settings/JbrSettings.java
+@@ -171,6 +171,11 @@ public class JbrSettings extends PreferenceFragment implements Preference.OnPref
+         mLockNotifs.setPersistent(false);
+         mLockNotifs.setOnPreferenceChangeListener(this);
+         notifs.addPreference(mLockNotifs);
++        final Preference zen = new Preference(getActivity());   // jbr [AC192]
++        zen.setTitle("Do not disturb");
++        zen.setSummary("Mode, and what \"Priority only\" lets through");
++        zen.setIntent(new android.content.Intent(getActivity(), JbrZenSettings.class));
++        notifs.addPreference(zen);
+ 
+         PreferenceCategory sound = new PreferenceCategory(getActivity());
+         sound.setTitle("Sound");
+diff --git a/src/com/android/settings/JbrZenSettings.java b/src/com/android/settings/JbrZenSettings.java
+new file mode 100644
+index 0000000..c5ae1a8
+--- /dev/null
++++ b/src/com/android/settings/JbrZenSettings.java
+@@ -0,0 +1,100 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package com.android.settings;
++
++import android.app.NotificationManager;
++import android.os.Bundle;
++import android.preference.CheckBoxPreference;
++import android.preference.ListPreference;
++import android.preference.Preference;
++import android.preference.PreferenceActivity;
++import android.preference.PreferenceCategory;
++import android.preference.PreferenceScreen;
++import android.provider.Settings;
++
++/**
++ * jbr [AC192]: Do not disturb. The mode (Settings.Global zen_mode, also on the Quick Settings tile and under the volume
++ * slider) and what "Priority only" lets through (Android 9 categories, Settings.Global jbr_zen_categories), applied by
++ * NotificationManagerService and the Phone ringer. shortcut: English-only literal strings, as in JbrSettings.
++ */
++public class JbrZenSettings extends PreferenceActivity implements Preference.OnPreferenceChangeListener {
++    private static final CharSequence[] MODES = { "0", "1", "3", "2" };
++    private static final CharSequence[] MODE_LABELS = { "Off", "Priority only", "Alarms only", "No interruptions" };
++
++    private static final int[] CATEGORIES = {
++            NotificationManager.Policy.PRIORITY_CATEGORY_CALLS, NotificationManager.Policy.PRIORITY_CATEGORY_MESSAGES,
++            NotificationManager.Policy.PRIORITY_CATEGORY_REMINDERS, NotificationManager.Policy.PRIORITY_CATEGORY_EVENTS,
++            NotificationManager.Policy.PRIORITY_CATEGORY_ALARMS, NotificationManager.Policy.PRIORITY_CATEGORY_MEDIA };
++    private static final String[] TITLES = { "Calls", "Messages", "Reminders", "Events", "Alarms", "Media sounds" };
++    private static final String[] SUMMARIES = { "When off, calls show without ringing", null, null, null,
++            "When off, the alarm volume is muted: alarms make no sound", "When off, music, video and games are muted" };
++
++    private ListPreference mMode;
++    private final CheckBoxPreference[] mBoxes = new CheckBoxPreference[CATEGORIES.length];
++
++    @Override
++    protected void onCreate(Bundle state) {
++        super.onCreate(state);
++        getWindow().getDecorView().setFilterTouchesWhenObscured(true);
++        final PreferenceScreen screen = getPreferenceManager().createPreferenceScreen(this);
++        setPreferenceScreen(screen);
++        mMode = new ListPreference(this);
++        mMode.setTitle("Do not disturb");
++        mMode.setDialogTitle("Do not disturb");
++        mMode.setEntries(MODE_LABELS);
++        mMode.setEntryValues(MODES);
++        mMode.setPersistent(false);
++        mMode.setOnPreferenceChangeListener(this);
++        screen.addPreference(mMode);
++        final PreferenceCategory allowed = new PreferenceCategory(this);
++        allowed.setTitle("Priority only lets through");
++        screen.addPreference(allowed);
++        for (int i = 0; i < CATEGORIES.length; i++) {
++            mBoxes[i] = new CheckBoxPreference(this);
++            mBoxes[i].setTitle(TITLES[i]);
++            mBoxes[i].setSummary(SUMMARIES[i]);
++            mBoxes[i].setPersistent(false);
++            mBoxes[i].setOnPreferenceChangeListener(this);
++            allowed.addPreference(mBoxes[i]);
++        }
++    }
++
++    @Override
++    protected void onResume() {
++        super.onResume();
++        showMode(Settings.Global.getInt(getContentResolver(), "zen_mode", 0));
++        final int allowed = allowed();
++        for (int i = 0; i < CATEGORIES.length; i++) mBoxes[i].setChecked((allowed & CATEGORIES[i]) != 0);
++    }
++
++    private int allowed() {
++        return Settings.Global.getInt(getContentResolver(), "jbr_zen_categories", NotificationManager.JBR_ZEN_DEFAULT);
++    }
++
++    private void showMode(int mode) {
++        final int index = mMode.findIndexOfValue(Integer.toString(mode));
++        mMode.setValue(Integer.toString(mode));
++        mMode.setSummary(MODE_LABELS[index < 0 ? 0 : index]);
++    }
++
++    public boolean onPreferenceChange(Preference preference, Object value) {
++        if (preference == mMode) {
++            final int mode = Integer.parseInt((String) value);
++            Settings.Global.putInt(getContentResolver(), "zen_mode", mode);
++            showMode(mode);
++            return false;
++        }
++        for (int i = 0; i < CATEGORIES.length; i++) {
++            if (preference == mBoxes[i]) {
++                Settings.Global.putInt(getContentResolver(), "jbr_zen_categories",
++                        (Boolean) value ? allowed() | CATEGORIES[i] : allowed() & ~CATEGORIES[i]);
++            }
++        }
++        return true;
++    }
++}
+diff --git a/src/com/android/settings/applications/InstalledAppDetails.java b/src/com/android/settings/applications/InstalledAppDetails.java
+index 75c9485..b9352dd 100644
+--- a/src/com/android/settings/applications/InstalledAppDetails.java
++++ b/src/com/android/settings/applications/InstalledAppDetails.java
+@@ -140,6 +140,7 @@ public class InstalledAppDetails extends Fragment
+     private Button mClearDataButton;
+     private Button mMoveAppButton;
+     private CompoundButton mNotificationSwitch;
++    private Button mJbrChannels;   // jbr [AC192]
+ 
+     private PackageMoveObserver mPackageMoveObserver;
+ 
+@@ -380,9 +381,32 @@ public class InstalledAppDetails extends Fragment
+         }
+     }
+ 
++    // jbr [AC192]: the channels of this app, on their own screen
++    private void jbrInitChannelsButton(INotificationManager nm) {
++        final String pkg = mAppEntry.info.packageName;
++        boolean any = false;
++        try {
++            final java.util.ArrayList<android.os.Parcelable> channels = nm.jbrChannels(pkg, UserHandle.myUserId(),
++                    android.app.NotificationManager.JBR_CHANNEL_LIST, new Bundle()).getParcelableArrayList("channels");
++            any = channels != null && !channels.isEmpty();
++        } catch (android.os.RemoteException ex) {
++            // this does not bode well
++        }
++        mJbrChannels.setVisibility(any ? View.VISIBLE : View.GONE);
++        mJbrChannels.setText("Notification categories");
++        mJbrChannels.setOnClickListener(new View.OnClickListener() {
++            public void onClick(View v) {
++                startActivity(new Intent("android.settings.APP_NOTIFICATION_SETTINGS")
++                        .setPackage(getActivity().getPackageName())
++                        .putExtra("android.provider.extra.APP_PACKAGE", pkg));
++            }
++        });
++    }
++
+     private void initNotificationButton() {
+         INotificationManager nm = INotificationManager.Stub.asInterface(
+                 ServiceManager.getService(Context.NOTIFICATION_SERVICE));
++        jbrInitChannelsButton(nm);   // jbr [AC192]
+         boolean enabled = true; // default on
+         try {
+             enabled = nm.areNotificationsEnabledForPackage(mAppEntry.info.packageName);
+@@ -474,6 +498,7 @@ public class InstalledAppDetails extends Fragment
+         mEnableCompatibilityCB = (CheckBox)view.findViewById(R.id.enable_compatibility_cb);
+         
+         mNotificationSwitch = (CompoundButton) view.findViewById(R.id.notification_switch);
++        mJbrChannels = (Button) view.findViewById(R.id.jbr_notification_channels);   // jbr [AC192]
+ 
+         return view;
+     }
+-- 
+2.56.1
+

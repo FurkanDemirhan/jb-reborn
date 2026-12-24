@@ -1,0 +1,183 @@
+From 978cec302194d8adb864c416615f96ce504d0e81 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 23:52:58 +0300
+Subject: [PATCH] Six Android 4.3-6.0 features: contact deltas, captions, DND
+ on volume keys, USB charging only, wake for notifications, lock screen seek
+ bar (AC159-AC164)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I32a1d446968ed48b47bfebc5ec97280096e92ffd
+---
+ .../contacts/ContactsDatabaseHelper.java      | 22 +++++++-
+ .../providers/contacts/ContactsProvider2.java | 22 ++++++++
+ .../providers/contacts/JbrContactDelta.java   | 56 +++++++++++++++++++
+ 3 files changed, 99 insertions(+), 1 deletion(-)
+ create mode 100644 src/com/android/providers/contacts/JbrContactDelta.java
+
+diff --git a/src/com/android/providers/contacts/ContactsDatabaseHelper.java b/src/com/android/providers/contacts/ContactsDatabaseHelper.java
+index ad602b8..6997bfe 100644
+--- a/src/com/android/providers/contacts/ContactsDatabaseHelper.java
++++ b/src/com/android/providers/contacts/ContactsDatabaseHelper.java
+@@ -833,6 +833,7 @@ public class ContactsDatabaseHelper extends SQLiteOpenHelper {
+ 
+     @Override
+     public void onOpen(SQLiteDatabase db) {
++        jbrSetUpDelta(db);
+         refreshDatabaseCaches(db);
+ 
+         mSyncState.onDatabaseOpened(db);
+@@ -1519,7 +1520,25 @@ public class ContactsDatabaseHelper extends SQLiteOpenHelper {
+         }
+     }
+ 
++    // jbr [compat API 18]: before the ATTACH below, which cannot run inside a transaction
++    private void jbrSetUpDelta(SQLiteDatabase db) {
++        if (db.isReadOnly()) return;
++        db.beginTransaction();
++        try {
++            for (String sql : JbrContactDelta.TABLES) db.execSQL(sql);
++            Cursor c = db.rawQuery("SELECT * FROM " + Views.CONTACTS + " LIMIT 0", null);
++            boolean oldViews = c.getColumnIndex(JbrContactDelta.COLUMN) < 0;
++            c.close();
++            if (oldViews) createContactsViews(db);
++            for (String sql : JbrContactDelta.MAINTENANCE) db.execSQL(sql);
++            db.setTransactionSuccessful();
++        } finally {
++            db.endTransaction();
++        }
++    }
++
+     private void createContactsViews(SQLiteDatabase db) {
++        for (String sql : JbrContactDelta.TABLES) db.execSQL(sql);   // jbr: the views select from them
+         db.execSQL("DROP VIEW IF EXISTS " + Views.CONTACTS + ";");
+         db.execSQL("DROP VIEW IF EXISTS " + Views.DATA + ";");
+         db.execSQL("DROP VIEW IF EXISTS " + Views.RAW_CONTACTS + ";");
+@@ -1585,7 +1604,8 @@ public class ContactsDatabaseHelper extends SQLiteOpenHelper {
+                 + Contacts.PHOTO_FILE_ID + ", "
+                 + "CAST(" + Clauses.CONTACT_VISIBLE + " AS INTEGER) AS "
+                         + Contacts.IN_VISIBLE_GROUP + ", "
+-                + ContactsColumns.LAST_STATUS_UPDATE_ID;
++                + ContactsColumns.LAST_STATUS_UPDATE_ID + ", "
++                + JbrContactDelta.VIEW_COLUMN;
+ 
+         String contactOptionColumns =
+                 ContactsColumns.CONCRETE_CUSTOM_RINGTONE
+diff --git a/src/com/android/providers/contacts/ContactsProvider2.java b/src/com/android/providers/contacts/ContactsProvider2.java
+index 43afcb6..fe9e5c4 100644
+--- a/src/com/android/providers/contacts/ContactsProvider2.java
++++ b/src/com/android/providers/contacts/ContactsProvider2.java
+@@ -363,6 +363,14 @@ public class ContactsProvider2 extends AbstractContactsProvider
+     private static final int DISPLAY_PHOTO_ID = 22000;
+     private static final int PHOTO_DIMENSIONS = 22001;
+ 
++    private static final int DELETED_CONTACTS = 23000;   // jbr [compat API 18]
++    private static final int DELETED_CONTACTS_ID = 23001;
++
++    private static final ProjectionMap sDeletedContactsProjectionMap = ProjectionMap.builder()
++            .add(ContactsContract.DeletedContacts.CONTACT_ID)
++            .add(ContactsContract.DeletedContacts.CONTACT_DELETED_TIMESTAMP)
++            .build();
++
+     // Inserts into URIs in this map will direct to the profile database if the parent record's
+     // value (looked up from the ContentValues object with the key specified by the value in this
+     // map) is in the profile ID-space (see {@link ProfileDatabaseHelper#PROFILE_ID_SPACE}).
+@@ -548,6 +556,7 @@ public class ContactsProvider2 extends AbstractContactsProvider
+     };
+ 
+     private static final ProjectionMap sContactsColumns = ProjectionMap.builder()
++            .add(Contacts.CONTACT_LAST_UPDATED_TIMESTAMP)
+             .add(Contacts.CUSTOM_RINGTONE)
+             .add(Contacts.DISPLAY_NAME)
+             .add(Contacts.DISPLAY_NAME_ALTERNATIVE)
+@@ -1177,6 +1186,9 @@ public class ContactsProvider2 extends AbstractContactsProvider
+ 
+         matcher.addURI(ContactsContract.AUTHORITY, "provider_status", PROVIDER_STATUS);
+ 
++        matcher.addURI(ContactsContract.AUTHORITY, "deleted_contacts", DELETED_CONTACTS);
++        matcher.addURI(ContactsContract.AUTHORITY, "deleted_contacts/#", DELETED_CONTACTS_ID);
++
+         matcher.addURI(ContactsContract.AUTHORITY, "directories", DIRECTORIES);
+         matcher.addURI(ContactsContract.AUTHORITY, "directories/#", DIRECTORIES_ID);
+ 
+@@ -5983,6 +5995,16 @@ public class ContactsProvider2 extends AbstractContactsProvider
+                         new Object[] {mProviderStatus, mEstimatedStorageRequirement});
+             }
+ 
++            case DELETED_CONTACTS_ID: {
++                selectionArgs = insertSelectionArg(selectionArgs, String.valueOf(ContentUris.parseId(uri)));
++                qb.appendWhere(ContactsContract.DeletedContacts.CONTACT_ID + "=?");
++            }   // fall through
++            case DELETED_CONTACTS: {
++                qb.setTables("jbr_deleted_contacts");
++                qb.setProjectionMap(sDeletedContactsProjectionMap);
++                break;
++            }
++
+             case DIRECTORIES : {
+                 qb.setTables(Tables.DIRECTORIES);
+                 qb.setProjectionMap(sDirectoryProjectionMap);
+diff --git a/src/com/android/providers/contacts/JbrContactDelta.java b/src/com/android/providers/contacts/JbrContactDelta.java
+new file mode 100644
+index 0000000..002e435
+--- /dev/null
++++ b/src/com/android/providers/contacts/JbrContactDelta.java
+@@ -0,0 +1,56 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package com.android.providers.contacts;
++
++/**
++ * jbr [compat API 18]: "contacts changed / deleted since" without a schema version change (a newer version would make a
++ * downgrade lose the database). Two side tables kept by triggers. No Android imports: a host test runs these statements.
++ */
++final class JbrContactDelta {
++    private static final String NOW = "CAST((julianday('now')-2440587.5)*86400000 AS INTEGER)";
++
++    static final String COLUMN = "contact_last_updated_timestamp";
++
++    /** Selected by the contacts, data and entities views, which all join the contacts table. */
++    static final String VIEW_COLUMN = "(SELECT jbr_ts FROM jbr_contact_updated WHERE jbr_cid=contacts._id) AS " + COLUMN;
++
++    static final String[] TABLES = {
++        "CREATE TABLE IF NOT EXISTS jbr_contact_updated (jbr_cid INTEGER PRIMARY KEY, jbr_ts INTEGER NOT NULL)",
++        "CREATE TABLE IF NOT EXISTS jbr_deleted_contacts (contact_id INTEGER PRIMARY KEY,"
++                + " contact_deleted_timestamp INTEGER NOT NULL)",
++    };
++
++    /** Run on every open, in one transaction: triggers, rows for contacts that have none yet, 30 day purge. */
++    static final String[] MAINTENANCE = {
++        trigger("contacts_ins", "AFTER INSERT ON contacts", touch("NEW._id")),
++        trigger("contacts_upd", "AFTER UPDATE ON contacts", touch("NEW._id")),
++        trigger("contacts_del", "AFTER DELETE ON contacts",
++                "DELETE FROM jbr_contact_updated WHERE jbr_cid=OLD._id;"
++                + "DELETE FROM jbr_deleted_contacts WHERE contact_id=OLD._id;"
++                + "INSERT INTO jbr_deleted_contacts VALUES(OLD._id," + NOW + ");"),
++        // data updates and deletes bump raw_contacts.version, so the raw contact triggers see them too
++        trigger("raw_ins", "AFTER INSERT ON raw_contacts", touch("NEW.contact_id")),
++        trigger("raw_upd", "AFTER UPDATE ON raw_contacts", touch("NEW.contact_id") + touch("OLD.contact_id")),
++        trigger("raw_del", "AFTER DELETE ON raw_contacts", touch("OLD.contact_id")),
++        trigger("data_ins", "AFTER INSERT ON data",
++                touch("(SELECT contact_id FROM raw_contacts WHERE _id=NEW.raw_contact_id)")),
++        "INSERT INTO jbr_contact_updated SELECT _id," + NOW + " FROM contacts"
++                + " WHERE _id NOT IN (SELECT jbr_cid FROM jbr_contact_updated)",
++        "DELETE FROM jbr_deleted_contacts WHERE contact_deleted_timestamp<" + NOW + "-2592000000",
++    };
++
++    // delete then insert: a trigger's OR REPLACE is overridden by the conflict clause of the statement that fired it
++    private static String touch(String contactId) {
++        return "DELETE FROM jbr_contact_updated WHERE jbr_cid=" + contactId + ";"
++                + "INSERT INTO jbr_contact_updated SELECT _id," + NOW + " FROM contacts WHERE _id=" + contactId + ";";
++    }
++
++    private static String trigger(String name, String when, String body) {
++        return "CREATE TRIGGER IF NOT EXISTS jbr_delta_" + name + " " + when + " BEGIN " + body + " END";
++    }
++}
+-- 
+2.56.1
+

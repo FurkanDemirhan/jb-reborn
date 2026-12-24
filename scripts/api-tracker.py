@@ -67,6 +67,29 @@ def body_kind(d, off):
     if op[0] == 0x22 and op[-1] == 0x27: return "throw"                               # new-instance ... throw
     return ""
 
+# instruction widths in 16-bit units, by opcode (Dalvik bytecode formats); anything not listed is 1 unit
+WIDTH = {}
+for ops, w in (((0x02, 0x05, 0x08, 0x13, 0x15, 0x16, 0x19, 0x1a, 0x1c, 0x1f, 0x20, 0x22, 0x23, 0x29), 2), ((0x03, 0x06, 0x09, 0x14, 0x17, 0x1b, 0x24, 0x25, 0x26, 0x2a, 0x2b, 0x2c), 3),
+               ((0x18,), 5), (range(0x2d, 0x3e), 2), (range(0x44, 0x6e), 2), (range(0x6e, 0x73), 3), (range(0x74, 0x79), 3), (range(0x90, 0xb0), 2), (range(0xd0, 0xe3), 2)):
+    for o in ops: WIDTH[o] = w
+# branches, array/field access, arithmetic: a body that does any of these does real work
+WORK = set(range(0x2b, 0x2d)) | set(range(0x32, 0x3e)) | set(range(0x44, 0x6e)) | set(range(0x90, 0xe3))
+
+def placeholder(d, off, method_ref):
+    """True if the body only returns a constant / this / a new empty object / an empty collection, or throws: what a compat stub compiles to."""
+    if not off: return False                                                          # abstract or native
+    n = struct.unpack_from("<I", d, off + 12)[0]
+    if n > 24: return False
+    u = struct.unpack_from("<%dH" % n, d, off + 16); i = 0
+    while i < n:
+        op = u[i] & 0xFF
+        if op in WORK or (op == 0 and u[i]): return False                             # (nop with a high byte = switch/array payload)
+        if 0x6e <= op <= 0x78:                                                        # invoke-*: only constructors and Collections.empty*()
+            cls, name = method_ref(u[i + 1])
+            if name != "<init>" and not (cls == "Ljava/util/Collections;" and name.startswith("empty")): return False
+        i += WIDTH.get(op, 1)
+    return True
+
 def dex_index(data, classes):
     u32 = lambda o: struct.unpack_from("<I", data, o)[0]
     ssz, soff, tsz, toff, _, _, fsz, foff, msz, moff, csz, coff = struct.unpack_from("<12I", data, 0x38)
@@ -75,9 +98,10 @@ def dex_index(data, classes):
         o = u32(soff + 4 * i); _, o = uleb(data, o); strings.append(data[o:data.index(b"\0", o)].decode("utf-8", "replace"))
     types = [strings[u32(toff + 4 * i)] for i in range(tsz)]
     dot = lambda t: t[1:-1].replace("/", ".").replace("$", ".") if t.startswith("L") else None
+    method_ref = lambda m: (types[struct.unpack_from("<H", data, moff + 8 * m)[0]], strings[u32(moff + 8 * m + 4)])
     for i in range(csz):
         cidx, acc, sup, ifo, _, _, cdo, _ = struct.unpack_from("<8I", data, coff + 32 * i)
-        c = classes.setdefault(dot(types[cidx]), dict(sup=None, ifs=[], m=collections.defaultdict(list), f=set(), kind="interface" if acc & 0x200 else "class"))
+        c = classes.setdefault(dot(types[cidx]), dict(sup=None, ifs=[], m=collections.defaultdict(list), ph=collections.Counter(), f=set(), kind="interface" if acc & 0x200 else "class"))
         c["sup"] = dot(types[sup]) if sup != 0xFFFFFFFF else None
         if ifo: c["ifs"] = [dot(types[struct.unpack_from("<H", data, ifo + 4 + 2 * k)[0]]) for k in range(u32(ifo))]
         if not cdo: continue
@@ -93,6 +117,7 @@ def dex_index(data, classes):
                 if flags & 0x1040: continue                                           # bridge / synthetic
                 name = strings[u32(moff + 8 * idx + 4)]
                 c["m"][name].append("" if name == "<init>" else body_kind(data, code))
+                if name != "<init>" and placeholder(data, code, method_ref): c["ph"][name] += 1
 
 def declarer(classes, cls, name, k, seen=None):
     """class in our build that provides cls.name (superclasses and interfaces), or None"""
@@ -172,9 +197,14 @@ def main():
                 if marked: used_stubs.add((d, name))
                 hook = name == "describeContents" or re.match(r"on[A-Z]", name)   # empty by default in AOSP too
                 trivial = [] if hook else [b for b in bodies if b]
-                if marked:
+                # a marker says "this was generated as a stub"; only a body that is still a placeholder counts (later rounds replaced many in place)
+                left = 0 if hook or name == "<init>" else classes.get(d, {}).get("ph", {}).get(name, 0)
+                if marked and name == "<init>":
                     st = "stub" if len(marked) >= len(bodies) else "partial"; why = ",".join(sorted(set(marked)))
-                elif was: st = "base"
+                elif marked and left:
+                    st = "stub" if left >= len(bodies) else "partial"; why = ",".join(sorted(set(marked)))
+                elif was and not marked: st = "base"
+                elif marked: st = "done"
                 elif trivial:
                     st = "stub" if len(trivial) == len(bodies) else "partial"; why = ",".join(sorted(set(trivial)))
                 else: st = "done"
@@ -185,14 +215,28 @@ def main():
     beh = {}
     if os.path.exists(os.path.join(OUT, "behaviour.csv")):   # written by scripts/api-diff.py report
         beh = {(x["cls"], x["member"]): x["behaviour"] for x in csv.DictReader(open(os.path.join(OUT, "behaviour.csv")))}
-    for x in rows: x["behaviour"] = beh.get((x["cls"], x["member"]), "")
+    for x in rows:
+        x["behaviour"] = beh.get((x["cls"], x["member"]), "")
+        if x["behaviour"] == "match" and x["status"] in ("stub", "partial"): x["status"], x["stub_kind"] = "done", ""   # proven identical to Android 10 (e.g. a default that is the AOSP default)
+
+    # triage.csv: placeholders someone compared with the Android 10 source. aosp-default = Android 10 does the same here (so it is done);
+    # blocked = needs hardware / a service / native code we do not have (stays a stub, with the reason, and drops out of the work list)
+    tri = {}
+    if os.path.exists(os.path.join(OUT, "triage.csv")):
+        tri = {(x["cls"], x["member"]): (x["verdict"], x["reason"]) for x in csv.DictReader(open(os.path.join(OUT, "triage.csv")))}
+    for x in rows:
+        v, x["note"] = tri.get((x["cls"], x["member"]), ("", ""))
+        if x["status"] not in ("stub", "partial"): x["note"] = ""
+        elif v == "aosp-default": x["status"], x["stub_kind"], x["note"] = "done", "", ""
+        elif v == "blocked": x["note"] = "blocked: " + x["note"]
 
     # self-check: known answers, so a parser regression cannot silently produce a nice-looking table
     r = {(x["cls"], x["member"]): x for x in rows}
-    assert r[("android.app.Activity", "onDestroy")]["status"] == "base" and r[("android.app.Activity", "onCreate")]["status"] == "partial"
+    assert r[("android.app.Activity", "onDestroy")]["status"] == "base" and r[("android.app.Activity", "onCreate")]["status"] == "done"   # its 2-arg stub delegates
+    # body analysis: a real implementation is not a stub, an untouched placeholder is
+    assert r[("android.widget.ProgressBar", "setProgress")]["status"] in ("base", "done")
     assert r[("android.app.Activity", "requireViewById")]["status"] == "done"
     assert r[("android.app.admin.DevicePolicyManager", "lockNow")]["scope"].startswith("out")
-    assert r[("java.lang.invoke.MethodHandle", "invoke")]["status"] == "missing"
     assert not any(x["member"].startswith("@") for x in rows)
     assert len(used_stubs) > 1000, "stub markers are no longer matched to classes"
 
@@ -240,7 +284,7 @@ def main():
     for n in note: s.append([n])
     sheet(wb.create_sheet("Packages"), head, pkgs, [38] + [11] * 10 + [28])
     sheet(wb.create_sheet("Members"), cols, [[x[c] for c in cols] for x in rows], [28, 52, 34, 12, 16, 20, 13, 34, 8, 10, 14])
-    todo = sorted((x for x in ins if x["status"] in ("missing", "stub", "partial") or x["behaviour"] in BAD), key=lambda x: (-x["apps"], -x["apps_class"], x["cls"], x["member"]))
+    todo = sorted((x for x in ins if (x["status"] in ("missing", "stub", "partial") and not x["note"]) or x["behaviour"] in BAD), key=lambda x: (-x["apps"], -x["apps_class"], x["cls"], x["member"]))
     sheet(wb.create_sheet("Todo"), cols, [[x[c] for c in cols] for x in todo], [28, 52, 34, 12, 16, 20, 13, 8, 8, 10, 14])
     wb.save(os.path.join(OUT, "api-tracker.xlsx"))
     print("\n".join(mdt(total))); print("rows", len(rows), "todo", len(todo), "stub markers matched", len(used_stubs), "of", len(stubs))

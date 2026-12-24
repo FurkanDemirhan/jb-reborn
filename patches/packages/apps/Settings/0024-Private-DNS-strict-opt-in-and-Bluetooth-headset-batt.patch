@@ -1,0 +1,170 @@
+From 5a4cafd1fa4a5c9a60505c57e62ca44838da6a60 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 24 Dec 2026 11:15:06 +0300
+Subject: [PATCH] Private DNS (strict, opt-in) and Bluetooth headset battery
+ (AC176, AC177)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I320c164d34449353c7ca7a1393a5bba5fa45388c
+---
+ src/com/android/settings/JbrFeaturePrefs.java | 57 ++++++++++++++++++-
+ .../bluetooth/BluetoothDevicePreference.java  |  8 ++-
+ .../bluetooth/BluetoothEventManager.java      |  6 ++
+ 3 files changed, 69 insertions(+), 2 deletions(-)
+
+diff --git a/src/com/android/settings/JbrFeaturePrefs.java b/src/com/android/settings/JbrFeaturePrefs.java
+index 340c022..634b85c 100644
+--- a/src/com/android/settings/JbrFeaturePrefs.java
++++ b/src/com/android/settings/JbrFeaturePrefs.java
+@@ -31,6 +31,7 @@ import android.preference.Preference;
+ import android.preference.PreferenceCategory;
+ import android.preference.PreferenceScreen;
+ import android.provider.Settings;
++import android.text.InputType;
+ import android.util.DisplayMetrics;
+ import android.view.Display;
+ import android.view.Gravity;
+@@ -38,6 +39,8 @@ import android.view.IWindowManager;
+ import android.widget.EditText;
+ import android.widget.Toast;
+ 
++import com.android.internal.net.JbrPrivateDns;
++
+ import java.util.ArrayList;
+ import java.util.List;
+ 
+@@ -124,6 +127,9 @@ final class JbrFeaturePrefs {
+         toggle(c, "jbr_lockscreen_seekbar", "Music position on lock screen",
+                 "A seek bar under the lock screen music controls, for apps that report where they are.");
+ 
++        toggle(c, "jbr_bt_battery", "Bluetooth headset battery", "Show the charge a connected headset reports in the "
++                + "Bluetooth device list. Reconnect the headset after turning this on.");
++
+         c = category("Text and accessibility");
+         Preference captions = new Preference(mActivity);   // jbr [compat API 19]
+         captions.setTitle("Captions");
+@@ -160,6 +166,7 @@ final class JbrFeaturePrefs {
+         data.setSummary("Apps that may still use mobile data in the background while Data saver (restrict background data) is on.");
+         data.setIntent(new Intent(mActivity, JbrAppControl.class).setAction(JbrAppControl.ACTION_DATA_SAVER));
+         c.addPreference(data);
++        privateDns(c);
+         CheckBoxPreference usb = new CheckBoxPreference(mActivity);   // jbr: read by UsbDeviceManager (Settings.Global)
+         usb.setTitle("USB charging only");
+         usb.setSummary("A computer gets no access to files when you plug in. Turn on MTP or PTP for one connection in "
+@@ -216,6 +223,53 @@ final class JbrFeaturePrefs {
+         });
+     }
+ 
++    // jbr [compat API 28]: JbrPrivateDns in system_server follows these two settings
++    private void privateDns(PreferenceCategory c) {
++        final Preference p = new Preference(mActivity);
++        p.setTitle("Private DNS");
++        privateDnsSummary(p);
++        p.setOnPreferenceClickListener(new Preference.OnPreferenceClickListener() {
++            public boolean onPreferenceClick(Preference pref) {
++                final EditText text = new EditText(mActivity);
++                text.setSingleLine();
++                text.setHint("dns.example.org");
++                text.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
++                text.setText(JbrPrivateDns.hostToUse(Settings.Global.getString(mCr, JbrPrivateDns.MODE),
++                        Settings.Global.getString(mCr, JbrPrivateDns.SPECIFIER)));
++                new AlertDialog.Builder(mActivity)
++                        .setTitle("Private DNS server")
++                        .setMessage("Empty: off. While a server is set there is never a fallback to unencrypted DNS: if it "
++                                + "cannot be reached or its certificate is wrong, apps cannot look up any name. Wi-Fi "
++                                + "sign-in pages may not open. The server's own name is looked up unencrypted. Apps with "
++                                + "their own DNS and hotspot clients are not covered.")
++                        .setView(text)
++                        .setPositiveButton(android.R.string.ok, new DialogInterface.OnClickListener() {
++                            public void onClick(DialogInterface dialog, int which) {
++                                final String host = text.getText().toString().trim();
++                                if (host.length() > 0 && !JbrPrivateDns.isValidHost(host)) {
++                                    Toast.makeText(mActivity, "Not a server name. Nothing changed.", Toast.LENGTH_LONG).show();
++                                    return;
++                                }
++                                Settings.Global.putString(mCr, JbrPrivateDns.SPECIFIER, host);
++                                Settings.Global.putString(mCr, JbrPrivateDns.MODE, host.length() > 0 ? "hostname" : "off");
++                                privateDnsSummary(p);
++                            }
++                        })
++                        .setNegativeButton(android.R.string.cancel, null)
++                        .show();
++                return true;
++            }
++        });
++        c.addPreference(p);
++    }
++
++    private void privateDnsSummary(Preference p) {
++        final String host = JbrPrivateDns.hostToUse(Settings.Global.getString(mCr, JbrPrivateDns.MODE),
++                Settings.Global.getString(mCr, JbrPrivateDns.SPECIFIER));
++        p.setSummary(host.length() == 0 ? "Off. Encrypt name lookups through a server you name."
++                : "Only through " + host + ", no fallback: if it fails, so does every lookup.");
++    }
++
+     private void screenOfSystemUi(PreferenceCategory c, String activity, String title, String summary) {
+         Preference p = new Preference(mActivity);
+         p.setTitle(title);
+@@ -387,7 +441,7 @@ final class JbrFeaturePrefs {
+ 
+     private void confirmNetworkReset() {
+         confirm("Reset network settings",
+-                "All saved Wi-Fi networks and paired Bluetooth devices are removed. This cannot be undone. "
++                "All saved Wi-Fi networks and paired Bluetooth devices are removed and Private DNS is turned off. This cannot be undone. "
+                 + "Wi-Fi and Bluetooth that are switched off keep their lists.", "Reset", new Runnable() {
+             public void run() {
+                 // shortcut: both stacks only edit their lists while on (4.2 limit), which the dialog says
+@@ -402,6 +456,7 @@ final class JbrFeaturePrefs {
+                     for (BluetoothDevice device : bt.getBondedDevices()) device.removeBond();
+                 }
+                 NetworkPolicyManager.from(mActivity).setRestrictBackground(false);
++                Settings.Global.putString(mCr, JbrPrivateDns.MODE, "off");
+                 Toast.makeText(mActivity, "Network settings reset", Toast.LENGTH_SHORT).show();
+             }
+         });
+diff --git a/src/com/android/settings/bluetooth/BluetoothDevicePreference.java b/src/com/android/settings/bluetooth/BluetoothDevicePreference.java
+index c659f70..0457c67 100644
+--- a/src/com/android/settings/bluetooth/BluetoothDevicePreference.java
++++ b/src/com/android/settings/bluetooth/BluetoothDevicePreference.java
+@@ -24,6 +24,7 @@ import android.content.Context;
+ import android.content.DialogInterface;
+ import android.graphics.drawable.Drawable;
+ import android.preference.Preference;
++import android.provider.Settings;
+ import android.text.Html;
+ import android.text.TextUtils;
+ import android.util.Log;
+@@ -101,7 +102,12 @@ public final class BluetoothDevicePreference extends Preference implements
+         setTitle(mCachedDevice.getName());
+ 
+         int summaryResId = getConnectionSummary();
+-        if (summaryResId != 0) {
++        final int battery = summaryResId != 0 && mCachedDevice.isConnected()   // jbr [compat API 28]
++                && Settings.System.getInt(getContext().getContentResolver(), "jbr_bt_battery", 0) == 1
++                ? mCachedDevice.getDevice().getBatteryLevel() : -1;
++        if (battery >= 0) {
++            setSummary(getContext().getString(summaryResId) + ", battery " + battery + "%");
++        } else if (summaryResId != 0) {
+             setSummary(summaryResId);
+         } else {
+             setSummary(null);   // empty summary for unpaired devices
+diff --git a/src/com/android/settings/bluetooth/BluetoothEventManager.java b/src/com/android/settings/bluetooth/BluetoothEventManager.java
+index 0eead85..bf1481e 100755
+--- a/src/com/android/settings/bluetooth/BluetoothEventManager.java
++++ b/src/com/android/settings/bluetooth/BluetoothEventManager.java
+@@ -97,6 +97,12 @@ final class BluetoothEventManager {
+         // Fine-grained state broadcasts
+         addHandler(BluetoothDevice.ACTION_CLASS_CHANGED, new ClassChangedHandler());
+         addHandler(BluetoothDevice.ACTION_UUID, new UuidChangedHandler());
++        addHandler(BluetoothDevice.ACTION_BATTERY_LEVEL_CHANGED, new Handler() {   // jbr [compat API 28]
++            public void onReceive(Context context, Intent intent, BluetoothDevice device) {
++                final CachedBluetoothDevice cachedDevice = mDeviceManager.findDevice(device);
++                if (cachedDevice != null) cachedDevice.refresh();
++            }
++        });
+ 
+         // Dock event broadcasts
+         addHandler(Intent.ACTION_DOCK_EVENT, new DockEventHandler());
+-- 
+2.56.1
+

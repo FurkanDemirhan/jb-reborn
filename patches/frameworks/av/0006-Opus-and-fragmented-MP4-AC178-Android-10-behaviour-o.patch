@@ -1,0 +1,2132 @@
+From 9673297ec32946850b1615153377a80c838a3acb Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 24 Dec 2026 12:09:38 +0300
+Subject: [PATCH] Opus and fragmented MP4 (AC178), Android 10 behaviour of old
+ functions (AC179), split APK info and code (AC180)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I2e46d8c1235cf5448f954a26641da2295735d73d
+---
+ include/media/stagefright/MediaDefs.h         |   1 +
+ include/media/stagefright/MetaData.h          |   3 +
+ media/libstagefright/ACodec.cpp               |   2 +
+ media/libstagefright/Android.mk               |   1 +
+ media/libstagefright/FragmentReader.cpp       | 585 ++++++++++++++++++
+ media/libstagefright/MPEG4Extractor.cpp       | 173 +++++-
+ media/libstagefright/MediaDefs.cpp            |   1 +
+ media/libstagefright/OMXCodec.cpp             |  10 +
+ media/libstagefright/OggExtractor.cpp         | 157 ++++-
+ media/libstagefright/Utils.cpp                |  19 +
+ media/libstagefright/codecs/opus/Android.mk   |   4 +
+ .../libstagefright/codecs/opus/dec/Android.mk |  21 +
+ .../codecs/opus/dec/SoftOpus.cpp              | 327 ++++++++++
+ .../libstagefright/codecs/opus/dec/SoftOpus.h |  74 +++
+ media/libstagefright/include/FragmentReader.h | 109 ++++
+ media/libstagefright/include/MPEG4Extractor.h |   2 +
+ media/libstagefright/include/OpusHeader.h     | 117 ++++
+ .../matroska/MatroskaExtractor.cpp            |  16 +-
+ media/libstagefright/omx/SoftOMXPlugin.cpp    |   1 +
+ 19 files changed, 1597 insertions(+), 26 deletions(-)
+ create mode 100644 media/libstagefright/FragmentReader.cpp
+ create mode 100644 media/libstagefright/codecs/opus/Android.mk
+ create mode 100644 media/libstagefright/codecs/opus/dec/Android.mk
+ create mode 100644 media/libstagefright/codecs/opus/dec/SoftOpus.cpp
+ create mode 100644 media/libstagefright/codecs/opus/dec/SoftOpus.h
+ create mode 100644 media/libstagefright/include/FragmentReader.h
+ create mode 100644 media/libstagefright/include/OpusHeader.h
+
+diff --git a/include/media/stagefright/MediaDefs.h b/include/media/stagefright/MediaDefs.h
+index 457d5d7..decbaa3 100644
+--- a/include/media/stagefright/MediaDefs.h
++++ b/include/media/stagefright/MediaDefs.h
+@@ -37,6 +37,7 @@ extern const char *MEDIA_MIMETYPE_AUDIO_MPEG_LAYER_II;
+ extern const char *MEDIA_MIMETYPE_AUDIO_AAC;
+ extern const char *MEDIA_MIMETYPE_AUDIO_QCELP;
+ extern const char *MEDIA_MIMETYPE_AUDIO_VORBIS;
++extern const char *MEDIA_MIMETYPE_AUDIO_OPUS;
+ extern const char *MEDIA_MIMETYPE_AUDIO_G711_ALAW;
+ extern const char *MEDIA_MIMETYPE_AUDIO_G711_MLAW;
+ extern const char *MEDIA_MIMETYPE_AUDIO_RAW;
+diff --git a/include/media/stagefright/MetaData.h b/include/media/stagefright/MetaData.h
+index e91904c..3bde63a 100644
+--- a/include/media/stagefright/MetaData.h
++++ b/include/media/stagefright/MetaData.h
+@@ -54,6 +54,9 @@ enum {
+     kKeyD263              = 'd263',  // raw data
+     kKeyVorbisInfo        = 'vinf',  // raw data
+     kKeyVorbisBooks       = 'vboo',  // raw data
++    kKeyOpusHeader        = 'ohdr',  // raw data (OpusHead packet)
++    kKeyOpusCodecDelay    = 'odly',  // int64_t (nsecs)
++    kKeyOpusSeekPreRoll   = 'ospr',  // int64_t (nsecs)
+     kKeyWantsNALFragments = 'NALf',
+     kKeyIsSyncFrame       = 'sync',  // int32_t (bool)
+     kKeyIsCodecConfig     = 'conf',  // int32_t (bool)
+diff --git a/media/libstagefright/ACodec.cpp b/media/libstagefright/ACodec.cpp
+index 239bdf3..65a4a90 100644
+--- a/media/libstagefright/ACodec.cpp
++++ b/media/libstagefright/ACodec.cpp
+@@ -803,6 +803,8 @@ status_t ACodec::setComponentRole(
+             "audio_decoder.raw", "audio_encoder.raw" },
+         { MEDIA_MIMETYPE_AUDIO_FLAC,
+             "audio_decoder.flac", "audio_encoder.flac" },
++        { MEDIA_MIMETYPE_AUDIO_OPUS,
++            "audio_decoder.opus", "audio_encoder.opus" },
+     };
+ 
+     static const size_t kNumMimeToRole =
+diff --git a/media/libstagefright/Android.mk b/media/libstagefright/Android.mk
+index faa0f31..60c586f 100644
+--- a/media/libstagefright/Android.mk
++++ b/media/libstagefright/Android.mk
+@@ -18,6 +18,7 @@ LOCAL_SRC_FILES:=                         \
+         DRMExtractor.cpp                  \
+         ESDS.cpp                          \
+         FileSource.cpp                    \
++        FragmentReader.cpp                \
+         FLACExtractor.cpp                 \
+         FragmentedMP4Extractor.cpp        \
+         HTTPBase.cpp                      \
+diff --git a/media/libstagefright/FragmentReader.cpp b/media/libstagefright/FragmentReader.cpp
+new file mode 100644
+index 0000000..e6ea426
+--- /dev/null
++++ b/media/libstagefright/FragmentReader.cpp
+@@ -0,0 +1,585 @@
++/*
++ * Copyright (C) 2026 The JB-Reborn Project
++ * Licensed under the Apache License, Version 2.0.
++ */
++
++#include "include/FragmentReader.h"
++
++#include <stdlib.h>
++#include <string.h>
++
++namespace android {
++
++// Offsets, sizes and times above this are rejected, so sums cannot overflow.
++static const int64_t kLimit = 1ll << 60;
++
++#define BOX(a, b, c, d) \
++    (((uint32_t)(a) << 24) | ((b) << 16) | ((c) << 8) | (d))
++
++static uint32_t get32(const uint8_t *p) {
++    return ((uint32_t)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
++}
++
++static int64_t get64(const uint8_t *p) {
++    uint64_t x = ((uint64_t)get32(p) << 32) | get32(p + 4);
++    return x > (uint64_t)kLimit ? -1 : (int64_t)x;
++}
++
++// Next child box of a box held in memory; false at the end or if malformed.
++static bool nextBox(const uint8_t **data, size_t *size,
++        uint32_t *type, const uint8_t **payload, size_t *payloadSize) {
++    if (*size < 8) {
++        return false;
++    }
++
++    uint32_t boxSize = get32(*data);
++    if (boxSize < 8 || boxSize > *size) {
++        return false;
++    }
++
++    *type = get32(*data + 4);
++    *payload = *data + 8;
++    *payloadSize = boxSize - 8;
++    *data += boxSize;
++    *size -= boxSize;
++
++    return true;
++}
++
++FragmentReader::FragmentReader(ReadFunc read, void *cookie,
++        uint32_t trackId, uint32_t timescale)
++    : mRead(read),
++      mCookie(cookie),
++      mTrackId(trackId),
++      mTimescale(timescale),
++      mNumTrex(0),
++      mDurationUs(0),
++      mNextOffset(0),
++      mNextTime(0),
++      mSamples(NULL),
++      mNumSamples(0),
++      mCapacity(0),
++      mCurrent(0),
++      mFragmentOffset(0),
++      mFragmentTime(0),
++      mIndex(NULL),
++      mIndexSize(0),
++      mIndexCapacity(0) {
++}
++
++FragmentReader::~FragmentReader() {
++    free(mSamples);
++    free(mIndex);
++}
++
++int64_t FragmentReader::toUs(int64_t time) const {
++    if (time < 0) {
++        return 0;
++    }
++    int64_t seconds = time / mTimescale;
++    if (seconds > kLimit / 1000000) {
++        return 0;
++    }
++    return seconds * 1000000 + (time % mTimescale) * 1000000 / mTimescale;
++}
++
++const FragmentReader::Trex *FragmentReader::findTrex(uint32_t trackId) const {
++    for (int i = 0; i < mNumTrex; ++i) {
++        if (mTrex[i].trackId == trackId) {
++            return &mTrex[i];
++        }
++    }
++    return NULL;
++}
++
++// 1: got a header, 0: end of the file, -1: error.
++int FragmentReader::readBoxHeader(int64_t offset,
++        uint32_t *type, int64_t *headerSize, int64_t *size) {
++    uint8_t header[16];
++    ssize_t n = mRead(mCookie, offset, header, 8);
++    if (n < 8) {
++        return n < 0 ? -1 : 0;
++    }
++
++    *type = get32(header + 4);
++    *headerSize = 8;
++    *size = get32(header);
++
++    if (*size == 1) {
++        if (mRead(mCookie, offset + 8, header + 8, 8) < 8) {
++            return -1;
++        }
++        *size = get64(header + 8);
++        *headerSize = 16;
++    } else if (*size == 0) {
++        return 0;   // runs to the end of the file, nothing can follow
++    }
++
++    if (*size < *headerSize || *size > kLimit - offset) {
++        return -1;
++    }
++
++    return 1;
++}
++
++bool FragmentReader::parseMoov(int64_t offset, int64_t end) {
++    uint32_t movieTimescale = 0;
++    int64_t movieDuration = 0;
++    uint8_t data[32];
++
++    // Children of moov, and of mvex when we descend into it.
++    while (offset + 8 <= end) {
++        uint32_t type;
++        int64_t headerSize, size;
++        if (readBoxHeader(offset, &type, &headerSize, &size) != 1
++                || size > end - offset) {
++            return false;
++        }
++
++        if (type == BOX('m', 'v', 'e', 'x')) {
++            offset += headerSize;
++            continue;
++        }
++
++        int64_t payload = size - headerSize;
++        size_t want = payload > (int64_t)sizeof(data)
++                ? sizeof(data) : (size_t)payload;
++
++        if (type == BOX('m', 'v', 'h', 'd') || type == BOX('m', 'e', 'h', 'd')
++                || type == BOX('t', 'r', 'e', 'x')) {
++            if (mRead(mCookie, offset + headerSize, data, want)
++                    < (ssize_t)want) {
++                return false;
++            }
++
++            if (type == BOX('m', 'v', 'h', 'd')) {
++                size_t at = want >= 1 && data[0] == 1 ? 20 : 12;
++                if (want >= at + 4) {
++                    movieTimescale = get32(data + at);
++                }
++            } else if (type == BOX('m', 'e', 'h', 'd')) {
++                if (want >= 12 && data[0] == 1) {
++                    movieDuration = get64(data + 4);
++                } else if (want >= 8) {
++                    movieDuration = get32(data + 4);
++                }
++            } else if (want >= 24 && mNumTrex < kMaxTracks) {
++                Trex *trex = &mTrex[mNumTrex++];
++                trex->trackId = get32(data + 4);
++                trex->duration = get32(data + 12);
++                trex->size = get32(data + 16);
++                trex->flags = get32(data + 20);
++            }
++        }
++
++        offset += size;
++    }
++
++    if (movieTimescale != 0 && movieDuration > 0
++            && movieDuration / movieTimescale < kLimit / 1000000) {
++        mDurationUs = movieDuration / movieTimescale * 1000000
++            + movieDuration % movieTimescale * 1000000 / movieTimescale;
++    }
++
++    return findTrex(mTrackId) != NULL;
++}
++
++// Segment index: the sum of the subsegment durations.
++void FragmentReader::parseSidx(int64_t offset, int64_t size) {
++    if (size < 24 || size > kMaxMoofSize) {
++        return;
++    }
++
++    uint8_t *data = (uint8_t *)malloc(size);
++    if (data == NULL || mRead(mCookie, offset, data, size) < (ssize_t)size) {
++        free(data);
++        return;
++    }
++
++    uint32_t timescale = get32(data + 8);
++    size_t at = data[0] == 0 ? 20 : 28;     // past first_offset
++    if (timescale != 0 && (size_t)size >= at + 4) {
++        size_t count = (data[at + 2] << 8) | data[at + 3];
++        at += 4;
++
++        int64_t total = 0;
++        if (count <= ((size_t)size - at) / 12) {
++            for (size_t i = 0; i < count; ++i) {
++                total += get32(data + at + i * 12 + 4);
++            }
++            if (total / timescale < kLimit / 1000000) {
++                mDurationUs = total / timescale * 1000000
++                    + total % timescale * 1000000 / timescale;
++            }
++        }
++    }
++
++    free(data);
++}
++
++bool FragmentReader::init() {
++    if (mTimescale == 0) {
++        return false;
++    }
++
++    bool haveMoov = false;
++    int64_t offset = 0;
++    uint32_t type;
++    int64_t headerSize, size;
++    while (readBoxHeader(offset, &type, &headerSize, &size) == 1) {
++        if (type == BOX('m', 'o', 'o', 'v')) {
++            if (!parseMoov(offset + headerSize, offset + size)) {
++                return false;
++            }
++            haveMoov = true;
++        } else if (type == BOX('s', 'i', 'd', 'x') && haveMoov) {
++            if (mDurationUs == 0) {
++                parseSidx(offset + headerSize, size - headerSize);
++            }
++            break;
++        } else if (type == BOX('m', 'o', 'o', 'f')) {
++            break;
++        }
++        offset += size;
++    }
++
++    return haveMoov;
++}
++
++bool FragmentReader::appendSample(const Sample &sample) {
++    if (mNumSamples == mCapacity) {
++        size_t capacity = mCapacity == 0 ? 128 : mCapacity * 2;
++        Sample *samples =
++            (Sample *)realloc(mSamples, capacity * sizeof(Sample));
++        if (samples == NULL) {
++            return false;
++        }
++        mSamples = samples;
++        mCapacity = capacity;
++    }
++    mSamples[mNumSamples++] = sample;
++    return true;
++}
++
++bool FragmentReader::parseMoof(
++        const uint8_t *data, size_t size, int64_t moofOffset) {
++    uint32_t type;
++    const uint8_t *traf;
++    size_t trafSize;
++    uint32_t budget = kMaxSamplesPerMoof;       // bounds the work per moof
++    int64_t previousEnd = moofOffset;
++
++    while (nextBox(&data, &size, &type, &traf, &trafSize)) {
++        if (type != BOX('t', 'r', 'a', 'f')) {
++            continue;
++        }
++
++        bool haveHeader = false, ours = false;
++        int64_t base = 0, position = 0, time = mNextTime;
++        uint32_t defaultDuration = 0, defaultSize = 0, defaultFlags = 0;
++
++        const uint8_t *box;
++        size_t boxSize;
++        while (nextBox(&traf, &trafSize, &type, &box, &boxSize)) {
++            if (type == BOX('t', 'f', 'h', 'd')) {
++                if (boxSize < 8) {
++                    return false;
++                }
++                uint32_t flags = get32(box) & 0xffffff;
++                uint32_t trackId = get32(box + 4);
++                size_t need = 8 + (flags & 0x01 ? 8 : 0)
++                    + (flags & 0x02 ? 4 : 0) + (flags & 0x08 ? 4 : 0)
++                    + (flags & 0x10 ? 4 : 0) + (flags & 0x20 ? 4 : 0);
++                if (boxSize < need) {
++                    return false;
++                }
++
++                ours = trackId == mTrackId;
++                const Trex *trex = findTrex(trackId);
++                if (trex != NULL) {
++                    defaultDuration = trex->duration;
++                    defaultSize = trex->size;
++                    defaultFlags = trex->flags;
++                }
++
++                // Where the data offsets of this traf count from.
++                base = flags & 0x020000 ? moofOffset : previousEnd;
++
++                const uint8_t *p = box + 8;
++                if (flags & 0x01) {
++                    base = get64(p);
++                    p += 8;
++                }
++                if (flags & 0x02) {
++                    p += 4;
++                }
++                if (flags & 0x08) {
++                    defaultDuration = get32(p);
++                    p += 4;
++                }
++                if (flags & 0x10) {
++                    defaultSize = get32(p);
++                    p += 4;
++                }
++                if (flags & 0x20) {
++                    defaultFlags = get32(p);
++                }
++                if (base < 0) {
++                    return false;
++                }
++                position = base;
++                haveHeader = true;
++            } else if (type == BOX('t', 'f', 'd', 't')) {
++                if (boxSize < 8 || (box[0] == 1 && boxSize < 12)) {
++                    return false;
++                }
++                time = box[0] == 1 ? get64(box + 4) : get32(box + 4);
++                if (time < 0) {
++                    return false;
++                }
++                if (ours && mNumSamples == 0) {
++                    mFragmentTime = time;
++                }
++            } else if (type == BOX('t', 'r', 'u', 'n')) {
++                if (!haveHeader || boxSize < 8) {
++                    return false;
++                }
++                uint32_t flags = get32(box) & 0xffffff;
++                uint32_t count = get32(box + 4);
++                size_t head = 8 + (flags & 0x01 ? 4 : 0)
++                    + (flags & 0x04 ? 4 : 0);
++                size_t entry = (flags & 0x100 ? 4 : 0)
++                    + (flags & 0x200 ? 4 : 0) + (flags & 0x400 ? 4 : 0)
++                    + (flags & 0x800 ? 4 : 0);
++
++                if (boxSize < head || count > budget
++                        || (entry != 0 && count > (boxSize - head) / entry)) {
++                    return false;
++                }
++                budget -= count;
++
++                const uint8_t *p = box + 8;
++                if (flags & 0x01) {
++                    position = base + (int32_t)get32(p);
++                    p += 4;
++                }
++                uint32_t firstFlags = 0;
++                if (flags & 0x04) {
++                    firstFlags = get32(p);
++                    p += 4;
++                }
++
++                for (uint32_t i = 0; i < count; ++i) {
++                    uint32_t duration = defaultDuration;
++                    uint32_t sampleSize = defaultSize;
++                    uint32_t sampleFlags =
++                        i == 0 && (flags & 0x04) ? firstFlags : defaultFlags;
++                    int32_t composition = 0;
++
++                    if (flags & 0x100) {
++                        duration = get32(p);
++                        p += 4;
++                    }
++                    if (flags & 0x200) {
++                        sampleSize = get32(p);
++                        p += 4;
++                    }
++                    if (flags & 0x400) {
++                        sampleFlags = get32(p);
++                        p += 4;
++                    }
++                    if (flags & 0x800) {
++                        composition = (int32_t)get32(p);
++                        p += 4;
++                    }
++
++                    if (position < 0 || position > kLimit || time > kLimit) {
++                        return false;
++                    }
++
++                    if (ours) {
++                        Sample sample;
++                        sample.offset = position;
++                        sample.size = sampleSize;
++                        sample.timeUs = toUs(time + composition);
++                        // sample_is_non_sync_sample
++                        sample.isSync = !(sampleFlags & 0x10000);
++                        if (!appendSample(sample)) {
++                            return false;
++                        }
++                    }
++
++                    position += sampleSize;
++                    time += duration;
++                }
++            }
++        }
++
++        previousEnd = position;
++        if (ours) {
++            mNextTime = time;
++        }
++    }
++
++    return true;
++}
++
++// Reads on to the next moof that has samples of our track.
++FragmentReader::Status FragmentReader::loadFragment() {
++    mNumSamples = mCurrent = 0;
++
++    for (;;) {
++        uint32_t type;
++        int64_t headerSize, size;
++        int result =
++            readBoxHeader(mNextOffset, &type, &headerSize, &size);
++        if (result != 1) {
++            return result == 0 ? kEnd : kError;
++        }
++
++        if (type == BOX('m', 'o', 'o', 'f')) {
++            int64_t payload = size - headerSize;
++            if (payload > kMaxMoofSize) {
++                return kError;
++            }
++            uint8_t *data = (uint8_t *)malloc(payload + 1);
++            if (data == NULL || mRead(mCookie, mNextOffset + headerSize,
++                        data, payload) < (ssize_t)payload) {
++                free(data);
++                return kError;
++            }
++
++            mFragmentOffset = mNextOffset;
++            mFragmentTime = mNextTime;
++
++            bool ok = parseMoof(data, payload, mNextOffset);
++            free(data);
++            if (!ok) {
++                mNumSamples = 0;
++                return kError;
++            }
++        }
++
++        mNextOffset += size;
++
++        if (mNumSamples > 0) {
++            break;
++        }
++    }
++
++    if (mIndexSize < kMaxIndexedFragments && (mIndexSize == 0
++            || mIndex[mIndexSize - 1].offset < mFragmentOffset)) {
++        if (mIndexSize == mIndexCapacity) {
++            size_t capacity = mIndexCapacity == 0 ? 64 : mIndexCapacity * 2;
++            Fragment *index =
++                (Fragment *)realloc(mIndex, capacity * sizeof(Fragment));
++            if (index == NULL) {
++                return kOk;     // only seeking gets slower
++            }
++            mIndex = index;
++            mIndexCapacity = capacity;
++        }
++        mIndex[mIndexSize].offset = mFragmentOffset;
++        mIndex[mIndexSize++].startTime = mFragmentTime;
++    }
++
++    return kOk;
++}
++
++FragmentReader::Status FragmentReader::next(Sample *sample) {
++    if (mCurrent == mNumSamples) {
++        Status status = loadFragment();
++        if (status != kOk) {
++            return status;
++        }
++    }
++    *sample = mSamples[mCurrent++];
++    return kOk;
++}
++
++void FragmentReader::restartAt(int64_t offset, int64_t time) {
++    mNextOffset = offset;
++    mNextTime = time;
++    mNumSamples = mCurrent = 0;
++}
++
++int64_t FragmentReader::scanDurationUs() {
++    rewind();
++    while (loadFragment() == kOk) {
++    }
++    int64_t durationUs = toUs(mNextTime);
++    rewind();
++    return durationUs;
++}
++
++// shortcut: walks the fragments from the last one seen before the target (no
++// sidx/mfra jumps); use them if seeking far ahead in a stream is too slow.
++FragmentReader::Status FragmentReader::seek(int64_t timeUs, SeekMode mode) {
++    size_t start = mIndexSize;
++    while (start > 0 && toUs(mIndex[start - 1].startTime) > timeUs) {
++        --start;
++    }
++
++    for (;;) {
++        if (start > 0) {
++            restartAt(mIndex[start - 1].offset, mIndex[start - 1].startTime);
++        } else {
++            rewind();
++        }
++
++        struct Position {
++            bool found;
++            int64_t offset, startTime, timeUs;
++            size_t sample;
++        } before = { false, 0, 0, 0, 0 }, after = { false, 0, 0, 0, 0 };
++
++        Status status;
++        while ((status = loadFragment()) == kOk) {
++            for (size_t i = 0; i < mNumSamples && !after.found; ++i) {
++                if (!mSamples[i].isSync) {
++                    continue;
++                }
++                Position position = { true, mFragmentOffset, mFragmentTime,
++                    mSamples[i].timeUs, i };
++                if (position.timeUs <= timeUs) {
++                    before = position;
++                }
++                if (position.timeUs >= timeUs) {
++                    after = position;
++                }
++            }
++            if (after.found) {
++                break;
++            }
++        }
++
++        if (status == kError) {
++            return kError;
++        }
++        if (!before.found && start > 0) {
++            start = 0;      // no sync sample since the indexed fragment
++            continue;
++        }
++
++        const Position *target = before.found ? &before : &after;
++        if (mode == kNextSync) {
++            target = &after;
++        } else if (mode == kClosestSync && before.found && after.found
++                && after.timeUs - timeUs < timeUs - before.timeUs) {
++            target = &after;
++        }
++
++        if (!target->found) {
++            return kEnd;
++        }
++
++        restartAt(target->offset, target->startTime);
++        status = loadFragment();
++        if (status == kOk) {
++            mCurrent = target->sample;
++        }
++        return status;
++    }
++}
++
++}  // namespace android
+diff --git a/media/libstagefright/MPEG4Extractor.cpp b/media/libstagefright/MPEG4Extractor.cpp
+index dc8e4a3..b51636b 100644
+--- a/media/libstagefright/MPEG4Extractor.cpp
++++ b/media/libstagefright/MPEG4Extractor.cpp
+@@ -18,6 +18,7 @@
+ #define LOG_TAG "MPEG4Extractor"
+ #include <utils/Log.h>
+ 
++#include "include/FragmentReader.h"
+ #include "include/MPEG4Extractor.h"
+ #include "include/SampleTable.h"
+ #include "include/ESDS.h"
+@@ -46,10 +47,12 @@ namespace android {
+ class MPEG4Source : public MediaSource {
+ public:
+     // Caller retains ownership of both "dataSource" and "sampleTable".
++    // "fragments" is owned by the source, NULL for an ordinary file.
+     MPEG4Source(const sp<MetaData> &format,
+                 const sp<DataSource> &dataSource,
+                 int32_t timeScale,
+-                const sp<SampleTable> &sampleTable);
++                const sp<SampleTable> &sampleTable,
++                FragmentReader *fragments);
+ 
+     virtual status_t start(MetaData *params = NULL);
+     virtual status_t stop();
+@@ -84,6 +87,8 @@ private:
+ 
+     uint8_t *mSrcBuffer;
+ 
++    FragmentReader *mFragments;
++
+     size_t parseNALSize(const uint8_t *data) const;
+ 
+     MPEG4Source(const MPEG4Source &);
+@@ -263,6 +268,57 @@ static const char *FourCC2MIME(uint32_t fourcc) {
+     }
+ }
+ 
++static ssize_t readFromDataSource(
++        void *cookie, int64_t offset, void *data, size_t size) {
++    return static_cast<DataSource *>(cookie)->readAt(offset, data, size);
++}
++
++void MPEG4Extractor::initFragmentedTrack(Track *track) {
++    // Only a track without samples of its own can be a fragmented one, so
++    // ordinary files never get here.
++    if (mIsDrm || track->sampleTable == NULL
++            || track->sampleTable->countSamples() != 0) {
++        return;
++    }
++
++    int32_t trackId;
++    if (!track->meta->findInt32(kKeyTrackID, &trackId)) {
++        return;
++    }
++
++    FragmentReader reader(
++            readFromDataSource, mDataSource.get(), trackId, track->timescale);
++    if (!reader.init()) {
++        return;
++    }
++    track->fragmented = true;
++
++    int64_t durationUs = reader.declaredDurationUs();
++    if (durationUs == 0 && !(mDataSource->flags()
++                & (DataSource::kWantsPrefetching
++                    | DataSource::kIsCachingDataSource))) {
++        durationUs = reader.scanDurationUs();
++    }
++
++    int64_t oldDurationUs;
++    if (!track->meta->findInt64(kKeyDuration, &oldDurationUs)
++            || durationUs > oldDurationUs) {
++        track->meta->setInt64(kKeyDuration, durationUs);
++    }
++
++    // The sample sizes are not known in advance. An AVC picture is below three
++    // quarters of a byte per pixel (MinCR 2).
++    int32_t maxSize = 32 * 1024;
++    int32_t width, height;
++    if (track->meta->findInt32(kKeyWidth, &width)
++            && track->meta->findInt32(kKeyHeight, &height)) {
++        int64_t bytes = (int64_t)width * height * 3 / 4;
++        maxSize = bytes < 128 * 1024 ? 128 * 1024
++            : bytes > 2 * 1024 * 1024 ? 2 * 1024 * 1024 : (int32_t)bytes;
++    }
++    track->meta->setInt32(kKeyMaxInputSize, maxSize);
++}
++
+ MPEG4Extractor::MPEG4Extractor(const sp<DataSource> &source)
+     : mDataSource(source),
+       mInitCheck(NO_INIT),
+@@ -381,6 +437,10 @@ status_t MPEG4Extractor::readMetaData() {
+             mFileMetaData->setCString(kKeyMIMEType, "audio/mp4");
+         }
+ 
++        for (Track *track = mFirstTrack; track != NULL; track = track->next) {
++            initFragmentedTrack(track);
++        }
++
+         mInitCheck = OK;
+     } else {
+         mInitCheck = err;
+@@ -719,6 +779,7 @@ status_t MPEG4Extractor::parseChunk(off64_t *offset, int depth) {
+                 track->meta = new MetaData;
+                 track->includes_expensive_metadata = false;
+                 track->skipTrack = false;
++                track->fragmented = false;
+                 track->timescale = 0;
+                 track->meta->setCString(kKeyMIMEType, "application/octet-stream");
+             }
+@@ -1757,8 +1818,20 @@ sp<MediaSource> MPEG4Extractor::getTrack(size_t index) {
+         return NULL;
+     }
+ 
++    FragmentReader *fragments = NULL;
++    if (track->fragmented) {
++        // Reads through mDataSource, which the new source keeps alive. If
++        // init() cannot read the moov again, the moof defaults still work.
++        int32_t trackId = 0;
++        track->meta->findInt32(kKeyTrackID, &trackId);
++        fragments = new FragmentReader(
++                readFromDataSource, mDataSource.get(), trackId, track->timescale);
++        fragments->init();
++    }
++
+     return new MPEG4Source(
+-            track->meta, mDataSource, track->timescale, track->sampleTable);
++            track->meta, mDataSource, track->timescale, track->sampleTable,
++            fragments);
+ }
+ 
+ // static
+@@ -1901,7 +1974,8 @@ MPEG4Source::MPEG4Source(
+         const sp<MetaData> &format,
+         const sp<DataSource> &dataSource,
+         int32_t timeScale,
+-        const sp<SampleTable> &sampleTable)
++        const sp<SampleTable> &sampleTable,
++        FragmentReader *fragments)
+     : mFormat(format),
+       mDataSource(dataSource),
+       mTimescale(timeScale),
+@@ -1913,7 +1987,8 @@ MPEG4Source::MPEG4Source(
+       mGroup(NULL),
+       mBuffer(NULL),
+       mWantsNALFragments(false),
+-      mSrcBuffer(NULL) {
++      mSrcBuffer(NULL),
++      mFragments(fragments) {
+     const char *mime;
+     bool success = mFormat->findCString(kKeyMIMEType, &mime);
+     CHECK(success);
+@@ -1940,6 +2015,7 @@ MPEG4Source::~MPEG4Source() {
+     if (mStarted) {
+         stop();
+     }
++    delete mFragments;
+ }
+ 
+ status_t MPEG4Source::start(MetaData *params) {
+@@ -1987,6 +2063,9 @@ status_t MPEG4Source::stop() {
+ 
+     mStarted = false;
+     mCurrentSampleIndex = 0;
++    if (mFragments != NULL) {
++        mFragments->rewind();
++    }
+ 
+     return OK;
+ }
+@@ -2028,7 +2107,27 @@ status_t MPEG4Source::read(
+ 
+     int64_t seekTimeUs;
+     ReadOptions::SeekMode mode;
+-    if (options && options->getSeekTo(&seekTimeUs, &mode)) {
++    if (options && options->getSeekTo(&seekTimeUs, &mode)
++            && mFragments != NULL) {
++        FragmentReader::Status status = mFragments->seek(seekTimeUs,
++                mode == ReadOptions::SEEK_NEXT_SYNC ? FragmentReader::kNextSync
++                : mode == ReadOptions::SEEK_CLOSEST_SYNC
++                    ? FragmentReader::kClosestSync
++                    : FragmentReader::kPreviousSync);
++        if (status != FragmentReader::kOk) {
++            return status == FragmentReader::kEnd
++                ? ERROR_END_OF_STREAM : ERROR_MALFORMED;
++        }
++
++        if (mode == ReadOptions::SEEK_CLOSEST) {
++            targetSampleTimeUs = seekTimeUs;
++        }
++
++        if (mBuffer != NULL) {
++            mBuffer->release();
++            mBuffer = NULL;
++        }
++    } else if (options && options->getSeekTo(&seekTimeUs, &mode)) {
+         uint32_t findFlags = 0;
+         switch (mode) {
+             case ReadOptions::SEEK_PREVIOUS_SYNC:
+@@ -2109,15 +2208,32 @@ status_t MPEG4Source::read(
+ 
+     off64_t offset;
+     size_t size;
+-    uint32_t cts;
++    int64_t sampleTimeUs = 0;
+     bool isSyncSample;
+     bool newBuffer = false;
+     if (mBuffer == NULL) {
+         newBuffer = true;
+ 
+-        status_t err =
+-            mSampleTable->getMetaDataForSample(
++        status_t err = OK;
++        if (mFragments != NULL) {
++            FragmentReader::Sample sample;
++            FragmentReader::Status status = mFragments->next(&sample);
++            if (status != FragmentReader::kOk) {
++                return status == FragmentReader::kEnd
++                    ? ERROR_END_OF_STREAM : ERROR_MALFORMED;
++            }
++            offset = sample.offset;
++            size = sample.size;
++            sampleTimeUs = sample.timeUs;
++            isSyncSample = sample.isSync;
++        } else {
++            uint32_t cts;
++            err = mSampleTable->getMetaDataForSample(
+                     mCurrentSampleIndex, &offset, &size, &cts, &isSyncSample);
++            if (err == OK) {
++                sampleTimeUs = ((int64_t)cts * 1000000) / mTimescale;
++            }
++        }
+ 
+         if (err != OK) {
+             return err;
+@@ -2129,6 +2245,14 @@ status_t MPEG4Source::read(
+             CHECK(mBuffer == NULL);
+             return err;
+         }
++
++        if (mFragments != NULL && (size > mBuffer->size()
++                    || (mIsAVC && size < mNALLengthSize))) {
++            ALOGE("fragment sample of %u bytes does not fit", size);
++            mBuffer->release();
++            mBuffer = NULL;
++            return ERROR_MALFORMED;
++        }
+     }
+ 
+     if (!mIsAVC || mWantsNALFragments) {
+@@ -2146,8 +2270,7 @@ status_t MPEG4Source::read(
+             CHECK(mBuffer != NULL);
+             mBuffer->set_range(0, size);
+             mBuffer->meta_data()->clear();
+-            mBuffer->meta_data()->setInt64(
+-                    kKeyTime, ((int64_t)cts * 1000000) / mTimescale);
++            mBuffer->meta_data()->setInt64(kKeyTime, sampleTimeUs);
+ 
+             if (targetSampleTimeUs >= 0) {
+                 mBuffer->meta_data()->setInt64(
+@@ -2171,13 +2294,20 @@ status_t MPEG4Source::read(
+         // Each NAL unit is split up into its constituent fragments and
+         // each one of them returned in its own buffer.
+ 
+-        CHECK(mBuffer->range_length() >= mNALLengthSize);
++        if (mBuffer->range_length() < mNALLengthSize) {
++            ALOGE("incomplete NAL length.");
++
++            mBuffer->release();
++            mBuffer = NULL;
++
++            return ERROR_MALFORMED;
++        }
+ 
+         const uint8_t *src =
+             (const uint8_t *)mBuffer->data() + mBuffer->range_offset();
+ 
+         size_t nal_size = parseNALSize(src);
+-        if (mBuffer->range_length() < mNALLengthSize + nal_size) {
++        if (nal_size > mBuffer->range_length() - mNALLengthSize) {
+             ALOGE("incomplete NAL unit.");
+ 
+             mBuffer->release();
+@@ -2238,7 +2368,7 @@ status_t MPEG4Source::read(
+                 if (!isMalFormed) {
+                     nalLength = parseNALSize(&mSrcBuffer[srcOffset]);
+                     srcOffset += mNALLengthSize;
+-                    isMalFormed = srcOffset + nalLength > size;
++                    isMalFormed = nalLength > size - srcOffset;
+                 }
+ 
+                 if (isMalFormed) {
+@@ -2252,7 +2382,14 @@ status_t MPEG4Source::read(
+                     continue;
+                 }
+ 
+-                CHECK(dstOffset + 4 <= mBuffer->size());
++                // 1 and 2 byte NAL lengths grow when replaced by start codes.
++                if (nalLength > mBuffer->size()
++                        || dstOffset + 4 > mBuffer->size() - nalLength) {
++                    ALOGE("Video is malformed");
++                    mBuffer->release();
++                    mBuffer = NULL;
++                    return ERROR_MALFORMED;
++                }
+ 
+                 dstData[dstOffset++] = 0;
+                 dstData[dstOffset++] = 0;
+@@ -2268,8 +2405,7 @@ status_t MPEG4Source::read(
+         }
+ 
+         mBuffer->meta_data()->clear();
+-        mBuffer->meta_data()->setInt64(
+-                kKeyTime, ((int64_t)cts * 1000000) / mTimescale);
++        mBuffer->meta_data()->setInt64(kKeyTime, sampleTimeUs);
+ 
+         if (targetSampleTimeUs >= 0) {
+             mBuffer->meta_data()->setInt64(
+@@ -2335,6 +2471,11 @@ static bool isCompatibleBrand(uint32_t fourcc) {
+         FOURCC('3', 'g', 'p', '4'),
+         FOURCC('m', 'p', '4', '1'),
+         FOURCC('m', 'p', '4', '2'),
++        // Fragmented (DASH) files often list only these.
++        FOURCC('i', 's', 'o', '5'),
++        FOURCC('i', 's', 'o', '6'),
++        FOURCC('d', 'a', 's', 'h'),
++        FOURCC('m', 's', 'd', 'h'),
+ 
+         // Won't promise that the following file types can be played.
+         // Just give these file types a chance.
+diff --git a/media/libstagefright/MediaDefs.cpp b/media/libstagefright/MediaDefs.cpp
+index e7b5903..7c7425a 100644
+--- a/media/libstagefright/MediaDefs.cpp
++++ b/media/libstagefright/MediaDefs.cpp
+@@ -35,6 +35,7 @@ const char *MEDIA_MIMETYPE_AUDIO_MPEG_LAYER_II = "audio/mpeg-L2";
+ const char *MEDIA_MIMETYPE_AUDIO_AAC = "audio/mp4a-latm";
+ const char *MEDIA_MIMETYPE_AUDIO_QCELP = "audio/qcelp";
+ const char *MEDIA_MIMETYPE_AUDIO_VORBIS = "audio/vorbis";
++const char *MEDIA_MIMETYPE_AUDIO_OPUS = "audio/opus";
+ const char *MEDIA_MIMETYPE_AUDIO_G711_ALAW = "audio/g711-alaw";
+ const char *MEDIA_MIMETYPE_AUDIO_G711_MLAW = "audio/g711-mlaw";
+ const char *MEDIA_MIMETYPE_AUDIO_RAW = "audio/raw";
+diff --git a/media/libstagefright/OMXCodec.cpp b/media/libstagefright/OMXCodec.cpp
+index 70de174..d0066cc 100755
+--- a/media/libstagefright/OMXCodec.cpp
++++ b/media/libstagefright/OMXCodec.cpp
+@@ -492,6 +492,14 @@ status_t OMXCodec::configureCodec(const sp<MetaData> &meta) {
+ 
+             CHECK(meta->findData(kKeyVorbisBooks, &type, &data, &size));
+             addCodecSpecificData(data, size);
++        } else if (meta->findData(kKeyOpusHeader, &type, &data, &size)) {
++            addCodecSpecificData(data, size);
++
++            int64_t ns;
++            CHECK(meta->findInt64(kKeyOpusCodecDelay, &ns));
++            addCodecSpecificData(&ns, sizeof(ns));
++            CHECK(meta->findInt64(kKeyOpusSeekPreRoll, &ns));
++            addCodecSpecificData(&ns, sizeof(ns));
+         }
+     }
+ 
+@@ -1390,6 +1398,8 @@ void OMXCodec::setComponentRole(
+             "audio_decoder.raw", "audio_encoder.raw" },
+         { MEDIA_MIMETYPE_AUDIO_FLAC,
+             "audio_decoder.flac", "audio_encoder.flac" },
++        { MEDIA_MIMETYPE_AUDIO_OPUS,
++            "audio_decoder.opus", "audio_encoder.opus" },
+     };
+ 
+     static const size_t kNumMimeToRole =
+diff --git a/media/libstagefright/OggExtractor.cpp b/media/libstagefright/OggExtractor.cpp
+index 5e79e78..6cd5b6d 100644
+--- a/media/libstagefright/OggExtractor.cpp
++++ b/media/libstagefright/OggExtractor.cpp
+@@ -19,6 +19,7 @@
+ #include <utils/Log.h>
+ 
+ #include "include/OggExtractor.h"
++#include "include/OpusHeader.h"
+ 
+ #include <cutils/properties.h>
+ #include <media/stagefright/foundation/ADebug.h>
+@@ -77,6 +78,9 @@ struct MyVorbisExtractor {
+     status_t seekToOffset(off64_t offset);
+     status_t readNextPacket(MediaBuffer **buffer);
+ 
++    bool isOpus() const { return mIsOpus; }
++    void stampOpusPacket(MediaBuffer *buffer);
++
+     status_t init();
+ 
+     sp<MetaData> getFileMetaData() { return mFileMeta; }
+@@ -107,6 +111,10 @@ private:
+ 
+     off64_t mFirstDataOffset;
+ 
++    bool mIsOpus;
++    int mOpusPreSkip;
++    uint64_t mOpusPosition;     // start of the next packet, 48 kHz samples
++
+     vorbis_info mVi;
+     vorbis_comment mVc;
+ 
+@@ -123,6 +131,10 @@ private:
+ 
+     void parseFileMetaData();
+ 
++    status_t initOpus(MediaBuffer *headPacket);
++    void parseOpusTags(const uint8_t *data, size_t size);
++    void setDurationFromLastPage(int64_t preSkip);
++
+     status_t findPrevGranulePosition(off64_t pageOffset, uint64_t *granulePos);
+ 
+     void buildTableOfContents();
+@@ -186,6 +198,10 @@ status_t OggSource::read(
+         return err;
+     }
+ 
++    if (mExtractor->mImpl->isOpus()) {
++        mExtractor->mImpl->stampOpusPacket(packet);
++    }
++
+ #if 0
+     int64_t timeUs;
+     if (packet->meta_data()->findInt64(kKeyTime, &timeUs)) {
+@@ -212,7 +228,10 @@ MyVorbisExtractor::MyVorbisExtractor(const sp<DataSource> &source)
+       mFirstPacketInPage(true),
+       mCurrentPageSamples(0),
+       mNextLaceIndex(0),
+-      mFirstDataOffset(-1) {
++      mFirstDataOffset(-1),
++      mIsOpus(false),
++      mOpusPreSkip(0),
++      mOpusPosition(0) {
+     mCurrentPage.mNumSegments = 0;
+ 
+     vorbis_info_init(&mVi);
+@@ -310,6 +329,11 @@ status_t MyVorbisExtractor::findPrevGranulePosition(
+ }
+ 
+ status_t MyVorbisExtractor::seekToTime(int64_t timeUs) {
++    if (mIsOpus) {
++        // The decoder drops the pre-roll after a seek.
++        timeUs = timeUs > kOpusSeekPreRollUs ? timeUs - kOpusSeekPreRollUs : 0;
++    }
++
+     if (mTableOfContents.isEmpty()) {
+         // Perform approximate seeking based on avg. bitrate.
+ 
+@@ -336,6 +360,10 @@ status_t MyVorbisExtractor::seekToTime(int64_t timeUs) {
+         }
+     }
+ 
++    if (left == mTableOfContents.size()) {
++        --left;     // past the end
++    }
++
+     const TOCEntry &entry = mTableOfContents.itemAt(left);
+ 
+     ALOGV("seeking to entry %d / %d at offset %lld",
+@@ -362,6 +390,8 @@ status_t MyVorbisExtractor::seekToOffset(off64_t offset) {
+     // the page preceding it to determine how many valid samples are on
+     // this page.
+     findPrevGranulePosition(pageOffset, &mPrevGranulePosition);
++    mOpusPosition =
++        mPrevGranulePosition == ~0ull ? 0 : mPrevGranulePosition;
+ 
+     mOffset = pageOffset;
+ 
+@@ -560,6 +590,13 @@ status_t MyVorbisExtractor::readNextPacket(MediaBuffer **out) {
+         mCurrentPageSize = n;
+         mNextLaceIndex = 0;
+ 
++        if (mIsOpus && buffer == NULL && (mCurrentPage.mFlags & 1)) {
++            // After a seek: skip the tail of a packet we do not have.
++            while (mNextLaceIndex < mCurrentPage.mNumSegments
++                    && mCurrentPage.mLace[mNextLaceIndex++] == 255) {
++            }
++        }
++
+         if (buffer != NULL) {
+             if ((mCurrentPage.mFlags & 1) == 0) {
+                 // This page does not continue the packet, i.e. the packet
+@@ -591,6 +628,12 @@ status_t MyVorbisExtractor::init() {
+         return err;
+     }
+     ALOGV("read packet of size %d\n", packet->range_length());
++    if (packet->range_length() >= 8
++            && !memcmp(packet->data(), "OpusHead", 8)) {
++        err = initOpus(packet);
++        packet->release();
++        return err;
++    }
+     err = verifyHeader(packet, 1);
+     packet->release();
+     packet = NULL;
+@@ -622,6 +665,12 @@ status_t MyVorbisExtractor::init() {
+ 
+     mFirstDataOffset = mOffset + mCurrentPageSize;
+ 
++    setDurationFromLastPage(0);
++
++    return OK;
++}
++
++void MyVorbisExtractor::setDurationFromLastPage(int64_t preSkip) {
+     off64_t size;
+     uint64_t lastGranulePosition;
+     if (!(mSource->flags() & DataSource::kIsCachingDataSource)
+@@ -633,16 +682,109 @@ status_t MyVorbisExtractor::init() {
+         // we can only approximate using avg. bitrate if seeking to
+         // the end is too expensive or impossible (live streaming).
+ 
+-        int64_t durationUs = lastGranulePosition * 1000000ll / mVi.rate;
++        int64_t samples = (int64_t)lastGranulePosition - preSkip;
++        int64_t durationUs = (samples > 0 ? samples : 0) * 1000000ll / mVi.rate;
+ 
+         mMeta->setInt64(kKeyDuration, durationUs);
+ 
+         buildTableOfContents();
+     }
++}
++
++status_t MyVorbisExtractor::initOpus(MediaBuffer *headPacket) {
++    const uint8_t *head = (const uint8_t *)headPacket->data();
++    size_t headSize = headPacket->range_length();
++
++    OpusHeader header;
++    if (!parseOpusHeader(head, headSize, &header)) {
++        return ERROR_MALFORMED;
++    }
++
++    mIsOpus = true;
++    mOpusPreSkip = header.preSkip;
++    mVi.rate = kOpusRate;       // granule positions are 48 kHz samples
++    mVi.channels = header.channels;
++    mVi.bitrate_nominal = 0;
++    mVi.bitrate_lower = mVi.bitrate_upper = 0;
++
++    mMeta->setCString(kKeyMIMEType, MEDIA_MIMETYPE_AUDIO_OPUS);
++    mMeta->setData(kKeyOpusHeader, 0, head, headSize);
++    mMeta->setInt64(kKeyOpusCodecDelay,
++            header.preSkip * 1000000000ll / kOpusRate);
++    mMeta->setInt64(kKeyOpusSeekPreRoll, kOpusSeekPreRollUs * 1000ll);
++    mMeta->setInt32(kKeySampleRate, kOpusRate);
++    mMeta->setInt32(kKeyChannelCount, header.channels);
++
++    MediaBuffer *packet;
++    status_t err = readNextPacket(&packet);
++    if (err != OK) {
++        return err;
++    }
++
++    size_t size = packet->range_length();
++    if (size < 8 || memcmp(packet->data(), "OpusTags", 8)) {
++        packet->release();
++        return ERROR_MALFORMED;
++    }
++    parseOpusTags((const uint8_t *)packet->data() + 8, size - 8);
++    packet->release();
++
++    mFirstDataOffset = mOffset + mCurrentPageSize;
++
++    // Without a table of contents seeking needs a bitrate: take it from the
++    // first audio page.
++    Page page;
++    ssize_t pageSize = readPage(mFirstDataOffset, &page);
++    if (pageSize > 0 && page.mGranulePosition > 0
++            && page.mGranulePosition != ~0ull) {
++        mVi.bitrate_nominal =
++            (uint64_t)pageSize * 8 * kOpusRate / page.mGranulePosition;
++    }
++
++    mOpusPosition = 0;
++    setDurationFromLastPage(header.preSkip);
+ 
+     return OK;
+ }
+ 
++// The comment header is a Vorbis comment block without the framing bit.
++void MyVorbisExtractor::parseOpusTags(const uint8_t *data, size_t size) {
++    mFileMeta = new MetaData;
++    mFileMeta->setCString(kKeyMIMEType, MEDIA_MIMETYPE_CONTAINER_OGG);
++
++    if (size < 4) {
++        return;
++    }
++    size_t vendorSize = U32LE_AT(data);
++    if (vendorSize > size - 4 || size - 4 - vendorSize < 4) {
++        return;
++    }
++    size_t offset = 4 + vendorSize;
++    uint32_t count = U32LE_AT(&data[offset]);
++    offset += 4;
++
++    while (count-- > 0 && size - offset >= 4) {
++        size_t length = U32LE_AT(&data[offset]);
++        offset += 4;
++        if (length > size - offset) {
++            return;
++        }
++
++        String8 comment((const char *)&data[offset], length);
++        parseVorbisComment(mFileMeta, comment.string(), comment.size());
++        offset += length;
++    }
++}
++
++void MyVorbisExtractor::stampOpusPacket(MediaBuffer *buffer) {
++    buffer->meta_data()->setInt64(
++            kKeyTime, mOpusPosition * 1000000ll / kOpusRate);
++
++    mOpusPosition += opusPacketSamples(
++            (const uint8_t *)buffer->data() + buffer->range_offset(),
++            buffer->range_length());
++}
++
+ void MyVorbisExtractor::buildTableOfContents() {
+     off64_t offset = mFirstDataOffset;
+     Page page;
+@@ -923,11 +1065,8 @@ static void extractAlbumArt(
+     }
+ 
+     typeLen = U32_AT(&flac[4]);
+-    if (typeLen + 1 > sizeof(type)) {
+-        goto exit;
+-    }
+-
+-    if (flacSize < 8 + typeLen) {
++    // Subtract on the flac side: the lengths are untrusted and sums can wrap.
++    if (typeLen >= sizeof(type) || flacSize < 32 || typeLen > flacSize - 32) {
+         goto exit;
+     }
+ 
+@@ -943,13 +1082,13 @@ static void extractAlbumArt(
+ 
+     descLen = U32_AT(&flac[8 + typeLen]);
+ 
+-    if (flacSize < 32 + typeLen + descLen) {
++    if (descLen > flacSize - 32 - typeLen) {
+         goto exit;
+     }
+ 
+     dataLen = U32_AT(&flac[8 + typeLen + 4 + descLen + 16]);
+ 
+-    if (flacSize < 32 + typeLen + descLen + dataLen) {
++    if (dataLen > flacSize - 32 - typeLen - descLen) {
+         goto exit;
+     }
+ 
+diff --git a/media/libstagefright/Utils.cpp b/media/libstagefright/Utils.cpp
+index 74e9222..9ba0d4b 100644
+--- a/media/libstagefright/Utils.cpp
++++ b/media/libstagefright/Utils.cpp
+@@ -234,6 +234,25 @@ status_t convertMetaDataToMessage(
+         buffer->meta()->setInt32("csd", true);
+         buffer->meta()->setInt64("timeUs", 0);
+         msg->setBuffer("csd-1", buffer);
++    } else if (meta->findData(kKeyOpusHeader, &type, &data, &size)) {
++        int64_t delayNs, preRollNs;
++        if (!meta->findInt64(kKeyOpusCodecDelay, &delayNs)
++                || !meta->findInt64(kKeyOpusSeekPreRoll, &preRollNs)) {
++            return -EINVAL;
++        }
++
++        const void *parts[] = { data, &delayNs, &preRollNs };
++        const size_t sizes[] = { size, sizeof(delayNs), sizeof(preRollNs) };
++        const char *names[] = { "csd-0", "csd-1", "csd-2" };
++
++        for (size_t i = 0; i < 3; ++i) {
++            sp<ABuffer> buffer = new ABuffer(sizes[i]);
++            memcpy(buffer->data(), parts[i], sizes[i]);
++
++            buffer->meta()->setInt32("csd", true);
++            buffer->meta()->setInt64("timeUs", 0);
++            msg->setBuffer(names[i], buffer);
++        }
+     }
+ 
+     *format = msg;
+diff --git a/media/libstagefright/codecs/opus/Android.mk b/media/libstagefright/codecs/opus/Android.mk
+new file mode 100644
+index 0000000..2e43120
+--- /dev/null
++++ b/media/libstagefright/codecs/opus/Android.mk
+@@ -0,0 +1,4 @@
++LOCAL_PATH:= $(call my-dir)
++include $(CLEAR_VARS)
++
++include $(call all-makefiles-under,$(LOCAL_PATH))
+diff --git a/media/libstagefright/codecs/opus/dec/Android.mk b/media/libstagefright/codecs/opus/dec/Android.mk
+new file mode 100644
+index 0000000..6f10fc9
+--- /dev/null
++++ b/media/libstagefright/codecs/opus/dec/Android.mk
+@@ -0,0 +1,21 @@
++LOCAL_PATH:= $(call my-dir)
++include $(CLEAR_VARS)
++
++LOCAL_SRC_FILES := \
++        SoftOpus.cpp
++
++LOCAL_C_INCLUDES := \
++        external/libopus/include \
++        frameworks/av/media/libstagefright/include \
++        frameworks/native/include/media/openmax \
++
++LOCAL_STATIC_LIBRARIES := libopus
++
++LOCAL_SHARED_LIBRARIES := \
++        libstagefright libstagefright_omx \
++        libstagefright_foundation libutils liblog
++
++LOCAL_MODULE := libstagefright_soft_opusdec
++LOCAL_MODULE_TAGS := optional
++
++include $(BUILD_SHARED_LIBRARY)
+diff --git a/media/libstagefright/codecs/opus/dec/SoftOpus.cpp b/media/libstagefright/codecs/opus/dec/SoftOpus.cpp
+new file mode 100644
+index 0000000..6c9c5e0
+--- /dev/null
++++ b/media/libstagefright/codecs/opus/dec/SoftOpus.cpp
+@@ -0,0 +1,327 @@
++/*
++ * Copyright (C) 2026 The JB-Reborn Project
++ * Licensed under the Apache License, Version 2.0.
++ */
++
++//#define LOG_NDEBUG 0
++#define LOG_TAG "SoftOpus"
++#include <utils/Log.h>
++
++#include "SoftOpus.h"
++
++#include <media/stagefright/foundation/ADebug.h>
++#include <media/stagefright/MediaDefs.h>
++
++#include <opus_multistream.h>
++
++namespace android {
++
++template<class T>
++static void InitOMXParams(T *params) {
++    params->nSize = sizeof(T);
++    params->nVersion.s.nVersionMajor = 1;
++    params->nVersion.s.nVersionMinor = 0;
++    params->nVersion.s.nRevision = 0;
++    params->nVersion.s.nStep = 0;
++}
++
++SoftOpus::SoftOpus(
++        const char *name,
++        const OMX_CALLBACKTYPE *callbacks,
++        OMX_PTR appData,
++        OMX_COMPONENTTYPE **component)
++    : SimpleSoftOMXComponent(name, callbacks, appData, component),
++      mDecoder(NULL),
++      mNumConfigBuffers(0),
++      mCodecDelay(0),
++      mSeekPreRoll(kOpusSeekPreRollUs * (kOpusRate / 1000) / 1000),
++      mSamplesToDiscard(0),
++      mFlushed(false),
++      mSignalledError(false),
++      mOutputPortSettingsChange(NONE) {
++    initPorts();
++}
++
++SoftOpus::~SoftOpus() {
++    if (mDecoder != NULL) {
++        opus_multistream_decoder_destroy(mDecoder);
++        mDecoder = NULL;
++    }
++}
++
++void SoftOpus::initPorts() {
++    OMX_PARAM_PORTDEFINITIONTYPE def;
++    InitOMXParams(&def);
++
++    def.nPortIndex = 0;
++    def.eDir = OMX_DirInput;
++    def.nBufferCountMin = kNumBuffers;
++    def.nBufferCountActual = def.nBufferCountMin;
++    def.nBufferSize = kInputBufferSize;
++    def.bEnabled = OMX_TRUE;
++    def.bPopulated = OMX_FALSE;
++    def.eDomain = OMX_PortDomainAudio;
++    def.bBuffersContiguous = OMX_FALSE;
++    def.nBufferAlignment = 1;
++
++    def.format.audio.cMIMEType =
++        const_cast<char *>(MEDIA_MIMETYPE_AUDIO_OPUS);
++
++    def.format.audio.pNativeRender = NULL;
++    def.format.audio.bFlagErrorConcealment = OMX_FALSE;
++    def.format.audio.eEncoding = OMX_AUDIO_CodingAutoDetect;
++
++    addPort(def);
++
++    def.nPortIndex = 1;
++    def.eDir = OMX_DirOutput;
++    def.nBufferCountMin = kNumBuffers;
++    def.nBufferCountActual = def.nBufferCountMin;
++    def.nBufferSize = kOpusMaxPacketSamples * 2 * sizeof(int16_t);
++    def.bEnabled = OMX_TRUE;
++    def.bPopulated = OMX_FALSE;
++    def.eDomain = OMX_PortDomainAudio;
++    def.bBuffersContiguous = OMX_FALSE;
++    def.nBufferAlignment = 2;
++
++    def.format.audio.cMIMEType = const_cast<char *>("audio/raw");
++    def.format.audio.pNativeRender = NULL;
++    def.format.audio.bFlagErrorConcealment = OMX_FALSE;
++    def.format.audio.eEncoding = OMX_AUDIO_CodingPCM;
++
++    addPort(def);
++}
++
++OMX_ERRORTYPE SoftOpus::internalGetParameter(
++        OMX_INDEXTYPE index, OMX_PTR params) {
++    switch (index) {
++        case OMX_IndexParamAudioPcm:
++        {
++            OMX_AUDIO_PARAM_PCMMODETYPE *pcmParams =
++                (OMX_AUDIO_PARAM_PCMMODETYPE *)params;
++
++            if (pcmParams->nPortIndex != 1) {
++                return OMX_ErrorUndefined;
++            }
++
++            pcmParams->eNumData = OMX_NumericalDataSigned;
++            pcmParams->eEndian = OMX_EndianBig;
++            pcmParams->bInterleaved = OMX_TRUE;
++            pcmParams->nBitPerSample = 16;
++            pcmParams->ePCMMode = OMX_AUDIO_PCMModeLinear;
++            pcmParams->eChannelMapping[0] = OMX_AUDIO_ChannelLF;
++            pcmParams->eChannelMapping[1] = OMX_AUDIO_ChannelRF;
++            pcmParams->nChannels = numChannels();
++            pcmParams->nSamplingRate = kOpusRate;
++
++            return OMX_ErrorNone;
++        }
++
++        default:
++            return SimpleSoftOMXComponent::internalGetParameter(index, params);
++    }
++}
++
++OMX_ERRORTYPE SoftOpus::internalSetParameter(
++        OMX_INDEXTYPE index, const OMX_PTR params) {
++    switch (index) {
++        case OMX_IndexParamStandardComponentRole:
++        {
++            const OMX_PARAM_COMPONENTROLETYPE *roleParams =
++                (const OMX_PARAM_COMPONENTROLETYPE *)params;
++
++            if (strncmp((const char *)roleParams->cRole,
++                        "audio_decoder.opus",
++                        OMX_MAX_STRINGNAME_SIZE - 1)) {
++                return OMX_ErrorUndefined;
++            }
++
++            return OMX_ErrorNone;
++        }
++
++        default:
++            return SimpleSoftOMXComponent::internalSetParameter(index, params);
++    }
++}
++
++void SoftOpus::signalError() {
++    mSignalledError = true;
++    notify(OMX_EventError, OMX_ErrorUndefined, 0, NULL);
++}
++
++void SoftOpus::handleHeader(const uint8_t *data, size_t size) {
++    if (!parseOpusHeader(data, size, &mHeader)) {
++        ALOGE("bad OpusHead (%u bytes)", size);
++        signalError();
++        return;
++    }
++
++    int err = OPUS_OK;
++    mDecoder = opus_multistream_decoder_create(
++            kOpusRate, mHeader.channels, mHeader.streams, mHeader.coupled,
++            mHeader.mapping, &err);
++
++    if (mDecoder == NULL || err != OPUS_OK) {
++        ALOGE("opus_multistream_decoder_create failed: %d", err);
++        signalError();
++        return;
++    }
++
++    opus_multistream_decoder_ctl(mDecoder, OPUS_SET_GAIN(mHeader.gain));
++
++    mCodecDelay = mSamplesToDiscard = mHeader.preSkip;
++
++    editPortInfo(1)->mDef.nBufferSize =
++        kOpusMaxPacketSamples * mHeader.channels * sizeof(int16_t);
++
++    notify(OMX_EventPortSettingsChanged, 1, 0, NULL);
++    mOutputPortSettingsChange = AWAITING_DISABLED;
++}
++
++void SoftOpus::handleConfig(const uint8_t *data, size_t size) {
++    int64_t ns;
++    if (size != sizeof(ns) || mNumConfigBuffers >= 2) {
++        return;                 // for example a repeated OpusHead
++    }
++
++    memcpy(&ns, data, sizeof(ns));
++    if (ns < 0 || ns > 10000000000ll) {
++        ns = 0;
++    }
++    int samples = (ns * kOpusRate + 500000000ll) / 1000000000ll;
++
++    if (mNumConfigBuffers++ == 0) {
++        mCodecDelay = mSamplesToDiscard = samples;
++    } else {
++        mSeekPreRoll = samples;
++    }
++}
++
++void SoftOpus::onQueueFilled(OMX_U32 portIndex) {
++    List<BufferInfo *> &inQueue = getPortQueue(0);
++    List<BufferInfo *> &outQueue = getPortQueue(1);
++
++    while (!mSignalledError && mOutputPortSettingsChange == NONE
++            && !inQueue.empty()) {
++        BufferInfo *inInfo = *inQueue.begin();
++        OMX_BUFFERHEADERTYPE *inHeader = inInfo->mHeader;
++
++        const uint8_t *data = inHeader->pBuffer + inHeader->nOffset;
++        size_t size = inHeader->nFilledLen;
++        bool eos = inHeader->nFlags & OMX_BUFFERFLAG_EOS;
++
++        bool isHeader = mDecoder == NULL && size > 0;
++        bool isConfig = inHeader->nFlags & OMX_BUFFERFLAG_CODECCONFIG;
++
++        if (!eos && (isHeader || isConfig || size == 0)) {
++            if (isHeader) {
++                handleHeader(data, size);
++            } else if (isConfig) {
++                handleConfig(data, size);
++            }
++        } else {
++            if (outQueue.empty()) {
++                return;
++            }
++
++            BufferInfo *outInfo = *outQueue.begin();
++            OMX_BUFFERHEADERTYPE *outHeader = outInfo->mHeader;
++
++            int channels = numChannels();
++            int frames = 0;
++            int skipped = 0;
++
++            if (mDecoder != NULL && size > 0 && !isConfig) {
++                if (mFlushed) {
++                    // Seek to the start needs the pre-skip again, anywhere
++                    // else needs time for the decoder state to converge.
++                    mSamplesToDiscard =
++                        inHeader->nTimeStamp == 0 ? mCodecDelay : mSeekPreRoll;
++                    mFlushed = false;
++                }
++
++                int maxFrames =
++                    outHeader->nAllocLen / (channels * sizeof(int16_t));
++                if (maxFrames > kOpusMaxPacketSamples) {
++                    maxFrames = kOpusMaxPacketSamples;
++                }
++
++                frames = opus_multistream_decode(
++                        mDecoder, data, size,
++                        (int16_t *)outHeader->pBuffer, maxFrames, 0);
++
++                if (frames < 0) {
++                    ALOGW("opus_multistream_decode failed: %d", frames);
++                    frames = 0;
++                }
++
++                skipped = frames < mSamplesToDiscard ? frames : mSamplesToDiscard;
++                if (skipped > 0) {
++                    mSamplesToDiscard -= skipped;
++                    frames -= skipped;
++                    memmove(outHeader->pBuffer,
++                            outHeader->pBuffer
++                                + skipped * channels * sizeof(int16_t),
++                            frames * channels * sizeof(int16_t));
++                }
++            }
++
++            if (frames > 0 || eos) {
++                outHeader->nOffset = 0;
++                outHeader->nFilledLen = frames * channels * sizeof(int16_t);
++                outHeader->nFlags = eos ? OMX_BUFFERFLAG_EOS : 0;
++                outHeader->nTimeStamp =
++                    inHeader->nTimeStamp + skipped * 1000000ll / kOpusRate;
++
++                outQueue.erase(outQueue.begin());
++                outInfo->mOwnedByUs = false;
++                notifyFillBufferDone(outHeader);
++            }
++        }
++
++        inQueue.erase(inQueue.begin());
++        inInfo->mOwnedByUs = false;
++        notifyEmptyBufferDone(inHeader);
++    }
++}
++
++void SoftOpus::onPortFlushCompleted(OMX_U32 portIndex) {
++    if (portIndex == 0 && mDecoder != NULL) {
++        opus_multistream_decoder_ctl(mDecoder, OPUS_RESET_STATE);
++        mFlushed = true;
++    }
++}
++
++void SoftOpus::onPortEnableCompleted(OMX_U32 portIndex, bool enabled) {
++    if (portIndex != 1) {
++        return;
++    }
++
++    switch (mOutputPortSettingsChange) {
++        case NONE:
++            break;
++
++        case AWAITING_DISABLED:
++        {
++            CHECK(!enabled);
++            mOutputPortSettingsChange = AWAITING_ENABLED;
++            break;
++        }
++
++        default:
++        {
++            CHECK_EQ((int)mOutputPortSettingsChange, (int)AWAITING_ENABLED);
++            CHECK(enabled);
++            mOutputPortSettingsChange = NONE;
++            break;
++        }
++    }
++}
++
++}  // namespace android
++
++android::SoftOMXComponent *createSoftOMXComponent(
++        const char *name, const OMX_CALLBACKTYPE *callbacks,
++        OMX_PTR appData, OMX_COMPONENTTYPE **component) {
++    return new android::SoftOpus(name, callbacks, appData, component);
++}
+diff --git a/media/libstagefright/codecs/opus/dec/SoftOpus.h b/media/libstagefright/codecs/opus/dec/SoftOpus.h
+new file mode 100644
+index 0000000..f5b06dd
+--- /dev/null
++++ b/media/libstagefright/codecs/opus/dec/SoftOpus.h
+@@ -0,0 +1,74 @@
++/*
++ * Copyright (C) 2026 The JB-Reborn Project
++ * Licensed under the Apache License, Version 2.0.
++ */
++
++#ifndef SOFT_OPUS_H_
++
++#define SOFT_OPUS_H_
++
++#include "SimpleSoftOMXComponent.h"
++#include "OpusHeader.h"
++
++struct OpusMSDecoder;
++
++namespace android {
++
++// Opus decoder with the input protocol of Android 5+: the OpusHead packet
++// (csd-0), then optionally the codec delay (csd-1) and the seek pre-roll
++// (csd-2), both int64 nanoseconds in buffers flagged as codec config, then one
++// Opus packet per buffer.
++struct SoftOpus : public SimpleSoftOMXComponent {
++    SoftOpus(const char *name,
++            const OMX_CALLBACKTYPE *callbacks,
++            OMX_PTR appData,
++            OMX_COMPONENTTYPE **component);
++
++protected:
++    virtual ~SoftOpus();
++
++    virtual OMX_ERRORTYPE internalGetParameter(
++            OMX_INDEXTYPE index, OMX_PTR params);
++
++    virtual OMX_ERRORTYPE internalSetParameter(
++            OMX_INDEXTYPE index, const OMX_PTR params);
++
++    virtual void onQueueFilled(OMX_U32 portIndex);
++    virtual void onPortFlushCompleted(OMX_U32 portIndex);
++    virtual void onPortEnableCompleted(OMX_U32 portIndex, bool enabled);
++
++private:
++    enum {
++        kNumBuffers = 4,
++        // shortcut: 120 ms of 8 channel audio above ~1 Mbit/s does not fit,
++        // raise it if such a stream shows up.
++        kInputBufferSize = 16384,
++    };
++
++    OpusMSDecoder *mDecoder;
++    OpusHeader mHeader;
++    int mNumConfigBuffers;      // codec config buffers seen after the header
++    int mCodecDelay;            // samples
++    int mSeekPreRoll;           // samples
++    int mSamplesToDiscard;
++    bool mFlushed;
++    bool mSignalledError;
++
++    enum {
++        NONE,
++        AWAITING_DISABLED,
++        AWAITING_ENABLED
++    } mOutputPortSettingsChange;
++
++    void initPorts();
++    void handleHeader(const uint8_t *data, size_t size);
++    void handleConfig(const uint8_t *data, size_t size);
++    void signalError();
++    int numChannels() const { return mDecoder != NULL ? mHeader.channels : 2; }
++
++    DISALLOW_EVIL_CONSTRUCTORS(SoftOpus);
++};
++
++}  // namespace android
++
++#endif  // SOFT_OPUS_H_
+diff --git a/media/libstagefright/include/FragmentReader.h b/media/libstagefright/include/FragmentReader.h
+new file mode 100644
+index 0000000..5271573
+--- /dev/null
++++ b/media/libstagefright/include/FragmentReader.h
+@@ -0,0 +1,109 @@
++/*
++ * Copyright (C) 2026 The JB-Reborn Project
++ * Licensed under the Apache License, Version 2.0.
++ *
++ * Sample locations of one track of a fragmented MP4 file (moof/traf/trun,
++ * ISO 14496-12). MPEG4Extractor uses it for tracks whose sample table is empty.
++ * No Android dependencies, so it can be tested on the build host. All input is
++ * untrusted: a moof is parsed from a bounded copy in memory.
++ */
++
++#ifndef FRAGMENT_READER_H_
++
++#define FRAGMENT_READER_H_
++
++#include <stddef.h>
++#include <stdint.h>
++#include <sys/types.h>
++
++namespace android {
++
++class FragmentReader {
++public:
++    typedef ssize_t (*ReadFunc)(
++            void *cookie, int64_t offset, void *data, size_t size);
++
++    struct Sample {
++        int64_t offset;
++        uint32_t size;
++        int64_t timeUs;         // composition time
++        bool isSync;
++    };
++
++    enum Status { kOk, kEnd, kError };
++    enum SeekMode { kPreviousSync, kNextSync, kClosestSync };
++
++    FragmentReader(ReadFunc read, void *cookie,
++            uint32_t trackId, uint32_t timescale);
++    ~FragmentReader();
++
++    // False unless the movie declares fragments for this track.
++    bool init();
++
++    // Duration from mehd or sidx, 0 if the file does not declare it.
++    int64_t declaredDurationUs() const { return mDurationUs; }
++
++    // Walks all fragment headers. For local files only.
++    int64_t scanDurationUs();
++
++    Status next(Sample *sample);
++
++    // The following next() returns the chosen sync sample.
++    Status seek(int64_t timeUs, SeekMode mode);
++
++    void rewind() { restartAt(0, 0); }
++
++private:
++    struct Trex {
++        uint32_t trackId, duration, size, flags;
++    };
++
++    struct Fragment {
++        int64_t offset;         // of the moof
++        int64_t startTime;      // decode time, in the track's timescale
++    };
++
++    enum {
++        kMaxTracks = 8,
++        kMaxMoofSize = 4 << 20,
++        kMaxSamplesPerMoof = 200000,
++        kMaxIndexedFragments = 100000,
++    };
++
++    ReadFunc mRead;
++    void *mCookie;
++    uint32_t mTrackId;
++    uint32_t mTimescale;
++
++    Trex mTrex[kMaxTracks];
++    int mNumTrex;
++    int64_t mDurationUs;
++
++    int64_t mNextOffset;        // next top level box to look at
++    int64_t mNextTime;          // decode time there, unless tfdt says otherwise
++
++    Sample *mSamples;           // of the current fragment
++    size_t mNumSamples, mCapacity, mCurrent;
++    int64_t mFragmentOffset, mFragmentTime;
++
++    Fragment *mIndex;
++    size_t mIndexSize, mIndexCapacity;
++
++    int readBoxHeader(int64_t offset,
++            uint32_t *type, int64_t *headerSize, int64_t *size);
++    bool parseMoov(int64_t offset, int64_t end);
++    void parseSidx(int64_t offset, int64_t size);
++    Status loadFragment();
++    bool parseMoof(const uint8_t *data, size_t size, int64_t moofOffset);
++    bool appendSample(const Sample &sample);
++    void restartAt(int64_t offset, int64_t time);
++    int64_t toUs(int64_t time) const;
++    const Trex *findTrex(uint32_t trackId) const;
++
++    FragmentReader(const FragmentReader &);
++    FragmentReader &operator=(const FragmentReader &);
++};
++
++}  // namespace android
++
++#endif  // FRAGMENT_READER_H_
+diff --git a/media/libstagefright/include/MPEG4Extractor.h b/media/libstagefright/include/MPEG4Extractor.h
+index 5c549e0..8019f8d 100644
+--- a/media/libstagefright/include/MPEG4Extractor.h
++++ b/media/libstagefright/include/MPEG4Extractor.h
+@@ -54,6 +54,7 @@ private:
+         sp<SampleTable> sampleTable;
+         bool includes_expensive_metadata;
+         bool skipTrack;
++        bool fragmented;    // no sample table, the samples are in moof boxes
+     };
+ 
+     sp<DataSource> mDataSource;
+@@ -77,6 +78,7 @@ private:
+             const void *esds_data, size_t esds_size);
+ 
+     static status_t verifyTrack(Track *track);
++    void initFragmentedTrack(Track *track);
+ 
+     struct SINF {
+         SINF *next;
+diff --git a/media/libstagefright/include/OpusHeader.h b/media/libstagefright/include/OpusHeader.h
+new file mode 100644
+index 0000000..902720d
+--- /dev/null
++++ b/media/libstagefright/include/OpusHeader.h
+@@ -0,0 +1,117 @@
++/*
++ * Copyright (C) 2026 The JB-Reborn Project
++ * Licensed under the Apache License, Version 2.0.
++ *
++ * The two bits of Opus bitstream knowledge shared by the extractors and
++ * SoftOpus: the OpusHead packet (RFC 7845) and the packet duration (RFC 6716
++ * section 3.1). No dependencies, so it can be tested on the build host.
++ */
++
++#ifndef OPUS_HEADER_H_
++
++#define OPUS_HEADER_H_
++
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++namespace android {
++
++enum {
++    kOpusRate = 48000,          // Opus always decodes at 48 kHz
++    kOpusMaxChannels = 8,
++    kOpusMaxPacketSamples = 5760,  // 120 ms
++    kOpusSeekPreRollUs = 80000,
++};
++
++struct OpusHeader {
++    int channels;
++    int preSkip;                // samples at 48 kHz
++    int gain;                   // Q7.8 dB
++    int streams;
++    int coupled;
++    uint8_t mapping[kOpusMaxChannels];
++};
++
++// Returns false unless "data" is a well formed OpusHead packet that we can play.
++static inline bool parseOpusHeader(
++        const void *_data, size_t size, OpusHeader *h) {
++    const uint8_t *data = (const uint8_t *)_data;
++
++    if (size < 19 || memcmp(data, "OpusHead", 8) || (data[8] & 0xf0)) {
++        return false;
++    }
++
++    h->channels = data[9];
++    h->preSkip = data[10] | (data[11] << 8);
++    h->gain = (int16_t)(data[16] | (data[17] << 8));
++
++    if (h->channels < 1 || h->channels > kOpusMaxChannels) {
++        return false;
++    }
++
++    if (data[18] == 0) {
++        if (h->channels > 2) {
++            return false;
++        }
++        h->streams = 1;
++        h->coupled = h->channels - 1;
++        h->mapping[0] = 0;
++        h->mapping[1] = 1;
++        return true;
++    }
++
++    if (data[18] != 1 || size < 21 + (size_t)h->channels) {
++        return false;
++    }
++
++    h->streams = data[19];
++    h->coupled = data[20];
++
++    if (h->streams < 1 || h->coupled > h->streams
++            || h->streams + h->coupled > 255) {
++        return false;
++    }
++
++    for (int i = 0; i < h->channels; ++i) {
++        h->mapping[i] = data[21 + i];
++
++        if (h->mapping[i] != 255 && h->mapping[i] >= h->streams + h->coupled) {
++            return false;
++        }
++    }
++
++    return true;
++}
++
++// Duration of an audio packet in 48 kHz samples, 0 if it is not valid.
++static inline int opusPacketSamples(const void *_data, size_t size) {
++    const uint8_t *data = (const uint8_t *)_data;
++
++    if (size < 1) {
++        return 0;
++    }
++
++    int config = data[0] >> 3;
++    int frameSamples;
++    if (config < 12) {          // SILK: 10, 20, 40, 60 ms
++        frameSamples = (config & 3) == 3 ? 2880 : 480 << (config & 3);
++    } else if (config < 16) {   // hybrid: 10, 20 ms
++        frameSamples = 480 << (config & 1);
++    } else {                    // CELT: 2.5, 5, 10, 20 ms
++        frameSamples = 120 << (config & 3);
++    }
++
++    int frames = (data[0] & 3) == 0 ? 1 : 2;
++    if ((data[0] & 3) == 3) {
++        frames = size < 2 ? 0 : data[1] & 0x3f;
++    }
++
++    int samples = frames * frameSamples;
++
++    return samples > kOpusMaxPacketSamples ? 0 : samples;
++}
++
++}  // namespace android
++
++#endif  // OPUS_HEADER_H_
+diff --git a/media/libstagefright/matroska/MatroskaExtractor.cpp b/media/libstagefright/matroska/MatroskaExtractor.cpp
+index 8f7d12b..7753973 100644
+--- a/media/libstagefright/matroska/MatroskaExtractor.cpp
++++ b/media/libstagefright/matroska/MatroskaExtractor.cpp
+@@ -19,6 +19,7 @@
+ #include <utils/Log.h>
+ 
+ #include "MatroskaExtractor.h"
++#include "../include/OpusHeader.h"
+ 
+ #include "mkvparser.hpp"
+ 
+@@ -845,6 +846,7 @@ void MatroskaExtractor::addTracks() {
+             {
+                 const mkvparser::AudioTrack *atrack =
+                     static_cast<const mkvparser::AudioTrack *>(track);
++                OpusHeader opus;
+ 
+                 if (!strcmp("A_AAC", codecID)) {
+                     meta->setCString(kKeyMIMEType, MEDIA_MIMETYPE_AUDIO_AAC);
+@@ -856,6 +858,15 @@ void MatroskaExtractor::addTracks() {
+                     meta->setCString(kKeyMIMEType, MEDIA_MIMETYPE_AUDIO_VORBIS);
+ 
+                     addVorbisCodecInfo(meta, codecPrivate, codecPrivateSize);
++                } else if (!strcmp("A_OPUS", codecID)
++                        && parseOpusHeader(codecPrivate, codecPrivateSize, &opus)) {
++                    // This mkvparser does not read CodecDelay and SeekPreRoll:
++                    // the same values come from OpusHead and RFC 7845.
++                    meta->setCString(kKeyMIMEType, MEDIA_MIMETYPE_AUDIO_OPUS);
++                    meta->setData(kKeyOpusHeader, 0, codecPrivate, codecPrivateSize);
++                    meta->setInt64(kKeyOpusCodecDelay,
++                            opus.preSkip * 1000000000ll / kOpusRate);
++                    meta->setInt64(kKeyOpusSeekPreRoll, kOpusSeekPreRollUs * 1000ll);
+                 } else if (!strcmp("A_MPEG/L3", codecID)) {
+                     meta->setCString(kKeyMIMEType, MEDIA_MIMETYPE_AUDIO_MPEG);
+                 } else {
+@@ -863,7 +874,10 @@ void MatroskaExtractor::addTracks() {
+                     continue;
+                 }
+ 
+-                meta->setInt32(kKeySampleRate, atrack->GetSamplingRate());
++                meta->setInt32(kKeySampleRate,
++                        !strcmp("A_OPUS", codecID)
++                            ? (int32_t)kOpusRate
++                            : (int32_t)atrack->GetSamplingRate());
+                 meta->setInt32(kKeyChannelCount, atrack->GetChannels());
+                 break;
+             }
+diff --git a/media/libstagefright/omx/SoftOMXPlugin.cpp b/media/libstagefright/omx/SoftOMXPlugin.cpp
+index 3747b3b..de026c8 100644
+--- a/media/libstagefright/omx/SoftOMXPlugin.cpp
++++ b/media/libstagefright/omx/SoftOMXPlugin.cpp
+@@ -53,6 +53,7 @@ static const struct {
+     { "OMX.google.vpx.decoder", "vpxdec", "video_decoder.vpx" },
+     { "OMX.google.raw.decoder", "rawdec", "audio_decoder.raw" },
+     { "OMX.google.flac.encoder", "flacenc", "audio_encoder.flac" },
++    { "OMX.google.opus.decoder", "opusdec", "audio_decoder.opus" },
+ };
+ 
+ static const size_t kNumComponents =
+-- 
+2.56.1
+

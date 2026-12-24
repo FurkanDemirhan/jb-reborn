@@ -1,0 +1,315 @@
+From 9bfd07e9ceeb831e24b80bed89cab6c4ecf7d0f7 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 12:14:52 +0300
+Subject: [PATCH] jbr [AC144]: NSD TXT records (API 21), from Android 10
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I2b93b8406977fbc268e3cee9cee1a9e5507cf2fd
+---
+ core/java/android/net/nsd/NsdServiceInfo.java | 163 ++++++++++++++----
+ .../java/com/android/server/NsdService.java   |  50 +++++-
+ 2 files changed, 168 insertions(+), 45 deletions(-)
+
+diff --git a/core/java/android/net/nsd/NsdServiceInfo.java b/core/java/android/net/nsd/NsdServiceInfo.java
+index 9a70d42a..b64d274e 100644
+--- a/core/java/android/net/nsd/NsdServiceInfo.java
++++ b/core/java/android/net/nsd/NsdServiceInfo.java
+@@ -26,6 +26,7 @@ import java.net.InetAddress;
+  * {@see NsdManager}
+  */
+ public final class NsdServiceInfo implements Parcelable {
++    private static final String TAG = "NsdServiceInfo";
+ 
+     private String mServiceName;
+ 
+@@ -110,7 +111,8 @@ public final class NsdServiceInfo implements Parcelable {
+     }
+ 
+     // Android 10 getTxtRecord() layout: per attribute one length byte, key, '=', raw value.
+-    private byte[] encodeTxtAttributes() {
++    /** @hide */
++    public byte[] encodeTxtAttributes() {
+         java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+         for (java.util.Map.Entry<String, byte[]> e : mTxtAttributes.entrySet()) {
+             byte[] key = e.getKey().getBytes(java.nio.charset.Charset.forName("US-ASCII"));
+@@ -179,54 +181,136 @@ public final class NsdServiceInfo implements Parcelable {
+             }
+         };
+ 
++    /** jbr [compat API 21]: parses the TXT record (base64) netd returns, from Android 10. @hide */
++    public void setTxtRecords(String rawRecords) {
++        byte[] txtRecordsRawBytes = android.util.Base64.decode(rawRecords, android.util.Base64.DEFAULT);
++
++        // There can be multiple TXT records after each other. Each record has to following format:
++        //
++        // byte                  type                  required   meaning
++        // -------------------   -------------------   --------   ----------------------------------
++        // 0                     unsigned 8 bit        yes        size of record excluding this byte
++        // 1 - n                 ASCII but not '='     yes        key
++        // n + 1                 '='                   optional   separator of key and value
++        // n + 2 - record size   uninterpreted bytes   optional   value
++        //
++        // Example legal records:
++        // [11, 'm', 'y', 'k', 'e', 'y', '=', 0x0, 0x4, 0x65, 0x7, 0xff]
++        // [17, 'm', 'y', 'K', 'e', 'y', 'W', 'i', 't', 'h', 'N', 'o', 'V', 'a', 'l', 'u', 'e', '=']
++        // [12, 'm', 'y', 'B', 'o', 'o', 'l', 'e', 'a', 'n', 'K', 'e', 'y']
++        //
++        // Example corrupted records
++        // [3, =, 1, 2]    <- key is empty
++        // [3, 0, =, 2]    <- key contains non-ASCII character. We handle this by replacing the
++        //                    invalid characters instead of skipping the record.
++        // [30, 'a', =, 2] <- length exceeds total left over bytes in the TXT records array, we
++        //                    handle this by reducing the length of the record as needed.
++        int pos = 0;
++        while (pos < txtRecordsRawBytes.length) {
++            // recordLen is an unsigned 8 bit value
++            int recordLen = txtRecordsRawBytes[pos] & 0xff;
++            pos += 1;
++
++            try {
++                if (recordLen == 0) {
++                    throw new IllegalArgumentException("Zero sized txt record");
++                } else if (pos + recordLen > txtRecordsRawBytes.length) {
++                    android.util.Log.w(TAG, "Corrupt record length (pos = " + pos + "): " + recordLen);
++                    recordLen = txtRecordsRawBytes.length - pos;
++                }
+ 
++                // Decode key-value records
++                String key = null;
++                byte[] value = null;
++                int valueLen = 0;
++                for (int i = pos; i < pos + recordLen; i++) {
++                    if (key == null) {
++                        if (txtRecordsRawBytes[i] == '=') {
++                            key = new String(txtRecordsRawBytes, pos, i - pos,
++                                    java.nio.charset.StandardCharsets.US_ASCII);
++                        }
++                    } else {
++                        if (value == null) {
++                            value = new byte[recordLen - key.length() - 1];
++                        }
++                        value[valueLen] = txtRecordsRawBytes[i];
++                        valueLen++;
++                    }
++                }
+ 
++                // If '=' was not found we have a boolean record
++                if (key == null) {
++                    key = new String(txtRecordsRawBytes, pos, recordLen, java.nio.charset.StandardCharsets.US_ASCII);
++                }
+ 
++                if (android.text.TextUtils.isEmpty(key)) {
++                    // Empty keys are not allowed (RFC6763 6.4)
++                    throw new IllegalArgumentException("Invalid txt record (key is empty)");
++                }
+ 
++                if (getAttributes().containsKey(key)) {
++                    // When we have a duplicate record, the later ones are ignored (RFC6763 6.4)
++                    throw new IllegalArgumentException("Invalid txt record (duplicate key \"" + key + "\")");
++                }
+ 
++                setAttribute(key, value);
++            } catch (IllegalArgumentException e) {
++                android.util.Log.e(TAG, "While parsing txt records (pos = " + pos + "): " + e.getMessage());
++            }
+ 
++            pos += recordLen;
++        }
++    }
+ 
++    /** jbr [compat API 21]: from Android 10. @hide */
++    public void setAttribute(String key, byte[] value) {
++        if (android.text.TextUtils.isEmpty(key)) {
++            throw new IllegalArgumentException("Key cannot be empty");
++        }
+ 
++        // Key must be printable US-ASCII, excluding =.
++        for (int i = 0; i < key.length(); ++i) {
++            char character = key.charAt(i);
++            if (character < 0x20 || character > 0x7E) {
++                throw new IllegalArgumentException("Key strings must be printable US-ASCII");
++            } else if (character == 0x3D) {
++                throw new IllegalArgumentException("Key strings must not include '='");
++            }
++        }
+ 
++        // Key length + value length must be < 255.
++        if (key.length() + (value == null ? 0 : value.length) >= 255) {
++            throw new IllegalArgumentException("Key length + value length must be < 255 bytes");
++        }
+ 
++        // Warn if key is > 9 characters, as recommended by RFC 6763 section 6.4.
++        if (key.length() > 9) {
++            android.util.Log.w(TAG, "Key lengths > 9 are discouraged: " + key);
++        }
+ 
++        // Check against total TXT record size limits.
++        // Arbitrary 400 / 1300 byte limits taken from RFC 6763 section 6.2.
++        int txtRecordSize = getTxtRecordSize();
++        int futureSize = txtRecordSize + key.length() + (value == null ? 0 : value.length) + 2;
++        if (futureSize > 1300) {
++            throw new IllegalArgumentException("Total length of attributes must be < 1300 bytes");
++        } else if (futureSize > 400) {
++            android.util.Log.w(TAG, "Total length of all attributes exceeds 400 bytes; truncation may occur");
++        }
+ 
++        mTxtAttributes.put(key, value);
++    }
+ 
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
++    private int getTxtRecordSize() {
++        int txtRecordSize = 0;
++        for (java.util.Map.Entry<String, byte[]> entry : mTxtAttributes.entrySet()) {
++            txtRecordSize += 2;  // One for the length byte, one for the = between key and value.
++            txtRecordSize += entry.getKey().length();
++            byte[] value = entry.getValue();
++            txtRecordSize += value == null ? 0 : value.length;
++        }
++        return txtRecordSize;
++    }
+ 
+     // jbr-stubgen begin
+     /**
+@@ -244,8 +328,11 @@ public final class NsdServiceInfo implements Parcelable {
+      * @hide
+      */
+     public void setAttribute(String p0, String p1) {
+-        if (p0 == null) return;
+-        mTxtAttributes.put(p0, p1 != null ? p1.getBytes(java.nio.charset.Charset.forName("UTF-8")) : null);
++        try {
++            setAttribute(p0, p1 != null ? p1.getBytes(java.nio.charset.Charset.forName("UTF-8")) : null);
++        } catch (IllegalArgumentException e) {
++            android.util.Log.w(TAG, "attribute ignored: " + e.getMessage());   // Android 10 throws; lenient, D-028
++        }
+     }
+     // jbr-stubgen end
+ }
+diff --git a/services/java/com/android/server/NsdService.java b/services/java/com/android/server/NsdService.java
+index f929c5a8..92376dd1 100644
+--- a/services/java/com/android/server/NsdService.java
++++ b/services/java/com/android/server/NsdService.java
+@@ -33,6 +33,7 @@ import android.os.Messenger;
+ import android.os.IBinder;
+ import android.os.UserHandle;
+ import android.provider.Settings;
++import android.util.Base64;
+ import android.util.Slog;
+ import android.util.SparseArray;
+ 
+@@ -575,10 +576,14 @@ public class NsdService extends INsdManager.Stub {
+                 /* NNN regId errorCode */
+                 break;
+             case NativeResponseCode.SERVICE_RESOLVED:
+-                /* NNN resolveId fullName hostName port txtlen txtdata */
++                /* NNN resolveId fullName hostName port txtlen txtdata(base64) */
+                 if (DBG) Slog.d(TAG, "SERVICE_RESOLVED Raw: " + raw);
+-                int index = cooked[2].indexOf(".");
+-                if (index == -1) {
++                // jbr [compat API 21]: dots and spaces of the name are escaped
++                int index = 0;
++                while (index < cooked[2].length() && cooked[2].charAt(index) != '.') {
++                    index += cooked[2].charAt(index) == '\\' ? 2 : 1;
++                }
++                if (index >= cooked[2].length()) {
+                     Slog.e(TAG, "Invalid service found " + raw);
+                     break;
+                 }
+@@ -586,9 +591,10 @@ public class NsdService extends INsdManager.Stub {
+                 String rest = cooked[2].substring(index);
+                 String type = rest.replace(".local.", "");
+ 
+-                clientInfo.mResolvedService.setServiceName(name);
++                clientInfo.mResolvedService.setServiceName(unescape(name));
+                 clientInfo.mResolvedService.setServiceType(type);
+                 clientInfo.mResolvedService.setPort(Integer.parseInt(cooked[4]));
++                clientInfo.mResolvedService.setTxtRecords(cooked.length > 6 ? cooked[6] : "");
+ 
+                 stopResolveService(id);
+                 if (!getAddrInfo(id, cooked[3])) {
+@@ -636,6 +642,30 @@ public class NsdService extends INsdManager.Stub {
+         }
+     }
+ 
++    private String unescape(String s) {
++        StringBuilder sb = new StringBuilder(s.length());
++        for (int i = 0; i < s.length(); ++i) {
++            char c = s.charAt(i);
++            if (c == '\\') {
++                if (++i >= s.length()) {
++                    Slog.e(TAG, "Unexpected end of escape sequence in: " + s);
++                    break;
++                }
++                c = s.charAt(i);
++                if (c != '.' && c != '\\') {
++                    if (i + 2 >= s.length()) {
++                        Slog.e(TAG, "Unexpected end of escape sequence in: " + s);
++                        break;
++                    }
++                    c = (char) ((c-'0') * 100 + (s.charAt(i+1)-'0') * 10 + (s.charAt(i+2)-'0'));
++                    i += 2;
++                }
++            }
++            sb.append(c);
++        }
++        return sb.toString();
++    }
++
+     private boolean startMDnsDaemon() {
+         if (DBG) Slog.d(TAG, "startMDnsDaemon");
+         try {
+@@ -661,9 +691,15 @@ public class NsdService extends INsdManager.Stub {
+     private boolean registerService(int regId, NsdServiceInfo service) {
+         if (DBG) Slog.d(TAG, "registerService: " + regId + " " + service);
+         try {
+-            //Add txtlen and txtdata
+-            mNativeConnector.execute("mdnssd", "register", regId, service.getServiceName(),
+-                    service.getServiceType(), service.getPort());
++            // jbr [compat API 21]: with the TXT record
++            final byte[] txt = service.encodeTxtAttributes();
++            if (txt.length == 0) {
++                mNativeConnector.execute("mdnssd", "register", regId, service.getServiceName(),
++                        service.getServiceType(), service.getPort());
++            } else {
++                mNativeConnector.execute("mdnssd", "register", regId, service.getServiceName(),
++                        service.getServiceType(), service.getPort(), Base64.encodeToString(txt, Base64.NO_WRAP));
++            }
+         } catch(NativeDaemonConnectorException e) {
+             Slog.e(TAG, "Failed to execute registerService " + e);
+             return false;
+-- 
+2.56.1
+

@@ -1,0 +1,71 @@
+From 4f5a9cb5fb1ca367d98dbd226c42755a48173ff9 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 17:13:50 +0300
+Subject: [PATCH] staging: android: ashmem: fix a race in the pin ioctls
+
+ashmem_pin_unpin() read asma->file and asma->size without ashmem_mutex.
+Unlike upstream, copy_from_user() stays outside the mutex (see set_name()).
+
+Upstream: ce8a3a9e76d0193e2e8d74a06d275b3c324ca652
+Source: torvalds/linux (adapted by hand)
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+---
+ drivers/staging/android/ashmem.c | 18 ++++++++++--------
+ 1 file changed, 10 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/staging/android/ashmem.c b/drivers/staging/android/ashmem.c
+index 7014bf86..d9b0e9ac 100644
+--- a/drivers/staging/android/ashmem.c
++++ b/drivers/staging/android/ashmem.c
+@@ -613,30 +613,31 @@ static int ashmem_pin_unpin(struct ashmem_area *asma, unsigned long cmd,
+ 	size_t pgstart, pgend;
+ 	int ret = -EINVAL;
+ 
+-	if (unlikely(!asma->file))
+-		return -EINVAL;
+-
++	/* copy first: faulting under ashmem_mutex inverts the mmap_sem order */
+ 	if (unlikely(copy_from_user(&pin, p, sizeof(pin))))
+ 		return -EFAULT;
+ 
++	mutex_lock(&ashmem_mutex);
++
++	if (unlikely(!asma->file))
++		goto out_unlock;
++
+ 	/* per custom, you can pass zero for len to mean "everything onward" */
+ 	if (!pin.len)
+ 		pin.len = PAGE_ALIGN(asma->size) - pin.offset;
+ 
+ 	if (unlikely((pin.offset | pin.len) & ~PAGE_MASK))
+-		return -EINVAL;
++		goto out_unlock;
+ 
+ 	if (unlikely(((__u32) -1) - pin.offset < pin.len))
+-		return -EINVAL;
++		goto out_unlock;
+ 
+ 	if (unlikely(PAGE_ALIGN(asma->size) < pin.offset + pin.len))
+-		return -EINVAL;
++		goto out_unlock;
+ 
+ 	pgstart = pin.offset / PAGE_SIZE;
+ 	pgend = pgstart + (pin.len / PAGE_SIZE) - 1;
+ 
+-	mutex_lock(&ashmem_mutex);
+-
+ 	switch (cmd) {
+ 	case ASHMEM_PIN:
+ 		ret = ashmem_pin(asma, pgstart, pgend);
+@@ -649,6 +650,7 @@ static int ashmem_pin_unpin(struct ashmem_area *asma, unsigned long cmd,
+ 		break;
+ 	}
+ 
++out_unlock:
+ 	mutex_unlock(&ashmem_mutex);
+ 
+ 	return ret;
+-- 
+2.56.1
+

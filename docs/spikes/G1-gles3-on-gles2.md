@@ -65,3 +65,24 @@ the "advertise only when required" policy limits the blast radius.
   128 forwarders; entry points libGLESv3 implements itself are skipped) re-exports every ES 2.0 function.
 - Still open: G1.1 software ES 2.0 for the QEMU harness (needed to test any of this live), per-app opt-in UI, quad-blit fallback for
   glBlitFramebuffer, instancing without the extension.
+
+## Update 2026-12-23: per app, own dispatch table, larger translator (AC134)
+
+**Switch.** Off by default. An app gets ES 3.0 only when the master switch is on *and* it is listed:
+- `persist.sys.jbr.gles3=1` (or `persist.jbr.gles3=1`); alone this enables nothing any more.
+- `persist.sys.jbr.gles3.apps0` … `apps9`: comma-separated process or package names, at most 91 characters each. `*` = every process (tests only).
+- Settings > JB-Reborn > Compatibility > OpenGL ES 3.0 writes both and restarts the app. libEGL reads them once per process.
+- `ActivityManagerService.jbrGles3Caller()` uses the same rule, so `ConfigurationInfo.reqGlEsVersion` is 3.0 for listed apps.
+- `persist.jbr.gles3.version=2` makes a listed app's context report 2.0 again.
+
+**How.** An emulated context has its own `gl_hooks_t` (the driver's ES 2 table with about 35 entries replaced), so calls through libGLESv2, Java `GLES20` and
+`eglGetProcAddress` reach the layer too. State is kept per context or share group and freed with the context.
+
+**Works:** GLSL ES 3.00, std140 uniform blocks, `gl_VertexID`/`gl_InstanceID`, `texelFetch`/`textureSize` (sampler2D, level 0), VAOs, buffer mapping and copies,
+pixel buffers, instancing, `TexStorage`, R8/RG8, samplers, sync objects, colour blit.
+
+**Fails with a clear error:** non-square and `row_major` matrices, block arrays, `#if` inside a block (Unity style), integer varyings, bit operators, `switch`,
+shadow/array/3D samplers, transform feedback, integer textures. MSAA renders single-sampled. Look for `jbr-gles3:` in the shader info log.
+
+**Tests.** `sh tests/gles3-host/run.sh` on the Mac (translator 128, state 69, end to end 19 + 19, list matching 12). On the phone: `tests/gles3-host/gles3check`.
+On the phone (r111, GC1000, 2026-12-23): 0 failures. No real ES 3.0 app has been tried on it yet.

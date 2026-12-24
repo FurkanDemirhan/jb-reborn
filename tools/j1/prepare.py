@@ -35,9 +35,6 @@ def drop_imports(rel, prefixes):
 
 T = "java/time/"
 # ---- J1b: java.time without ICU4J / sun.util.calendar
-for f in ("chrono/HijrahChronology chrono/HijrahDate chrono/HijrahEra chrono/JapaneseChronology chrono/JapaneseDate chrono/JapaneseEra").split():
-    os.remove(os.path.join(OUT, T + f + ".java"))
-sub(T + "chrono/AbstractChronology.java", r"\s*registerChrono\(HijrahChronology\.INSTANCE\);\s*registerChrono\(JapaneseChronology\.INSTANCE\);", "\n")
 # the provider that read ICU4J: replaced by overlay/j1/java/time/zone/IcuZoneRulesProvider.java (same class name)
 # ChronoField / IsoFields / WeekFields: display names without DateTimePatternGenerator
 drop_imports(T + "temporal/ChronoField.java", ["android.icu."])
@@ -53,22 +50,123 @@ sub(T + "temporal/WeekFields.java", r"// Android-changed: get Week data from ICU
     "java.util.Calendar cal = java.util.Calendar.getInstance(locale);\n        DayOfWeek dow = DayOfWeek.SUNDAY.plus(cal.getFirstDayOfWeek() - 1);\n        return WeekFields.of(dow, cal.getMinimalDaysInFirstWeek());")
 sub(T + "temporal/WeekFields.java", r"// Android-changed: Use ICU name values\..*?return icuName != null && !icuName\.isEmpty\(\) \? icuName : name;", "return name;")
 
-# AbstractChronology: PlatformLogger -> stderr;  Ser: no Japanese/Hijrah serialization
+# AbstractChronology: PlatformLogger -> stderr
 drop_imports(T + "chrono/AbstractChronology.java", ["sun.util.logging."])
 sub(T + "chrono/AbstractChronology.java", r"PlatformLogger logger = PlatformLogger\.getLogger\(\"java\.time\.chrono\"\);\s*logger\.warning\(", "System.err.println(")
-s2 = rd(T + "chrono/Ser.java")
-for pat in (r"            case JAPANESE_DATE_TYPE:\n                \(\(JapaneseDate\) object\)\.writeExternal\(out\);\n                break;\n",
-            r"            case JAPANESE_ERA_TYPE:\n                \(\(JapaneseEra\) object\)\.writeExternal\(out\);\n                break;\n",
-            r"            case HIJRAH_DATE_TYPE:\n                \(\(HijrahDate\) object\)\.writeExternal\(out\);\n                break;\n",
-            r"            case JAPANESE_DATE_TYPE:  return JapaneseDate\.readExternal\(in\);\n", r"            case JAPANESE_ERA_TYPE: return JapaneseEra\.readExternal\(in\);\n",
-            r"            case HIJRAH_DATE_TYPE: return HijrahDate\.readExternal\(in\);\n"):
-    s2, c = re.subn(pat, "", s2)
-    if c == 0: sys.exit("Ser patch failed: " + pat[:50])
-wr(T + "chrono/Ser.java", s2)
-# DateTimeTextProvider: names through CalendarDataUtility (overlay), no Japanese era, English quarter names
+
+# ---- Japanese calendar without sun.util.calendar: the eras are a table and dates are derived from LocalDate
+E = T + "chrono/JapaneseEra.java"
+drop_imports(E, ["sun.util.calendar."])
+sub(E, r"static final sun\.util\.calendar\.Era\[\] ERA_CONFIG;\n", "private static final String[] ERA_NAMES = {\"Meiji\", \"Taisho\", \"Showa\", \"Heisei\", \"Reiwa\"};\n")
+sub(E, r"static \{\s*ERA_CONFIG = .*?\n    \};\n", "static {\n        KNOWN_ERAS = new JapaneseEra[] { MEIJI, TAISHO, SHOWA, HEISEI, REIWA };\n    };\n")
+sub(E, r"sun\.util\.calendar\.Era getPrivateEra\(\) \{.*?\n    \}\n",
+    "/** first day of the era */\n    LocalDate since() {\n        return since;\n    }\n\n    /** the latest era that has started on {@code date}, or null before Meiji */\n"
+    "    static JapaneseEra eraFor(LocalDate date) {\n        for (int i = KNOWN_ERAS.length - 1; i >= 0; i--) {\n            if (date.compareTo(KNOWN_ERAS[i].since) >= 0) {\n                return KNOWN_ERAS[i];\n            }\n        }\n        return null;\n    }\n")
+s_ = rd(E)
+i_ = s_.index("static JapaneseEra toJapaneseEra("); i_ = s_.rfind("/**", 0, i_)
+j_ = s_.index("\n    }\n", s_.index("static sun.util.calendar.Era privateEraFrom(")) + len("\n    }\n")
+wr(E, s_[:i_] + s_[j_:])
+sub(E, r"return ERA_CONFIG\[ordinal\(getValue\(\)\)\]\.getAbbreviation\(\);", "return ERA_NAMES[ordinal(getValue())].substring(0, 1);")
+sub(E, r"return ERA_CONFIG\[ordinal\(getValue\(\)\)\]\.getName\(\);", "return ERA_NAMES[ordinal(getValue())];")
+sub(E, r"if \(getValue\(\) > N_ERA_CONSTANTS - ERA_OFFSET\) \{.*?\.format\(this == MEIJI \? MEIJI_6_ISODATE : since\);",
+    "Objects.requireNonNull(locale, \"locale\");   // jbr: English names, like the other java.time names here\n        return style.asNormal() == TextStyle.NARROW ? getAbbreviation() : getName();")
+
+C = T + "chrono/JapaneseChronology.java"
+drop_imports(C, ["sun.util.calendar."])
+sub(C, r"static final LocalGregorianCalendar JCAL =\s*\(LocalGregorianCalendar\) CalendarSystem\.forName\(\"japanese\"\);", "")
+sub(C, r"int gregorianYear = jera\.getPrivateEra\(\)\.getSinceDate\(\)\.getYear\(\) \+ yearOfEra - 1;", "int gregorianYear = jera.since().getYear() + yearOfEra - 1;")
+sub(C, r"LocalGregorianCalendar\.Date jdate = JCAL\.newCalendarDate\(null\);.*?if \(JapaneseChronology\.JCAL\.validate\(jdate\)\) \{",
+    "if (yearOfEra > 0 && JapaneseEra.eraFor(LocalDate.of(gregorianYear, 1, 1)) == jera) {")
+sub(C, r"case YEAR_OF_ERA: \{\s*// Android-changed: use #createCalendar.*?Year\.MAX_VALUE - startYear\);\s*\}",
+    "case YEAR_OF_ERA: {\n                // the shortest era (Taisho) has 15 years\n                return ValueRange.of(1, 1, 15, Year.MAX_VALUE - getCurrentEra().since().getYear());\n            }")
+sub(C, r"case DAY_OF_YEAR: \{\s*// Android-changed: use #createCalendar.*?jcal\.getMaximum\(fieldIndex\)\);\s*\}",
+    "case DAY_OF_YEAR: {\n                return ValueRange.of(1, 7, 366);   // Showa 64 lasted 7 days\n            }")
+sub(C, r"return era\.getPrivateEra\(\)\.getSinceDate\(\)\.getYear\(\) \+ yearOfEra - 1;", "return era.since().getYear() + yearOfEra - 1;")
+
+sub(C, r"static Calendar createCalendar\(\) \{.*?\n    \}\n", "")
+drop_imports(C, ["java.util.Calendar", "java.util.TimeZone"])
+
+D_ = T + "chrono/JapaneseDate.java"
+drop_imports(D_, ["java.util.Calendar"])
+drop_imports(D_, ["sun.util.calendar."])
+sub(D_, r"(Objects\.requireNonNull\(era, \"era\"\);)\s*LocalGregorianCalendar\.Date jdate = JapaneseChronology\.JCAL\.newCalendarDate\(null\);\s*jdate\.setEra.*?return new JapaneseDate\(era, yearOfEra, date\);",
+    r"\1\n        LocalDate date = LocalDate.of(era.since().getYear() + yearOfEra - 1, month, dayOfMonth);\n        if (yearOfEra < 1 || JapaneseEra.eraFor(date) != era) {\n"
+    "            throw new DateTimeException(\"year, month, and day not valid for Era\");\n        }\n        return new JapaneseDate(era, yearOfEra, date);")
+sub(D_, r"CalendarDate firstDay = era\.getPrivateEra\(\)\.getSinceDate\(\);.*?return new JapaneseDate\(era, yearOfEra, localdate\);",
+    "int year = era.since().getYear() + yearOfEra - 1;\n        LocalDate date = yearOfEra == 1 && dayOfYear > 0 ? era.since().plusDays(dayOfYear - 1) : LocalDate.ofYearDay(year, dayOfYear);\n"
+    "        if (yearOfEra < 1 || date.getYear() != year || JapaneseEra.eraFor(date) != era) {\n            throw new DateTimeException(\"Invalid parameters\");\n        }\n        return new JapaneseDate(era, yearOfEra, date);")
+sub(D_, r"LocalGregorianCalendar\.Date jdate = toPrivateJapaneseDate\(isoDate\);\s*this\.era = JapaneseEra\.toJapaneseEra\(jdate\.getEra\(\)\);\s*this\.yearOfEra = jdate\.getYear\(\);",
+    "this.era = JapaneseEra.eraFor(isoDate);\n        this.yearOfEra = isoDate.getYear() - this.era.since().getYear() + 1;")
+sub(D_, r"// Android-changed: use #createCalendar\(\) to create calendar\.\s*Calendar jcal = JapaneseChronology\.createCalendar\(\);\s*jcal\.set\(Calendar\.ERA[^\n]*\n\s*jcal\.set\(yearOfEra[^\n]*\n\s*return  jcal\.getActualMaximum\(Calendar\.DAY_OF_YEAR\);",
+    "LocalDate start = yearOfEra == 1 ? era.since() : LocalDate.of(isoDate.getYear(), 1, 1);\n        LocalDate end = LocalDate.of(isoDate.getYear(), 12, 31);\n"
+    "        if (era != JapaneseEra.REIWA_()) {\n            LocalDate last = JapaneseEra.of(era.getValue() + 1).since().minusDays(1);\n            if (last.isBefore(end)) end = last;\n        }\n"
+    "        return (int) (end.toEpochDay() - start.toEpochDay()) + 1;")
+sub(D_, r"case YEAR_OF_ERA: \{\s*// Android-changed: use #createCalendar.*?return ValueRange\.of\(1, jcal\.getActualMaximum\(Calendar\.YEAR\)\);\s*\}",
+    "case YEAR_OF_ERA: {\n                        int max = era == JapaneseEra.REIWA_() ? Year.MAX_VALUE - era.since().getYear()\n"
+    "                                : yearsInEra();\n                        return ValueRange.of(1, max);\n                    }")
+sub(D_, r"// Android-changed: use #createCalendar\(\) to create calendar\.\s*Calendar jcal = JapaneseChronology\.createCalendar\(\);\s*jcal\.set\(Calendar\.ERA[^\n]*\n\s*jcal\.set\(yearOfEra[^\n]*\n\s*return jcal\.get\(Calendar\.DAY_OF_YEAR\);",
+    "return yearOfEra == 1 ? isoDate.getDayOfYear() - era.since().getDayOfYear() + 1 : isoDate.getDayOfYear();")
+s_ = rd(D_)
+i_ = s_.index("private static LocalGregorianCalendar.Date toPrivateJapaneseDate("); i_ = s_.rfind("/**", 0, i_)
+j_ = s_.index("\n    }\n", s_.index("private static LocalGregorianCalendar.Date toPrivateJapaneseDate(")) + len("\n    }\n")
+wr(D_, s_[:i_] + s_[j_:].replace("\n", "\n", 0))
+sub(D_, r"(\n    @Override\n    public int lengthOfMonth\(\))",
+    "\n    /** the last year of a past era in which this month and day still belong to it */\n    private int yearsInEra() {\n"
+    "        LocalDate next = JapaneseEra.of(era.getValue() + 1).since();\n        int years = next.getYear() - era.since().getYear();\n"
+    "        return isoDate.withYear(next.getYear()).isBefore(next) ? years + 1 : years;\n    }\n\\1")
+if "import java.time.Year;" not in rd(D_):
+    sub(D_, r"import java\.time\.ZoneId;\n", "import java.time.Year;\nimport java.time.ZoneId;\n")
+wr(D_, rd(D_).replace("JapaneseEra.REIWA_()", "JapaneseEra.current()"))
+sub(E, r"/\*\* first day of the era \*/", "static JapaneseEra current() {\n        return KNOWN_ERAS[KNOWN_ERAS.length - 1];\n    }\n\n    /** first day of the era */")
+
+# ---- Hijrah (umalqura): the month lengths of the resource file become one char per year (bit n set = month n+1 has 30 days)
+H = T + "chrono/HijrahChronology.java"
+props = dict(l.split("=", 1) for l in open(os.path.join(OJ, "../resources/hijrah-config-umalqura.properties")).read().splitlines()
+             if "=" in l and not l.startswith("#"))
+years = sorted(int(k) for k in props if k.isdigit())
+assert years == list(range(years[0], years[-1] + 1))
+packed = ""
+for y in years:
+    months = [int(x) for x in props[str(y)].split()]
+    assert len(months) == 12 and set(months) <= {29, 30}
+    packed += "\\u%04x" % (0x4000 | sum(1 << i for i, m in enumerate(months) if m == 30))
+drop_imports(H, ["sun.util.logging.", "java.security.AccessController", "java.security.PrivilegedActionException"])
+sub(H, r"calendarProperties = sun\.util\.calendar\.BaseCalendar\.getCalendarProperties\(\);\s*\} catch \(IOException ioe\) \{\s*throw new InternalError\(\"Can't initialize lib/calendars\.properties\", ioe\);",
+    "calendarProperties = new Properties();\n            calendarProperties.setProperty(PROP_PREFIX + \"Hijrah-umalqura\", \"hijrah-config-umalqura.properties\");\n"
+    "            calendarProperties.setProperty(PROP_PREFIX + \"Hijrah-umalqura\" + PROP_TYPE_SUFFIX, \"islamic-umalqura\");\n        } catch (RuntimeException e) {\n            throw e;")
+wr(H, rd(H).replace("PlatformLogger logger = PlatformLogger.getLogger(\"java.time.chrono\");", "")
+         .replace("logger.severe(\"Unable to initialize Hijrah calendar: Hijrah-umalqura\", ex);", "")
+         .replace("logger.severe(\"Unable to initialize Hijrah calendar proxy: \" + typeId, ex);", "")
+         .replace("logger.severe(\"Unable to initialize Hijrah calendar: \" + id, ex);", "System.err.println(\"Unable to initialize Hijrah calendar: \" + id + \": \" + ex);"))
+table = ["        Properties props = new Properties();"]
+for k in ("id", "type", "version", "iso-start"):
+    table.append('        props.setProperty("%s", "%s");' % (k, props[k].strip()))
+table += ['        String packed = "%s";' % packed,
+          "        for (int i = 0; i < packed.length(); i++) {",
+          "            StringBuilder months = new StringBuilder();",
+          "            for (int m = 0; m < 12; m++) {",
+          "                months.append((packed.charAt(i) & (1 << m)) != 0 ? \"30 \" : \"29 \");",
+          "            }",
+          '            props.setProperty(Integer.toString(%d + i), months.toString().trim());' % years[0],
+          "        }",
+          "        return props;"]
+block = "\n".join(table)
+sub(H, r"// Android-changed: Load system resources\.\s*Properties props = new Properties\(\);\s*try \(InputStream is = ClassLoader\.getSystemResourceAsStream\(resource\)\) \{\s*props\.load\(is\);\s*\}\s*return props;",
+    lambda m: block.lstrip())
+
+# DateTimeTextProvider: names through CalendarDataUtility (overlay), Japanese eras from JapaneseEra, English quarter names
 D = T + "format/DateTimeTextProvider.java"
 drop_imports(D, ["android.icu.", "java.time.chrono.JapaneseChronology"])
 s = rd(D).replace("chrono == JapaneseChronology.INSTANCE", "false"); wr(D, s)
+sub(D, r"(public String getText\(Chronology chrono, TemporalField field, long value,\s*TextStyle style, Locale locale\) \{)",
+    r"\1\n        if (chrono == java.time.chrono.JapaneseChronology.INSTANCE && field == ERA) {\n"
+    "            java.time.chrono.JapaneseEra era = java.time.chrono.JapaneseEra.of((int) value);\n"
+    "            return style.asNormal() == TextStyle.NARROW ? era.toString().substring(0, 1) : era.toString();\n        }")
+sub(D, r"(public Iterator<Entry<String, Long>> getTextIterator\(Chronology chrono, TemporalField field,\s*TextStyle style, Locale locale\) \{)",
+    r"\1\n        if (chrono == java.time.chrono.JapaneseChronology.INSTANCE && field == ERA) {\n"
+    "            List<Entry<String, Long>> eras = new ArrayList<>();\n            for (java.time.chrono.JapaneseEra era : java.time.chrono.JapaneseEra.values()) {\n"
+    "                String name = style != null && style.asNormal() == TextStyle.NARROW ? era.toString().substring(0, 1) : era.toString();\n"
+    "                eras.add(new SimpleImmutableEntry<>(name, (long) era.getValue()));\n            }\n            return eras.iterator();\n        }")
 sub(D, r"ICUResourceBundle rb = \(ICUResourceBundle\) UResourceBundle.*?styleMap\.put\(TextStyle\.NARROW_STANDALONE, extractQuarters\(standaloneRb, \"narrow\"\)\);",
     'String[] qFull = {"1st quarter", "2nd quarter", "3rd quarter", "4th quarter"};\n            String[] qAbbr = {"Q1", "Q2", "Q3", "Q4"};\n            String[] qNarrow = {"1", "2", "3", "4"};\n'
     '            styleMap.put(TextStyle.FULL, quarters(qFull));\n            styleMap.put(TextStyle.FULL_STANDALONE, quarters(qFull));\n            styleMap.put(TextStyle.SHORT, quarters(qAbbr));\n'

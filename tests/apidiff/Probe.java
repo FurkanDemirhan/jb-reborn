@@ -9,10 +9,17 @@ import java.util.regex.Pattern;
 public class Probe {
     static final Pattern HASH = Pattern.compile("@[0-9a-f]{3,16}\\b");
     static final Set<String> SKIP = new HashSet<String>(Arrays.asList(("wait notify notifyAll join sleep await take lock lockInterruptibly acquire park exit halt "
-            + "load loadLibrary gc runFinalization hashCode finalize main run start delete deleteOnExit write writeToFile connect open send getClass").split(" ")));
+            + "load loadLibrary gc runFinalization hashCode finalize main run start delete deleteOnExit write writeToFile connect open send getClass "
+            + "scheduleAtFixedRate scheduleWithFixedDelay").split(" ")));
 
     static final Pattern ACTION = Pattern.compile("^(request|start|stop|cancel|register|unregister|release|close|install|uninstall|reboot|shutdown|wipe|launch"
             + "|dispatch|show|dismiss|vibrate|play|record|enable|disable|bind|unbind|kill|perform|execute|submit|enqueue|post|notify|broadcast)([A-Z].*)?$");
+    /** more verbs, denied only on android.* classes that can reach a service or hardware */
+    static final Pattern DANGER = Pattern.compile("^(select|establish|accept|finish|abandon|read|sync|setMode|send([A-Z].*)?|transfer([A-Z].*)?|setVolume([A-Z].*)?"
+            + "|setStreamVolume|buildTransportModeTransform|buildTunnelModeTransform)$");
+    static final Pattern PURE = Pattern.compile("^(?!android\\.)|^android\\.(graphics|text|util|os|net\\.Uri)\\b");
+    /** getters that differ between devices or runs (or change something): never part of a state dump */
+    static final Pattern VOLATILE = Pattern.compile("(?i)^getAnd|time|millis|nanos|uptime|elapsed|created|when|hash|uid|pid|[a-z]Id$|^(get)?id$|thread|density|device|serial|memory|active|running|steal|queued|generation|native");
 
     /** "sigs" mode: print every public constructor and method of the listed classes, to compare overloads */
     static void sigs(String file) throws Exception {
@@ -82,14 +89,25 @@ public class Probe {
         if (c == null) { emit("R\t" + i + "\t" + member + "\t!NoClass"); return; }
         if (type.equals("field") || type.equals("constant")) {
             String r;
-            try { Field f = c.getField(member); r = Modifier.isStatic(f.getModifiers()) ? show(f.get(null), 0) : "NORECV"; }
+            try {
+                Field f = c.getField(member);
+                if (Modifier.isStatic(f.getModifiers())) r = show(f.get(null), 0);
+                else {   // read it from a fresh instance; twice, like a method
+                    String want = HINTS.get(cname + "\t" + member);
+                    r = call(c, f, 1, want);
+                    if (!r.equals("NORECV") && !r.equals("TIMEOUT") && !r.equals(call(c, f, 1, want))) r = "NONDETERMINISTIC";
+                }
+            }
             catch (Throwable e) { r = hidden(c, member, true) ? "NORECV" : "!" + e.getClass().getSimpleName(); }
             emit("R\t" + i + "\t" + member + "\t" + r);
             return;
         }
-        if (SKIP.contains(member) || ACTION.matcher(member).matches()) return;
+        if (SKIP.contains(member) || ACTION.matcher(member).matches() || (DANGER.matcher(member).matches() && !PURE.matcher(cname).find())) return;
         List<Method> ms = new ArrayList<Method>();
         for (Method m : c.getMethods()) if (m.getName().equals(member) && !m.isBridge() && !m.isSynthetic()) ms.add(m);
+        Set<String> seen = new HashSet<String>();
+        for (Method m : ms) seen.add(full(m.getParameterTypes()));
+        for (Method m : c.getMethods()) if (m.getName().equals(member) && m.isBridge() && fromHiddenClass(m) && seen.add(full(m.getParameterTypes()))) ms.add(m);
         if (ms.isEmpty()) { emit("R\t" + i + "\t" + member + "\t" + (hidden(c, member, false) ? "NORECV" : "!NoMethod")); return; }
         Collections.sort(ms, new Comparator<Method>() {
             public int compare(Method a, Method b) { return a.toString().compareTo(b.toString()); }
@@ -108,6 +126,14 @@ public class Probe {
         }
     }
 
+    /** StringBuilder.length() and friends: public only through a bridge, because the declaring class is package-private */
+    static boolean fromHiddenClass(Method m) {
+        for (Class<?> k = m.getDeclaringClass().getSuperclass(); k != null; k = k.getSuperclass())
+            try { if (!k.getDeclaredMethod(m.getName(), m.getParameterTypes()).isBridge()) return !Modifier.isPublic(k.getModifiers()); }
+            catch (NoSuchMethodException ignored) { }
+        return false;
+    }
+
     /** protected members exist but cannot be called from here: untested, not missing */
     static boolean hidden(Class<?> c, String name, boolean field) {
         for (Class<?> k = c; k != null; k = k.getSuperclass()) {
@@ -116,7 +142,7 @@ public class Probe {
         return false;
     }
 
-    static String call(final Class<?> c, final Method m, final int v, final String want) throws InterruptedException {
+    static String call(final Class<?> c, final Member m, final int v, final String want) throws InterruptedException {
         final String[] out = {"TIMEOUT"};
         Thread t = new Thread() {
             public void run() { WANT.set(want); out[0] = invoke(c, m, v); }
@@ -127,24 +153,33 @@ public class Probe {
         return out[0];
     }
 
-    static String invoke(Class<?> c, Method m, int v) {
+    static String invoke(Class<?> c, Member m, int v) {
         String r = invoke0(c, m, v);
         return HOW.get() == null ? r : HOW.get() + "~~" + r;
     }
 
-    static String invoke0(Class<?> c, Method m, int v) {
+    static String invoke0(Class<?> c, Member member, int v) {
         try {
+            if (member instanceof Field) {
+                Object self = make(c, 1, 0);
+                if (self == null && WANT.get() != null) { WANT.set(null); self = make(c, 1, 0); }
+                return self == null ? "NORECV" : show(((Field) member).get(self), 0);
+            }
+            Method m = (Method) member;
             Object self = null;
             if (!Modifier.isStatic(m.getModifiers())) {
                 self = make(c, 1, 0);
                 if (self == null && WANT.get() != null) { WANT.set(null); self = make(c, 1, 0); }
-                if (self == null) return "NORECV";
+                if (self == null || "stub".equals(HOW.get())) return "NORECV";   // calling our own stand-in would test nothing
             }
+            if (m.getName().equals("shuffle") && m.getParameterTypes().length == 1) return "NONDETERMINISTIC";   // unseeded
             String receiver = HOW.get();   // the hint and the "how~~" prefix describe the receiver only, not the arguments
             WANT.set(null);
             Class<?>[] p = m.getParameterTypes();
             Object[] a = new Object[p.length];
             for (int i = 0; i < p.length; i++) a[i] = make(p[i], v, 0);
+            if (m.getName().endsWith("Async") || m.getName().startsWith("schedule"))   // a callback that runs later is a race: pass null
+                for (int i = 0; i < p.length; i++) if (a[i] instanceof java.lang.reflect.Proxy) a[i] = null;
             HOW.set(receiver);
             String name = m.getName();
             if (self != null && name.equals("writeToParcel") && p.length == 2) return roundTrip(c, self);
@@ -152,10 +187,11 @@ public class Probe {
             Method get = null;
             if (self != null && m.getReturnType() == void.class && name.startsWith("set") && p.length == 1) get = getter(c, name.substring(3), p[0]);
             String before = get == null ? null : show(get.invoke(self), 0);
+            SamplesB.CALLS.get().clear();
             Object r = m.invoke(self, a);
             if (get != null) return "set " + show(a[0], 0) + " before " + before + " after " + show(get.invoke(self), 0);
-            if (m.getReturnType() == void.class) return self == null ? "void" : "void " + show(self, 0);
-            return r != null && r == self ? "this" : show(r, 0);
+            if (m.getReturnType() == void.class) return (self == null ? "void" : "void " + show(self, 0)) + state(self, a) + calls(a);
+            return (r != null && r == self ? "this" : show(r, 0)) + calls(a);
         } catch (InvocationTargetException e) {
             return "!" + e.getCause().getClass().getSimpleName();
         } catch (Throwable e) {
@@ -178,7 +214,8 @@ public class Probe {
                 o = build.invoke(builder);
             }
             Method g = getter(o.getClass(), set.getName().substring(3), set.getParameterTypes()[0]);
-            return g == null ? "nobuild" : "built " + show(a[0], 0) + " get " + show(g.invoke(o), 0);
+            // no getter of that name (Notification has public fields): compare what the built object shows
+            return "built " + show(a[0], 0) + (g == null ? state(o, new Object[0]) : " get " + show(g.invoke(o), 0));
         } catch (Throwable e) { return "nobuild"; }
     }
 
@@ -214,6 +251,44 @@ public class Probe {
             catch (Throwable e) { lost.append(' ').append(n).append('!'); }
         }
         return lost.length() == 0 ? "roundtrip ok" : "roundtrip lost" + lost;
+    }
+
+    /** visible state after a call: simple getters and public fields of the receiver, plus arguments the call may have written to.
+     *  api-diff.py compares only the keys both systems have. */
+    static String state(Object self, Object[] args) {
+        List<String> out = new ArrayList<String>();
+        if (self != null) {
+            for (Method g : self.getClass().getMethods()) {
+                String n = g.getName();
+                if (g.getParameterTypes().length != 0 || Modifier.isStatic(g.getModifiers()) || g.isBridge() || g.getReturnType() == void.class
+                        || !simple(g.getReturnType()) || !n.matches("(get|is|has)[A-Z].*|length|size") || VOLATILE.matcher(n).find()) continue;
+                try { out.add(n + "=" + show(g.invoke(self), 0)); } catch (Throwable e) { out.add(n + "=!"); }
+            }
+            for (Field f : self.getClass().getFields())
+                if (!Modifier.isStatic(f.getModifiers()) && simple(f.getType()) && !VOLATILE.matcher(f.getName()).find())
+                    try { out.add("." + f.getName() + "=" + show(f.get(self), 0)); } catch (Throwable ignored) { }
+        }
+        for (int i = 0; i < args.length; i++) {
+            Object x = args[i];
+            if (x == null || x instanceof java.lang.reflect.Proxy) continue;
+            if (x.getClass().isArray() || x instanceof Collection || x instanceof Map || x instanceof StringBuilder || x instanceof StringBuffer
+                    || x.getClass().getName().matches("android\\.graphics\\.(Rect|RectF|Point|PointF|Matrix)")) out.add("arg" + i + "=" + show(x, 0));
+        }
+        Collections.sort(out);
+        return out.isEmpty() ? "" : section("state", out);
+    }
+
+    /** what the call did with the listeners / functions it was given (empty when it never called them) */
+    static String calls(Object[] args) {
+        for (Object x : args) if (x instanceof java.lang.reflect.Proxy) return section("calls", SamplesB.CALLS.get());
+        return "";
+    }
+
+    static String section(String tag, Collection<String> items) {
+        StringBuilder b = new StringBuilder("\u00a7").append(tag).append('\u00a7');
+        String sep = "";
+        for (String s : items) { b.append(sep).append(s.replace('\u00a7', '?').replace('\u00a6', '?')); sep = "\u00a6"; }
+        return b.toString();
     }
 
     static Method getter(Class<?> c, String prop, Class<?> type) {
@@ -260,7 +335,8 @@ public class Probe {
         if (n.equals("java.util.Base64$Decoder")) return Class.forName("java.util.Base64").getMethod("getDecoder").invoke(null);
         if (n.equals("java.lang.reflect.Executable")) return String.class.getMethod("indexOf", int.class);
         Object x = SamplesA.sample(t);
-        return x != null ? x : SamplesB.sample(t);
+        if (x == null) x = SamplesB.sample(t);
+        return x != null ? x : SamplesC.sample(t);
     }
 
     static Object built(int depth, String how, Object o) { if (depth == 0) HOW.set(how); return o; }
@@ -340,13 +416,19 @@ public class Probe {
                 Object builder = make(b, 1, depth + 1);
                 if (builder != null) try { return built(depth, "Builder", b.getMethod("build").invoke(builder)); } catch (Throwable ignored) { }
             }
+            // last resort, after every real way: a recording stand-in for callbacks
+            if (t.isInterface() && CALLBACK.matcher(n).find()) return built(depth, "stub", SamplesB.stub(t));
         } catch (Throwable ignored) { }
         return null;
     }
 
+    static final Pattern CALLBACK = Pattern.compile("^java\\.util\\.function\\.|(Listener|Callback|Watcher)$|^java\\.lang\\.Runnable$"
+            + "|^java\\.util\\.(Comparator|Observer|concurrent\\.(Callable|Executor))$|^android\\.util\\.Printer$");
+
     static String show(Object o, int depth) {
         if (o == null) return "null";
         if (o instanceof String || o instanceof Character) return '"' + clean(o.toString()) + '"';
+        if (o instanceof Long && (Long) o > 1700000000000L && (Long) o < 2200000000000L) return "<now>";   // wall clock
         if (o instanceof Number || o instanceof Boolean) return o.toString();
         if (o instanceof Enum) return ((Enum<?>) o).name();
         if (o instanceof Class) return ((Class<?>) o).getName();

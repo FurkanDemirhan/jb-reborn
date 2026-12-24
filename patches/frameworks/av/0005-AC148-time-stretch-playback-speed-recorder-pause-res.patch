@@ -1,0 +1,858 @@
+From 358a4c341bb46678d4aa9c8134eef050db481582 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 13:18:43 +0300
+Subject: [PATCH] AC148: time stretch playback speed, recorder pause/resume,
+ encoder parameters
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I2b79524a9f293b3c710336c27f1e8d29e6200d9f
+---
+ include/media/AudioTrack.h                    |   7 +
+ include/media/stagefright/ACodec.h            |   3 +
+ include/media/stagefright/MediaCodec.h        |   4 +
+ media/libmedia/AudioTrack.cpp                 |  17 ++
+ media/libmedia/mediarecorder.cpp              |   9 +
+ .../MediaPlayerService.cpp                    |  41 +++-
+ .../MediaPlayerService.h                      |   5 +
+ .../StagefrightRecorder.cpp                   |  41 ++++
+ .../StagefrightRecorder.h                     |   1 +
+ media/libstagefright/ACodec.cpp               |  35 ++++
+ media/libstagefright/MPEG4Writer.cpp          |  14 +-
+ media/libstagefright/MediaCodec.cpp           |  20 ++
+ services/audioflinger/AudioFlinger.cpp        | 101 +++++++++-
+ services/audioflinger/AudioFlinger.h          |  11 +-
+ services/audioflinger/JbrTimeStretch.h        | 177 ++++++++++++++++++
+ 15 files changed, 478 insertions(+), 8 deletions(-)
+ create mode 100644 services/audioflinger/JbrTimeStretch.h
+
+diff --git a/include/media/AudioTrack.h b/include/media/AudioTrack.h
+index 34108b3..9b497e5 100644
+--- a/include/media/AudioTrack.h
++++ b/include/media/AudioTrack.h
+@@ -408,6 +408,13 @@ public:
+      */
+             status_t    attachAuxEffect(int effectId);
+ 
++    /* jbr [compat API 23]: play faster or slower without changing the pitch (1000 is normal).
++     * Streaming PCM tracks with one or two channels only. A track that AudioFlinger re-creates
++     * (output switch) loses it; set it again after start().
++     */
++            status_t    jbrSetSpeed(int perMille);
++    static const int kJbrSpeedTarget = 0x6a627350;
++
+     /* Obtains a buffer of "frameCount" frames. The buffer must be
+      * filled entirely, and then released with releaseBuffer().
+      * If the track is stopped, obtainBuffer() returns
+diff --git a/include/media/stagefright/ACodec.h b/include/media/stagefright/ACodec.h
+index df1c46b..4386418 100644
+--- a/include/media/stagefright/ACodec.h
++++ b/include/media/stagefright/ACodec.h
+@@ -59,6 +59,7 @@ struct ACodec : public AHierarchicalStateMachine {
+     void initiateStart();
+ 
+     void signalRequestIDRFrame();
++    void signalSetVideoBitrate(int32_t bitrate);   // jbr [compat API 19]
+ 
+     struct PortDescription : public RefBase {
+         size_t countBuffers();
+@@ -105,6 +106,7 @@ private:
+         kWhatConfigureComponent      = 'conf',
+         kWhatStart                   = 'star',
+         kWhatRequestIDRFrame         = 'ridr',
++        kWhatSetVideoBitrate         = 'jbrb',
+     };
+ 
+     enum {
+@@ -270,6 +272,7 @@ private:
+             status_t internalError = UNKNOWN_ERROR);
+ 
+     status_t requestIDRFrame();
++    status_t setVideoBitrate(int32_t bitrate);
+ 
+     DISALLOW_EVIL_CONSTRUCTORS(ACodec);
+ };
+diff --git a/include/media/stagefright/MediaCodec.h b/include/media/stagefright/MediaCodec.h
+index cacfa54..2453914 100644
+--- a/include/media/stagefright/MediaCodec.h
++++ b/include/media/stagefright/MediaCodec.h
+@@ -108,6 +108,9 @@ struct MediaCodec : public AHandler {
+ 
+     status_t requestIDRFrame();
+ 
++    // jbr [compat API 19]: change the target bitrate of a running video encoder
++    status_t setVideoBitrate(int32_t bitrate);
++
+     // Notification will be posted once there "is something to do", i.e.
+     // an input/output buffer has become available, a format change is
+     // pending, an error is pending.
+@@ -153,6 +156,7 @@ private:
+         kWhatDequeueOutputTimedOut          = 'dOTO',
+         kWhatCodecNotify                    = 'codc',
+         kWhatRequestIDRFrame                = 'ridr',
++        kWhatSetVideoBitrate                = 'jbrb',
+         kWhatRequestActivityNotification    = 'racN',
+     };
+ 
+diff --git a/media/libmedia/AudioTrack.cpp b/media/libmedia/AudioTrack.cpp
+index 362d022..f125bc3 100644
+--- a/media/libmedia/AudioTrack.cpp
++++ b/media/libmedia/AudioTrack.cpp
+@@ -733,6 +733,23 @@ int AudioTrack::getSessionId() const
+     return mSessionId;
+ }
+ 
++status_t AudioTrack::jbrSetSpeed(int perMille)
++{
++    AutoMutex lock(mLock);
++    if (mAudioTrack == 0) {
++        return NO_INIT;
++    }
++    if (mIsTimed) {
++        return INVALID_OPERATION;
++    }
++    LinearTransform xform;
++    xform.a_zero = 0;
++    xform.b_zero = 0;
++    xform.a_to_b_numer = perMille;
++    xform.a_to_b_denom = 1000;
++    return mAudioTrack->setMediaTimeTransform(xform, kJbrSpeedTarget);
++}
++
+ status_t AudioTrack::attachAuxEffect(int effectId)
+ {
+     ALOGV("attachAuxEffect(%d)", effectId);
+diff --git a/media/libmedia/mediarecorder.cpp b/media/libmedia/mediarecorder.cpp
+index 9541015..4f6f252 100644
+--- a/media/libmedia/mediarecorder.cpp
++++ b/media/libmedia/mediarecorder.cpp
+@@ -396,6 +396,15 @@ status_t MediaRecorder::setParameters(const String8& params) {
+         return INVALID_OPERATION;
+     }
+ 
++    // jbr [compat API 24]: pause/resume travel as parameters, so IMediaRecorder keeps its layout.
++    // Outside a recording they are ignored, as the old empty methods did.
++    if (params == "jbr-pause=1" || params == "jbr-resume=1") {
++        if (!(mCurrentState & MEDIA_RECORDER_RECORDING)) {
++            return OK;
++        }
++        return mMediaRecorder->setParameters(params);
++    }
++
+     bool isInvalidState = (mCurrentState &
+                            (MEDIA_RECORDER_PREPARED |
+                             MEDIA_RECORDER_RECORDING |
+diff --git a/media/libmediaplayerservice/MediaPlayerService.cpp b/media/libmediaplayerservice/MediaPlayerService.cpp
+index 9bedff1..49af28c 100644
+--- a/media/libmediaplayerservice/MediaPlayerService.cpp
++++ b/media/libmediaplayerservice/MediaPlayerService.cpp
+@@ -1002,6 +1002,14 @@ status_t MediaPlayerService::Client::attachAuxEffect(int effectId)
+ status_t MediaPlayerService::Client::setParameter(int key, const Parcel &request) {
+     ALOGV("[%d] setParameter(%d)", mConnId, key);
+     sp<MediaPlayerBase> p = getPlayer();
++    // jbr [compat API 23]: playback speed is a property of the audio sink, not of the player engine
++    if (key == 1390 /* MediaPlayer.JBR_KEY_PLAYBACK_SPEED */) {
++        if (mAudioOutput == 0) return INVALID_OPERATION;
++        const int speed = request.readInt32();
++        const int pitch = request.readInt32();
++        mAudioOutput->jbrSetSpeed(speed, pitch);
++        return OK;
++    }
+     if (p == 0) return UNKNOWN_ERROR;
+     return p->setParameter(key, request);
+ }
+@@ -1290,6 +1298,9 @@ MediaPlayerService::AudioOutput::AudioOutput(int sessionId)
+     mSampleRateHz = 0;
+     mMsecsPerFrame = 0;
+     mAuxEffectId = 0;
++    mJbrSpeed = 1000;
++    mJbrPitch = 1000;
++    mJbrApplied = false;
+     mSendLevel = 0.0;
+     setMinBufferCount();
+ }
+@@ -1349,7 +1360,8 @@ ssize_t MediaPlayerService::AudioOutput::frameSize() const
+ uint32_t MediaPlayerService::AudioOutput::latency () const
+ {
+     if (mTrack == 0) return 0;
+-    return mTrack->latency();
++    // jbr: callers subtract this from a position counted in frames of the source
++    return mTrack->latency() * mJbrSpeed / 1000;
+ }
+ 
+ float MediaPlayerService::AudioOutput::msecsPerFrame() const
+@@ -1474,6 +1486,8 @@ status_t MediaPlayerService::AudioOutput::open(
+             if (mCallbackData != NULL) {
+                 mCallbackData->setOutput(this);
+             }
++            mJbrApplied = true;     // jbr: replace the previous player's speed with ours
++            jbrApplySpeed();
+             delete t;
+             delete newcbd;
+             return OK;
+@@ -1509,6 +1523,7 @@ status_t MediaPlayerService::AudioOutput::open(
+     if (res != NO_ERROR) {
+         return res;
+     }
++    jbrApplySpeed();
+     t->setAuxEffectSendLevel(mSendLevel);
+     return t->attachAuxEffect(mAuxEffectId);;
+ }
+@@ -1522,10 +1537,34 @@ void MediaPlayerService::AudioOutput::start()
+     if (mTrack) {
+         mTrack->setVolume(mLeftVolume, mRightVolume);
+         mTrack->setAuxEffectSendLevel(mSendLevel);
++        jbrApplySpeed();   // jbr: an output switch may have re-created the track
+         mTrack->start();
+     }
+ }
+ 
++void MediaPlayerService::AudioOutput::jbrSetSpeed(int speedPermille, int pitchPermille)
++{
++    mJbrSpeed = speedPermille < 250 ? 250 : (speedPermille > 4000 ? 4000 : speedPermille);
++    mJbrPitch = pitchPermille < 500 ? 500 : (pitchPermille > 2000 ? 2000 : pitchPermille);
++    jbrApplySpeed();
++}
++
++void MediaPlayerService::AudioOutput::jbrApplySpeed()
++{
++    const bool normal = mJbrSpeed == 1000 && mJbrPitch == 1000;
++    if (mTrack == NULL || (normal && !mJbrApplied)) {
++        return;
++    }
++    // pitch by resampling; what speed then still lacks by time stretching
++    const uint32_t rate = mPlaybackRatePermille * mSampleRateHz / 1000;
++    int pitch = mJbrPitch;
++    if (mTrack->setSampleRate(rate * pitch / 1000) != NO_ERROR) {
++        pitch = 1000;
++    }
++    mTrack->jbrSetSpeed(mJbrSpeed * 1000 / pitch);
++    mJbrApplied = !normal;
++}
++
+ void MediaPlayerService::AudioOutput::setNextOutput(const sp<AudioOutput>& nextOutput) {
+     mNextOutput = nextOutput;
+ }
+diff --git a/media/libmediaplayerservice/MediaPlayerService.h b/media/libmediaplayerservice/MediaPlayerService.h
+index fd648df..6ab983e 100644
+--- a/media/libmediaplayerservice/MediaPlayerService.h
++++ b/media/libmediaplayerservice/MediaPlayerService.h
+@@ -108,6 +108,7 @@ class MediaPlayerService : public BnMediaPlayerService
+                 status_t        setAuxEffectSendLevel(float level);
+                 status_t        attachAuxEffect(int effectId);
+         virtual status_t        dump(int fd, const Vector<String16>& args) const;
++                void            jbrSetSpeed(int speedPermille, int pitchPermille);   // jbr [compat API 23]
+ 
+         static bool             isOnEmulator();
+         static int              getMinBufferCount();
+@@ -136,6 +137,10 @@ class MediaPlayerService : public BnMediaPlayerService
+         int                     mSessionId;
+         float                   mSendLevel;
+         int                     mAuxEffectId;
++        void                    jbrApplySpeed();
++        int                     mJbrSpeed;      // per mille, as set by MediaPlayer.setPlaybackParams()
++        int                     mJbrPitch;
++        bool                    mJbrApplied;    // mTrack may carry a speed other than 1
+         static bool             mIsOnEmulator;
+         static int              mMinBufferCount;  // 12 for emulator; otherwise 4
+         audio_output_flags_t    mFlags;
+diff --git a/media/libmediaplayerservice/StagefrightRecorder.cpp b/media/libmediaplayerservice/StagefrightRecorder.cpp
+index 57b0ec2..421946b 100644
+--- a/media/libmediaplayerservice/StagefrightRecorder.cpp
++++ b/media/libmediaplayerservice/StagefrightRecorder.cpp
+@@ -577,6 +577,9 @@ status_t StagefrightRecorder::setParamGeoDataLatitude(
+ status_t StagefrightRecorder::setParameter(
+         const String8 &key, const String8 &value) {
+     ALOGV("setParameter: key (%s) => value (%s)", key.string(), value.string());
++    if (key == "jbr-pause" || key == "jbr-resume") {   // jbr [compat API 24]
++        return jbrSetPaused(key == "jbr-pause");
++    }
+     if (key == "max-duration") {
+         int64_t max_duration_ms;
+         if (safe_strtoi64(value.string(), &max_duration_ms)) {
+@@ -1593,6 +1596,44 @@ status_t StagefrightRecorder::pause() {
+     return OK;
+ }
+ 
++status_t StagefrightRecorder::jbrSetPaused(bool paused) {
++    if (mWriter == NULL) {
++        return UNKNOWN_ERROR;
++    }
++    // only the file writers that drop samples while paused
++    switch (mOutputFormat) {
++        case OUTPUT_FORMAT_DEFAULT:
++        case OUTPUT_FORMAT_THREE_GPP:
++        case OUTPUT_FORMAT_MPEG_4:
++        case OUTPUT_FORMAT_AMR_NB:
++        case OUTPUT_FORMAT_AMR_WB:
++        case OUTPUT_FORMAT_AAC_ADTS:
++            break;
++        default:
++            return ERROR_UNSUPPORTED;
++    }
++    if (paused) {
++        return pause();
++    }
++    if (mStarted) {
++        return OK;   // not paused
++    }
++    status_t err = mWriter->start();
++    if (err == OK) {
++        mStarted = true;
++
++        uint32_t params = IMediaPlayerService::kBatteryDataCodecStarted;
++        if (mAudioSource != AUDIO_SOURCE_CNT) {
++            params |= IMediaPlayerService::kBatteryDataTrackAudio;
++        }
++        if (mVideoSource != VIDEO_SOURCE_LIST_END) {
++            params |= IMediaPlayerService::kBatteryDataTrackVideo;
++        }
++        addBatteryData(params);
++    }
++    return err;
++}
++
+ status_t StagefrightRecorder::stop() {
+     ALOGV("stop");
+     status_t err = OK;
+diff --git a/media/libmediaplayerservice/StagefrightRecorder.h b/media/libmediaplayerservice/StagefrightRecorder.h
+index ec5ce7e..fb26866 100644
+--- a/media/libmediaplayerservice/StagefrightRecorder.h
++++ b/media/libmediaplayerservice/StagefrightRecorder.h
+@@ -154,6 +154,7 @@ private:
+ 
+     // Encoding parameter handling utilities
+     status_t setParameter(const String8 &key, const String8 &value);
++    status_t jbrSetPaused(bool paused);   // jbr [compat API 24]
+     status_t setParamAudioEncodingBitRate(int32_t bitRate);
+     status_t setParamAudioNumberOfChannels(int32_t channles);
+     status_t setParamAudioSamplingRate(int32_t sampleRate);
+diff --git a/media/libstagefright/ACodec.cpp b/media/libstagefright/ACodec.cpp
+index a01d03f..239bdf3 100644
+--- a/media/libstagefright/ACodec.cpp
++++ b/media/libstagefright/ACodec.cpp
+@@ -2388,6 +2388,30 @@ error:
+ ACodec::PortDescription::PortDescription() {
+ }
+ 
++void ACodec::signalSetVideoBitrate(int32_t bitrate) {
++    sp<AMessage> msg = new AMessage(kWhatSetVideoBitrate, id());
++    msg->setInt32("bitrate", bitrate);
++    msg->post();
++}
++
++status_t ACodec::setVideoBitrate(int32_t bitrate) {
++    if (!mIsEncoder) {
++        return ERROR_UNSUPPORTED;
++    }
++
++    OMX_VIDEO_CONFIG_BITRATETYPE params;
++    InitOMXParams(&params);
++
++    params.nPortIndex = kPortIndexOutput;
++    params.nEncodeBitrate = bitrate;
++
++    return mOMX->setConfig(
++            mNode,
++            OMX_IndexConfigVideoBitrate,
++            &params,
++            sizeof(params));
++}
++
+ status_t ACodec::requestIDRFrame() {
+     if (!mIsEncoder) {
+         return ERROR_UNSUPPORTED;
+@@ -2454,6 +2478,17 @@ bool ACodec::BaseState::onMessageReceived(const sp<AMessage> &msg) {
+             return onOMXMessage(msg);
+         }
+ 
++        case ACodec::kWhatSetVideoBitrate:
++        {
++            // jbr [compat API 19]: every running state falls through to here
++            int32_t bitrate;
++            CHECK(msg->findInt32("bitrate", &bitrate));
++            if (mCodec->setVideoBitrate(bitrate) != OK) {
++                ALOGW("Setting the video bitrate failed.");
++            }
++            break;
++        }
++
+         default:
+             return false;
+     }
+diff --git a/media/libstagefright/MPEG4Writer.cpp b/media/libstagefright/MPEG4Writer.cpp
+index 8b52e15..fd3f46f 100755
+--- a/media/libstagefright/MPEG4Writer.cpp
++++ b/media/libstagefright/MPEG4Writer.cpp
+@@ -555,8 +555,6 @@ status_t MPEG4Writer::start(MetaData *param) {
+         mUse4ByteNalLength = false;
+     }
+ 
+-    mStartTimestampUs = -1;
+-
+     if (mStarted) {
+         if (mPaused) {
+             mPaused = false;
+@@ -565,6 +563,9 @@ status_t MPEG4Writer::start(MetaData *param) {
+         return OK;
+     }
+ 
++    // jbr [compat API 24]: after the resume path, which must keep the start time of the file
++    mStartTimestampUs = -1;
++
+     if (!param ||
+         !param->findInt32(kKeyTimeScale, &mTimeScale)) {
+         mTimeScale = 1000;
+@@ -1657,6 +1658,7 @@ status_t MPEG4Writer::Track::start(MetaData *params) {
+ 
+ status_t MPEG4Writer::Track::pause() {
+     mPaused = true;
++    mResumed = false;   // jbr: a resume that recorded nothing yet is simply undone
+     return OK;
+ }
+ 
+@@ -2006,7 +2008,9 @@ status_t MPEG4Writer::Track::threadEntry() {
+         // If the codec specific data has not been received yet, delay pause.
+         // After the codec specific data is received, discard what we received
+         // when the track is to be paused.
+-        if (mPaused && !mResumed) {
++        int32_t jbrIsCodecConfig = 0;   // jbr: keep the codec setup even when paused right after start()
++        buffer->meta_data()->findInt32(kKeyIsCodecConfig, &jbrIsCodecConfig);
++        if (mPaused && !mResumed && !jbrIsCodecConfig) {
+             buffer->release();
+             buffer = NULL;
+             continue;
+@@ -2092,7 +2096,9 @@ status_t MPEG4Writer::Track::threadEntry() {
+             int64_t durExcludingEarlierPausesUs = timestampUs - previousPausedDurationUs;
+             CHECK_GE(durExcludingEarlierPausesUs, 0ll);
+             int64_t pausedDurationUs = durExcludingEarlierPausesUs - mTrackDurationUs;
+-            CHECK_GE(pausedDurationUs, lastDurationUs);
++            if (pausedDurationUs < lastDurationUs) {
++                pausedDurationUs = lastDurationUs;   // jbr: a very short pause, with frame jitter; do not abort
++            }
+             previousPausedDurationUs += pausedDurationUs - lastDurationUs;
+             mResumed = false;
+         }
+diff --git a/media/libstagefright/MediaCodec.cpp b/media/libstagefright/MediaCodec.cpp
+index 56e6df0..c187ffc 100644
+--- a/media/libstagefright/MediaCodec.cpp
++++ b/media/libstagefright/MediaCodec.cpp
+@@ -333,6 +333,14 @@ status_t MediaCodec::requestIDRFrame() {
+     return OK;
+ }
+ 
++status_t MediaCodec::setVideoBitrate(int32_t bitrate) {
++    sp<AMessage> msg = new AMessage(kWhatSetVideoBitrate, id());
++    msg->setInt32("bitrate", bitrate);
++    msg->post();
++
++    return OK;
++}
++
+ void MediaCodec::requestActivityNotification(const sp<AMessage> &notify) {
+     sp<AMessage> msg = new AMessage(kWhatRequestActivityNotification, id());
+     msg->setMessage("notify", notify);
+@@ -1162,6 +1170,18 @@ void MediaCodec::onMessageReceived(const sp<AMessage> &msg) {
+             break;
+         }
+ 
++        case kWhatSetVideoBitrate:
++        {
++            int32_t bitrate;
++            CHECK(msg->findInt32("bitrate", &bitrate));
++
++            // jbr: only a running codec has a component to configure
++            if (mState == STARTED || mState == FLUSHING) {
++                mCodec->signalSetVideoBitrate(bitrate);
++            }
++            break;
++        }
++
+         case kWhatRequestActivityNotification:
+         {
+             CHECK(mActivityNotify == NULL);
+diff --git a/services/audioflinger/AudioFlinger.cpp b/services/audioflinger/AudioFlinger.cpp
+index 1913b6f..6411eb5 100644
+--- a/services/audioflinger/AudioFlinger.cpp
++++ b/services/audioflinger/AudioFlinger.cpp
+@@ -4336,7 +4336,9 @@ AudioFlinger::PlaybackThread::Track::Track(
+     mFlags(flags),
+     mFastIndex(-1),
+     mUnderrunCount(0),
+-    mCachedVolume(1.0)
++    mCachedVolume(1.0),
++    mJbrStretch(NULL),
++    mJbrHandedOut(false)
+ {
+     if (mCblk != NULL) {
+         // NOTE: audio_track_cblk_t::frameSize for 8 bit PCM data is based on a sample size of
+@@ -4372,6 +4374,7 @@ AudioFlinger::PlaybackThread::Track::Track(
+ AudioFlinger::PlaybackThread::Track::~Track()
+ {
+     ALOGV("PlaybackThread::Track destructor");
++    delete mJbrStretch;
+ }
+ 
+ void AudioFlinger::PlaybackThread::Track::destroy()
+@@ -4496,9 +4499,84 @@ void AudioFlinger::PlaybackThread::Track::dump(char* buffer, size_t size)
+             nowInUnderrun);
+ }
+ 
++status_t AudioFlinger::PlaybackThread::Track::jbrSetSpeed(int perMille)
++{
++    if (isFastTrack() || isTimedTrack() || isOutputTrack() || mSharedBuffer != 0 || mCblk == NULL
++            || !audio_is_linear_pcm(mFormat) || mChannelCount < 1 || mChannelCount > 2) {
++        return perMille == 1000 ? NO_ERROR : INVALID_OPERATION;
++    }
++    sp<ThreadBase> thread = mThread.promote();
++    if (thread == 0) {
++        return NO_INIT;
++    }
++    Mutex::Autolock _l(thread->mLock);
++    if (mJbrStretch != NULL) {
++        mJbrStretch->setSpeed(perMille);
++    } else if (perMille != 1000) {
++        JbrTimeStretch* stretch = new JbrTimeStretch(mChannelCount, mSampleRate);
++        if (!stretch->ok()) {
++            delete stretch;
++            return NO_MEMORY;
++        }
++        stretch->setSpeed(perMille);
++        // release store: the mixer reads the pointer without the lock (pointers are 32 bit here)
++        android_atomic_release_store((int32_t) stretch, (volatile int32_t*) &mJbrStretch);
++    }
++    return NO_ERROR;
++}
++
+ // AudioBufferProvider interface
+ status_t AudioFlinger::PlaybackThread::Track::getNextBuffer(
+         AudioBufferProvider::Buffer* buffer, int64_t pts)
++{
++    JbrTimeStretch* stretch = mJbrStretch;
++    if (stretch == NULL) {
++        return jbrGetNextRaw(buffer, pts);
++    }
++    // jbr [compat API 23]: move what the next block still needs from the client's ring into the stretcher (this
++    // advances the server position in frames of the source, as Android 10 reports it). Done on every call, while the
++    // current block still plays, so that a client buffer smaller than the stretcher's window keeps up.
++    const size_t requested = buffer->frameCount;
++    for (;;) {
++        while (stretch->wanted() > 0) {
++            AudioBufferProvider::Buffer raw;
++            raw.frameCount = stretch->wanted();
++            if (jbrGetNextRaw(&raw, pts) != NO_ERROR || raw.raw == NULL || raw.frameCount == 0) {
++                break;
++            }
++            stretch->write(raw.i16, raw.frameCount);
++            TrackBase::releaseBuffer(&raw);
++        }
++        if (stretch->available() > 0) {
++            break;
++        }
++        if (!stretch->canStep()) {
++            buffer->raw = NULL;
++            buffer->frameCount = 0;
++            return NOT_ENOUGH_DATA;
++        }
++        stretch->step();    // then round again to read ahead for the block after this one
++    }
++    buffer->i16 = const_cast<int16_t*>(stretch->out());
++    buffer->frameCount = requested < stretch->available() ? requested : stretch->available();
++    mJbrHandedOut = true;
++    return NO_ERROR;
++}
++
++void AudioFlinger::PlaybackThread::Track::releaseBuffer(AudioBufferProvider::Buffer* buffer)
++{
++    if (!mJbrHandedOut) {
++        TrackBase::releaseBuffer(buffer);
++        return;
++    }
++    mJbrStretch->consume(buffer->frameCount);
++    mJbrHandedOut = false;
++    buffer->raw = NULL;
++    buffer->frameCount = 0;
++}
++
++status_t AudioFlinger::PlaybackThread::Track::jbrGetNextRaw(
++        AudioBufferProvider::Buffer* buffer, int64_t pts)
+ {
+     audio_track_cblk_t* cblk = this->cblk();
+     uint32_t framesReady;
+@@ -4554,6 +4632,13 @@ getNextBuffer_exit:
+ // the tryLock() could block for up to 1 ms, and a sequence of these could delay fast mixer.
+ // FIXME Replace AudioTrackShared control block implementation by a non-blocking FIFO queue.
+ size_t AudioFlinger::PlaybackThread::Track::framesReady() const {
++    JbrTimeStretch* stretch = mJbrStretch;
++    if (stretch != NULL) {
++        // jbr [compat API 23]: in frames after stretching, as the mixer counts them. A full ring is always reported
++        // ready: it has to be read for the client to write more.
++        const size_t raw = mCblk->framesReady();
++        return raw >= mCblk->frameCount ? mCblk->frameCount : stretch->framesReady(raw);
++    }
+     return mCblk->framesReady();
+ }
+ 
+@@ -4561,7 +4646,8 @@ size_t AudioFlinger::PlaybackThread::Track::framesReady() const {
+ bool AudioFlinger::PlaybackThread::Track::isReady() const {
+     if (mFillingUpStatus != FS_FILLING || isStopped() || isPausing()) return true;
+ 
+-    if (framesReady() >= mCblk->frameCount ||
++    // jbr: a stretched track is filled when its ring is, whatever the speed
++    if ((mJbrStretch != NULL ? mCblk->framesReady() : framesReady()) >= mCblk->frameCount ||
+             (mCblk->flags & CBLK_FORCEREADY_MSK)) {
+         mFillingUpStatus = FS_FILLED;
+         android_atomic_and(~CBLK_FORCEREADY_MSK, &mCblk->flags);
+@@ -4704,6 +4790,9 @@ void AudioFlinger::PlaybackThread::Track::reset()
+     // the audioflinger thread detects the track is stopped.
+     if (!mResetDone) {
+         TrackBase::reset();
++        if (mJbrStretch != NULL) {
++            mJbrStretch->clear();   // jbr: drop what was read ahead before the flush / stop
++        }
+         // Force underrun condition to avoid false underrun callback until first data is
+         // written to buffer
+         android_atomic_and(~CBLK_FORCEREADY_MSK, &mCblk->flags);
+@@ -5858,6 +5947,14 @@ status_t AudioFlinger::TrackHandle::queueTimedBuffer(const sp<IMemory>& buffer,
+ status_t AudioFlinger::TrackHandle::setMediaTimeTransform(
+     const LinearTransform& xform, int target) {
+ 
++    // jbr [compat API 23]: an ordinary track takes its playback speed through this otherwise unused call, so
++    // IAudioTrack keeps its layout
++    if (target == AudioTrack::kJbrSpeedTarget && !mTrack->isTimedTrack()) {
++        if (xform.a_to_b_denom != 1000) {
++            return BAD_VALUE;
++        }
++        return mTrack->jbrSetSpeed(xform.a_to_b_numer);
++    }
+     if (!mTrack->isTimedTrack())
+         return INVALID_OPERATION;
+ 
+diff --git a/services/audioflinger/AudioFlinger.h b/services/audioflinger/AudioFlinger.h
+index 49e2b2c..3ead0e5 100644
+--- a/services/audioflinger/AudioFlinger.h
++++ b/services/audioflinger/AudioFlinger.h
+@@ -48,6 +48,7 @@
+ #include <media/AudioBufferProvider.h>
+ #include <media/ExtendedAudioBufferProvider.h>
+ #include "FastMixer.h"
++#include "JbrTimeStretch.h"
+ #include <media/nbaio/NBAIO.h>
+ #include "AudioWatchdog.h"
+ 
+@@ -812,6 +813,9 @@ private:
+             virtual uint32_t    getVolumeLR();
+             virtual status_t    setSyncEvent(const sp<SyncEvent>& event);
+ 
++                    // jbr [compat API 23]: playback speed without pitch change, streaming PCM tracks only
++                    status_t    jbrSetSpeed(int perMille);
++
+         protected:
+             // for numerous
+             friend class PlaybackThread;
+@@ -823,7 +827,8 @@ private:
+ 
+             // AudioBufferProvider interface
+             virtual status_t getNextBuffer(AudioBufferProvider::Buffer* buffer, int64_t pts = kInvalidPTS);
+-            // releaseBuffer() not overridden
++            // jbr [compat API 23]: overridden to take back time-stretched buffers
++            virtual void releaseBuffer(AudioBufferProvider::Buffer* buffer);
+ 
+             virtual size_t framesReady() const;
+ 
+@@ -894,6 +899,10 @@ private:
+             volatile float      mCachedVolume;  // combined master volume and stream type volume;
+                                                 // 'volatile' means accessed without lock or
+                                                 // barrier, but is read/written atomically
++            // jbr [compat API 23]: NULL until a speed other than 1 is asked for; then kept until the track dies
++            status_t jbrGetNextRaw(AudioBufferProvider::Buffer* buffer, int64_t pts);
++            JbrTimeStretch* volatile mJbrStretch;
++            bool                mJbrHandedOut;  // mixer thread: the current buffer is the stretcher's
+         };  // end of Track
+ 
+         class TimedTrack : public Track {
+diff --git a/services/audioflinger/JbrTimeStretch.h b/services/audioflinger/JbrTimeStretch.h
+new file mode 100644
+index 0000000..f482efe
+--- /dev/null
++++ b/services/audioflinger/JbrTimeStretch.h
+@@ -0,0 +1,177 @@
++/*
++ * Copyright (C) 2012 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef JBR_TIME_STRETCH_H
++#define JBR_TIME_STRETCH_H
++
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++namespace android {
++
++// jbr [compat API 23]: playback speed without a pitch change (WSOLA), 16 bit mono or stereo.
++// Output is made in blocks of 30 ms: the start of each block is cross-faded from the end of the previous one, taken
++// from the place within 15 ms of the nominal read position that continues the old waveform best.
++// The caller writes wanted() frames until canStep(), then step()s and reads with out()/available()/consume().
++// Single threaded; no Android dependencies so that it can be tested on the host.
++class JbrTimeStretch {
++public:
++    static const int kMinSpeed = 250;    // per mille
++    static const int kMaxSpeed = 4000;
++
++    JbrTimeStretch(int channels, int sampleRate)
++            : mChannels(channels),
++              mOverlap(sampleRate / 100),
++              mHop(sampleRate * 3 / 100),
++              mSeek(sampleRate * 15 / 1000),
++              mSpeed(1000) {
++        mCapacity = needFor(kMaxSpeed);
++        mIn = (int16_t*) malloc(mCapacity * channels * sizeof(int16_t));
++        mOut = (int16_t*) malloc(mHop * channels * sizeof(int16_t));
++        mTail = (int16_t*) malloc(mOverlap * channels * sizeof(int16_t));
++        clear();
++    }
++
++    ~JbrTimeStretch() {
++        free(mIn);
++        free(mOut);
++        free(mTail);
++    }
++
++    bool ok() const { return mIn != NULL && mOut != NULL && mTail != NULL && mOverlap > 0; }
++
++    void setSpeed(int perMille) {
++        mSpeed = perMille < kMinSpeed ? kMinSpeed : (perMille > kMaxSpeed ? kMaxSpeed : perMille);
++    }
++
++    void clear() {
++        mHave = 0;
++        mDiscard = 0;
++        mOutRead = mOutEnd = 0;
++        mFraction = 0;
++        mStarted = false;
++    }
++
++    // input frames still missing before the next block can be made
++    size_t wanted() const {
++        size_t need = needFor(mSpeed);
++        return mHave >= need ? 0 : mDiscard + need - mHave;
++    }
++
++    void write(const int16_t* data, size_t frames) {
++        if (mDiscard > 0) {   // input the last block skipped over
++            size_t skip = frames < mDiscard ? frames : mDiscard;
++            mDiscard -= skip;
++            data += skip * mChannels;
++            frames -= skip;
++        }
++        if (frames > mCapacity - mHave) frames = mCapacity - mHave;
++        memcpy(mIn + mHave * mChannels, data, frames * mChannels * sizeof(int16_t));
++        mHave += frames;
++    }
++
++    bool canStep() const { return available() == 0 && mHave >= needFor(mSpeed); }
++
++    void step() {
++        if (!canStep()) return;
++        const int c = mChannels;
++        const size_t offset = (mStarted && mSpeed != 1000) ? bestOffset() : 0;
++        const int16_t* segment = mIn + offset * c;
++        for (size_t i = 0; i < mOverlap; i++) {
++            for (int ch = 0; ch < c; ch++) {
++                int32_t now = segment[i * c + ch];
++                mOut[i * c + ch] = !mStarted ? now : (int16_t)
++                        ((mTail[i * c + ch] * (int32_t)(mOverlap - i) + now * (int32_t) i) / (int32_t) mOverlap);
++            }
++        }
++        memcpy(mOut + mOverlap * c, segment + mOverlap * c, (mHop - mOverlap) * c * sizeof(int16_t));
++        memcpy(mTail, segment + mHop * c, mOverlap * c * sizeof(int16_t));
++        mStarted = true;
++        mOutRead = 0;
++        mOutEnd = mHop;
++
++        mFraction += mHop * mSpeed;
++        size_t advance = mFraction / 1000;
++        mFraction %= 1000;
++        if (advance >= mHave) {
++            mDiscard += advance - mHave;
++            mHave = 0;
++        } else {
++            mHave -= advance;
++            memmove(mIn, mIn + advance * c, mHave * c * sizeof(int16_t));
++        }
++    }
++
++    const int16_t* out() const { return mOut + mOutRead * mChannels; }
++    size_t available() const { return mOutEnd - mOutRead; }
++    void consume(size_t frames) { mOutRead += frames > available() ? available() : frames; }
++
++    // output frames that can be read if another extraInput frames are written
++    size_t framesReady(size_t extraInput) const {
++        size_t total = mHave + extraInput;
++        total = total > mDiscard ? total - mDiscard : 0;
++        size_t need = needFor(mSpeed);
++        size_t blocks = total < need ? 0 : 1 + (total - need) * 1000 / (mHop * mSpeed);
++        return available() + blocks * mHop;
++    }
++
++private:
++    size_t needFor(int speed) const {
++        size_t window = mSeek + mHop + mOverlap;
++        size_t advance = mHop * speed / 1000 + 1;
++        return window > advance ? window : advance;
++    }
++
++    // offset in [0, mSeek) whose first mOverlap frames are most like the tail: normalised cross-correlation of the
++    // first channel over every 4th sample
++    size_t bestOffset() const {
++        size_t best = 0;
++        float bestScore = -1e30f;
++        for (size_t offset = 0; offset < mSeek; offset += 2) {
++            const int16_t* p = mIn + offset * mChannels;
++            float cross = 0, energy = 1;
++            for (size_t i = 0; i < mOverlap; i += 4) {
++                float a = p[i * mChannels];
++                cross += a * mTail[i * mChannels];
++                energy += a * a;
++            }
++            float score = cross * (cross < 0 ? -cross : cross) / energy;
++            if (score > bestScore) {
++                bestScore = score;
++                best = offset;
++            }
++        }
++        return best;
++    }
++
++    const int mChannels;
++    const size_t mOverlap, mHop, mSeek;
++    int mSpeed;
++    size_t mCapacity, mHave, mDiscard, mOutRead, mOutEnd;
++    size_t mFraction;
++    bool mStarted;
++    int16_t* mIn;
++    int16_t* mOut;
++    int16_t* mTail;
++
++    JbrTimeStretch(const JbrTimeStretch&);
++    JbrTimeStretch& operator=(const JbrTimeStretch&);
++};
++
++}  // namespace android
++
++#endif  // JBR_TIME_STRETCH_H
+-- 
+2.56.1
+

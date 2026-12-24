@@ -1,0 +1,277 @@
+From 096a61e83ac89deecdaddfe8b3a4e87d7e64a4cc Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 24 Dec 2026 02:08:13 +0300
+Subject: [PATCH] Fixes from the r118 device test: multi select state, data
+ saver tile, null Bluetooth callback, short[] audio write, typed documents,
+ rotation tile (AC170)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ic35e8d46f6c812a29ace1baf1ecf36fee583c9b5
+---
+ .../preference/MultiSelectListPreference.java | 13 ++++++
+ .../android/provider/DocumentsContract.java   |  3 ++
+ .../android/provider/DocumentsProvider.java   | 43 ++++++++++++++-----
+ core/jni/android_media_AudioTrack.cpp         | 27 +++++++++---
+ .../statusbar/phone/QuickSettings.java        |  5 ++-
+ .../server/BluetoothManagerService.java       | 11 +++--
+ .../net/NetworkPolicyManagerService.java      | 25 +++++------
+ 7 files changed, 96 insertions(+), 31 deletions(-)
+
+diff --git a/core/java/android/preference/MultiSelectListPreference.java b/core/java/android/preference/MultiSelectListPreference.java
+index 8c8a1629..fab7713a 100644
+--- a/core/java/android/preference/MultiSelectListPreference.java
++++ b/core/java/android/preference/MultiSelectListPreference.java
+@@ -247,6 +247,19 @@ public class MultiSelectListPreference extends DialogPreference {
+         return myState;
+     }
+     
++    // jbr: 4.2.2 saved its own state but never took it back, so Preference threw "Wrong state class" after a rotation
++    @Override
++    protected void onRestoreInstanceState(Parcelable state) {
++        if (state == null || !state.getClass().equals(SavedState.class)) {
++            super.onRestoreInstanceState(state);
++            return;
++        }
++
++        final SavedState myState = (SavedState) state;
++        super.onRestoreInstanceState(myState.getSuperState());
++        setValues(new HashSet<String>(myState.values));   // a copy: setValues clears the set that getValues handed out
++    }
++
+     private static class SavedState extends BaseSavedState {
+         Set<String> values;
+         
+diff --git a/core/java/android/provider/DocumentsContract.java b/core/java/android/provider/DocumentsContract.java
+index f5c6c1f7..072cbad6 100644
+--- a/core/java/android/provider/DocumentsContract.java
++++ b/core/java/android/provider/DocumentsContract.java
+@@ -300,6 +300,9 @@ public final class DocumentsContract {
+          */
+         public static final int FLAG_SUPPORTS_RENAME = 1 << 6;
+ 
++        /** jbr [compat API 24]: the document has no bytes of its own, only typed exports. @hide */
++        public static final int FLAG_VIRTUAL_DOCUMENT = 1 << 9;
++
+         /**
+          * Flag indicating that document titles should be hidden when viewing
+          * this directory in a larger format grid. For example, a directory
+diff --git a/core/java/android/provider/DocumentsProvider.java b/core/java/android/provider/DocumentsProvider.java
+index 00b053f5..a6c9cfbb 100644
+--- a/core/java/android/provider/DocumentsProvider.java
++++ b/core/java/android/provider/DocumentsProvider.java
+@@ -29,6 +29,7 @@ import static android.provider.DocumentsContract.getSearchDocumentsQuery;
+ import static android.provider.DocumentsContract.getTreeDocumentId;
+ import static android.provider.DocumentsContract.isTreeUri;
+ 
++import android.content.ClipDescription;
+ import android.content.ContentProvider;
+ import android.content.ContentResolver;
+ import android.content.ContentValues;
+@@ -815,7 +816,32 @@ public abstract class DocumentsProvider extends ContentProvider {
+     /** @hide */
+     public Bundle getDocumentMetadata(String documentId) throws FileNotFoundException { throw new UnsupportedOperationException("Metadata not supported"); }   // jbr [compat API 29]
+     /** @hide */
+-    public String[] getDocumentStreamTypes(String documentId, String mimeTypeFilter) { return getStreamTypes(DocumentsContract.buildDocumentUri(mAuthority, documentId), mimeTypeFilter); }
++    public String[] getDocumentStreamTypes(String documentId, String mimeTypeFilter) {
++        Cursor cursor = null;
++        try {
++            cursor = queryDocument(documentId, null);
++            if (cursor != null && cursor.moveToFirst()) {
++                final String mimeType = cursor.getString(cursor.getColumnIndexOrThrow(Document.COLUMN_MIME_TYPE));
++                final long flags = cursor.getLong(cursor.getColumnIndexOrThrow(Document.COLUMN_FLAGS));
++                if ((flags & Document.FLAG_VIRTUAL_DOCUMENT) == 0 && mimeType != null
++                        && ClipDescription.compareMimeTypes(mimeType, mimeTypeFilter)) {
++                    return new String[] { mimeType };
++                }
++            }
++        } catch (FileNotFoundException e) {
++            return null;
++        } finally {
++            IoUtils.closeQuietly(cursor);
++        }
++        return null;
++    }
++
++    /** jbr [compat API 24]: virtual documents name their export types in getDocumentStreamTypes. */
++    @Override
++    public String[] getStreamTypes(Uri uri, String mimeTypeFilter) {
++        enforceTree(uri);
++        return getDocumentStreamTypes(getDocumentId(uri), mimeTypeFilter);
++    }
+     /** @hide */
+     public AssetFileDescriptor openTypedDocument(String documentId, String mimeTypeFilter, Bundle opts, CancellationSignal signal) throws FileNotFoundException {
+         throw new FileNotFoundException("The requested document types are not supported.");
+@@ -923,13 +949,7 @@ public abstract class DocumentsProvider extends ContentProvider {
+     @Override
+     public final AssetFileDescriptor openTypedAssetFile(Uri uri, String mimeTypeFilter, Bundle opts)
+             throws FileNotFoundException {
+-        enforceTree(uri);
+-        if (opts != null && opts.containsKey(ContentResolver.EXTRA_SIZE)) {
+-            final Point sizeHint = opts.getParcelable(ContentResolver.EXTRA_SIZE);
+-            return openDocumentThumbnail(getDocumentId(uri), sizeHint, null);
+-        } else {
+-            return super.openTypedAssetFile(uri, mimeTypeFilter, opts);
+-        }
++        return openTypedAssetFile(uri, mimeTypeFilter, opts, null);
+     }
+ 
+     /**
+@@ -945,8 +965,11 @@ public abstract class DocumentsProvider extends ContentProvider {
+         if (opts != null && opts.containsKey(ContentResolver.EXTRA_SIZE)) {
+             final Point sizeHint = opts.getParcelable(ContentResolver.EXTRA_SIZE);
+             return openDocumentThumbnail(getDocumentId(uri), sizeHint, signal);
+-        } else {
+-            return super.openTypedAssetFile(uri, mimeTypeFilter, opts, signal);
+         }
++        // jbr [compat API 24]: as Android 10, so that openTypedDocument is asked for other types
++        if ("*/*".equals(mimeTypeFilter)) return openAssetFile(uri, "r");
++        final String baseType = getType(uri);
++        if (baseType != null && ClipDescription.compareMimeTypes(baseType, mimeTypeFilter)) return openAssetFile(uri, "r");
++        return openTypedDocument(getDocumentId(uri), mimeTypeFilter, opts, signal);
+     }
+ }
+diff --git a/core/jni/android_media_AudioTrack.cpp b/core/jni/android_media_AudioTrack.cpp
+index 7e5263d0..a8c0785b 100644
+--- a/core/jni/android_media_AudioTrack.cpp
++++ b/core/jni/android_media_AudioTrack.cpp
+@@ -592,11 +592,28 @@ static jint android_media_AudioTrack_native_write_short(JNIEnv *env,  jobject th
+                                                   jshortArray javaAudioData,
+                                                   jint offsetInShorts, jint sizeInShorts,
+                                                   jint javaAudioFormat) {
+-    return (android_media_AudioTrack_native_write_byte(env, thiz,
+-                                                 (jbyteArray) javaAudioData,
+-                                                 offsetInShorts*2, sizeInShorts*2,
+-                                                 javaAudioFormat)
+-            / 2);
++    // jbr: not through write_byte: reading a short[] as a byte[] aborts apps that run with CheckJNI
++    sp<AudioTrack> lpTrack = getAudioTrack(env, thiz);
++    if (lpTrack == NULL) {
++        jniThrowException(env, "java/lang/IllegalStateException",
++            "Unable to retrieve AudioTrack pointer for write()");
++        return 0;
++    }
++    if (!javaAudioData) {
++        ALOGE("NULL java array of audio data to play, can't play");
++        return 0;
++    }
++    jshort* cAudioData = env->GetShortArrayElements(javaAudioData, NULL);
++    if (cAudioData == NULL) {
++        ALOGE("Error retrieving source of audio data to play, can't play");
++        return 0; // out of memory or no data to load
++    }
++
++    jint written = writeToTrack(lpTrack, javaAudioFormat, (jbyte *)cAudioData,
++                                offsetInShorts*2, sizeInShorts*2);
++
++    env->ReleaseShortArrayElements(javaAudioData, cAudioData, JNI_ABORT);   // only read
++    return written / 2;
+ }
+ 
+ 
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/QuickSettings.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/QuickSettings.java
+index afed10c4..99f84c67 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/QuickSettings.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/QuickSettings.java
+@@ -673,7 +673,9 @@ class QuickSettings {
+         }
+ 
+         // Rotation Lock
+-        if (mContext.getResources().getBoolean(R.bool.quick_settings_show_rotation_lock)) {
++        // jbr: always built; stock shows it on tablets only, here also when it is listed in jbr_qs_tiles
++        final boolean stockRotation = mContext.getResources().getBoolean(R.bool.quick_settings_show_rotation_lock);
++        {
+             QuickSettingsTileView rotationLockTile = (QuickSettingsTileView)
+                     inflater.inflate(R.layout.quick_settings_tile, parent, false);
+             rotationLockTile.setContent(R.layout.quick_settings_tile_rotation_lock, inflater);
+@@ -690,6 +692,7 @@ class QuickSettings {
+                     TextView tv = (TextView) view.findViewById(R.id.rotation_lock_textview);
+                     tv.setCompoundDrawablesWithIntrinsicBounds(0, state.iconId, 0, 0);
+                     tv.setText(state.label);
++                    view.setVisibility(jbrVis("rotationLock", stockRotation));
+                 }
+             });
+             jbrAdd(parent, rotationLockTile, "rotationLock");
+diff --git a/services/java/com/android/server/BluetoothManagerService.java b/services/java/com/android/server/BluetoothManagerService.java
+index 5a2088ce..087e476f 100755
+--- a/services/java/com/android/server/BluetoothManagerService.java
++++ b/services/java/com/android/server/BluetoothManagerService.java
+@@ -299,9 +299,11 @@ class BluetoothManagerService extends IBluetoothManager.Stub {
+     }
+ 
+     public IBluetooth registerAdapter(IBluetoothManagerCallback callback){
+-        Message msg = mHandler.obtainMessage(MESSAGE_REGISTER_ADAPTER);
+-        msg.obj = callback;
+-        mHandler.sendMessage(msg);
++        if (callback != null) {   // jbr: a null here killed system_server in the handler
++            Message msg = mHandler.obtainMessage(MESSAGE_REGISTER_ADAPTER);
++            msg.obj = callback;
++            mHandler.sendMessage(msg);
++        }
+         synchronized(mConnection) {
+             return mBluetooth;
+         }
+@@ -310,6 +312,7 @@ class BluetoothManagerService extends IBluetoothManager.Stub {
+     public void unregisterAdapter(IBluetoothManagerCallback callback) {
+         mContext.enforceCallingOrSelfPermission(BLUETOOTH_PERM,
+                                                 "Need BLUETOOTH permission");
++        if (callback == null) return;   // jbr: a null here killed system_server in the handler
+         Message msg = mHandler.obtainMessage(MESSAGE_UNREGISTER_ADAPTER);
+         msg.obj = callback;
+         mHandler.sendMessage(msg);
+@@ -318,6 +321,7 @@ class BluetoothManagerService extends IBluetoothManager.Stub {
+     public void registerStateChangeCallback(IBluetoothStateChangeCallback callback) {
+         mContext.enforceCallingOrSelfPermission(BLUETOOTH_PERM,
+                                                 "Need BLUETOOTH permission");
++        if (callback == null) return;   // jbr: a null here killed system_server in the handler
+         Message msg = mHandler.obtainMessage(MESSAGE_REGISTER_STATE_CHANGE_CALLBACK);
+         msg.obj = callback;
+         mHandler.sendMessage(msg);
+@@ -326,6 +330,7 @@ class BluetoothManagerService extends IBluetoothManager.Stub {
+     public void unregisterStateChangeCallback(IBluetoothStateChangeCallback callback) {
+         mContext.enforceCallingOrSelfPermission(BLUETOOTH_PERM,
+                                                 "Need BLUETOOTH permission");
++        if (callback == null) return;   // jbr: a null here killed system_server in the handler
+         Message msg = mHandler.obtainMessage(MESSAGE_UNREGISTER_STATE_CHANGE_CALLBACK);
+         msg.obj = callback;
+         mHandler.sendMessage(msg);
+diff --git a/services/java/com/android/server/net/NetworkPolicyManagerService.java b/services/java/com/android/server/net/NetworkPolicyManagerService.java
+index eec441e8..251fefb1 100644
+--- a/services/java/com/android/server/net/NetworkPolicyManagerService.java
++++ b/services/java/com/android/server/net/NetworkPolicyManagerService.java
+@@ -1519,20 +1519,21 @@ public class NetworkPolicyManagerService extends INetworkPolicyManager.Stub {
+     public void setRestrictBackground(boolean restrictBackground) {
+         mContext.enforceCallingOrSelfPermission(MANAGE_NETWORK_POLICY, TAG);
+ 
+-        maybeRefreshTrustedTime();
+-        synchronized (mRulesLock) {
+-            mRestrictBackground = restrictBackground;
+-            updateRulesForRestrictBackgroundLocked();
+-            updateNotificationsLocked();
+-            writePolicyLocked();
+-        }
+-
+-        mHandler.obtainMessage(MSG_RESTRICT_BACKGROUND_CHANGED, restrictBackground ? 1 : 0, 0)
+-                .sendToTarget();
+-
+-        // jbr [compat API 24]
++        // jbr: the rules go to NetworkManagement and NetworkStats, which would check SystemUI (data saver tile) instead of us
+         final long token = android.os.Binder.clearCallingIdentity();
+         try {
++            maybeRefreshTrustedTime();
++            synchronized (mRulesLock) {
++                mRestrictBackground = restrictBackground;
++                updateRulesForRestrictBackgroundLocked();
++                updateNotificationsLocked();
++                writePolicyLocked();
++            }
++
++            mHandler.obtainMessage(MSG_RESTRICT_BACKGROUND_CHANGED, restrictBackground ? 1 : 0, 0)
++                    .sendToTarget();
++
++            // jbr [compat API 24]
+             mContext.sendBroadcastAsUser(new Intent("android.net.conn.RESTRICT_BACKGROUND_CHANGED")
+                     .addFlags(Intent.FLAG_RECEIVER_REGISTERED_ONLY), UserHandle.ALL);
+         } finally {
+-- 
+2.56.1
+

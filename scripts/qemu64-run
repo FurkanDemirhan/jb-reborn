@@ -1,0 +1,42 @@
+#!/bin/sh
+# Boot a 32-bit ARM image directory (ramdisk.img, system.raw.img, userdata.raw.img) on the arm64 kernel (scripts/build-kernel64).
+# usage: scripts/qemu64-run IMAGE_DIR      serial console on stdio (Ctrl-A X quits); QEMU_EXTRA=-snapshot keeps the images unchanged
+#        scripts/qemu64-run --selftest     boot the kernel with a 32-bit static busybox only and check the result (BUSYBOX=path)
+# Disks are declared userdata first, system last, as in scripts/qemu-run (vda = /system). No display device: fb0 is the kernel's vfb.
+# video=640x480-16: vfb defaults to 8 bpp, gralloc then maps half the buffer and surfaceflinger segfaults.
+R=$(cd "$(dirname "$0")/.." && pwd); K=${QEMU64_KERNEL:-$R/artifacts/qemu64/Image}
+[ -n "$1" ] || { sed -n 2,5p "$0"; exit 2; }
+virt() { exec qemu-system-aarch64 -M virt -cpu cortex-a53 -accel tcg -m 1024 -smp 2 -no-reboot -nographic -kernel "$K" "$@"; }
+if [ "$1" = --selftest ]; then
+  B=${BUSYBOX:-$R/artifacts/scratch/rec-adb/sbin/busybox}
+  T=$(mktemp -d) || exit 1; mkdir -p "$T/root/bin" "$T/root/proc"; cp "$B" "$T/root/bin/busybox" || exit 1
+  cat > "$T/root/init" <<'INIT'
+#!/bin/busybox sh
+b=/bin/busybox
+$b mount -t proc proc /proc
+echo "K64 kernel: $($b uname -m) $($b uname -r)"
+echo "K64 busybox ELF class byte: $($b od -An -tu1 -j4 -N1 $b)"
+$b grep -m1 Features /proc/cpuinfo
+$b cat /proc/misc
+echo K64DONE
+$b poweroff -f
+INIT
+  chmod 755 "$T/root/init" "$T/root/bin/busybox"
+  (cd "$T/root" && find . | cpio -o -H newc 2>/dev/null | gzip) > "$T/initrd"
+  (virt -initrd "$T/initrd" -append "console=ttyAMA0 panic=-1" </dev/null > "$T/log" 2>&1) & Q=$!
+  n=0; while kill -0 $Q 2>/dev/null && [ $n -lt 180 ]; do sleep 1; n=$((n+1)); done
+  kill $Q 2>/dev/null
+  tr -d '\r' < "$T/log" > "$R/artifacts/qemu64/selftest.log"; rm -rf "$T"
+  sed -n '/K64 kernel/,/K64DONE/p' "$R/artifacts/qemu64/selftest.log"
+  for p in 'K64 kernel: aarch64' 'class byte: *1$' 'Features.*neon' ' binder$' ' ashmem$' ' log_main$' '^K64DONE'; do
+    grep -q "$p" "$R/artifacts/qemu64/selftest.log" || { echo "FAIL: no '$p' (artifacts/qemu64/selftest.log)"; exit 1; }
+  done
+  echo PASS; exit 0
+fi
+A=$1
+# virtio-rng + default_quality: otherwise the entropy pool of a fresh VM never fills and a blocking getrandom() hangs.
+virt -initrd "$A/ramdisk.img" $QEMU_DRIVES \
+  -drive file="$A/userdata.raw.img",if=none,id=data,format=raw -device virtio-blk-device,drive=data \
+  -drive file="$A/system.raw.img",if=none,id=sys,format=raw -device virtio-blk-device,drive=sys \
+  -netdev user,id=n0 -device virtio-net-device,netdev=n0 -device virtio-rng-device $QEMU_EXTRA \
+  -append "console=ttyAMA0 androidboot.hardware=jbrqemu androidboot.console=ttyAMA0 panic=-1 video=vfb:enable vfb.videomemorysize=8388608 video=640x480-16 rng_core.default_quality=1000"

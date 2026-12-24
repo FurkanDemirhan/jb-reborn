@@ -22,14 +22,16 @@ if a.phone:
         todo = names[c0:c0 + 20]
         for rnd in range(40):
             cmd = "CLASSPATH=/data/local/tmp/jbrselftest.jar app_process %s /system/bin com.jbr.selftest.Main -v %s %s; echo SELFTEST_EXIT=$?" % (a.rt, " ".join("-skip=" + x for x in skips), " ".join(todo))
-            out_i = subprocess.run(["adb", "shell", cmd], capture_output=True, text=True, timeout=a.timeout).stdout.replace("\r", "")
+            # a hung test must not lose the output: keep what arrived, then skip it like a crash
+            try: out_i = subprocess.run(["adb", "shell", cmd], capture_output=True, text=True, timeout=a.timeout).stdout.replace("\r", "")
+            except subprocess.TimeoutExpired as e: out_i = (e.stdout or b"").decode(errors="replace").replace("\r", "") + "\nJBRTEST TIMEOUT after %ds\n" % a.timeout
             out += out_i + "\n"
             if re.search(r"SELFTEST_EXIT=0\b", out_i) or not todo: break
             done = set(re.findall(r"JBRTEST CLASS (\w+) pass=", out_i))
             runs = re.findall(r"JBRTEST RUN (\w+)\.(\w+)", out_i); res = set(re.findall(r"JBRTEST (?:PASS|FAIL|ERROR|SKIP) (\w+\.\w+)", out_i))
             last = [r for r in runs if "%s.%s" % r not in res]
             if not last: break
-            skips.append("%s#%s" % last[-1]); out += "JBRTEST CRASH %s.%s: native crash, test skipped\n" % last[-1]
+            skips.append("%s#%s" % last[-1]); out += "JBRTEST CRASH %s.%s: %s, test skipped\n" % (last[-1] + ("hung" if "JBRTEST TIMEOUT" in out_i else "native crash",))
             todo = [c for c in todo if c not in done]
     if not a.v: out = "\n".join(l for l in out.split("\n") if not l.startswith("JBRTEST PASS") and not l.startswith("JBRTEST RUN"))
 else:

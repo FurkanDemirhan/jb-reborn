@@ -33,7 +33,9 @@ public abstract class IDNA {
         public Info() { }
         public boolean hasErrors() { return !mErrors.isEmpty(); }
         public Set<Error> getErrors() { return Collections.unmodifiableSet(mErrors); }
-        public boolean isTransitionalDifferent() { return false; }
+        // jbr [compat API 24]: set when the input holds a deviation character (UTS #46)
+        private boolean mTransitionalDifferent;
+        public boolean isTransitionalDifferent() { return mTransitionalDifferent; }
     }
 
     public static enum Error {
@@ -49,6 +51,10 @@ public abstract class IDNA {
         Uts46(int options) { mFlags = options & (ALLOW_UNASSIGNED | USE_STD3_RULES); }
 
         private StringBuilder convert(CharSequence in, StringBuilder dest, Info info, boolean toAscii) {
+            for (int i = 0; info != null && i < in.length(); i++) {
+                char c = in.charAt(i);
+                if (c == 0xdf || c == 0x3c2 || c == 0x200c || c == 0x200d) info.mTransitionalDifferent = true;
+            }
             try {
                 String s = in.toString();
                 dest.append(toAscii ? java.net.IDN.toASCII(s, mFlags) : java.net.IDN.toUnicode(s, mFlags));

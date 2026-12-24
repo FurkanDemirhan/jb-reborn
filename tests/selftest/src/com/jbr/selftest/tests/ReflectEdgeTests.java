@@ -1122,7 +1122,7 @@ public class ReflectEdgeTests {
         PackageLoader l = new PackageLoader();
         Package p = l.define("com.jbr.test.alpha", "1.2", null);
         assertEquals("name", "com.jbr.test.alpha", p.getName());
-        assertEquals("toString", "package com.jbr.test.alpha", p.toString());
+        assertEquals("toString", "package com.jbr.test.alpha, specTitle, version 1.2", p.toString());   // the short form is for targetSdk 1..24
         assertEquals("hashCode", p.getName().hashCode(), p.hashCode());
     }
 

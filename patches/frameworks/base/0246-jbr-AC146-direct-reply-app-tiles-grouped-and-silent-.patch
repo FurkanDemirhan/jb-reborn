@@ -1,0 +1,2366 @@
+From 150ded5ac8e8e0083110d8d0357c22fd5c79dcc9 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 12:15:07 +0300
+Subject: [PATCH] jbr [AC146]: direct reply, app tiles, grouped and silent
+ notifications, floating text bar, a11y timeouts and shortcut
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ib22909966261771552010cacb52c143eaea84702
+---
+ core/java/android/app/FragmentManager.java    |   6 +
+ core/java/android/app/Notification.java       |  26 +-
+ .../NotificationListenerService.java          |   5 +-
+ .../android/service/quicksettings/Tile.java   |  18 +-
+ .../service/quicksettings/TileService.java    | 170 ++++++-
+ core/java/android/view/JbrFrameObserver.java  |  70 +++
+ core/java/android/view/ViewGroup.java         |   4 +-
+ core/java/android/view/ViewRootImpl.java      |  46 +-
+ core/java/android/view/Window.java            |  22 +-
+ .../accessibility/AccessibilityManager.java   |  11 +-
+ .../view/inputmethod/InputMethodManager.java  |  12 +-
+ core/java/android/widget/Editor.java          |   6 +-
+ .../android/widget/JbrFloatingToolbar.java    | 200 ++++++++
+ core/java/android/widget/RemoteViews.java     |   4 +-
+ jbr-compat-classes.list                       |   1 +
+ packages/SystemUI/AndroidManifest.xml         |  30 ++
+ packages/SystemUI/res/values/ids.xml          |   2 +
+ packages/SystemUI/res/values/strings.xml      |  17 +
+ .../src/com/android/systemui/JbrHeadsUp.java  |  11 +-
+ .../android/systemui/JbrReplyActivity.java    | 196 ++++++++
+ .../android/systemui/JbrShortcutChooser.java  |  54 +++
+ .../systemui/statusbar/BaseStatusBar.java     |  23 +-
+ .../statusbar/phone/JbrCustomTiles.java       | 444 ++++++++++++++++++
+ .../statusbar/phone/JbrShadeSections.java     | 207 ++++++++
+ .../statusbar/phone/JbrTileChooser.java       |  68 +++
+ .../statusbar/phone/PhoneStatusBar.java       |  52 +-
+ .../statusbar/phone/QuickSettings.java        |  20 +-
+ .../policy/NotificationRowLayout.java         |   3 +-
+ .../policy/impl/PhoneWindowManager.java       |  51 ++
+ .../server/NotificationManagerService.java    |   8 +-
+ 30 files changed, 1734 insertions(+), 53 deletions(-)
+ create mode 100644 core/java/android/view/JbrFrameObserver.java
+ create mode 100644 core/java/android/widget/JbrFloatingToolbar.java
+ create mode 100644 packages/SystemUI/src/com/android/systemui/JbrReplyActivity.java
+ create mode 100644 packages/SystemUI/src/com/android/systemui/JbrShortcutChooser.java
+ create mode 100644 packages/SystemUI/src/com/android/systemui/statusbar/phone/JbrCustomTiles.java
+ create mode 100644 packages/SystemUI/src/com/android/systemui/statusbar/phone/JbrShadeSections.java
+ create mode 100644 packages/SystemUI/src/com/android/systemui/statusbar/phone/JbrTileChooser.java
+
+diff --git a/core/java/android/app/FragmentManager.java b/core/java/android/app/FragmentManager.java
+index 2948f940..18185809 100644
+--- a/core/java/android/app/FragmentManager.java
++++ b/core/java/android/app/FragmentManager.java
+@@ -644,6 +644,12 @@ final class FragmentManagerImpl extends FragmentManager {
+     public boolean popBackStackImmediate() {
+         checkStateLoss();
+         executePendingTransactions();
++        // jbr [compat API 26]: as Android 10, Back goes to the primary navigation fragment's own stack first
++        Fragment nav = mJbrPrimaryNav;
++        if (nav != null && nav.isAdded() && nav.mChildFragmentManager != null
++                && nav.mChildFragmentManager.popBackStackImmediate()) {
++            return true;
++        }
+         return popBackStackState(mActivity.mHandler, null, -1, 0);
+     }
+ 
+diff --git a/core/java/android/app/Notification.java b/core/java/android/app/Notification.java
+index 9a837f4b..ee75ba85 100644
+--- a/core/java/android/app/Notification.java
++++ b/core/java/android/app/Notification.java
+@@ -717,6 +717,7 @@ public class Notification implements Parcelable
+         private Bundle mJbrExtras = new Bundle();
+         private boolean mJbrAllowGeneratedReplies = true;
+         private int mJbrSemanticAction;
++        private RemoteInput[] mJbrRemoteInputs;   // jbr [compat API 20]: all inputs, data-only ones included
+         /** API 20. @hide */
+         public Bundle getExtras() { return mJbrExtras; }
+         /** jbr [compat API 28-29] */
+@@ -725,12 +726,20 @@ public class Notification implements Parcelable
+         public boolean isContextual() { return false; }
+         public android.graphics.drawable.Icon getIcon() { return icon != 0 ? android.graphics.drawable.Icon.createWithResource("", icon) : null; }
+ 
+-        /** API 20: remote inputs are not supported on this platform. @hide */
+-        public RemoteInput[] getRemoteInputs() { return null; }
++        /** jbr [compat API 20]: SystemUI shows a reply box for these. @hide */
++        public RemoteInput[] getRemoteInputs() { return jbrInputs(false); }
+         /**
+          * @hide
+          */
+-        public RemoteInput[] getDataOnlyRemoteInputs() { return null; }
++        public RemoteInput[] getDataOnlyRemoteInputs() { return jbrInputs(true); }
++        private RemoteInput[] jbrInputs(boolean dataOnly) {
++            if (mJbrRemoteInputs == null) return null;
++            ArrayList<RemoteInput> list = new ArrayList<RemoteInput>();
++            for (RemoteInput input : mJbrRemoteInputs) {
++                if (input != null && input.isDataOnly() == dataOnly) list.add(input);
++            }
++            return list.isEmpty() ? null : list.toArray(new RemoteInput[list.size()]);
++        }
+         public int icon;
+         public CharSequence title;
+         public PendingIntent actionIntent;
+@@ -743,6 +752,7 @@ public class Notification implements Parcelable
+                 actionIntent = PendingIntent.CREATOR.createFromParcel(in);
+             }
+             mJbrSemanticAction = in.readInt();
++            mJbrRemoteInputs = in.createTypedArray(RemoteInput.CREATOR);   // jbr: appended
+         }
+         public Action(int icon_, CharSequence title_, PendingIntent intent_) {
+             this.icon = icon_;
+@@ -755,6 +765,7 @@ public class Notification implements Parcelable
+             a.mJbrExtras.putAll(mJbrExtras);
+             a.mJbrAllowGeneratedReplies = mJbrAllowGeneratedReplies;
+             a.mJbrSemanticAction = mJbrSemanticAction;
++            a.mJbrRemoteInputs = mJbrRemoteInputs;   // immutable objects, array never written
+             return a;
+         }
+         @Override
+@@ -772,6 +783,7 @@ public class Notification implements Parcelable
+                 out.writeInt(0);
+             }
+             out.writeInt(mJbrSemanticAction);
++            out.writeTypedArray(mJbrRemoteInputs, flags);
+         }
+         public static final Parcelable.Creator<Action> CREATOR
+         = new Parcelable.Creator<Action>() {
+@@ -830,20 +842,24 @@ public class Notification implements Parcelable
+             private final Bundle mBuilderExtras = new Bundle();
+             private boolean mBuilderAllowGeneratedReplies = true;
+             private int mBuilderSemanticAction;
++            private final ArrayList<android.app.RemoteInput> mBuilderRemoteInputs = new ArrayList<android.app.RemoteInput>();
+             public Builder(int p0, CharSequence p1, android.app.PendingIntent p2) { mIcon = p0; mTitle = p1; mIntent = p2; }
+             public Builder(android.graphics.drawable.Icon p0, CharSequence p1, android.app.PendingIntent p2) {
+                 this(p0 != null && p0.getType() == android.graphics.drawable.Icon.TYPE_RESOURCE ? p0.getResId() : 0, p1, p2);
+             }
+-            public Builder(Action a) { this(a.icon, a.title, a.actionIntent); mBuilderExtras.putAll(a.getExtras()); mBuilderAllowGeneratedReplies = a.getAllowGeneratedReplies(); mBuilderSemanticAction = a.getSemanticAction(); }
++            public Builder(Action a) { this(a.icon, a.title, a.actionIntent); mBuilderExtras.putAll(a.getExtras()); mBuilderAllowGeneratedReplies = a.getAllowGeneratedReplies(); mBuilderSemanticAction = a.getSemanticAction(); if (a.mJbrRemoteInputs != null) java.util.Collections.addAll(mBuilderRemoteInputs, a.mJbrRemoteInputs); }
+             public android.app.Notification.Action build() {
+                 Action a = new Action(mIcon, mTitle, mIntent);
+                 a.mJbrExtras.putAll(mBuilderExtras);
+                 a.mJbrAllowGeneratedReplies = mBuilderAllowGeneratedReplies;
+                 a.mJbrSemanticAction = mBuilderSemanticAction;
++                if (!mBuilderRemoteInputs.isEmpty()) {
++                    a.mJbrRemoteInputs = mBuilderRemoteInputs.toArray(new android.app.RemoteInput[mBuilderRemoteInputs.size()]);
++                }
+                 return a;
+             }
+             public android.app.Notification.Action.Builder addExtras(android.os.Bundle p0) { if (p0 != null) mBuilderExtras.putAll(p0); return this; }
+-            public android.app.Notification.Action.Builder addRemoteInput(android.app.RemoteInput p0) { return this; }
++            public android.app.Notification.Action.Builder addRemoteInput(android.app.RemoteInput p0) { if (p0 != null) mBuilderRemoteInputs.add(p0); return this; }   // jbr [compat API 20]
+             public android.app.Notification.Action.Builder extend(android.app.Notification.Action.Extender p0) { return p0 != null ? p0.extend(this) : this; }
+             public android.os.Bundle getExtras() { return mBuilderExtras; }
+             public android.app.Notification.Action.Builder setAllowGeneratedReplies(boolean p0) { mBuilderAllowGeneratedReplies = p0; return this; }
+diff --git a/core/java/android/service/notification/NotificationListenerService.java b/core/java/android/service/notification/NotificationListenerService.java
+index 3467738c..3dbd66b8 100644
+--- a/core/java/android/service/notification/NotificationListenerService.java
++++ b/core/java/android/service/notification/NotificationListenerService.java
+@@ -107,7 +107,10 @@ public abstract class NotificationListenerService extends android.app.Service {
+         for (String key : p0) if (mActive.containsKey(key)) found.add(mActive.get(key));
+         return found.toArray(new android.service.notification.StatusBarNotification[found.size()]);
+     }
+-    public int getCurrentInterruptionFilter() { return 0; }
++    public int getCurrentInterruptionFilter() {   // jbr [compat API 21]: the same answer NotificationManager gives
++        android.app.NotificationManager nm = (android.app.NotificationManager) getSystemService(NOTIFICATION_SERVICE);
++        return nm != null ? nm.getCurrentInterruptionFilter() : 0;
++    }
+     public int getCurrentListenerHints() { return 0; }
+     public android.service.notification.NotificationListenerService.RankingMap getCurrentRanking() {
+         // jbr [compat API 24]: rank by importance, newest first; importance is the legacy one from the priority
+diff --git a/core/java/android/service/quicksettings/Tile.java b/core/java/android/service/quicksettings/Tile.java
+index 52410b03..74c03b3e 100644
+--- a/core/java/android/service/quicksettings/Tile.java
++++ b/core/java/android/service/quicksettings/Tile.java
+@@ -1,9 +1,9 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/* jbr: hand written since API 24 host; was generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
+ 
+ package android.service.quicksettings;
+ 
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, in-memory holder + Parcelable (see scripts/api-stubgen-classes.py).
++ * jbr [compat API 24]: Quick Settings tile state, sent between TileService and SystemUI.
+  * @hide
+  */
+ public final class Tile implements android.os.Parcelable {
+@@ -20,8 +20,12 @@ public final class Tile implements android.os.Parcelable {
+     private CharSequence mSubtitle;
+     private CharSequence mContentDescription;
+     private android.graphics.drawable.Icon mIcon;
++    private android.os.Messenger mJbrHost;   // jbr [compat API 24]: set by TileService, never parcelled
+ 
+-    private Tile() { }
++    /** jbr: made by the host (SystemUI). @hide */
++    public Tile() { }
++    /** jbr @hide */
++    void jbrSetHost(android.os.Messenger host) { mJbrHost = host; }
+     private Tile(android.os.Parcel in) {
+         mState = in.readInt();
+         mLabel = android.text.TextUtils.CHAR_SEQUENCE_CREATOR.createFromParcel(in);
+@@ -40,7 +44,13 @@ public final class Tile implements android.os.Parcelable {
+     public void setLabel(CharSequence p0) { mLabel = p0; }
+     public void setState(int p0) { mState = p0; }
+     public void setSubtitle(CharSequence p0) { mSubtitle = p0; }
+-    public void updateTile() {  }
++    public void updateTile() {
++        if (mJbrHost == null) return;
++        try {
++            mJbrHost.send(android.os.Message.obtain(null, TileService.JBR_MSG_UPDATE, this));
++        } catch (android.os.RemoteException e) {
++        }
++    }
+     public void writeToParcel(android.os.Parcel p0, int p1) {
+         p0.writeInt(mState);
+         android.text.TextUtils.writeToParcel(mLabel, p0, p1);
+diff --git a/core/java/android/service/quicksettings/TileService.java b/core/java/android/service/quicksettings/TileService.java
+index 9588d994..879ac18d 100644
+--- a/core/java/android/service/quicksettings/TileService.java
++++ b/core/java/android/service/quicksettings/TileService.java
+@@ -1,27 +1,177 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/* Licensed under the Apache License, Version 2.0 (the "License"). */
+ 
+ package android.service.quicksettings;
+ 
++import android.app.Dialog;
++import android.app.KeyguardManager;
++import android.app.PendingIntent;
++import android.content.BroadcastReceiver;
++import android.content.ComponentName;
++import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
++import android.os.Handler;
++import android.os.IBinder;
++import android.os.Looper;
++import android.os.Message;
++import android.os.Messenger;
++import android.os.RemoteException;
++import android.view.WindowManager;
++
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [compat API 24]: third party Quick Settings tile. The host is SystemUI; the two ends talk through Messengers
++ * (no AIDL): the service only accepts binds from the holder of BIND_QUICK_SETTINGS_TILE, and only that host
++ * learns this Messenger.
+  * @hide
+  */
+ public class TileService extends android.app.Service {
+     public static final String ACTION_QS_TILE = "android.service.quicksettings.action.QS_TILE";
+     public static final String ACTION_QS_TILE_PREFERENCES = "android.service.quicksettings.action.QS_TILE_PREFERENCES";
+     public static final String META_DATA_ACTIVE_TILE = "android.service.quicksettings.ACTIVE_TILE";
++
++    /** @hide */
++    public static final String JBR_ACTION_REQUEST_LISTENING = "android.service.quicksettings.action.REQUEST_LISTENING";
++    /** @hide */
++    public static final String JBR_EXTRA_COMPONENT = "android.intent.extra.COMPONENT_NAME";
++    /** @hide */
++    public static final String JBR_EXTRA_CALLER = "android.jbr.caller";
++
++    // host to service
++    /** @hide obj = Tile, replyTo = host */
++    public static final int JBR_MSG_CONNECT = 1;
++    /** @hide */
++    public static final int JBR_MSG_ADDED = 2;
++    /** @hide */
++    public static final int JBR_MSG_REMOVED = 3;
++    /** @hide */
++    public static final int JBR_MSG_START = 4;
++    /** @hide */
++    public static final int JBR_MSG_STOP = 5;
++    /** @hide */
++    public static final int JBR_MSG_CLICK = 6;
++    // service to host
++    /** @hide obj = Tile */
++    public static final int JBR_MSG_UPDATE = 1;
++    /** @hide */
++    public static final int JBR_MSG_COLLAPSE = 2;
++
++    private boolean mListening;
++    private Tile mTile;
++    private Messenger mHost;
++    private final Messenger mMessenger = new Messenger(new Handler(Looper.getMainLooper()) {
++        @Override
++        public void handleMessage(Message msg) {
++            switch (msg.what) {
++                case JBR_MSG_CONNECT:
++                    if (msg.obj instanceof Tile) {
++                        mHost = msg.replyTo;
++                        mTile = (Tile) msg.obj;
++                        mTile.jbrSetHost(mHost);
++                    }
++                    break;
++                case JBR_MSG_ADDED:
++                    onTileAdded();
++                    break;
++                case JBR_MSG_REMOVED:
++                    stopListening();
++                    onTileRemoved();
++                    break;
++                case JBR_MSG_START:
++                    if (!mListening) {
++                        mListening = true;
++                        onStartListening();
++                    }
++                    break;
++                case JBR_MSG_STOP:
++                    stopListening();
++                    break;
++                case JBR_MSG_CLICK:
++                    onClick();
++                    break;
++            }
++        }
++    });
++
+     public TileService() { }
+-    public android.service.quicksettings.Tile getQsTile() { return null; }
+-    public boolean isLocked() { return false; }
+-    public boolean isSecure() { return false; }
+-    public android.os.IBinder onBind(android.content.Intent p0) { return null; }
++
++    private void stopListening() {
++        if (mListening) {
++            mListening = false;
++            onStopListening();
++        }
++    }
++
++    public android.service.quicksettings.Tile getQsTile() { return mTile; }
++
++    public boolean isLocked() {
++        return keyguard().isKeyguardLocked();
++    }
++
++    public boolean isSecure() {
++        return keyguard().isKeyguardSecure();
++    }
++
++    private KeyguardManager keyguard() {
++        return (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
++    }
++
++    public android.os.IBinder onBind(android.content.Intent p0) { return mMessenger.getBinder(); }
++
++    @Override
++    public void onDestroy() {
++        stopListening();
++        super.onDestroy();
++    }
++
+     public void onClick() {  }
+     public void onStartListening() {  }
+     public void onStopListening() {  }
+     public void onTileAdded() {  }
+     public void onTileRemoved() {  }
+-    public static void requestListeningState(android.content.Context p0, android.content.ComponentName p1) {  }
+-    public void showDialog(android.app.Dialog p0) {  }
+-    public void startActivityAndCollapse(android.content.Intent p0) {  }
+-    public void unlockAndRun(Runnable p0) {  }
++
++    public static void requestListeningState(android.content.Context p0, android.content.ComponentName p1) {
++        if (p0 == null || p1 == null) return;
++        Intent intent = new Intent(JBR_ACTION_REQUEST_LISTENING).setPackage("com.android.systemui");
++        intent.putExtra(JBR_EXTRA_COMPONENT, p1);
++        // lets the host see which package asked
++        intent.putExtra(JBR_EXTRA_CALLER, PendingIntent.getBroadcast(p0, 0, new Intent(), 0));
++        p0.sendBroadcast(intent);
++    }
++
++    /** A toast-type window: apps may add one without a permission on 4.2, and it shows over the closed panel. */
++    public void showDialog(android.app.Dialog p0) {
++        p0.getWindow().setType(WindowManager.LayoutParams.TYPE_TOAST);
++        p0.show();
++        send(JBR_MSG_COLLAPSE);
++    }
++
++    public void startActivityAndCollapse(android.content.Intent p0) {
++        startActivity(new Intent(p0).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
++        send(JBR_MSG_COLLAPSE);
++    }
++
++    /** Runs now when unlocked, else once the user has unlocked. */
++    public void unlockAndRun(final Runnable p0) {
++        if (p0 == null) return;
++        if (!keyguard().inKeyguardRestrictedInputMode()) {
++            p0.run();
++            return;
++        }
++        registerReceiver(new BroadcastReceiver() {
++            @Override
++            public void onReceive(Context context, Intent intent) {
++                context.unregisterReceiver(this);
++                p0.run();
++            }
++        }, new IntentFilter(Intent.ACTION_USER_PRESENT));
++        send(JBR_MSG_COLLAPSE);
++    }
++
++    private void send(int what) {
++        if (mHost == null) return;
++        try {
++            mHost.send(Message.obtain(null, what));
++        } catch (RemoteException e) {
++        }
++    }
+ }
+diff --git a/core/java/android/view/JbrFrameObserver.java b/core/java/android/view/JbrFrameObserver.java
+new file mode 100644
+index 00000000..8dc26966
+--- /dev/null
++++ b/core/java/android/view/JbrFrameObserver.java
+@@ -0,0 +1,70 @@
++package android.view;
++
++import android.os.Handler;
++
++/**
++ * jbr [compat API 24]: one Window frame metrics listener. Timing comes from ViewRootImpl on the UI thread: DRAW covers
++ * the whole 4.2 draw (record, GL issue, swap); input, animation, sync, command and swap stages are not measured apart
++ * (input and animation fall in UNKNOWN_DELAY, the rest are 0).
++ * @hide
++ */
++class JbrFrameObserver implements View.OnAttachStateChangeListener, Runnable {
++    final Window.OnFrameMetricsAvailableListener mListener;
++    private final Window mWindow;
++    private final Handler mHandler;
++    private ViewRootImpl mRoot;
++    private FrameMetrics mPending;
++    private int mDropped;
++
++    JbrFrameObserver(Window window, Window.OnFrameMetricsAvailableListener listener, Handler handler) {
++        mWindow = window;
++        mListener = listener;
++        mHandler = handler != null ? handler : new Handler(android.os.Looper.getMainLooper());
++    }
++
++    void attach(ViewRootImpl root) {
++        mRoot = root;
++        if (root != null) root.jbrAddFrameObserver(this);
++    }
++
++    void detach() {
++        if (mRoot != null) mRoot.jbrRemoveFrameObserver(this);
++        mRoot = null;
++    }
++
++    public void onViewAttachedToWindow(View v) {
++        attach(v.getViewRootImpl());
++    }
++
++    public void onViewDetachedFromWindow(View v) {
++        detach();
++    }
++
++    /** UI thread. A frame the listener's thread has not taken yet makes this one count as dropped. */
++    void report(FrameMetrics metrics) {
++        synchronized (this) {
++            if (mPending != null) {
++                mDropped++;
++                return;
++            }
++            mPending = metrics;
++        }
++        if (!mHandler.post(this)) {
++            synchronized (this) {
++                mPending = null;
++            }
++        }
++    }
++
++    public void run() {
++        FrameMetrics metrics;
++        int dropped;
++        synchronized (this) {
++            metrics = mPending;
++            dropped = mDropped;
++            mPending = null;
++            mDropped = 0;
++        }
++        if (metrics != null) mListener.onFrameMetricsAvailable(mWindow, metrics, dropped);
++    }
++}
+diff --git a/core/java/android/view/ViewGroup.java b/core/java/android/view/ViewGroup.java
+index e793be3b..31ec9320 100644
+--- a/core/java/android/view/ViewGroup.java
++++ b/core/java/android/view/ViewGroup.java
+@@ -6527,7 +6527,9 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void notifySubtreeAccessibilityStateChanged(android.view.View p0, android.view.View p1, int p2) {  }
++    public void notifySubtreeAccessibilityStateChanged(android.view.View p0, android.view.View p1, int p2) {
++        if (p1 != null) p1.notifyAccessibilityStateChanged();   // jbr [compat API 19]: 4.2 sends content-changed from the source
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/view/ViewRootImpl.java b/core/java/android/view/ViewRootImpl.java
+index 3b6af2be..581813cf 100644
+--- a/core/java/android/view/ViewRootImpl.java
++++ b/core/java/android/view/ViewRootImpl.java
+@@ -1104,9 +1104,53 @@ public final class ViewRootImpl implements ViewParent,
+         return windowSizeMayChange;
+     }
+ 
++    // jbr [compat API 24]: Window frame metrics; null unless a listener is registered
++    private volatile java.util.concurrent.CopyOnWriteArrayList<JbrFrameObserver> mJbrFrameObservers;
++    private long mJbrTraversalStart;
++    private boolean mJbrHasDrawn;
++
++    void jbrAddFrameObserver(JbrFrameObserver observer) {
++        if (mJbrFrameObservers == null) {
++            mJbrFrameObservers = new java.util.concurrent.CopyOnWriteArrayList<JbrFrameObserver>();
++        }
++        mJbrFrameObservers.addIfAbsent(observer);
++    }
++
++    void jbrRemoveFrameObserver(JbrFrameObserver observer) {
++        if (mJbrFrameObservers == null) return;
++        mJbrFrameObservers.remove(observer);
++        if (mJbrFrameObservers.isEmpty()) mJbrFrameObservers = null;
++    }
++
++    private void jbrDrawAndTime() {
++        if (mJbrFrameObservers == null || mJbrTraversalStart == 0 || !mAttachInfo.mScreenOn) {
++            performDraw();
++            mJbrHasDrawn = true;
++            return;
++        }
++        final long drawStart = System.nanoTime();
++        performDraw();
++        final long end = System.nanoTime();
++        final java.util.concurrent.CopyOnWriteArrayList<JbrFrameObserver> observers = mJbrFrameObservers;
++        if (observers == null) return;
++        final FrameMetrics metrics = new FrameMetrics();
++        final long vsync = mChoreographer.getFrameTimeNanos();
++        final long[] t = metrics.mTimingData;
++        t[0] = mJbrHasDrawn ? 0 : 1;                       // flags: first draw
++        t[1] = t[2] = vsync;                               // intended, actual vsync
++        t[5] = t[6] = t[7] = mJbrTraversalStart;           // input, animation, traversal start
++        t[8] = drawStart;
++        t[9] = t[10] = t[11] = t[12] = t[13] = end;        // sync .. frame completed
++        mJbrHasDrawn = true;
++        for (JbrFrameObserver observer : observers) {
++            observer.report(new FrameMetrics(metrics));
++        }
++    }
++
+     private void performTraversals() {
+         // cache mView since it is used so much below...
+         final View host = mView;
++        mJbrTraversalStart = mJbrFrameObservers != null ? System.nanoTime() : 0;   // jbr
+ 
+         if (DBG) {
+             System.out.println("======================================");
+@@ -1854,7 +1898,7 @@ public final class ViewRootImpl implements ViewParent,
+                     mPendingTransitions.clear();
+                 }
+     
+-                performDraw();
++                jbrDrawAndTime();   // jbr
+             }
+         } else {
+             if (viewVisibility == View.VISIBLE) {
+diff --git a/core/java/android/view/Window.java b/core/java/android/view/Window.java
+index 96ac8ae6..e3c0629a 100644
+--- a/core/java/android/view/Window.java
++++ b/core/java/android/view/Window.java
+@@ -1405,7 +1405,16 @@ public abstract class Window {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void addOnFrameMetricsAvailableListener(android.view.Window.OnFrameMetricsAvailableListener p0, android.os.Handler p1) {  }
++    public void addOnFrameMetricsAvailableListener(android.view.Window.OnFrameMetricsAvailableListener p0, android.os.Handler p1) {
++        if (p0 == null) return;   // jbr [compat API 24]
++        View decor = getDecorView();
++        if (mJbrFrameObservers == null) mJbrFrameObservers = new java.util.ArrayList<JbrFrameObserver>();
++        JbrFrameObserver observer = new JbrFrameObserver(this, p0, p1);
++        mJbrFrameObservers.add(observer);
++        decor.addOnAttachStateChangeListener(observer);
++        observer.attach(decor.getViewRootImpl());
++    }
++    private java.util.ArrayList<JbrFrameObserver> mJbrFrameObservers;
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -1533,7 +1542,16 @@ public abstract class Window {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void removeOnFrameMetricsAvailableListener(android.view.Window.OnFrameMetricsAvailableListener p0) {  }
++    public void removeOnFrameMetricsAvailableListener(android.view.Window.OnFrameMetricsAvailableListener p0) {
++        if (mJbrFrameObservers == null) return;   // jbr [compat API 24]
++        for (int i = mJbrFrameObservers.size() - 1; i >= 0; i--) {
++            JbrFrameObserver observer = mJbrFrameObservers.get(i);
++            if (observer.mListener != p0) continue;
++            mJbrFrameObservers.remove(i);
++            if (peekDecorView() != null) peekDecorView().removeOnAttachStateChangeListener(observer);
++            observer.detach();
++        }
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/view/accessibility/AccessibilityManager.java b/core/java/android/view/accessibility/AccessibilityManager.java
+index 86933108..bce51a83 100644
+--- a/core/java/android/view/accessibility/AccessibilityManager.java
++++ b/core/java/android/view/accessibility/AccessibilityManager.java
+@@ -431,15 +431,18 @@ public final class AccessibilityManager {
+     }
+ 
+     /**
+-     * Returns the timeout to use for UI content. shortcut: no accessibility service
+-     * raises the UI timeouts in this ROM, so the original timeout is returned.
++     * Returns the timeout to use for UI content: the user's chosen time when it is longer than the original.
+      *
+      * @param originalTimeout The timeout in milliseconds.
+-     * @param uiContentFlags The content flags, unused.
++     * @param uiContentFlags FLAG_CONTENT_ICONS (1), FLAG_CONTENT_TEXT (2), FLAG_CONTENT_CONTROLS (4).
+      * @return The recommended timeout in milliseconds.
+      */
+     public int getRecommendedTimeoutMillis(int originalTimeout, int uiContentFlags) {
+-        return originalTimeout;
++        // jbr [compat API 29]: "time to take action" chosen by the user (Settings.System jbr_a11y_timeout_ms, 0 = off)
++        final android.app.Application app = android.app.ActivityThread.currentApplication();
++        if ((uiContentFlags & 7) == 0 || app == null) return originalTimeout;
++        return Math.max(originalTimeout,
++                android.provider.Settings.System.getInt(app.getContentResolver(), "jbr_a11y_timeout_ms", 0));
+     }
+ 
+     /**
+diff --git a/core/java/android/view/inputmethod/InputMethodManager.java b/core/java/android/view/inputmethod/InputMethodManager.java
+index fd6d255d..14f4603f 100644
+--- a/core/java/android/view/inputmethod/InputMethodManager.java
++++ b/core/java/android/view/inputmethod/InputMethodManager.java
+@@ -2009,12 +2009,20 @@ public final class InputMethodManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void dispatchKeyEventFromInputMethod(android.view.View p0, android.view.KeyEvent p1) {  }
++    public void dispatchKeyEventFromInputMethod(android.view.View p0, android.view.KeyEvent p1) {
++        synchronized (mH) {   // jbr [compat API 24]: as Android 10
++            android.view.ViewRootImpl root = p0 != null ? p0.getViewRootImpl() : null;
++            if (root == null && mServedView != null) root = mServedView.getViewRootImpl();
++            if (root != null) root.dispatchKeyFromIme(p1);
++        }
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean shouldOfferSwitchingToNextInputMethod(android.os.IBinder p0) { return false; }
++    public boolean shouldOfferSwitchingToNextInputMethod(android.os.IBinder p0) {
++        return getEnabledInputMethodList().size() > 1;   // jbr [compat API 21]
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/widget/Editor.java b/core/java/android/widget/Editor.java
+index f3280d7b..a7f06428 100644
+--- a/core/java/android/widget/Editor.java
++++ b/core/java/android/widget/Editor.java
+@@ -1514,7 +1514,11 @@ public class Editor {
+         // immediately hide the newly created action bar and would be visually distracting.
+         if (!willExtract) {
+             ActionMode.Callback actionModeCallback = new SelectionActionModeCallback();
+-            mSelectionActionMode = mTextView.startActionMode(actionModeCallback);
++            // jbr [compat API 23]: opt-in floating bar instead of the contextual action bar
++            mSelectionActionMode = android.provider.Settings.System.getInt(
++                    mTextView.getContext().getContentResolver(), "jbr_floating_text_toolbar", 0) == 1
++                    ? JbrFloatingToolbar.start(mTextView, actionModeCallback)
++                    : mTextView.startActionMode(actionModeCallback);
+         }
+ 
+         final boolean selectionStarted = mSelectionActionMode != null || willExtract;
+diff --git a/core/java/android/widget/JbrFloatingToolbar.java b/core/java/android/widget/JbrFloatingToolbar.java
+new file mode 100644
+index 00000000..acbe01a3
+--- /dev/null
++++ b/core/java/android/widget/JbrFloatingToolbar.java
+@@ -0,0 +1,200 @@
++package android.widget;
++
++import android.content.Context;
++import android.text.Layout;
++import android.view.ActionMode;
++import android.view.Gravity;
++import android.view.Menu;
++import android.view.MenuInflater;
++import android.view.MenuItem;
++import android.view.View;
++import android.view.ViewGroup;
++import android.view.ViewTreeObserver;
++
++import com.android.internal.view.menu.MenuBuilder;
++
++/**
++ * jbr [compat API 23]: the text selection actions in a small bar next to the selection instead of the action bar
++ * (Settings.System jbr_floating_text_toolbar, default off). Only Editor makes one. The buttons scroll sideways when
++ * they do not fit.
++ */
++class JbrFloatingToolbar extends ActionMode implements MenuBuilder.Callback, ViewTreeObserver.OnPreDrawListener,
++        View.OnClickListener {
++    private final TextView mTarget;
++    private final ActionMode.Callback mCallback;
++    private final MenuBuilder mMenu;
++    private final LinearLayout mItems;
++    private final HorizontalScrollView mContent;
++    private final PopupWindow mPopup;
++    private final int[] mLocation = new int[2];
++    private CharSequence mTitle;
++    private CharSequence mSubtitle;
++    private View mCustomView;
++    private long mHiddenUntil;
++    private boolean mFinished;
++    private int mX;
++    private int mY;
++
++    /** Null when the callback refuses, as with startActionMode. */
++    static ActionMode start(TextView target, ActionMode.Callback callback) {
++        JbrFloatingToolbar toolbar = new JbrFloatingToolbar(target, callback);
++        if (!callback.onCreateActionMode(toolbar, toolbar.mMenu)) return null;
++        toolbar.invalidate();
++        target.getViewTreeObserver().addOnPreDrawListener(toolbar);
++        target.invalidate();
++        return toolbar;
++    }
++
++    private JbrFloatingToolbar(TextView target, ActionMode.Callback callback) {
++        mTarget = target;
++        mCallback = callback;
++        Context context = target.getContext();
++        mMenu = new MenuBuilder(context);
++        mMenu.setCallback(this);
++        mItems = new LinearLayout(context);
++        mContent = new HorizontalScrollView(context);
++        mContent.setBackgroundColor(0xf0222222);
++        mContent.addView(mItems);
++        mPopup = new PopupWindow(context);
++        mPopup.setBackgroundDrawable(null);
++        mPopup.setContentView(mContent);
++        mPopup.setWidth(ViewGroup.LayoutParams.WRAP_CONTENT);
++        mPopup.setHeight(ViewGroup.LayoutParams.WRAP_CONTENT);
++        mPopup.setInputMethodMode(PopupWindow.INPUT_METHOD_NOT_NEEDED);
++    }
++
++    @Override
++    public void invalidate() {
++        if (mFinished) return;
++        mCallback.onPrepareActionMode(this, mMenu);
++        mItems.removeAllViews();
++        Context context = mTarget.getContext();
++        float density = context.getResources().getDisplayMetrics().density;
++        for (int i = 0; i < mMenu.size(); i++) {
++            MenuItem item = mMenu.getItem(i);
++            if (!item.isVisible() || !item.isEnabled()) continue;
++            TextView button = new TextView(context);
++            CharSequence title = item.getTitle();
++            if (title != null && title.length() > 0) {
++                button.setText(title);
++            } else {
++                button.setCompoundDrawablesWithIntrinsicBounds(item.getIcon(), null, null, null);
++            }
++            button.setTextColor(0xffffffff);
++            button.setTextSize(14);
++            button.setAllCaps(true);
++            button.setSingleLine(true);
++            button.setGravity(Gravity.CENTER);
++            button.setMinHeight((int) (44 * density));
++            button.setPadding((int) (12 * density), 0, (int) (12 * density), 0);
++            button.setBackgroundResource(android.R.drawable.list_selector_background);
++            button.setTag(item);
++            button.setOnClickListener(this);
++            mItems.addView(button);
++        }
++    }
++
++    public void onClick(View v) {
++        mMenu.performItemAction((MenuItem) v.getTag(), 0);
++    }
++
++    public boolean onMenuItemSelected(MenuBuilder menu, MenuItem item) {
++        return mCallback.onActionItemClicked(this, item);
++    }
++
++    public void onMenuModeChange(MenuBuilder menu) {
++    }
++
++    /** Keeps the bar above the start of the selection, or below its end when there is no room. */
++    public boolean onPreDraw() {
++        Layout layout = mTarget.getLayout();
++        if (mFinished || layout == null || mTarget.getWindowToken() == null) return true;
++        if (android.os.SystemClock.uptimeMillis() < mHiddenUntil) {
++            mPopup.dismiss();
++            return true;
++        }
++        int start = Math.max(0, Math.min(mTarget.getSelectionStart(), mTarget.getSelectionEnd()));
++        int end = Math.max(0, Math.max(mTarget.getSelectionStart(), mTarget.getSelectionEnd()));
++        int firstLine = layout.getLineForOffset(start);
++        int shift = mTarget.getTotalPaddingTop() - mTarget.getScrollY();
++        mTarget.getLocationOnScreen(mLocation);
++        int width = mTarget.getResources().getDisplayMetrics().widthPixels;
++        mContent.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.AT_MOST),
++                View.MeasureSpec.UNSPECIFIED);
++        int barWidth = mContent.getMeasuredWidth();
++        int barHeight = mContent.getMeasuredHeight();
++        int x = mLocation[0] + mTarget.getTotalPaddingLeft() - mTarget.getScrollX()
++                + (int) layout.getPrimaryHorizontal(start) - barWidth / 2;
++        x = Math.max(0, Math.min(x, width - barWidth));
++        int y = mLocation[1] + shift + layout.getLineTop(firstLine) - barHeight;
++        if (y < barHeight) {
++            // under the selection, leaving room for the drag handles
++            y = mLocation[1] + shift + layout.getLineBottom(layout.getLineForOffset(end)) + barHeight;
++        }
++        if (!mPopup.isShowing()) {
++            mPopup.showAtLocation(mTarget, Gravity.NO_GRAVITY, x, y);
++        } else if (x != mX || y != mY) {
++            mPopup.update(x, y, -1, -1);
++        }
++        mX = x;
++        mY = y;
++        return true;
++    }
++
++    @Override
++    public void hide(long duration) {
++        if (duration < 0) duration = 3000;
++        mHiddenUntil = android.os.SystemClock.uptimeMillis() + duration;
++        mPopup.dismiss();
++        mTarget.postInvalidateDelayed(duration + 20);
++    }
++
++    @Override
++    public void finish() {
++        if (mFinished) return;
++        mFinished = true;
++        mTarget.getViewTreeObserver().removeOnPreDrawListener(this);
++        mPopup.dismiss();
++        mCallback.onDestroyActionMode(this);
++    }
++
++    public void setTitle(CharSequence title) {
++        mTitle = title;
++    }
++
++    public void setTitle(int resId) {
++        mTitle = mTarget.getResources().getText(resId);
++    }
++
++    public void setSubtitle(CharSequence subtitle) {
++        mSubtitle = subtitle;
++    }
++
++    public void setSubtitle(int resId) {
++        mSubtitle = mTarget.getResources().getText(resId);
++    }
++
++    public void setCustomView(View view) {
++        mCustomView = view;   // there is no title area to put it in
++    }
++
++    public Menu getMenu() {
++        return mMenu;
++    }
++
++    public CharSequence getTitle() {
++        return mTitle;
++    }
++
++    public CharSequence getSubtitle() {
++        return mSubtitle;
++    }
++
++    public View getCustomView() {
++        return mCustomView;
++    }
++
++    public MenuInflater getMenuInflater() {
++        return new MenuInflater(mTarget.getContext());
++    }
++}
+diff --git a/core/java/android/widget/RemoteViews.java b/core/java/android/widget/RemoteViews.java
+index 25ec4601..a3e4947f 100644
+--- a/core/java/android/widget/RemoteViews.java
++++ b/core/java/android/widget/RemoteViews.java
+@@ -2505,12 +2505,12 @@ public class RemoteViews implements Parcelable, Filter {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setAccessibilityTraversalAfter(int p0, int p1) {  }
++    public void setAccessibilityTraversalAfter(int p0, int p1) { setInt(p0, "setAccessibilityTraversalAfter", p1); }   // jbr [compat API 22]
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setAccessibilityTraversalBefore(int p0, int p1) {  }
++    public void setAccessibilityTraversalBefore(int p0, int p1) { setInt(p0, "setAccessibilityTraversalBefore", p1); }   // jbr [compat API 22]
+     /**
+      * jbr [compat]: as Android 10, sets the chronometer's count-down flag through a reflective boolean action.
+      * @hide
+diff --git a/jbr-compat-classes.list b/jbr-compat-classes.list
+index e38770ae..7aa061bd 100644
+--- a/jbr-compat-classes.list
++++ b/jbr-compat-classes.list
+@@ -1386,6 +1386,7 @@ android/service/notification/ZenPolicy$*.class
+ android/service/notification/ZenPolicy.class
+ android/service/quicksettings/Tile$*.class
+ android/service/quicksettings/Tile.class
++android/service/quicksettings/TileService$*.class
+ android/service/quicksettings/TileService.class
+ android/service/restrictions/RestrictionsReceiver$*.class
+ android/service/restrictions/RestrictionsReceiver.class
+diff --git a/packages/SystemUI/AndroidManifest.xml b/packages/SystemUI/AndroidManifest.xml
+index b6113990..04211b10 100644
+--- a/packages/SystemUI/AndroidManifest.xml
++++ b/packages/SystemUI/AndroidManifest.xml
+@@ -4,6 +4,11 @@
+         coreApp="true">
+ 
+     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
++
++    <!-- jbr [compat API 24]: only SystemUI may bind third party Quick Settings tile services -->
++    <permission android:name="android.permission.BIND_QUICK_SETTINGS_TILE"
++        android:protectionLevel="signature" />
++    <uses-permission android:name="android.permission.BIND_QUICK_SETTINGS_TILE" />
+     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
+     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
+     <uses-permission android:name="android.permission.ACCESS_ALL_EXTERNAL_STORAGE" />
+@@ -147,6 +152,31 @@
+             </intent-filter>
+         </receiver>
+ 
++        <!-- jbr [compat API 24]: reply box for notification actions with a RemoteInput -->
++        <activity android:name=".JbrReplyActivity"
++            android:exported="false"
++            android:theme="@*android:style/Theme.Holo.Dialog"
++            android:configChanges="orientation|screenSize|keyboardHidden|keyboard"
++            android:taskAffinity="com.android.systemui.reply"
++            android:finishOnCloseSystemDialogs="true"
++            android:excludeFromRecents="true" />
++
++        <!-- jbr [compat API 24]: third party Quick Settings tile chooser, opened by Settings -->
++        <activity android:name=".statusbar.phone.JbrTileChooser"
++            android:exported="true"
++            android:permission="android.permission.WRITE_SECURE_SETTINGS"
++            android:theme="@*android:style/Theme.Holo.Dialog.NoActionBar"
++            android:taskAffinity="com.android.systemui.tiles"
++            android:excludeFromRecents="true" />
++
++        <!-- jbr [compat API 26]: accessibility volume key shortcut chooser, opened by Settings -->
++        <activity android:name=".JbrShortcutChooser"
++            android:exported="true"
++            android:permission="android.permission.WRITE_SECURE_SETTINGS"
++            android:theme="@*android:style/Theme.Holo.Dialog.NoActionBar"
++            android:taskAffinity="com.android.systemui.shortcut"
++            android:excludeFromRecents="true" />
++
+         <!-- started from UsbDeviceSettingsManager -->
+         <activity android:name=".usb.UsbConfirmActivity"
+             android:exported="true"
+diff --git a/packages/SystemUI/res/values/ids.xml b/packages/SystemUI/res/values/ids.xml
+index 2cc34463..dd595282 100644
+--- a/packages/SystemUI/res/values/ids.xml
++++ b/packages/SystemUI/res/values/ids.xml
+@@ -17,6 +17,8 @@
+ 
+ <resources>
+     <item type="id" name="expandable_tag" />
++    <!-- jbr [compat API 24]: "+N" chip of a grouped notification -->
++    <item type="id" name="jbr_group_chip" />
+     <item type="id" name="user_expanded_tag" />
+     <item type="id" name="user_lock_tag" />
+     <item type="id" name="status_bar_cling_stub" />
+diff --git a/packages/SystemUI/res/values/strings.xml b/packages/SystemUI/res/values/strings.xml
+index 9ac616ae..0cca0786 100644
+--- a/packages/SystemUI/res/values/strings.xml
++++ b/packages/SystemUI/res/values/strings.xml
+@@ -551,4 +551,21 @@
+     <string name="jbr_notification_snooze_15">Snooze 15 minutes</string>
+     <string name="jbr_notification_snooze_60">Snooze 1 hour</string>
+     <string name="jbr_notification_snooze_120">Snooze 2 hours</string>
++
++    <!-- jbr [compat API 24]: reply from a notification -->
++    <string name="jbr_reply">Reply</string>
++    <string name="jbr_reply_send">Send</string>
++    <string name="jbr_reply_locked">Unlock the phone to reply</string>
++    <string name="jbr_reply_failed">Could not send the reply</string>
++
++    <!-- jbr [compat API 24]: third party Quick Settings tiles -->
++    <string name="jbr_tiles_title">App tiles</string>
++
++    <!-- jbr [compat API 24/29]: notification groups and the silent section -->
++    <string name="jbr_shortcut_title">Volume keys shortcut</string>
++    <string name="jbr_shortcut_off">Off</string>
++    <string name="jbr_silent_header">Silent</string>
++    <string name="jbr_group_show">Show %d more</string>
++    <string name="jbr_group_hide">Hide %d</string>
++    <string name="jbr_tiles_none">No installed app offers a Quick Settings tile.</string>
+ </resources>
+diff --git a/packages/SystemUI/src/com/android/systemui/JbrHeadsUp.java b/packages/SystemUI/src/com/android/systemui/JbrHeadsUp.java
+index 951262ad..712b7880 100644
+--- a/packages/SystemUI/src/com/android/systemui/JbrHeadsUp.java
++++ b/packages/SystemUI/src/com/android/systemui/JbrHeadsUp.java
+@@ -51,6 +51,11 @@ public class JbrHeadsUp extends SystemUI {
+     public static final String KEY = "jbr_headsup";
+     private static final long AUTO_HIDE_MS = 5000L;
+ 
++    private long jbrAutoHideMillis() {   // jbr [compat API 29]: the user's accessibility timeout, when longer
++        return Math.max(AUTO_HIDE_MS, android.provider.Settings.System.getInt(
++                mContext.getContentResolver(), "jbr_a11y_timeout_ms", 0));
++    }
++
+     private static JbrHeadsUp sInstance;
+     private static IStatusBarService sBarService;
+ 
+@@ -254,7 +259,7 @@ public class JbrHeadsUp extends SystemUI {
+         }
+ 
+         mHandler.removeCallbacks(mAutoHide);
+-        mHandler.postDelayed(mAutoHide, AUTO_HIDE_MS);
++        mHandler.postDelayed(mAutoHide, jbrAutoHideMillis());
+     }
+ 
+     private void attachTouchHandler(final View card, final StatusBarNotification sbn) {
+@@ -313,7 +318,7 @@ public class JbrHeadsUp extends SystemUI {
+                             card.setTranslationX(0f);
+                             card.setTranslationY(0f);
+                             card.setAlpha(1.0f);
+-                            mHandler.postDelayed(mAutoHide, AUTO_HIDE_MS);
++                            mHandler.postDelayed(mAutoHide, jbrAutoHideMillis());
+                         }
+                         return true;
+                     }
+@@ -321,7 +326,7 @@ public class JbrHeadsUp extends SystemUI {
+                         card.setTranslationX(0f);
+                         card.setTranslationY(0f);
+                         card.setAlpha(1.0f);
+-                        mHandler.postDelayed(mAutoHide, AUTO_HIDE_MS);
++                        mHandler.postDelayed(mAutoHide, jbrAutoHideMillis());
+                         return true;
+                 }
+                 return false;
+diff --git a/packages/SystemUI/src/com/android/systemui/JbrReplyActivity.java b/packages/SystemUI/src/com/android/systemui/JbrReplyActivity.java
+new file mode 100644
+index 00000000..e4bb2795
+--- /dev/null
++++ b/packages/SystemUI/src/com/android/systemui/JbrReplyActivity.java
+@@ -0,0 +1,196 @@
++package com.android.systemui;
++
++import android.app.Activity;
++import android.app.ActivityManagerNative;
++import android.app.KeyguardManager;
++import android.app.Notification;
++import android.app.PendingIntent;
++import android.app.RemoteInput;
++import android.content.Context;
++import android.content.Intent;
++import android.os.Bundle;
++import android.os.Parcelable;
++import android.os.RemoteException;
++import android.text.InputType;
++import android.util.SparseArray;
++import android.view.Gravity;
++import android.view.KeyEvent;
++import android.view.View;
++import android.view.WindowManager;
++import android.view.inputmethod.EditorInfo;
++import android.widget.Button;
++import android.widget.EditText;
++import android.widget.LinearLayout;
++import android.widget.TextView;
++import android.widget.Toast;
++
++import java.util.ArrayList;
++
++/**
++ * jbr [compat API 24]: reply from a notification action that carries a RemoteInput. A dialog activity rather than a
++ * field in the shade: on 4.2 the shade window is above the keyboard. Appears only where an app supplied a RemoteInput.
++ */
++public class JbrReplyActivity extends Activity {
++    private static final String EXTRA_INTENT = "intent";
++    private static final String EXTRA_INPUTS = "inputs";
++
++    private PendingIntent mIntent;
++    private RemoteInput[] mInputs;
++    private RemoteInput mInput;
++    private EditText mText;
++
++    /**
++     * Returns true when the click belongs to a reply action and has been dealt with here.
++     */
++    public static boolean intercept(Context context, Notification n, PendingIntent clicked) {
++        if (n.actions == null) return false;
++        for (int i = 0; i < n.actions.length; i++) {
++            Notification.Action action = n.actions[i];
++            if (action == null || !clicked.equals(action.actionIntent)) continue;
++            RemoteInput[] inputs = action.getRemoteInputs();
++            if (inputs == null) inputs = supportInputs(n, i);
++            if (inputs == null || pick(inputs) == null) continue;
++            KeyguardManager km = (KeyguardManager) context.getSystemService(Context.KEYGUARD_SERVICE);
++            if (km.isKeyguardLocked() && km.isKeyguardSecure()) {
++                Toast.makeText(context, R.string.jbr_reply_locked, Toast.LENGTH_SHORT).show();
++                return true;
++            }
++            Intent reply = new Intent(context, JbrReplyActivity.class)
++                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP)
++                    .putExtra(EXTRA_INTENT, clicked)
++                    .putExtra(EXTRA_INPUTS, inputs);
++            try {
++                // the home key blocks background activity starts for a few seconds otherwise
++                ActivityManagerNative.getDefault().resumeAppSwitches();
++                ActivityManagerNative.getDefault().dismissKeyguardOnNextActivity();
++            } catch (RemoteException e) {
++            }
++            context.startActivity(reply);
++            return true;
++        }
++        return false;
++    }
++
++    /** Apps that believe they run on 4.2 put the inputs where the support library does. */
++    private static RemoteInput[] supportInputs(Notification n, int index) {
++        try {
++            SparseArray<Parcelable> all = n.extras == null ? null
++                    : n.extras.<Parcelable>getSparseParcelableArray("android.support.actionExtras");
++            Bundle action = all == null ? null : (Bundle) all.get(index);
++            Parcelable[] raw = action == null ? null : action.getParcelableArray("android.support.remoteInputs");
++            if (raw == null) return null;
++            ArrayList<RemoteInput> list = new ArrayList<RemoteInput>();
++            for (Parcelable p : raw) {
++                Bundle b = (Bundle) p;
++                String key = b.getString("resultKey");
++                if (key == null) continue;
++                list.add(new RemoteInput.Builder(key)
++                        .setLabel(b.getCharSequence("label"))
++                        .setChoices(b.getCharSequenceArray("choices"))
++                        .setAllowFreeFormInput(b.getBoolean("allowFreeFormInput", true))
++                        .build());
++            }
++            return list.isEmpty() ? null : list.toArray(new RemoteInput[list.size()]);
++        } catch (RuntimeException e) {   // another app's data
++            return null;
++        }
++    }
++
++    /** The first input a person can answer: free text or a fixed choice. */
++    private static RemoteInput pick(RemoteInput[] inputs) {
++        for (RemoteInput input : inputs) {
++            if (input != null && (input.getAllowFreeFormInput()
++                    || input.getChoices() != null && input.getChoices().length > 0)) {
++                return input;
++            }
++        }
++        return null;
++    }
++
++    @Override
++    protected void onCreate(Bundle state) {
++        super.onCreate(state);
++        mIntent = getIntent().getParcelableExtra(EXTRA_INTENT);
++        Parcelable[] raw = getIntent().getParcelableArrayExtra(EXTRA_INPUTS);
++        if (mIntent == null || raw == null) {
++            finish();
++            return;
++        }
++        mInputs = new RemoteInput[raw.length];
++        for (int i = 0; i < raw.length; i++) mInputs[i] = (RemoteInput) raw[i];
++        mInput = pick(mInputs);
++        if (mInput == null) {
++            finish();
++            return;
++        }
++        CharSequence label = mInput.getLabel();
++        setTitle(label != null ? label : getString(R.string.jbr_reply));
++
++        LinearLayout root = new LinearLayout(this);
++        root.setOrientation(LinearLayout.VERTICAL);
++        CharSequence[] choices = mInput.getChoices();
++        if (choices != null) {
++            for (final CharSequence choice : choices) {
++                if (choice == null) continue;
++                Button b = new Button(this);
++                b.setText(choice);
++                b.setOnClickListener(new View.OnClickListener() {
++                    public void onClick(View v) {
++                        send(choice);
++                    }
++                });
++                root.addView(b);
++            }
++        }
++        if (mInput.getAllowFreeFormInput()) {
++            LinearLayout row = new LinearLayout(this);
++            row.setGravity(Gravity.BOTTOM);
++            mText = new EditText(this);
++            mText.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
++                    | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT);
++            mText.setImeOptions(EditorInfo.IME_ACTION_SEND);
++            mText.setOnEditorActionListener(new TextView.OnEditorActionListener() {
++                public boolean onEditorAction(TextView v, int actionId, KeyEvent event) {
++                    send(mText.getText());
++                    return true;
++                }
++            });
++            row.addView(mText, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
++            Button send = new Button(this);
++            send.setText(R.string.jbr_reply_send);
++            send.setOnClickListener(new View.OnClickListener() {
++                public void onClick(View v) {
++                    send(mText.getText());
++                }
++            });
++            row.addView(send);
++            root.addView(row);
++            getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE
++                    | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
++        }
++        setContentView(root);
++        getWindow().setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT);
++    }
++
++    private void send(CharSequence text) {
++        if (text == null || text.toString().trim().length() == 0) return;
++        Bundle results = new Bundle();
++        results.putCharSequence(mInput.getResultKey(), text.toString());
++        Intent fill = new Intent().addFlags(Intent.FLAG_RECEIVER_FOREGROUND);
++        RemoteInput.addResultsToIntent(mInputs, fill, results);
++        try {
++            if (mIntent.isActivity()) ActivityManagerNative.getDefault().resumeAppSwitches();
++            mIntent.send(this, 0, fill);
++        } catch (RemoteException e) {
++        } catch (PendingIntent.CanceledException e) {
++            Toast.makeText(this, R.string.jbr_reply_failed, Toast.LENGTH_SHORT).show();
++        }
++        finish();
++    }
++
++    @Override
++    protected void onStop() {
++        super.onStop();
++        finish();   // never comes back over another app or the lock screen
++    }
++}
+diff --git a/packages/SystemUI/src/com/android/systemui/JbrShortcutChooser.java b/packages/SystemUI/src/com/android/systemui/JbrShortcutChooser.java
+new file mode 100644
+index 00000000..2cfa13ee
+--- /dev/null
++++ b/packages/SystemUI/src/com/android/systemui/JbrShortcutChooser.java
+@@ -0,0 +1,54 @@
++package com.android.systemui;
++
++import android.app.Activity;
++import android.app.AlertDialog;
++import android.content.ComponentName;
++import android.content.DialogInterface;
++import android.content.Intent;
++import android.content.pm.PackageManager;
++import android.content.pm.ResolveInfo;
++import android.os.Bundle;
++import android.provider.Settings;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/** jbr [compat API 26]: the accessibility service that both volume keys (held 3 s) turn on and off. */
++public class JbrShortcutChooser extends Activity {
++    private static final String KEY = "jbr_a11y_shortcut_service";
++
++    @Override
++    protected void onCreate(Bundle state) {
++        super.onCreate(state);
++        PackageManager pm = getPackageManager();
++        final List<String> ids = new ArrayList<String>();
++        List<CharSequence> labels = new ArrayList<CharSequence>();
++        ids.add("");
++        labels.add(getString(R.string.jbr_shortcut_off));
++        for (ResolveInfo info : pm.queryIntentServices(
++                new Intent("android.accessibilityservice.AccessibilityService"), 0)) {
++            if (!android.Manifest.permission.BIND_ACCESSIBILITY_SERVICE.equals(info.serviceInfo.permission)) continue;
++            ids.add(new ComponentName(info.serviceInfo.packageName, info.serviceInfo.name).flattenToString());
++            labels.add(info.loadLabel(pm));
++        }
++        String current = Settings.Global.getString(getContentResolver(), KEY);
++        int checked = Math.max(0, ids.indexOf(current == null ? "" : current));
++        AlertDialog dialog = new AlertDialog.Builder(this)
++                .setTitle(R.string.jbr_shortcut_title)
++                .setSingleChoiceItems(labels.toArray(new CharSequence[labels.size()]), checked,
++                        new DialogInterface.OnClickListener() {
++                            public void onClick(DialogInterface d, int which) {
++                                Settings.Global.putString(getContentResolver(), KEY, ids.get(which));
++                                d.dismiss();
++                            }
++                        })
++                .setNegativeButton(android.R.string.cancel, null)
++                .create();
++        dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
++            public void onDismiss(DialogInterface d) {
++                finish();
++            }
++        });
++        dialog.show();
++    }
++}
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/BaseStatusBar.java b/packages/SystemUI/src/com/android/systemui/statusbar/BaseStatusBar.java
+index 1c46eb22..cfedb73b 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/BaseStatusBar.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/BaseStatusBar.java
+@@ -176,6 +176,14 @@ public abstract class BaseStatusBar extends SystemUI implements
+             if (DEBUG) {
+                 Slog.v(TAG, "Notification click handler invoked for intent: " + pendingIntent);
+             }
++            // jbr [compat API 24]: an action with a RemoteInput opens a reply box
++            final NotificationData.Entry jbrEntry = jbrEntryOf(view);
++            if (jbrEntry != null && com.android.systemui.JbrReplyActivity.intercept(
++                    mContext, jbrEntry.notification.notification, pendingIntent)) {
++                animateCollapsePanels(CommandQueue.FLAG_EXCLUDE_NONE);
++                visibilityChanged(false);
++                return true;
++            }
+             final boolean isActivity = pendingIntent.isActivity();
+             if (isActivity) {
+                 try {
+@@ -303,7 +311,7 @@ public abstract class BaseStatusBar extends SystemUI implements
+                 || thisUserId == notificationUserId;
+     }
+ 
+-    protected View updateNotificationVetoButton(View row, StatusBarNotification n) {
++    protected View updateNotificationVetoButton(View row, final StatusBarNotification n) {
+         View vetoButton = row.findViewById(R.id.veto);
+         if (n.isClearable()) {
+             final String _pkg = n.pkg;
+@@ -314,6 +322,7 @@ public abstract class BaseStatusBar extends SystemUI implements
+                         // Accessibility feedback
+                         v.announceForAccessibility(
+                                 mContext.getString(R.string.accessibility_notification_dismissed));
++                        jbrNotificationDismissed(n);   // jbr
+                         try {
+                             mBarService.onNotificationClear(_pkg, _tag, _id);
+ 
+@@ -440,6 +449,18 @@ public abstract class BaseStatusBar extends SystemUI implements
+         menu.findItem(R.id.jbr_snooze_120_item).setVisible(snooze);
+     }
+ 
++    protected void jbrNotificationDismissed(StatusBarNotification sbn) {
++    }
++
++    private NotificationData.Entry jbrEntryOf(View child) {
++        for (Object v = child; v instanceof View; v = ((View) v).getParent()) {
++            for (int i = 0; i < mNotificationData.size(); i++) {
++                if (mNotificationData.get(i).row == v) return mNotificationData.get(i);
++            }
++        }
++        return null;
++    }
++
+     private IBinder jbrKeyOf(View row) {
+         for (int i = 0; i < mNotificationData.size(); i++) {
+             final NotificationData.Entry entry = mNotificationData.get(i);
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/JbrCustomTiles.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/JbrCustomTiles.java
+new file mode 100644
+index 00000000..53c5fde8
+--- /dev/null
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/JbrCustomTiles.java
+@@ -0,0 +1,444 @@
++package com.android.systemui.statusbar.phone;
++
++import android.app.ActivityManagerNative;
++import android.app.PendingIntent;
++import android.content.BroadcastReceiver;
++import android.content.ComponentName;
++import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
++import android.content.ServiceConnection;
++import android.content.pm.PackageManager;
++import android.content.pm.ResolveInfo;
++import android.content.pm.ServiceInfo;
++import android.graphics.PorterDuff;
++import android.graphics.drawable.Drawable;
++import android.graphics.drawable.Icon;
++import android.os.Handler;
++import android.os.IBinder;
++import android.os.Message;
++import android.os.Messenger;
++import android.os.RemoteException;
++import android.provider.Settings;
++import android.service.quicksettings.Tile;
++import android.service.quicksettings.TileService;
++import android.text.TextUtils;
++import android.util.Log;
++import android.util.TypedValue;
++import android.view.Gravity;
++import android.view.LayoutInflater;
++import android.view.View;
++import android.view.ViewGroup;
++import android.widget.FrameLayout;
++import android.widget.TextView;
++
++import com.android.systemui.R;
++
++import java.util.ArrayList;
++import java.util.Iterator;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++
++/**
++ * jbr [compat API 24]: host for third party Quick Settings tiles listed in Settings.Global "jbr_qs_custom_tiles"
++ * (flattened component names). A service is bound only while its tile is on screen, or briefly for a click, an
++ * add/remove notice or requestListeningState. With an empty list nothing is created or registered.
++ */
++class JbrCustomTiles {
++    static final String KEY = "jbr_qs_custom_tiles";
++    static final String PERMISSION = "android.permission.BIND_QUICK_SETTINGS_TILE";
++    private static final String TAG = "JbrCustomTiles";
++    private static final long LINGER = 2000;
++    private static final long REQUESTED = 5000;
++
++    private final Context mContext;
++    private final PhoneStatusBar mBar;
++    private final ViewGroup mParent;
++    private final Handler mHandler = new Handler();
++    private final Map<ComponentName, Host> mHosts = new LinkedHashMap<ComponentName, Host>();
++    private BroadcastReceiver mReceiver;
++    private List<ComponentName> mListed;   // as last read; null until then, so SystemUI start "adds" nothing
++
++    JbrCustomTiles(Context context, PhoneStatusBar bar, ViewGroup parent) {
++        mContext = context;
++        mBar = bar;
++        mParent = parent;
++    }
++
++    /** The installed, exported tile services that only the system may bind. */
++    static List<ServiceInfo> available(Context context) {
++        List<ServiceInfo> result = new ArrayList<ServiceInfo>();
++        for (ResolveInfo info : context.getPackageManager().queryIntentServices(
++                new Intent(TileService.ACTION_QS_TILE), 0)) {
++            ServiceInfo service = info.serviceInfo;
++            if (service != null && service.exported && PERMISSION.equals(service.permission)) result.add(service);
++        }
++        return result;
++    }
++
++    /** Re-reads the list and puts the tiles after the built-in ones. */
++    void apply() {
++        String list = Settings.Global.getString(mContext.getContentResolver(), KEY);
++        List<ComponentName> wanted = new ArrayList<ComponentName>();
++        if (list != null) {
++            for (String name : list.split(",")) {
++                ComponentName component = ComponentName.unflattenFromString(name.trim());
++                if (component != null && !wanted.contains(component)) wanted.add(component);
++            }
++        }
++        for (Iterator<Map.Entry<ComponentName, Host>> it = mHosts.entrySet().iterator(); it.hasNext();) {
++            Map.Entry<ComponentName, Host> entry = it.next();
++            if (!wanted.contains(entry.getKey())) {
++                mParent.removeView(entry.getValue().mView);
++                entry.getValue().remove();
++                it.remove();
++            }
++        }
++        for (ComponentName component : wanted) {
++            Host host = mHosts.get(component);
++            if (host == null) {
++                ServiceInfo info = find(component);
++                if (info == null) continue;   // uninstalled or disabled
++                host = new Host(component, info);
++                mHosts.put(component, host);
++                if (mListed != null && !mListed.contains(component)) host.added();
++            }
++            if (host.mView.getParent() == null) mParent.addView(host.mView);
++        }
++        mListed = wanted;
++        listen(!wanted.isEmpty());
++    }
++
++    private ServiceInfo find(ComponentName component) {
++        try {
++            ServiceInfo info = mContext.getPackageManager().getServiceInfo(component, 0);
++            return info.exported && PERMISSION.equals(info.permission) ? info : null;
++        } catch (PackageManager.NameNotFoundException e) {
++            return null;
++        }
++    }
++
++    /** Listening requests and package changes, only while a third party tile is listed. */
++    private void listen(boolean on) {
++        if (on == (mReceiver != null)) return;
++        if (!on) {
++            mContext.unregisterReceiver(mReceiver);
++            mReceiver = null;
++            return;
++        }
++        mReceiver = new BroadcastReceiver() {
++            @Override
++            public void onReceive(Context context, Intent intent) {
++                try {
++                    if (intent.getData() != null) {
++                        packageChanged(intent.getData().getSchemeSpecificPart());
++                        return;
++                    }
++                    ComponentName component = intent.getParcelableExtra(TileService.JBR_EXTRA_COMPONENT);
++                    PendingIntent caller = intent.getParcelableExtra(TileService.JBR_EXTRA_CALLER);
++                    Host host = component == null ? null : mHosts.get(component);
++                    if (host != null && caller != null
++                            && component.getPackageName().equals(caller.getCreatorPackage())) {
++                        host.hold(REQUESTED);
++                    }
++                } catch (RuntimeException e) {   // another app's extras
++                    Log.w(TAG, "bad broadcast", e);
++                }
++            }
++        };
++        mContext.registerReceiver(mReceiver, new IntentFilter(TileService.JBR_ACTION_REQUEST_LISTENING));
++        IntentFilter packages = new IntentFilter(Intent.ACTION_PACKAGE_ADDED);
++        packages.addAction(Intent.ACTION_PACKAGE_CHANGED);
++        packages.addAction(Intent.ACTION_PACKAGE_REMOVED);
++        packages.addDataScheme("package");
++        mContext.registerReceiver(mReceiver, packages);
++    }
++
++    /** Drops the tiles of a changed package and builds them again from what is installed now. */
++    private void packageChanged(String name) {
++        for (Iterator<Map.Entry<ComponentName, Host>> it = mHosts.entrySet().iterator(); it.hasNext();) {
++            Map.Entry<ComponentName, Host> entry = it.next();
++            if (entry.getKey().getPackageName().equals(name)) {
++                mParent.removeView(entry.getValue().mView);
++                entry.getValue().discard();
++                it.remove();
++            }
++        }
++        apply();
++    }
++
++    private class Host implements ServiceConnection {
++        private final ComponentName mComponent;
++        private final CharSequence mAppLabel;
++        private final Drawable mAppIcon;
++        final QuickSettingsTileView mView;
++        private final TextView mText;
++        private final Tile mTile = new Tile();   // label, icon and state survive unbinds
++        private Messenger mService;
++        private boolean mBound;
++        private boolean mListening;
++        private boolean mPendingAdded;
++        private boolean mPendingClick;
++        private boolean mRemoved;
++        private long mHoldUntil;
++
++        private final Messenger mIn = new Messenger(new Handler() {
++            @Override
++            public void handleMessage(Message msg) {
++                if (mRemoved) return;
++                if (msg.what == TileService.JBR_MSG_COLLAPSE) {
++                    mBar.animateCollapsePanels();
++                } else if (msg.what == TileService.JBR_MSG_UPDATE && msg.obj instanceof Tile) {
++                    Tile t = (Tile) msg.obj;
++                    mTile.setState(t.getState());
++                    mTile.setLabel(t.getLabel());
++                    mTile.setSubtitle(t.getSubtitle());
++                    mTile.setContentDescription(t.getContentDescription());
++                    mTile.setIcon(t.getIcon());
++                    render();
++                }
++            }
++        });
++
++        private final Runnable mUpdate = new Runnable() {
++            public void run() {
++                update();
++            }
++        };
++
++        Host(ComponentName component, ServiceInfo info) {
++            mComponent = component;
++            PackageManager pm = mContext.getPackageManager();
++            mAppLabel = info.loadLabel(pm);
++            mAppIcon = info.loadIcon(pm);
++            LayoutInflater inflater = LayoutInflater.from(mContext);
++            mView = (QuickSettingsTileView) inflater.inflate(R.layout.quick_settings_tile, mParent, false);
++            mText = new TextView(mContext) {
++                @Override
++                protected void onVisibilityChanged(View changed, int visibility) {
++                    super.onVisibilityChanged(changed, visibility);
++                    later();
++                }
++
++                @Override
++                protected void onAttachedToWindow() {
++                    super.onAttachedToWindow();
++                    later();
++                }
++
++                @Override
++                protected void onDetachedFromWindow() {
++                    super.onDetachedFromWindow();
++                    later();
++                }
++            };
++            // the values of TextAppearance.QuickSettings.TileView
++            float density = mContext.getResources().getDisplayMetrics().density;
++            mText.setPadding((int) (6 * density), 0, (int) (6 * density), (int) (2 * density));
++            mText.setCompoundDrawablePadding((int) (12 * density));
++            mText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12);
++            mText.setTextColor(0xffcccccc);
++            mText.setAllCaps(true);
++            mText.setSingleLine(true);
++            mText.setEllipsize(TextUtils.TruncateAt.END);
++            mText.setGravity(Gravity.CENTER);
++            mView.addView(mText, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT,
++                    FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
++            mView.setOnClickListener(new View.OnClickListener() {
++                public void onClick(View v) {
++                    click();
++                }
++            });
++            mView.setOnLongClickListener(new View.OnLongClickListener() {
++                public boolean onLongClick(View v) {
++                    return preferences();
++                }
++            });
++            mTile.setState(Tile.STATE_INACTIVE);
++            render();
++        }
++
++        private void later() {
++            mHandler.removeCallbacks(mUpdate);
++            mHandler.post(mUpdate);
++        }
++
++        private void render() {
++            CharSequence label = mTile.getLabel() != null ? mTile.getLabel() : mAppLabel;
++            Drawable icon = null;
++            Icon custom = mTile.getIcon();
++            // a uri would be opened with SystemUI's permissions
++            if (custom != null && custom.getType() != Icon.TYPE_URI
++                    && custom.getType() != Icon.TYPE_URI_ADAPTIVE_BITMAP) {
++                icon = custom.loadDrawable(mContext);
++            }
++            if (icon == null) icon = mAppIcon;
++            if (icon != null) {
++                icon = icon.mutate();
++                icon.setColorFilter(0xffffffff, PorterDuff.Mode.SRC_IN);
++                int state = mTile.getState();
++                icon.setAlpha(state == Tile.STATE_ACTIVE ? 255 : state == Tile.STATE_INACTIVE ? 130 : 60);
++                int size = (int) (32 * mContext.getResources().getDisplayMetrics().density);
++                icon.setBounds(0, 0, size, size);
++            }
++            mText.setCompoundDrawables(null, icon, null, null);
++            mText.setText(label);
++            CharSequence description = mTile.getContentDescription();
++            mView.setContentDescription(description != null ? description : label);
++        }
++
++        private boolean wanted() {
++            return mText.isShown() || android.os.SystemClock.uptimeMillis() < mHoldUntil;
++        }
++
++        /** Keeps the service around for a moment although the tile is off screen. */
++        void hold(long millis) {
++            mHoldUntil = Math.max(mHoldUntil, android.os.SystemClock.uptimeMillis() + millis);
++            update();
++            mHandler.postDelayed(mUpdate, millis + 50);
++        }
++
++        void added() {
++            mPendingAdded = true;
++            hold(LINGER);
++        }
++
++        /** Gone without telling the service. */
++        void discard() {
++            mRemoved = true;
++            mHandler.removeCallbacks(mUpdate);
++            unbind();
++        }
++
++        /** Taken off the list by the user. */
++        void remove() {
++            mRemoved = true;
++            mHandler.removeCallbacks(mUpdate);
++            if (mService == null) bind();
++            if (mService != null) send(TileService.JBR_MSG_REMOVED);   // else onServiceConnected sends it
++            unbindLater();
++        }
++
++        private void unbindLater() {
++            mHandler.postDelayed(new Runnable() {
++                public void run() {
++                    unbind();
++                }
++            }, REQUESTED);
++        }
++
++        private void update() {
++            if (mRemoved) return;
++            if (!wanted()) {
++                if (mListening) send(TileService.JBR_MSG_STOP);
++                mListening = false;
++                unbind();
++                return;
++            }
++            if (!mBound) {
++                bind();
++            } else if (mService != null) {
++                deliver();
++            }
++        }
++
++        private void bind() {
++            if (mBound) return;
++            try {
++                mBound = mContext.bindService(new Intent(TileService.ACTION_QS_TILE).setComponent(mComponent),
++                        this, Context.BIND_AUTO_CREATE);
++                if (!mBound) mContext.unbindService(this);
++            } catch (RuntimeException e) {
++                Log.w(TAG, "cannot bind " + mComponent, e);
++            }
++        }
++
++        private void unbind() {
++            if (!mBound) return;
++            mBound = false;
++            mService = null;
++            mListening = false;
++            mPendingClick = false;
++            try {
++                mContext.unbindService(this);
++            } catch (IllegalArgumentException e) {
++            }
++        }
++
++        private void deliver() {
++            if (mPendingAdded) {
++                mPendingAdded = false;
++                send(TileService.JBR_MSG_ADDED);
++            }
++            if (!mListening) {
++                mListening = true;
++                send(TileService.JBR_MSG_START);
++            }
++            if (mPendingClick) {
++                mPendingClick = false;
++                send(TileService.JBR_MSG_CLICK);
++                hold(LINGER);
++            }
++        }
++
++        private void send(int what) {
++            if (mService == null) return;
++            Message m = Message.obtain(null, what);
++            if (what == TileService.JBR_MSG_CONNECT) {
++                m.obj = mTile;
++                m.replyTo = mIn;
++            }
++            try {
++                mService.send(m);
++            } catch (RemoteException e) {
++                Log.w(TAG, "tile service gone: " + mComponent);
++            }
++        }
++
++        public void onServiceConnected(ComponentName name, IBinder binder) {
++            if (!mBound) return;
++            mService = new Messenger(binder);
++            mListening = false;
++            send(TileService.JBR_MSG_CONNECT);
++            if (mRemoved) {
++                send(TileService.JBR_MSG_REMOVED);
++                unbindLater();
++            } else {
++                update();
++            }
++        }
++
++        public void onServiceDisconnected(ComponentName name) {
++            mService = null;
++            mListening = false;
++        }
++
++        private void click() {
++            if (mTile.getState() == Tile.STATE_UNAVAILABLE) return;
++            try {
++                ActivityManagerNative.getDefault().resumeAppSwitches();
++            } catch (RemoteException e) {
++            }
++            mPendingClick = true;
++            hold(REQUESTED);   // a service that never answers is let go again
++        }
++
++        private boolean preferences() {
++            Intent intent = new Intent(TileService.ACTION_QS_TILE_PREFERENCES)
++                    .setPackage(mComponent.getPackageName())
++                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
++            ResolveInfo info = mContext.getPackageManager().resolveActivity(intent, 0);
++            if (info == null || !info.activityInfo.exported) return false;
++            intent.setClassName(info.activityInfo.packageName, info.activityInfo.name);
++            intent.putExtra("android.intent.extra.COMPONENT_NAME", mComponent);
++            try {
++                mContext.startActivity(intent);
++                mBar.animateCollapsePanels();
++            } catch (RuntimeException e) {
++                Log.w(TAG, "no tile settings for " + mComponent, e);
++            }
++            return true;
++        }
++    }
++}
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/JbrShadeSections.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/JbrShadeSections.java
+new file mode 100644
+index 00000000..4627c908
+--- /dev/null
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/JbrShadeSections.java
+@@ -0,0 +1,207 @@
++package com.android.systemui.statusbar.phone;
++
++import android.animation.LayoutTransition;
++import android.app.Notification;
++import android.app.NotificationManager;
++import android.content.Context;
++import android.os.RemoteException;
++import android.provider.Settings;
++import android.view.Gravity;
++import android.view.View;
++import android.view.ViewGroup;
++import android.widget.FrameLayout;
++import android.widget.TextView;
++
++import com.android.internal.statusbar.IStatusBarService;
++import com.android.internal.statusbar.StatusBarNotification;
++import com.android.systemui.R;
++import com.android.systemui.statusbar.NotificationData;
++
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.List;
++
++/**
++ * jbr [compat API 24/29]: order of the shade rows. jbr_notification_groups folds the children of a group under its
++ * summary (the "+N" chip opens them); jbr_silent_section puts silent notifications last under a header. Both off: the
++ * list is returned as it came.
++ */
++class JbrShadeSections {
++    static final String GROUPS = "jbr_notification_groups";
++    static final String SILENT = "jbr_silent_section";
++
++    private final Context mContext;
++    private final Runnable mRefresh;
++    private final HashSet<String> mOpen = new HashSet<String>();
++    private TextView mHeader;
++    private boolean mDecorated;   // rows carry a chip or an indent that must be taken off again
++
++    JbrShadeSections(Context context, Runnable refresh) {
++        mContext = context;
++        mRefresh = refresh;
++    }
++
++    private boolean on(String key) {
++        return Settings.System.getInt(mContext.getContentResolver(), key, 0) == 1;
++    }
++
++    /** Extras come from the app: a class of its own in there makes the whole bundle unreadable here. */
++    private static Object extra(Notification n, String key) {
++        try {
++            return n.extras == null ? null : n.extras.get(key);
++        } catch (RuntimeException e) {
++            return null;
++        }
++    }
++
++    private static boolean isSummary(Notification n) {
++        return (n.flags & Notification.FLAG_GROUP_SUMMARY) != 0
++                || Boolean.TRUE.equals(extra(n, "android.support.isGroupSummary"));
++    }
++
++    private static String groupKey(StatusBarNotification sbn) {
++        Object group = extra(sbn.notification, "jbr.group");   // Notification.getGroup()
++        if (group == null) group = extra(sbn.notification, "android.support.groupKey");
++        return group == null ? null : sbn.pkg + '|' + sbn.getUserId() + '|' + group;
++    }
++
++    private static boolean silent(NotificationData.Entry entry) {
++        return (entry.notification.notification.flags & NotificationManager.JBR_FLAG_SILENT) != 0;
++    }
++
++    /** @param entries the visible entries, top first. Returns the views of the shade, top first. */
++    List<View> arrange(List<NotificationData.Entry> entries) {
++        final boolean groups = on(GROUPS);
++        final boolean sections = on(SILENT);
++        final List<View> views = new ArrayList<View>(entries.size() + 1);
++        if (!groups && !sections && !mDecorated) {
++            for (NotificationData.Entry e : entries) views.add(e.row);
++            return views;
++        }
++
++        final HashMap<String, List<NotificationData.Entry>> children =
++                new HashMap<String, List<NotificationData.Entry>>();
++        if (groups) {
++            for (NotificationData.Entry e : entries) {
++                String key = groupKey(e.notification);
++                if (key != null && isSummary(e.notification.notification)) {
++                    children.put(key, new ArrayList<NotificationData.Entry>());
++                }
++            }
++            for (NotificationData.Entry e : entries) {
++                String key = groupKey(e.notification);
++                if (key != null && !isSummary(e.notification.notification) && children.containsKey(key)) {
++                    children.get(key).add(e);
++                }
++            }
++        }
++        mOpen.retainAll(children.keySet());
++
++        final int indent = (int) (16 * mContext.getResources().getDisplayMetrics().density);
++        final List<View> quiet = new ArrayList<View>();
++        for (NotificationData.Entry e : entries) {
++            String key = groupKey(e.notification);
++            boolean summary = isSummary(e.notification.notification);
++            List<NotificationData.Entry> group = key == null ? null : children.get(key);
++            if (group != null && !summary) continue;   // placed with its summary
++            List<View> target = sections && silent(e) ? quiet : views;
++            target.add(e.row);
++            boolean open = group != null && mOpen.contains(key);
++            chip(e.row, group == null ? 0 : group.size(), open, key);
++            e.row.setPadding(0, 0, 0, 0);
++            if (group == null) continue;
++            for (NotificationData.Entry child : group) {
++                chip(child.row, 0, false, null);
++                child.row.setPadding(indent, 0, 0, 0);
++                if (open) target.add(child.row);
++            }
++        }
++        if (!quiet.isEmpty()) {
++            views.add(header());
++            views.addAll(quiet);
++        }
++        mDecorated = groups;
++        return views;
++    }
++
++    private View header() {
++        // one still fading out cannot be added again, so make another
++        boolean fading = mHeader != null && mHeader.getParent() != null
++                && ((ViewGroup) mHeader.getParent()).indexOfChild(mHeader) < 0;
++        if (mHeader == null || fading) {
++            float density = mContext.getResources().getDisplayMetrics().density;
++            mHeader = new TextView(mContext);
++            mHeader.setText(R.string.jbr_silent_header);
++            mHeader.setTextColor(0xff33b5e5);
++            mHeader.setTextSize(12);
++            mHeader.setAllCaps(true);
++            mHeader.setPadding((int) (8 * density), (int) (10 * density), 0, (int) (2 * density));
++        }
++        return mHeader;
++    }
++
++    private void chip(View row, int count, boolean open, final String key) {
++        TextView chip = (TextView) row.findViewById(R.id.jbr_group_chip);
++        if (count == 0) {
++            if (chip != null) chip.setVisibility(View.GONE);
++            return;
++        }
++        if (chip == null) {
++            float density = mContext.getResources().getDisplayMetrics().density;
++            chip = new TextView(mContext);
++            chip.setId(R.id.jbr_group_chip);
++            chip.setTextColor(0xffffffff);
++            chip.setTextSize(13);
++            chip.setBackgroundColor(0xe0333333);
++            chip.setPadding((int) (12 * density), (int) (6 * density), (int) (12 * density), (int) (6 * density));
++            ((ViewGroup) row).addView(chip, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT,
++                    FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.RIGHT));
++        }
++        chip.setVisibility(View.VISIBLE);
++        chip.setText(open ? "\u2212 " + count : "+" + count);
++        chip.setContentDescription(mContext.getString(
++                open ? R.string.jbr_group_hide : R.string.jbr_group_show, count));
++        chip.setOnClickListener(new View.OnClickListener() {
++            public void onClick(View v) {
++                if (!mOpen.remove(key)) mOpen.add(key);
++                mRefresh.run();
++            }
++        });
++    }
++
++    /** Puts the pile in the given order. Rows move without animation: a row still fading out cannot be re-added. */
++    static void apply(ViewGroup pile, List<View> views) {
++        LayoutTransition transition = null;
++        boolean moving = false;
++        for (int i = 0; i < views.size(); i++) {
++            View v = views.get(i);
++            if (v.getParent() == pile && pile.indexOfChild(v) == i) continue;
++            if (!moving) {
++                moving = true;
++                transition = pile.getLayoutTransition();
++                pile.setLayoutTransition(null);
++            }
++            if (v.getParent() == pile) pile.removeView(v);
++            if (v.getParent() == null) pile.addView(v, Math.min(i, pile.getChildCount()));
++        }
++        if (moving) pile.setLayoutTransition(transition);
++    }
++
++    /** Swiping a summary away takes its group with it. */
++    void dismissed(StatusBarNotification sbn, NotificationData data, IStatusBarService bar) {
++        if (!on(GROUPS)) return;
++        String key = groupKey(sbn);
++        if (key == null || !isSummary(sbn.notification)) return;
++        for (int i = data.size() - 1; i >= 0; i--) {
++            StatusBarNotification other = data.get(i).notification;
++            if (other != sbn && other.isClearable() && key.equals(groupKey(other))
++                    && !isSummary(other.notification)) {
++                try {
++                    bar.onNotificationClear(other.pkg, other.tag, other.id);
++                } catch (RemoteException e) {
++                }
++            }
++        }
++    }
++}
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/JbrTileChooser.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/JbrTileChooser.java
+new file mode 100644
+index 00000000..25a25ad3
+--- /dev/null
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/JbrTileChooser.java
+@@ -0,0 +1,68 @@
++package com.android.systemui.statusbar.phone;
++
++import android.app.Activity;
++import android.app.AlertDialog;
++import android.content.ComponentName;
++import android.content.DialogInterface;
++import android.content.pm.PackageManager;
++import android.content.pm.ServiceInfo;
++import android.os.Bundle;
++import android.provider.Settings;
++import android.text.TextUtils;
++
++import com.android.systemui.R;
++
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.LinkedHashSet;
++import java.util.List;
++
++/** jbr [compat API 24]: tick the third party tiles to show in Quick Settings; opened from JB-Reborn settings. */
++public class JbrTileChooser extends Activity {
++    @Override
++    protected void onCreate(Bundle state) {
++        super.onCreate(state);
++        List<ServiceInfo> tiles = JbrCustomTiles.available(this);
++        String saved = Settings.Global.getString(getContentResolver(), JbrCustomTiles.KEY);
++        final LinkedHashSet<String> chosen = new LinkedHashSet<String>();
++        if (saved != null && saved.length() > 0) chosen.addAll(Arrays.asList(saved.split(",")));
++
++        PackageManager pm = getPackageManager();
++        final List<String> ids = new ArrayList<String>();
++        CharSequence[] labels = new CharSequence[tiles.size()];
++        boolean[] checked = new boolean[tiles.size()];
++        for (int i = 0; i < tiles.size(); i++) {
++            ServiceInfo info = tiles.get(i);
++            ids.add(new ComponentName(info.packageName, info.name).flattenToString());
++            CharSequence app = info.applicationInfo.loadLabel(pm);
++            CharSequence tile = info.loadLabel(pm);
++            labels[i] = TextUtils.equals(app, tile) ? app : app + ": " + tile;
++            checked[i] = chosen.contains(ids.get(i));
++        }
++
++        AlertDialog.Builder builder = new AlertDialog.Builder(this).setTitle(R.string.jbr_tiles_title);
++        if (tiles.isEmpty()) {
++            builder.setMessage(R.string.jbr_tiles_none);
++        } else {
++            builder.setMultiChoiceItems(labels, checked, new DialogInterface.OnMultiChoiceClickListener() {
++                public void onClick(DialogInterface dialog, int which, boolean on) {
++                    if (on) {
++                        chosen.add(ids.get(which));
++                    } else {
++                        chosen.remove(ids.get(which));
++                    }
++                    Settings.Global.putString(getContentResolver(), JbrCustomTiles.KEY,
++                            TextUtils.join(",", chosen));
++                }
++            });
++        }
++        builder.setPositiveButton(android.R.string.ok, null);
++        AlertDialog dialog = builder.create();
++        dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
++            public void onDismiss(DialogInterface d) {
++                finish();
++            }
++        });
++        dialog.show();
++    }
++}
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java
+index 5221f704..1b1c9040 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java
+@@ -499,6 +499,7 @@ public class PhoneStatusBar extends BaseStatusBar {
+         mBatteryController = new BatteryController(mContext);
+         mBatteryController.addIconView((ImageView)mStatusBarView.findViewById(R.id.battery));
+         jbrSetupBatteryPercent();
++        jbrSetupSections();   // jbr
+         mNetworkController = new NetworkController(mContext);
+         mBluetoothController = new BluetoothController(mContext);
+         final SignalClusterView signalCluster =
+@@ -1003,6 +1004,7 @@ public class PhoneStatusBar extends BaseStatusBar {
+         // jbr [compat API 26]: a snoozed notification keeps the newest content and stays hidden
+         if (mJbrSnooze != null && mJbrSnooze.updated(key, notification)) return;
+         super.updateNotification(key, notification);
++        loadNotificationShade();   // jbr: the section or group may have changed in place
+         boolean immersive = false;
+         try {
+             immersive = ActivityManagerNative.getDefault().isTopActivityImmersive();
+@@ -1091,7 +1093,7 @@ public class PhoneStatusBar extends BaseStatusBar {
+ 
+         int N = mNotificationData.size();
+ 
+-        ArrayList<View> toShow = new ArrayList<View>();
++        ArrayList<Entry> shown = new ArrayList<Entry>();   // jbr
+ 
+         final boolean provisioned = isDeviceProvisioned();
+         // If the device hasn't been through Setup, we only show system notifications
+@@ -1099,7 +1101,14 @@ public class PhoneStatusBar extends BaseStatusBar {
+             Entry ent = mNotificationData.get(N-i-1);
+             if (!(provisioned || showNotificationEvenIfUnprovisioned(ent.notification))) continue;
+             if (!notificationIsForCurrentUser(ent.notification)) continue;
+-            toShow.add(ent.row);
++            shown.add(ent);
++        }
++        java.util.List<View> toShow = mJbrSections.arrange(shown);   // jbr [compat API 24/29]
++        // jbr: when the sections put another row on top, that one gets the expanded form
++        if (!shown.isEmpty() && !toShow.isEmpty() && toShow.get(0) != shown.get(0).row) {
++            for (Entry ent : shown) {
++                if (ent.row == toShow.get(0) && !ent.userLocked()) expandView(ent, true);
++            }
+         }
+ 
+         ArrayList<View> toRemove = new ArrayList<View>();
+@@ -1114,18 +1123,45 @@ public class PhoneStatusBar extends BaseStatusBar {
+             mPile.removeView(remove);
+         }
+ 
+-        for (int i=0; i<toShow.size(); i++) {
+-            View v = toShow.get(i);
+-            if (v.getParent() == null) {
+-                mPile.addView(v, i);
+-            }
+-        }
++        JbrShadeSections.apply(mPile, toShow);   // jbr: adds new rows, moves rows that changed place
+ 
+         if (mSettingsButton != null) {
+             mSettingsButton.setEnabled(isDeviceProvisioned());
+         }
+     }
+ 
++    // jbr [compat API 24/29]: grouped and silent sections of the shade
++    private JbrShadeSections mJbrSections;
++
++    private void jbrSetupSections() {
++        mJbrSections = new JbrShadeSections(mContext, new Runnable() {
++            public void run() {
++                if (mPile == null) return;
++                // no fade: a row still fading out could not be put back by a second tap
++                final android.animation.LayoutTransition transition = mPile.getLayoutTransition();
++                mPile.setLayoutTransition(null);
++                loadNotificationShade();
++                mPile.setLayoutTransition(transition);
++                updateExpansionStates();
++            }
++        });
++        android.database.ContentObserver observer = new android.database.ContentObserver(mHandler) {
++            @Override
++            public void onChange(boolean selfChange) {
++                loadNotificationShade();
++            }
++        };
++        mContext.getContentResolver().registerContentObserver(
++                Settings.System.getUriFor(JbrShadeSections.GROUPS), false, observer);
++        mContext.getContentResolver().registerContentObserver(
++                Settings.System.getUriFor(JbrShadeSections.SILENT), false, observer);
++    }
++
++    @Override
++    protected void jbrNotificationDismissed(StatusBarNotification sbn) {
++        mJbrSections.dismissed(sbn, mNotificationData, mBarService);
++    }
++
+     @Override
+     protected void updateNotificationIcons() {
+         if (mNotificationIcons == null) return;
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/QuickSettings.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/QuickSettings.java
+index 1009720f..afed10c4 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/QuickSettings.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/QuickSettings.java
+@@ -268,7 +268,12 @@ class QuickSettings {
+         addUserTiles(mContainerView, inflater);
+         addSystemTiles(mContainerView, inflater);
+         addTemporaryTiles(mContainerView, inflater);
++        mJbrCustom = new JbrCustomTiles(mContext, getService(), mContainerView);   // jbr [compat API 24]
+         jbrApplyTiles();   // jbr [C50]
++        mContext.getContentResolver().registerContentObserver(Settings.Global.getUriFor(JbrCustomTiles.KEY), false,
++                new android.database.ContentObserver(mHandler) {
++                    @Override public void onChange(boolean selfChange) { mJbrCustom.apply(); }
++                });
+         mContext.getContentResolver().registerContentObserver(Settings.System.getUriFor("jbr_qs_tiles"), false,
+                 new android.database.ContentObserver(mHandler) {
+                     @Override public void onChange(boolean selfChange) { jbrApplyTiles(); }
+@@ -397,6 +402,8 @@ class QuickSettings {
+         mJbrTileIds.add(id);
+     }
+ 
++    private JbrCustomTiles mJbrCustom;   // jbr [compat API 24]
++
+     // jbr [C69]: a tile the user picked is always shown; with no list the stock visibility rules apply
+     private String mJbrList;
+ 
+@@ -415,14 +422,15 @@ class QuickSettings {
+         mContainerView.removeAllViews();
+         if (list == null || list.trim().length() == 0) {
+             for (View v : mJbrTiles) mContainerView.addView(v);
+-            return;
+-        }
+-        for (String id : list.split(",")) {
+-            for (int i = 0; i < mJbrTiles.size(); i++) {
+-                View v = mJbrTiles.get(i);
+-                if (mJbrTileIds.get(i).equals(id.trim()) && v.getParent() == null) mContainerView.addView(v);
++        } else {
++            for (String id : list.split(",")) {
++                for (int i = 0; i < mJbrTiles.size(); i++) {
++                    View v = mJbrTiles.get(i);
++                    if (mJbrTileIds.get(i).equals(id.trim()) && v.getParent() == null) mContainerView.addView(v);
++                }
+             }
+         }
++        mJbrCustom.apply();   // jbr [compat API 24]: third party tiles go last
+     }
+ 
+     private void startSettingsActivity(String action) {
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/policy/NotificationRowLayout.java b/packages/SystemUI/src/com/android/systemui/statusbar/policy/NotificationRowLayout.java
+index 89eed1bd..3a55bea2 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/policy/NotificationRowLayout.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/policy/NotificationRowLayout.java
+@@ -205,7 +205,8 @@ public class NotificationRowLayout
+                 continue;
+             }
+             y += slidingChild.getMeasuredHeight();
+-            if (touchY < y) return slidingChild;
++            // jbr: the "Silent" header is not a row, so it can be neither swiped nor pinched
++            if (touchY < y) return slidingChild.findViewById(R.id.veto) == null ? null : slidingChild;
+         }
+         return null;
+     }
+diff --git a/policy/src/com/android/internal/policy/impl/PhoneWindowManager.java b/policy/src/com/android/internal/policy/impl/PhoneWindowManager.java
+index bd862b60..207041af 100755
+--- a/policy/src/com/android/internal/policy/impl/PhoneWindowManager.java
++++ b/policy/src/com/android/internal/policy/impl/PhoneWindowManager.java
+@@ -798,6 +798,56 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+         }
+     }
+ 
++    // jbr [compat API 26]: both volume keys held for three seconds turn the chosen accessibility service on or off.
++    // Settings.Global jbr_a11y_shortcut_service (flattened component, unset = off); Global so apps cannot choose it.
++    private final Runnable mJbrAccessibilityChord = new Runnable() {
++        public void run() {
++            jbrToggleAccessibilityService();
++        }
++    };
++
++    private void jbrInterceptAccessibilityChord(boolean down) {
++        if (!mVolumeDownKeyTriggered || !mVolumeUpKeyTriggered || mPowerKeyTriggered) {
++            mHandler.removeCallbacks(mJbrAccessibilityChord);
++        } else if (down) {
++            mHandler.removeCallbacks(mJbrAccessibilityChord);
++            mHandler.postDelayed(mJbrAccessibilityChord, 3000);
++        }
++    }
++
++    private void jbrToggleAccessibilityService() {
++        final ContentResolver resolver = mContext.getContentResolver();
++        final String chosen = Settings.Global.getString(resolver, "jbr_a11y_shortcut_service");
++        final ComponentName component = chosen == null ? null : ComponentName.unflattenFromString(chosen);
++        if (component == null) return;
++        final PackageManager pm = mContext.getPackageManager();
++        final CharSequence label;
++        try {
++            label = pm.getServiceInfo(component, 0).loadLabel(pm);
++        } catch (PackageManager.NameNotFoundException e) {
++            return;
++        }
++        final java.util.LinkedHashSet<ComponentName> enabled = new java.util.LinkedHashSet<ComponentName>();
++        final String list = Settings.Secure.getString(resolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
++        if (list != null) {
++            for (String name : list.split(":")) {
++                final ComponentName other = ComponentName.unflattenFromString(name);
++                if (other != null) enabled.add(other);
++            }
++        }
++        final boolean on = !enabled.remove(component);
++        if (on) enabled.add(component);
++        final StringBuilder joined = new StringBuilder();
++        for (ComponentName name : enabled) {
++            if (joined.length() > 0) joined.append(':');
++            joined.append(name.flattenToString());
++        }
++        Settings.Secure.putString(resolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, joined.toString());
++        Settings.Secure.putInt(resolver, Settings.Secure.ACCESSIBILITY_ENABLED, enabled.isEmpty() ? 0 : 1);
++        android.widget.Toast.makeText(mContext, label + (on ? " on" : " off"),
++                android.widget.Toast.LENGTH_LONG).show();
++    }
++
+     private void interceptScreenshotChord() {
+         if (mScreenshotChordEnabled
+                 && mVolumeDownKeyTriggered && mPowerKeyTriggered && !mVolumeUpKeyTriggered) {
+@@ -3741,6 +3791,7 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+                         cancelPendingScreenshotChordAction();
+                     }
+                 }
++                jbrInterceptAccessibilityChord(down);   // jbr [compat API 26]
+                 if (down) {
+                     ITelephony telephonyService = getTelephonyService();
+                     if (telephonyService != null) {
+diff --git a/services/java/com/android/server/NotificationManagerService.java b/services/java/com/android/server/NotificationManagerService.java
+index 72dcaff7..83921750 100755
+--- a/services/java/com/android/server/NotificationManagerService.java
++++ b/services/java/com/android/server/NotificationManagerService.java
+@@ -688,6 +688,8 @@ public class NotificationManagerService extends INotificationManager.Stub
+         }
+     };
+ 
++    private volatile int mJbrToastMillis;   // jbr
++
+     class SettingsObserver extends ContentObserver {
+         SettingsObserver(Handler handler) {
+             super(handler);
+@@ -699,6 +701,7 @@ public class NotificationManagerService extends INotificationManager.Stub
+                     Settings.System.NOTIFICATION_LIGHT_PULSE), false, this);
+             resolver.registerContentObserver(Settings.Global.getUriFor("zen_mode"), false, this);   // jbr [C91]
+             resolver.registerContentObserver(Settings.Secure.getUriFor("jbr_silent_packages"), false, this);   // jbr
++            resolver.registerContentObserver(Settings.System.getUriFor("jbr_a11y_timeout_ms"), false, this);   // jbr
+             update();
+         }
+ 
+@@ -715,6 +718,7 @@ public class NotificationManagerService extends INotificationManager.Stub
+                 updateNotificationPulse();
+             }
+             jbrZenChanged();   // jbr [C91]
++            mJbrToastMillis = Settings.System.getInt(resolver, "jbr_a11y_timeout_ms", 0);   // jbr
+             // jbr [compat API 26]: comma separated package names
+             final String silent = Settings.Secure.getString(resolver, "jbr_silent_packages");
+             mJbrSilent = TextUtils.isEmpty(silent) ? new HashSet<String>()
+@@ -987,7 +991,9 @@ public class NotificationManagerService extends INotificationManager.Stub
+     private void scheduleTimeoutLocked(ToastRecord r, boolean immediate)
+     {
+         Message m = Message.obtain(mHandler, MESSAGE_TIMEOUT, r);
+-        long delay = immediate ? 0 : (r.duration == Toast.LENGTH_LONG ? LONG_DELAY : SHORT_DELAY);
++        // jbr [compat API 29]: toasts stay at least as long as the user's accessibility timeout
++        long delay = immediate ? 0
++                : Math.max(mJbrToastMillis, r.duration == Toast.LENGTH_LONG ? LONG_DELAY : SHORT_DELAY);
+         mHandler.removeCallbacksAndMessages(r);
+         mHandler.sendMessageDelayed(m, delay);
+     }
+-- 
+2.56.1
+

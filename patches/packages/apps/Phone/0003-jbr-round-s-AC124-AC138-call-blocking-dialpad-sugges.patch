@@ -1,0 +1,580 @@
+From 9b284360c747740b505551e4ce401688fd275240 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 06:36:40 +0300
+Subject: [PATCH] jbr [round s, AC124-AC138]: call blocking, dialpad
+ suggestions, respond via message
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I2767273260fdd04bc1a19dd49100df93f32696ac
+---
+ AndroidManifest.xml                           |   8 +
+ res/values/strings.xml                        |  11 ++
+ res/xml/call_feature_setting.xml              |  11 ++
+ .../android/phone/BlockedNumbersActivity.java | 169 ++++++++++++++++++
+ src/com/android/phone/CallNotifier.java       |  86 ++++++++-
+ .../android/phone/RespondViaSmsManager.java   | 114 +++++++++++-
+ 6 files changed, 393 insertions(+), 6 deletions(-)
+ create mode 100644 src/com/android/phone/BlockedNumbersActivity.java
+
+diff --git a/AndroidManifest.xml b/AndroidManifest.xml
+index 4b3d5b7..b640ff6 100644
+--- a/AndroidManifest.xml
++++ b/AndroidManifest.xml
+@@ -61,6 +61,8 @@
+     <uses-permission android:name="android.permission.WRITE_SMS" />
+     <uses-permission android:name="android.permission.SEND_SMS" />
+     <uses-permission android:name="android.permission.SEND_SMS_NO_CONFIRMATION" />
++    <!-- jbr [compat API 18]: to start the RESPOND_VIA_MESSAGE service of messaging apps -->
++    <uses-permission android:name="android.permission.SEND_RESPOND_VIA_MESSAGE" />
+     <uses-permission android:name="android.permission.SET_TIME_ZONE" />
+     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+@@ -518,6 +520,12 @@
+             </intent-filter>
+         </activity>
+ 
++        <!-- jbr [compat API 24]: blocked number list, reached from the call settings -->
++        <activity android:name="BlockedNumbersActivity"
++                android:label="@string/jbr_blocked_numbers_title"
++                android:exported="true"
++                android:theme="@android:style/Theme.Holo" />
++
+         <receiver android:name="CallerInfoCacheUpdateReceiver">
+             <intent-filter>
+                 <action android:name="com.android.phone.UPDATE_CALLER_INFO_CACHE" />
+diff --git a/res/values/strings.xml b/res/values/strings.xml
+index b360c4b..9972192 100755
+--- a/res/values/strings.xml
++++ b/res/values/strings.xml
+@@ -1472,4 +1472,15 @@
+          related settings.
+          [CHAR LIMIT=40] -->
+     <string name="preference_category_ringtone">Ringtone &amp; Vibrate</string>
++
++    <!-- jbr [compat API 24]: number blocking -->
++    <string name="jbr_blocked_numbers_title">Blocked numbers</string>
++    <string name="jbr_blocked_numbers_empty">Calls and text messages from the numbers you add here are rejected. Emergency numbers are never blocked.</string>
++    <string name="jbr_blocked_numbers_add">Add number</string>
++    <string name="jbr_blocked_numbers_unblock">Unblock %s?</string>
++    <string name="jbr_blocked_numbers_refused">This number cannot be blocked</string>
++
++    <!-- jbr [compat API 18]: which messaging app sends quick responses -->
++    <string name="jbr_respond_via_sms_app_title">Send quick responses with</string>
++    <string name="jbr_respond_via_sms_app_builtin">Built-in Messaging</string>
+ </resources>
+diff --git a/res/xml/call_feature_setting.xml b/res/xml/call_feature_setting.xml
+index 36fd6b9..1b3d9e4 100644
+--- a/res/xml/call_feature_setting.xml
++++ b/res/xml/call_feature_setting.xml
+@@ -162,4 +162,15 @@
+             android:targetPackage="com.android.phone"
+             android:targetClass="com.android.phone.CdmaCallOptions"/>
+     </PreferenceScreen>
++
++    <!-- jbr [compat API 24]: number blocking -->
++    <PreferenceScreen
++        android:key="jbr_blocked_numbers"
++        android:title="@string/jbr_blocked_numbers_title"
++        android:persistent="false">
++
++        <intent android:action="android.intent.action.MAIN"
++            android:targetPackage="com.android.phone"
++            android:targetClass="com.android.phone.BlockedNumbersActivity"/>
++    </PreferenceScreen>
+ </PreferenceScreen>
+diff --git a/src/com/android/phone/BlockedNumbersActivity.java b/src/com/android/phone/BlockedNumbersActivity.java
+new file mode 100644
+index 0000000..52bc39c
+--- /dev/null
++++ b/src/com/android/phone/BlockedNumbersActivity.java
+@@ -0,0 +1,169 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.phone;
++
++import android.app.AlertDialog;
++import android.app.ListActivity;
++import android.content.AsyncQueryHandler;
++import android.content.ContentUris;
++import android.content.ContentValues;
++import android.content.DialogInterface;
++import android.database.Cursor;
++import android.net.Uri;
++import android.os.Bundle;
++import android.os.UserHandle;
++import android.text.InputType;
++import android.view.Menu;
++import android.view.MenuItem;
++import android.view.View;
++import android.widget.EditText;
++import android.widget.ListView;
++import android.widget.SimpleCursorAdapter;
++import android.widget.TextView;
++import android.widget.Toast;
++
++/** jbr [compat API 24]: the screen that lists, adds and removes blocked numbers. */
++public class BlockedNumbersActivity extends ListActivity {
++    private static final Uri BLOCKED_URI = Uri.parse("content://com.android.blockednumber/blocked");
++    private static final String[] PROJECTION = { "_id", "original_number" };
++    private static final int MENU_ADD = 1;
++
++    private SimpleCursorAdapter mAdapter;
++    private AsyncQueryHandler mQueries;
++
++    @Override
++    protected void onCreate(Bundle state) {
++        super.onCreate(state);
++        if (UserHandle.myUserId() != UserHandle.USER_OWNER) {
++            finish();
++            return;
++        }
++        getWindow().getDecorView().setFilterTouchesWhenObscured(true); // other apps can open this screen
++        getActionBar().setDisplayHomeAsUpEnabled(true);
++
++        final TextView empty = new TextView(this);
++        empty.setText(R.string.jbr_blocked_numbers_empty);
++        final int pad = (int) (16 * getResources().getDisplayMetrics().density);
++        empty.setPadding(pad, pad, pad, pad);
++        empty.setVisibility(View.GONE);
++        addContentView(empty, new android.view.ViewGroup.LayoutParams(
++                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
++                android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
++        getListView().setEmptyView(empty);
++
++        mAdapter = new SimpleCursorAdapter(this, android.R.layout.simple_list_item_1, null,
++                new String[] { "original_number" }, new int[] { android.R.id.text1 }, 0);
++        setListAdapter(mAdapter);
++
++        mQueries = new AsyncQueryHandler(getContentResolver()) {
++            @Override
++            protected void onQueryComplete(int token, Object cookie, Cursor cursor) {
++                if (isDestroyed()) {
++                    if (cursor != null) cursor.close();
++                } else {
++                    mAdapter.changeCursor(cursor);
++                }
++            }
++
++            @Override
++            protected void onInsertComplete(int token, Object cookie, Uri uri) {
++                if (uri == null && !isDestroyed()) {
++                    Toast.makeText(BlockedNumbersActivity.this,
++                            R.string.jbr_blocked_numbers_refused, Toast.LENGTH_SHORT).show();
++                }
++                reload();
++            }
++
++            @Override
++            protected void onDeleteComplete(int token, Object cookie, int result) {
++                reload();
++            }
++        };
++    }
++
++    @Override
++    protected void onResume() {
++        super.onResume();
++        reload();
++    }
++
++    @Override
++    protected void onDestroy() {
++        if (mAdapter != null) mAdapter.changeCursor(null);
++        super.onDestroy();
++    }
++
++    private void reload() {
++        if (!isDestroyed()) {
++            mQueries.startQuery(0, null, BLOCKED_URI, PROJECTION, null, null, "_id DESC");
++        }
++    }
++
++    @Override
++    public boolean onCreateOptionsMenu(Menu menu) {
++        menu.add(Menu.NONE, MENU_ADD, Menu.NONE, R.string.jbr_blocked_numbers_add)
++                .setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS | MenuItem.SHOW_AS_ACTION_WITH_TEXT);
++        return true;
++    }
++
++    @Override
++    public boolean onOptionsItemSelected(MenuItem item) {
++        if (item.getItemId() == MENU_ADD) {
++            showAddDialog();
++            return true;
++        }
++        if (item.getItemId() == android.R.id.home) {
++            finish();
++            return true;
++        }
++        return super.onOptionsItemSelected(item);
++    }
++
++    private void showAddDialog() {
++        final EditText input = new EditText(this);
++        input.setInputType(InputType.TYPE_CLASS_PHONE);
++        new AlertDialog.Builder(this)
++                .setTitle(R.string.jbr_blocked_numbers_add)
++                .setView(input)
++                .setNegativeButton(android.R.string.cancel, null)
++                .setPositiveButton(android.R.string.ok, new DialogInterface.OnClickListener() {
++                    public void onClick(DialogInterface dialog, int which) {
++                        final String number = input.getText().toString().trim();
++                        if (number.length() == 0) return;
++                        final ContentValues values = new ContentValues();
++                        values.put("original_number", number);
++                        mQueries.startInsert(0, null, BLOCKED_URI, values);
++                    }
++                })
++                .show();
++    }
++
++    @Override
++    protected void onListItemClick(ListView list, View view, int position, final long id) {
++        final CharSequence number = ((TextView) view).getText();
++        new AlertDialog.Builder(this)
++                .setMessage(getString(R.string.jbr_blocked_numbers_unblock, number))
++                .setNegativeButton(android.R.string.cancel, null)
++                .setPositiveButton(android.R.string.ok, new DialogInterface.OnClickListener() {
++                    public void onClick(DialogInterface dialog, int which) {
++                        mQueries.startDelete(0, null,
++                                ContentUris.withAppendedId(BLOCKED_URI, id), null, null);
++                    }
++                })
++                .show();
++    }
++}
+diff --git a/src/com/android/phone/CallNotifier.java b/src/com/android/phone/CallNotifier.java
+index 99636df..98576fa 100755
+--- a/src/com/android/phone/CallNotifier.java
++++ b/src/com/android/phone/CallNotifier.java
+@@ -39,6 +39,7 @@ import android.media.AudioManager;
+ import android.media.ToneGenerator;
+ import android.net.Uri;
+ import android.os.AsyncResult;
++import android.os.Bundle;
+ import android.os.Handler;
+ import android.os.Message;
+ import android.os.RemoteException;
+@@ -158,6 +159,10 @@ public class CallNotifier extends Handler
+     private CallLogAsync mCallLog;
+     private boolean mSilentRingerRequested;
+ 
++    // jbr [compat API 24]: the ringing connection waiting for the blocked number lookup, or null
++    private Connection mJbrBlockPending;
++    private static final int JBR_BLOCK_TIMEOUT_MS = 500;
++
+     // ToneGenerator instance for playing SignalInfo tones
+     private ToneGenerator mSignalInfoToneGenerator;
+ 
+@@ -252,7 +257,8 @@ public class CallNotifier extends Handler
+                     PhoneBase pb =  (PhoneBase)((AsyncResult)msg.obj).result;
+ 
+                     if ((pb.getState() == PhoneConstants.State.RINGING)
+-                            && (mSilentRingerRequested == false)) {
++                            && (mSilentRingerRequested == false)
++                            && (mJbrBlockPending == null)) { // jbr: not before the lookup
+                         if (DBG) log("RINGING... (PHONE_INCOMING_RING event)");
+                         mRinger.ring();
+                     } else {
+@@ -444,9 +450,83 @@ public class CallNotifier extends Handler
+         if (VDBG) log("Holding wake lock on new incoming connection.");
+         mApplication.requestWakeState(PhoneGlobals.WakeState.PARTIAL);
+ 
++        // jbr [compat API 24]: hold the ring until the block list has answered (or timed out)
++        if (!jbrStartBlockCheck(c)) {
++            jbrPresentIncomingCall(c);
++        }
++
++        if (VDBG) log("- onNewRingingConnection() done.");
++    }
++
++    /**
++     * jbr [compat API 24]: looks the caller up in the block list off the main thread.
++     *
++     * @return false if there is nothing to check and the caller has to present the call now
++     */
++    private boolean jbrStartBlockCheck(final Connection c) {
++        try {
++            final String number = c.getAddress();
++            if (TextUtils.isEmpty(number)
++                    || mJbrBlockPending != null // never orphan a held call
++                    || c.getNumberPresentation() != PhoneConstants.PRESENTATION_ALLOWED
++                    || PhoneUtils.isPhoneInEcm(c.getCall().getPhone())
++                    || PhoneNumberUtils.isEmergencyNumber(number)
++                    || PhoneNumberUtils.isLocalEmergencyNumber(number, mApplication)) {
++                return false;
++            }
++            final Thread lookup = new Thread("jbrBlockCheck") {
++                @Override
++                public void run() {
++                    boolean blocked = false;
++                    try {
++                        final Bundle result = mApplication.getContentResolver().call(
++                                Uri.parse("content://com.android.blockednumber"),
++                                "is_blocked", number, null);
++                        blocked = result != null && result.getBoolean("blocked");
++                    } catch (Throwable t) {
++                        Log.w(LOG_TAG, "block list lookup failed, ringing: " + t);
++                    }
++                    final boolean answer = blocked;
++                    CallNotifier.this.post(new Runnable() {
++                        public void run() {
++                            jbrFinishBlockCheck(c, answer);
++                        }
++                    });
++                }
++            };
++            mJbrBlockPending = c;
++            postDelayed(new Runnable() {
++                public void run() {
++                    jbrFinishBlockCheck(c, false);
++                }
++            }, JBR_BLOCK_TIMEOUT_MS);
++            lookup.start();
++            return true;
++        } catch (Throwable t) {
++            Log.w(LOG_TAG, "block list check not started, ringing: " + t);
++            mJbrBlockPending = null;
++            return false;
++        }
++    }
++
++    /** jbr [compat API 24]: the first of the lookup and the timeout decides. Main thread. */
++    private void jbrFinishBlockCheck(Connection c, boolean blocked) {
++        if (mJbrBlockPending != c) return;
++        mJbrBlockPending = null;
++        if (!c.isRinging()) return; // the caller gave up meanwhile
++        if (blocked) {
++            Log.i(LOG_TAG, "rejecting a call from a blocked number");
++            PhoneUtils.hangupRingingCall(c.getCall());
++        } else {
++            jbrPresentIncomingCall(c);
++        }
++    }
++
++    /** The rest of onNewRingingConnection(): ringer and in-call UI. */
++    private void jbrPresentIncomingCall(Connection c) {
+         // - don't ring for call waiting connections
+         // - do this before showing the incoming call panel
+-        if (PhoneUtils.isRealIncomingCall(state)) {
++        if (PhoneUtils.isRealIncomingCall(c.getState())) {
+             startIncomingCallQuery(c);
+         } else {
+             if (VDBG) log("- starting call waiting tone...");
+@@ -469,8 +549,6 @@ public class CallNotifier extends Handler
+         // Instead, we update the notification (and potentially launch the
+         // InCallScreen) from the showIncomingCall() method, which runs
+         // when the caller-id query completes or times out.
+-
+-        if (VDBG) log("- onNewRingingConnection() done.");
+     }
+ 
+     /**
+diff --git a/src/com/android/phone/RespondViaSmsManager.java b/src/com/android/phone/RespondViaSmsManager.java
+index 003c56f..3dae1b5 100644
+--- a/src/com/android/phone/RespondViaSmsManager.java
++++ b/src/com/android/phone/RespondViaSmsManager.java
+@@ -24,15 +24,20 @@ import com.android.internal.telephony.PhoneConstants;
+ import android.app.ActionBar;
+ import android.app.AlertDialog;
+ import android.app.Dialog;
++import android.content.ActivityNotFoundException;
++import android.content.ComponentName;
+ import android.content.Context;
+ import android.content.DialogInterface;
+ import android.content.Intent;
+ import android.content.SharedPreferences;
++import android.content.pm.PackageManager;
++import android.content.pm.ResolveInfo;
+ import android.content.res.Resources;
+ import android.net.Uri;
+ import android.os.Bundle;
+ import android.os.SystemProperties;
+ import android.preference.EditTextPreference;
++import android.preference.ListPreference;
+ import android.preference.Preference;
+ import android.preference.PreferenceActivity;
+ import android.telephony.PhoneNumberUtils;
+@@ -45,7 +50,9 @@ import android.widget.ArrayAdapter;
+ import android.widget.ListView;
+ import android.widget.Toast;
+ 
++import java.util.ArrayList;
+ import java.util.Arrays;
++import java.util.List;
+ 
+ /**
+  * Helper class to manage the "Respond via SMS" feature for incoming calls.
+@@ -95,6 +102,11 @@ public class RespondViaSmsManager {
+     private static final String ACTION_SENDTO_NO_CONFIRMATION =
+             "com.android.mms.intent.action.SENDTO_NO_CONFIRMATION";
+ 
++    // jbr [compat API 18]: quick responses through any messaging app
++    private static final String ACTION_RESPOND_VIA_MESSAGE =
++            "android.intent.action.RESPOND_VIA_MESSAGE";
++    private static final String JBR_APP_SETTING = "jbr_respond_via_sms_app";
++
+     /**
+      * RespondViaSmsManager constructor.
+      */
+@@ -333,6 +345,18 @@ public class RespondViaSmsManager {
+         if (VDBG) log("sendText: number "
+                       + phoneNumber + ", message '" + message + "'");
+ 
++        // jbr [compat API 18]: the chosen app's service, else the stock path
++        final ComponentName service = jbrRespondService(mInCallScreen);
++        if (service != null) {
++            final Intent intent = getInstantTextIntent(phoneNumber, message);
++            intent.setAction(ACTION_RESPOND_VIA_MESSAGE).setComponent(service);
++            try {
++                if (mInCallScreen.startService(intent) != null) return;
++            } catch (SecurityException e) {
++                Log.w(TAG, "cannot start " + service + ": " + e);
++            }
++            intent.setAction(ACTION_SENDTO_NO_CONFIRMATION).setComponent(null);
++        }
+         mInCallScreen.startService(getInstantTextIntent(phoneNumber, message));
+     }
+ 
+@@ -342,6 +366,20 @@ public class RespondViaSmsManager {
+     private void launchSmsCompose(String phoneNumber) {
+         if (VDBG) log("launchSmsCompose: number " + phoneNumber);
+ 
++        // jbr [compat API 18]: write the custom message in the chosen app
++        final ComponentName service = jbrRespondService(mInCallScreen);
++        if (service != null) {
++            try {
++                mInCallScreen.startActivity(new Intent(Intent.ACTION_SENDTO,
++                        Uri.fromParts(Constants.SCHEME_SMSTO, phoneNumber, null))
++                        .setPackage(service.getPackageName())
++                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
++                return;
++            } catch (ActivityNotFoundException e) {
++                Log.w(TAG, "no compose screen in " + service.getPackageName());
++            }
++        }
++
+         Intent intent = getInstantTextIntent(phoneNumber, null);
+ 
+         if (VDBG) log("- Launching SMS compose UI: " + intent);
+@@ -367,6 +405,37 @@ public class RespondViaSmsManager {
+         return intent;
+     }
+ 
++    /**
++     * jbr [compat API 18]: the RESPOND_VIA_MESSAGE service of the app picked in the quick response
++     * settings (or of the default SMS app), or null to use the stock path.
++     */
++    private static ComponentName jbrRespondService(Context context) {
++        String app = android.provider.Settings.System.getString(context.getContentResolver(),
++                JBR_APP_SETTING);
++        if (TextUtils.isEmpty(app)) {
++            app = android.provider.Settings.Secure.getString(context.getContentResolver(),
++                    "sms_default_application");
++        }
++        if (TextUtils.isEmpty(app)) return null;
++        for (ResolveInfo info : jbrRespondServices(context, app)) {
++            return new ComponentName(info.serviceInfo.packageName, info.serviceInfo.name);
++        }
++        return null;
++    }
++
++    /** jbr: services that only holders of SEND_RESPOND_VIA_MESSAGE can start; app may be null. */
++    private static List<ResolveInfo> jbrRespondServices(Context context, String app) {
++        final Intent probe = new Intent(ACTION_RESPOND_VIA_MESSAGE,
++                Uri.fromParts(Constants.SCHEME_SMSTO, "0", null)).setPackage(app);
++        final List<ResolveInfo> result = new ArrayList<ResolveInfo>();
++        for (ResolveInfo info : context.getPackageManager().queryIntentServices(probe, 0)) {
++            if ("android.permission.SEND_RESPOND_VIA_MESSAGE".equals(info.serviceInfo.permission)) {
++                result.add(info);
++            }
++        }
++        return result;
++    }
++
+     /**
+      * Settings activity under "Call settings" to let you manage the
+      * canned responses; see respond_via_sms_settings.xml
+@@ -410,6 +479,8 @@ public class RespondViaSmsManager {
+             pref.setTitle(pref.getText());
+             pref.setOnPreferenceChangeListener(this);
+ 
++            jbrAddAppChoice(); // jbr [compat API 18]
++
+             ActionBar actionBar = getActionBar();
+             if (actionBar != null) {
+                 // android.R.id.home will be triggered in onOptionsItemSelected()
+@@ -417,6 +488,44 @@ public class RespondViaSmsManager {
+             }
+         }
+ 
++        // jbr [compat API 18]: shown only when another app can send quick responses
++        private void jbrAddAppChoice() {
++            final PackageManager pm = getPackageManager();
++            final List<CharSequence> names = new ArrayList<CharSequence>();
++            final List<CharSequence> values = new ArrayList<CharSequence>();
++            names.add(getString(R.string.jbr_respond_via_sms_app_builtin));
++            values.add("");
++            for (ResolveInfo info : jbrRespondServices(this, null)) {
++                final String app = info.serviceInfo.packageName;
++                if (!"com.android.mms".equals(app) && !values.contains(app)) {
++                    names.add(info.serviceInfo.applicationInfo.loadLabel(pm));
++                    values.add(app);
++                }
++            }
++            if (values.size() == 1) return;
++
++            final ListPreference choice = new ListPreference(this);
++            choice.setPersistent(false);
++            choice.setTitle(R.string.jbr_respond_via_sms_app_title);
++            choice.setDialogTitle(R.string.jbr_respond_via_sms_app_title);
++            choice.setEntries(names.toArray(new CharSequence[names.size()]));
++            choice.setEntryValues(values.toArray(new CharSequence[values.size()]));
++            final String current = android.provider.Settings.System.getString(
++                    getContentResolver(), JBR_APP_SETTING);
++            final int index = Math.max(0, values.indexOf(current == null ? "" : current));
++            choice.setValue(values.get(index).toString());
++            choice.setSummary(names.get(index));
++            choice.setOnPreferenceChangeListener(new Preference.OnPreferenceChangeListener() {
++                public boolean onPreferenceChange(Preference preference, Object newValue) {
++                    android.provider.Settings.System.putString(getContentResolver(),
++                            JBR_APP_SETTING, (String) newValue);
++                    choice.setSummary(names.get(Math.max(0, values.indexOf(newValue))));
++                    return true;
++                }
++            });
++            getPreferenceScreen().addPreference(choice);
++        }
++
+         // Preference.OnPreferenceChangeListener implementation
+         @Override
+         public boolean onPreferenceChange(Preference preference, Object newValue) {
+@@ -553,8 +662,9 @@ public class RespondViaSmsManager {
+         }
+ 
+         // Allow the feature only when there's a destination for it.
+-        if (context.getPackageManager().resolveService(getInstantTextIntent(number, null) , 0)
+-                == null) {
++        if (jbrRespondService(context) == null // jbr [compat API 18]
++                && context.getPackageManager().resolveService(
++                        getInstantTextIntent(number, null) , 0) == null) {
+             return false;
+         }
+ 
+-- 
+2.56.1
+

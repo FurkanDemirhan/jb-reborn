@@ -10,7 +10,9 @@ class Qemu:
         os.makedirs(SHOTS, exist_ok=True)
         self.port = 5600 + os.getpid() % 300
         env = dict(os.environ, QEMU_EXTRA="-vnc none -monitor tcp:127.0.0.1:%d,server,nowait" % self.port)
-        self.p = subprocess.Popen([os.path.join(R, "scripts/qemu-run"), "headless"], env=env,
+        # QEMU_RUN=scripts/qemu64-run boots QEMU_IMAGES on the arm64 kernel instead (no screenshots there)
+        run = [env["QEMU_RUN"], env["QEMU_IMAGES"]] if env.get("QEMU_RUN") else [os.path.join(R, "scripts/qemu-run"), "headless"]
+        self.p = subprocess.Popen(run, env=env,
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.buf = b""
         self.t0 = time.time()
@@ -73,6 +75,7 @@ class Qemu:
         """Screenshot -> artifacts/shots/<name>.png; returns fraction of non-black pixels."""
         ppm = os.path.join(SHOTS, name + ".ppm"); png = os.path.join(SHOTS, name + ".png")
         self.monitor("screendump " + ppm)
+        if not os.path.exists(ppm): return -1.0   # no display (arm64 virt machine)
         data = open(ppm, "rb").read()
         subprocess.run(["sips", "-s", "format", "png", ppm, "--out", png], capture_output=True)
         # P6 header: "P6\nW H\n255\n" then RGB bytes

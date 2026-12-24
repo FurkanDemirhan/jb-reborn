@@ -27,3 +27,25 @@ Sources: https://twrp.me/samsung/goyave.html , https://github.com/MasterPlexus/a
 * **v2 = the STOCK Samsung recovery ramdisk + additions** (`scripts/recovery/build-jbr-recovery.sh`, image `artifacts/recovery/jbr-recovery-v2.img`, 9.4 MB): busybox applet symlinks in /sbin, `simg2img`, `jbr-info`, `jbr-flash-system IMG`, `jbr-backup DIR`, banner. It boots (no loop) and `adb shell` has all tools; `jbr-flash-system /tmp/system.img` was used to flash image r402 (RC ok).
 * Why v1 bootlooped: it used the AOSP-built recovery ramdisk (no Samsung init bits). Why v2 first showed "Permission denied": (1) `mkbootfs` applies fs_config defaults (non-executable files, sbin 0750) -> repack with `cpio -H newc` which keeps modes, (2) /sbin must be 0755, (3) the heredoc comment contained an apostrophe that silently broke the quoting of the docker bash -c block (script parsed but did not run the repack!) - never put single quotes into comments inside that block.
 * Limits: the recovery adbd runs the shell as uid 2000 and the Samsung kernel ignores setuid (jbr-su.c, kept as a record, did not help) - only the SYSTEM partition node is world-writable in recovery (0666), so `jbr-flash-system` works, backups of other partitions need the Android side (`adb root` there) or Heimdall. Entering download mode from Android: `adb reboot download`; flash with `artifacts/heimdall/src/build/bin/heimdall flash --RECOVERY IMG` (stock recovery backup: artifacts/device/backup/mmcblk0p9.img). From recovery `adb reboot recovery_done` returns to Android; from recovery `adb reboot download` does not work.
+
+## Recovery v3 (2026-12-23): no Samsung files
+
+`scripts/recovery/build-jbr-recovery-v3.sh` -> `artifacts/recovery/jbr-recovery-v3.img` (5.0 MB of 16 MB): our kernel 3.4.113-jbr1, AOSP 4.2.2 init, adbd and recovery built from source with `overlay/recovery/bootable-recovery.patch`,
+busybox 1.36.1 (GPL-2.0, `external/busybox`; publish that source together with our patches), our own simg2img. v2 stays the fallback (it holds Samsung's recovery program and kernel: never publish it).
+- **Why the first own recovery (v1) bootlooped** (strong evidence, not reproduced): `gr_init()` blanks and unblanks the panel before any brightness was written; the S6E63M0 driver then reads a NULL gamma table and the kernel panics. v3 writes a brightness first.
+- Zips signed with the AOSP test key install directly, others after a question on the screen. adb is root without a key, as in v2. SD cards must be FAT32 (no exFAT).
+- Way back: phone off, Volume down + Home + Power, `heimdall flash --RECOVERY artifacts/recovery/jbr-recovery-v2.img`, then `adb reboot recovery_done`.
+
+### v3 on the phone (2026-12-24, user present)
+- Boots on the first try, menu and real buttons work, root adb, "reboot system now" leaves recovery mode. The brightness write before `gr_init()` is what v1 lacked.
+- **Wipes checked because of the user's brick question.** eMMC = SanDisk `SEM08G` (manfid 0x45, oemid 0x100), which needs the kernel quirk `MMC_QUIRK_INAND_CMD38` (present in 3.4.113 for this chip). The stock format code asks for a
+  **secure** erase first; removed (`overlay/recovery/wipe.c`, plain discard as Android uses). `/sbin/jbr-part` compares PARTNAME before every format, data wipe and system flash. "Wipe cache" run for real: 16 other partitions (all except /data) bit-identical before and after.
+- **adb control:** `scripts/cycle/recovery.sh flash|boot|leave|key|shot` (in the recovery: `jbr-key up|down|select`). Look at a screenshot before every `select`.
+- "Wipe data" run for real: apps and settings gone, all 166 files of internal storage kept. "Format data" run for real: new file systems on USER and CACHE, the same 16 partitions bit-identical again, Android starts. After a wipe the phone asks again to allow USB debugging.
+- Sideload failed: the service runs as shell and `/tmp` was root-only (AOSP's and Samsung's init.rc set 0775 root:shell). Fixed and tested (unsigned test zip: asks, installs; garbage file: stops at "No"); a failed transfer returns to the menu, Home or Power cancels (keys not yet tried).
+
+## Installer zip
+
+`publish/installer/make-installer.sh FREE_IMG publish/injector/samsung-files.txt BOOT_IMG OUT.zip`. The zip holds the blanked system image. On the phone it finds the Samsung files by sha1: folder or zip `samsung-files` on the SD card, then the installed
+system, then the official firmware (`CODE_*.tar.md5`) on the card. All files are collected and checked before the first write; the kernel is written last; a second run finishes an interrupted one. It never wipes data. Self-test: `publish/installer/selftest.sh` (37 cases on fake partitions).
+`BOOT_IMG` must belong to the system image (same module version).

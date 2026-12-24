@@ -309,6 +309,9 @@ public class PackageInstaller {
         public static final int MODE_FULL_INSTALL = 1;
         public static final int MODE_INHERIT_EXISTING = 2;
         public static final int UID_UNKNOWN = -1;
+        /** @hide */
+        public static final java.util.Set<String> RESTRICTED_PERMISSIONS_ALL =
+                new java.util.HashSet<String>();
         int mMode = MODE_FULL_INSTALL, mInstallLocation = PackageInfo.INSTALL_LOCATION_INTERNAL_ONLY, mOriginatingUid = UID_UNKNOWN, mInstallReason;
         long mSize = -1;
         String mAppPackageName;

@@ -809,3 +809,85 @@ Symptom (since the baseline art36): `NullPointerException: Parameter specified a
 - **2026-12-17 behaviour rounds 8-9 (r99):** signature level check added (`api-diff.py sigs`, `api-sigcheck.py`; first parser had false positives from annotations and type-variable arrays). Overload gaps 199 -> 92 (fixed ~110: ConnectivityManager.requestNetwork, Network.openConnection, AlarmManager listener variants, FileObserver(File), ExifInterface(File), String.join varargs, Zip charset constructors, ...). Compile check failures and fixes: public methods with hidden parameter types need `@hide` (Objects.requireNonNull(T,Supplier), ObjectAnimator.ofObject with TypeConverter, BaseBundle.putAll(PersistableBundle)); a subagent put a second javadoc after the stub's `@hide` one (View.getWindowId) so doclava saw a public method with a hidden return type: the LAST doc comment wins. Process: subagents work in `artifacts/stage-*` copies while a build/corpus runs from aosp-art; /tmp was wiped by a reboot (scripts moved to scripts/cycle); `adb` can lose a device while the phone is fine: `adb kill-server` fixes it. r99: phone selftest 10,182/0, QEMU corpus art99 320/375.
 - **2026-12-17 rounds 10-11 (r100 verified, r101 building):** r100 phone selftest 10,264/46 (all 46 = new Round10Tests; triaged: invalid tests were hidden/@SystemApi members; real bugs fixed in r101: AudioFormat/AudioAttributes/PrintAttributes/KeyProtection/KeyGenParameterSpec validation, AnimatorSet.getTotalDuration, AssociationRequest builder reuse, Font heap buffers, LayerDrawable NO_ID, TextClassification.addAction(null), VolumeShaper validation). Precheck lessons: a compile-only stub for a `java.util.function` type must live in `libcore/luni/src/main/java` AND in `scripts/art/fw/a39_project_sources.py` (not `main.4.2.2`); a blocked `rm -rf` relative path can look like the whole `aosp-art` tree to the safety check (use full paths, avoid rm). New: `Build.VERSION.SDK_INT` spoof (C108) with Settings > JB-Reborn > Compatibility. Phone run of the 36 emulator-failing apps: 21 clean (QEMU has only GLES 1), 13 not (3 java.lang.invoke, 2 own API checks, 8 not foreground).
 - **2026-12-18 r101 verified:** phone selftest 10,306/1 (TextLanguage null extras, fixed after), QEMU corpus art101 319/375 (organicmaps first-start timing only), api-diff 5,029 match. Artifacts cleaned (96 GB). `publish/update-github.sh` written (dry run clean: 2,160 files, no serial/user/e-mail/keys).
+- **RELEASED 2026-12-18:** tag `v2026.12.18` (JB-Reborn 2026-12-18, r101 sources) on FurkanDemirhan/jb-reborn, same four assets as v2026.12.09 (patches tarball, aosp-art.diff.xz, two manifests). Recipe: `publish/update-github.sh` then `publish/make-release.sh` (both need `GH_TOKEN`; `--dry-run` first).
+- **2026-12-22 r102:** tracker re-based on bytecode (in-scope real 88.3 -> 94.3 %, used-by-apps 88.5 -> 97.1 %; the old marker-only rule over-reported stubs). C109 defStyleRes in 62 constructors (scripted transform; only other caller was ViewGroup's 2-arg ctor). C110 tracker batches (2 Haiku agents): 366 placeholders equal Android 10's own behaviour here, 355 blocked. AudioTrack offload setters left lenient (D-028). r102 selftest 10,309/1 (test bug, fixed), corpus art102 319/375.
+- **2026-12-22 round 12 merge, precheck failures:** (1) AIDL needs an `import` even for same-package interfaces (`INfcAdapter.aidl`); (2) `default` interface methods do not compile (Java 7: `ValueFinder`); (3) public methods with hidden types need `@hide` above annotations; a class cannot name `Animatable2` (framework-compat.jar) as a boot superinterface (`AnimatedImageDrawable`, same as AnimatedVectorDrawable). Agent reports of "javac passes" do not cover any of these.
+- **2026-12-22 r107 emulator corpus 241/375 (not a code bug):** an apps compile check (`jbr-make -k ... Nfc ...` with `JBR_LUNCH=jbr_qemu_arm-eng`) installed `Nfc.apk` into the `qemu_arm` output, and the next `systemimage` packed it. NFC is not a product there, so `libnfc_jni.so` was missing, `com.android.nfc` crash-looped and its dialog masked 79 apps. Removed the APK from output and image. Rule: `make <module>` also installs it into that product; leave non-product apps (`Nfc`) out of the qemu compile check.
+- **2026-12-22 r107 phone selftest 63 fail / 63 error / 45 crash (wrong image flashed):** `flash.sh` was given `device-art-r107/system.img`, the image before `inject-libart.sh`; the old prebuilt `libart` ran with a new `boot.oat` (garbage upper half of longs, `AbstractMethodError` on default methods). Flash `device-art-rNN2`. `flash.sh` now refuses `rNN` when `rNN2` exists.
+- **2026-12-23 binder 8 on arm64 QEMU (test rig, not the port):** (1) `surfaceflinger` SIGSEGV loop: vfb defaults to 8 bpp, gralloc mapped 512,000 B and drew 16-bit pixels into it; fixed with `video=640x480-16`. (2) Apps and tools ran slowly or failed: I had not run `inject-libart-qemu.sh` on the new image (now part of `scripts/build-binder8-image.sh`). (3) `monkey` exit -5: no physical keys on `virt`; `--pct-syskeys 0`. (4) Corpus on a data image from another build recompiles every system app: take `userdata.pristine.img` from the image's own first boot.
+- **2026-12-23 binder 8 corpus, 5 apps aborting in BoringSSL (`getrandom` errno 22, test kernel):** mainline 3.18 `arch/arm64/kernel/sys32.S` builds the compat table with `.quad` per entry and `unistd32.h` has no entry for slot 383, so syscall 384 and up are one low. Probe: syscall 384 returned new fds (`memfd_create`). Fix: `__SYSCALL(383, sys_ni_syscall)` added by `scripts/build-kernel64`. Also added `virtio-rng` (blocking `getrandom` hung > 6 min on a fresh VM).
+
+## 2026-12-23: round s (r110, r111)
+
+- **Compile:** one error, `R.drawable.ic_ab_back_holo_dark` is not in `com.android.internal.R`; the theme attribute is used instead.
+- **r110** built and booted in the emulator; 103 of 375 apps run, no regression against r109. Stopped and never flashed: the review found that opening
+  "Blocked numbers" crashes `com.android.phone` (`addContentView` before the ListActivity has its list).
+- **Review fixes in r111:** the "Complete action using" screen (`ResolverActivity`, system uid) started the choice as the system, so `getLaunchedFromUid` checks
+  (CVE-2013-6271, fragment injection) could be passed through it; it now uses `startActivityAsCaller`. `Toolbar` kept no strong reference to its menu presenter
+  (`MenuBuilder` holds it weakly), so its buttons stopped updating after a GC. Quick-response app choice moved to `Settings.Secure`. ES 3.0 layer: endless loop on
+  nested empty struct arrays, one-byte overrun, `dlopen` under a lock.
+- **r109** on the phone: selftest 10488 pass, 0 fail; api-diff match 5069.
+- **2026-12-23 r111 / r112 / r113:** r111 corpus 319/375 (2 flakes: `org.afhdownloader`; `org.solovyev.android.calculator` has two launcher icons, monkey picks one at random and the floating one leaves the launcher focused: not a regression), phone selftest 10,488/0, api-diff 5,073 match, `gles3check` 0 failures on the GC1000. r112 (AC139-AC141) corpus 320/375, phone 10,517 pass / 2 known (one expects r113, one wrong test fixed), Screen time page and silent apps checked on the phone. r113 = AC142. Its first compile failed in api-stubs (error 110/111: public API using hidden classes) -> `@hide` on the camera2/carrier classes only, the `android.icu` ones stay public.
+- **Vsync timestamps (device C40), 2026-12-23:** the phone logged "Skipped 107882530008 frames!" on every drawn frame: `hwcomposer.mrvl.so` hands over a timestamp of uptime minus wall clock. `HWComposer::vsync` now replaces values that are in the future or more than 1 s old with the current time. Goes into r114.
+- **Correction, 2026-12-23: the vsync entry above was wrong.** The HAL's timestamps are fine. `System.nanoTime()` returned the wall clock: `scripts/art/Makefile.libcore` and
+  `Makefile.target` never defined `HAVE_POSIX_CLOCKS`, so libcore and libart fell back to `gettimeofday()` (found because `libjavacore.so` imports only `gettimeofday`, and
+  107882963791 frames x 16.67 ms = the wall-clock boot time). In every ART build so far a clock correction moved all `nanoTime` timers, animations and executors. Both files now
+  define `HAVE_POSIX_CLOCKS` and `HAVE_PRCTL` (thread names; ends the "SetThreadName unimplemented" log line). The `HWComposer::vsync` change is removed. Test: `ClockTests`.
+- **BCR missing from r114, 2026-12-23:** "has no certificates at entry AndroidManifest.xml". The APK has only a v2 signature; `BUILD_PREBUILT` runs `zipalign` on APPS, which drops
+  the signing block (4,096 bytes shorter). It is now an ETC module installed to `/system/app`. Any prebuilt APK signed only with v2 or later needs the same.
+- **BCR recorded an empty file (r113):** `MediaCodecList.findEncoderForFormat` offered `OMX.SEC.aac.enc`, which is in `media_codecs.xml` but not installed. It now searches
+  `getCodecInfos()`, which already hides such entries.
+- **GT-I8200 Bluetooth, asked from the chip, 2026-12-23 (r114):** HCI_Read_Local_Version answers `04 0e 0c 01 01 10 00 05 83 00 05 48 00 25 46`: HCI/LMP version 5 = Bluetooth 3.0 + HS,
+  manufacturer 72 (Marvell). LE needs version 6 (4.0), so with this firmware (`w8787-Ax 14.66.35.p37`) the phone has no LE. The feature bits did not come back.
+- **Bluetooth did not start (r114, r115): cause found 2026-12-23.** The chip and the native stack come up in 0.7 s; the stack's callback thread does not. `callback_thread_event()` in
+  `com_android_bluetooth_btservice_AdapterService.cpp` never set `JavaVMAttachArgs.version` (a TODO in AOSP 4.2), so ART read stack garbage: "Bad JNI version passed to
+  AttachCurrentThread: 0", no JNIEnv, every callback dropped, "Error enabling Bluetooth" after 20 s. Dalvik did not check the version. Whether it worked depended on the stack content
+  (11 of 11 on 2026-12-06). Fix: `args.version = JNI_VERSION_1_6`. The "chip goes silent" reading of the raw test was wrong. No other caller has the mistake.
+- **BCR still recorded an empty file (r115):** "trackIndex is invalid". Since Android 4.3 an encoder returns `INFO_OUTPUT_FORMAT_CHANGED` before its first buffer; 4.2.2 did that for
+  decoders only, so apps never added the muxer track. `MediaCodec.dequeueOutputBuffer` now reports it, with `csd-0`/`csd-1`.
+- **`setPlaybackParams` threw for an unset pitch (r115):** the new code called the getters that throw for unset values; it now uses the defaults (self-test `testR89Next07...`).
+- **Stale `boot.oat` in a QEMU image, 2026-12-23:** SystemUI crash loop, `NoSuchMethodError` for a method that is in `framework.jar`. make does not track `boot.oat`; removing only
+  `$PRODUCT_OUT/system.img` copies the old image back from `obj/PACKAGING/systemimage_intermediates`. `qemu-art-cycle.sh` and `build-guest.sh` now remove both. Device images are not affected
+  (they inject `boot.oat`), and the art115 corpus image was consistent.
+- **Bada on r114:** "Always visible" publishes; `dns-sd` on the Mac resolves host, port and the `n=` and `IPv4=` attributes (AC144 confirmed on the phone).
+
+## 2026-12-23: kernel 3.4.113: every photo was an empty file, mediaserver crashed
+Symptom: `VPU_New failed`, `the sram buffer mmap error`, then SIGSEGV in `libcoda7542hal.so` (`VPU_RestoreFromSuspend`); screen recording alone worked. Cause: 3.4.113 rejects a uio mapping larger than the region;
+the video engine SRAM (0xd100ea00, 0x11600 bytes) starts inside a page, so the library maps 0x12000. Fix: compare with whole pages (`drivers/uio/uio.c`). Selftest (10,520 pass) did not see it: `scripts/cycle/kernel-check.sh` now takes a photo and records.
+
+## 2026-12-23: r117: audio blocked for 10 s, FM sound start -110 after a fresh boot
+Cause: AC155 set `/proc/driver/{pcm_mfp,ssp_master,gssp_master}` to `system:media 0660`, but mediaserver runs as user media, group **audio**, so the vendor HAL could not switch the audio pins. The setting stays in the hardware after one good
+write, so tests after a restart of mediaserver alone looked fine and were misleading: test audio only after a real reboot. Fix: owner `media:system`.
+
+## 2026-12-24: camera video hung when stopped (own free libionhelper + libphycontmem on the phone)
+The encoder got one frame, then `CameraSource: Timed out waiting for incoming camera video frames`; `MediaRecorder.stop` never returned (ANR). With Samsung's files 6 of 6 videos record and play. Photo and screen recording checks had passed:
+`scripts/cycle/video-check.sh` is now part of the checks after kernel, camera, codec or ion changes. The two free files are dropped (D-034: hardware video stays closed).
+
+## 2026-12-24: system_server restarted by the watchdog on the first start after a flash (r124)
+`performDexOpt` runs under the activity manager lock; for a system app it waited for `mInstallLock` while a background compile (Telegram, microG) held it for more than a minute. Eng builds compile system apps at their first start, so this could hit any phone after a flash.
+Fix A95 (`scripts/art/fw/a95_dexopt_never_blocks_ams.py`, r125): a system app goes to the background queue while something else is being compiled. Also: a queued app that was replaced no longer stays marked as queued.
+
+## 2026-12-24: F-Droid could not reach microg.org ("tlsv1 alert internal error")
+Not a TLS version problem: the server needs SNI. Up to Android 6 apps (OkHttp) call `setHostname` themselves; since Android 7 the socket takes the name from `createSocket(..., host, ...)` or `connect`, and builds with minSdk 24+ have the old call removed. Our 4.2 socket sent nothing, so every such app failed on SNI-only servers.
+Fix A96 in `aosp-art/libcore/jbr-legacy-net/.../OpenSSLSocketImpl.java`: SNI by default (names with a dot, no addresses), `SSLParameters.setServerNames`, and `setEndpointIdentificationAlgorithm("HTTPS")`, which was accepted and ignored (no host name check for apps that rely on it). Test: `SniTests`. Still open: `SSLEngine` is the old Java implementation (no SNI, TLS 1.0).
+
+## 2026-12-24: every volume step equally loud (user report)
+`audio_policy.mrvl.so` calls `set_stream_volume` with the volume step (0..15) instead of an amplitude (0..1); Samsung's AudioFlinger converted it, the AOSP one clamps everything above 1.0 to full. Seen in `dumpsys media.audio_flinger`: "stream volumes in dB" +12..+21. Fix AC188 in `AudioPolicyService` (only when the policy module's name starts with "Marvell"): step -> AOSP volume curve of the stream and device. Call volume (`set_voice_volume`) was right already. Test: `VolumeStepTests`.
+
+## 2026-12-24: small MP4 videos fail, mediaserver dies
+Files whose decoder asks for other output buffers after the start (e.g. 320x240 H.264; camera videos do not) stopped with "setting nBufferCountActual to 11 failed". OMX allows that change only while the port is disabled; OMXCodec and ACodec sent PortEnable first. Fix AC189: `OMXCodec::reserveOutputBuffers` before PortEnable, in both. Also `freeNode` errors are logged instead of `CHECK` (which killed mediaserver). Repro/test: `scripts/cycle/media-check.sh` (tests/media), `VideoReconfigTests`.
+
+## 2026-12-24: apps that record with read(short[]) crash
+Found by the volume measuring tool: `JNI DETECTED ERROR: attempt to get byte primitive array elements with an object of type short[]`. The 4.2 JNI code casts a jshortArray to jbyteArray; ART aborts. `AudioTrack.write(short[])` had been fixed earlier, recording was missed. Fix AC193, test `AudioRecordShortTests`. A search over all framework JNI found no other such cast.
+
+## 2026-12-24: MediaCodec gives every surface frame size 0
+`VideoReconfigTests` got pictures but all with `BufferInfo.size` 0. AOSP 4.2 uses an empty ABuffer for surface buffers. Fix AC194: the length travels as meta data; the ABuffer itself must stay empty, because ART refuses a direct ByteBuffer with a null address and a size.
+
+### 2026-12-24 — r131: layoutlib does not compile
+New methods in `IInputMethodManager.aidl` must also be added to `frameworks/base/tools/layoutlib/bridge/.../BridgeIInputMethodManager.java` (same for `IWindowManager`: `BridgeWindowManager`/`IWindowManagerImpl`). The javac check of a stage does not see this.
+
+### 2026-12-24 — first start after an update: "Messaging has stopped" (AC198)
+`OpenDexFilesFromOat` (stock ART 5.1) returned without any dex file when the app could not delete the outdated file in /data/dalvik-cache; now it opens the apk itself.
+
+### 2026-12-24 — r132: api-stubs error 110 "hidden type"
+A new public method or class whose types are `@hide` (Image, BitmapParams) needs `@hide` itself. A stage's javac check does not run doclava.

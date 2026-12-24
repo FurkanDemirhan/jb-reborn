@@ -1546,4 +1546,22 @@ public class Round10Tests {
             assertEquals("message comes from the supplier", "boom", expected.getMessage());
         }
     }
+
+    public void testMediaSizeLabelsAreReadable() {
+        assertEquals("ISO label", "ISO A4", PrintAttributes.MediaSize.ISO_A4.getLabel(null));
+        assertEquals("US label", "Letter", PrintAttributes.MediaSize.NA_LETTER.getLabel(null));
+    }
+
+    /** C123: a 32-bit userspace must not advertise aarch64, even on a 64-bit kernel. */
+    public void testOsArchIs32Bit() {
+        String arch = System.getProperty("os.arch");
+        assertTrue(arch, arch.startsWith("arm") && !arch.contains("64"));
+    }
+
+    /** C124: library wrappers forward these two to the window's callback. */
+    public void testWindowCallbackTypedMethods() throws Exception {
+        Class<?> cb = android.view.Window.Callback.class;
+        cb.getMethod("onSearchRequested", Class.forName("android.view.SearchEvent"));
+        cb.getMethod("onWindowStartingActionMode", android.view.ActionMode.Callback.class, int.class);
+    }
 }

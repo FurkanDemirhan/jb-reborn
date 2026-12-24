@@ -38,7 +38,7 @@ public final class ShortcutInfo implements Parcelable {
     Set<String> mCategories;
     PersistableBundle mExtras;
     int mRank;
-    boolean mDynamic, mPinned, mEnabled = true;
+    boolean mDynamic, mPinned, mEnabled = true, mManifest;   // jbr [compat API 25]: mManifest
     long mLastChanged = System.currentTimeMillis();
 
     private ShortcutInfo() { }
@@ -71,12 +71,28 @@ public final class ShortcutInfo implements Parcelable {
     public long getLastChangedTimestamp() { return mLastChanged; }
     public boolean isDynamic() { return mDynamic; }
     public boolean isPinned() { return mPinned; }
-    public boolean isDeclaredInManifest() { return false; }
-    public boolean isImmutable() { return false; }
+    public boolean isDeclaredInManifest() { return mManifest; }   // jbr [compat API 25]: set by the shortcut service
+    public boolean isImmutable() { return mManifest; }
     public boolean isEnabled() { return mEnabled; }
     public boolean hasKeyFieldsOnly() { return false; }
 
     @Override public String toString() { return "ShortcutInfo {id=" + mId + ", package=" + mPackage + ", shortLabel=" + mShortLabel + "}"; }
+
+    /**
+     * jbr [compat API 25]: a copy for the system shortcut service. flags: 1 dynamic, 2 pinned, 4 enabled, 8 manifest.
+     * A lastChanged of 0 keeps this object's time.
+     * @hide
+     */
+    public ShortcutInfo jbrCopy(String pkg, ComponentName activity, Icon icon, boolean intents, int flags, long lastChanged) {
+        ShortcutInfo s = new ShortcutInfo();
+        s.mId = mId; s.mPackage = pkg; s.mActivity = activity; s.mIcon = icon; s.mShortLabel = mShortLabel;
+        s.mLongLabel = mLongLabel; s.mDisabledMessage = mDisabledMessage; s.mCategories = mCategories; s.mIntents = intents ? mIntents : null;
+        s.mExtras = mExtras; s.mRank = mRank; s.mLastChanged = lastChanged != 0 ? lastChanged : mLastChanged;
+        s.setFlags(flags);
+        return s;
+    }
+
+    private void setFlags(int f) { mDynamic = (f & 1) != 0; mPinned = (f & 2) != 0; mEnabled = (f & 4) != 0; mManifest = (f & 8) != 0; }
 
     public static class Builder {
         private final ShortcutInfo mInfo = new ShortcutInfo();
@@ -134,14 +150,22 @@ public final class ShortcutInfo implements Parcelable {
     public void writeToParcel(Parcel dest, int flags) {
         dest.writeString(mId); dest.writeString(mPackage); dest.writeParcelable(mActivity, flags); dest.writeParcelable(mIcon, flags);
         dest.writeString(mShortLabel == null ? null : mShortLabel.toString()); dest.writeString(mLongLabel == null ? null : mLongLabel.toString());
-        dest.writeTypedArray(mIntents, flags); dest.writeInt(mRank); dest.writeInt((mDynamic ? 1 : 0) | (mPinned ? 2 : 0) | (mEnabled ? 4 : 0));
+        dest.writeTypedArray(mIntents, flags); dest.writeInt(mRank); dest.writeInt((mDynamic ? 1 : 0) | (mPinned ? 2 : 0) | (mEnabled ? 4 : 0) | (mManifest ? 8 : 0));
+        // jbr [compat API 25]: the fields the shortcut service has to carry
+        dest.writeString(mDisabledMessage == null ? null : mDisabledMessage.toString());
+        dest.writeStringList(mCategories == null ? null : new java.util.ArrayList<String>(mCategories));
+        dest.writeParcelable(mExtras, flags); dest.writeLong(mLastChanged);
     }
     public static final Parcelable.Creator<ShortcutInfo> CREATOR = new Parcelable.Creator<ShortcutInfo>() {
         public ShortcutInfo createFromParcel(Parcel in) {
             ShortcutInfo s = new ShortcutInfo();
             s.mId = in.readString(); s.mPackage = in.readString(); s.mActivity = in.readParcelable(null); s.mIcon = in.readParcelable(null);
             s.mShortLabel = in.readString(); s.mLongLabel = in.readString(); s.mIntents = in.createTypedArray(Intent.CREATOR); s.mRank = in.readInt();
-            int f = in.readInt(); s.mDynamic = (f & 1) != 0; s.mPinned = (f & 2) != 0; s.mEnabled = (f & 4) != 0;
+            s.setFlags(in.readInt());
+            s.mDisabledMessage = in.readString();
+            java.util.ArrayList<String> categories = in.createStringArrayList();
+            s.mCategories = categories == null ? null : Collections.unmodifiableSet(new HashSet<String>(categories));
+            s.mExtras = in.readParcelable(null); s.mLastChanged = in.readLong();
             return s;
         }
         public ShortcutInfo[] newArray(int size) { return new ShortcutInfo[size]; }

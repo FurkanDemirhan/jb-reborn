@@ -1,0 +1,63 @@
+From c54e38eafaf748bf7f7e79aacc80efb65e8fa5a4 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 09:09:10 +0300
+Subject: [PATCH] jbr: empty block list shortcut (AC139)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ie4699133d6dd3bd704df898b641be83d52eebec9
+---
+ .../telephony/BlockedNumberProvider.java        | 17 ++++++++++++++---
+ 1 file changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/src/com/android/providers/telephony/BlockedNumberProvider.java b/src/com/android/providers/telephony/BlockedNumberProvider.java
+index 2406be7..1bcc5be 100644
+--- a/src/com/android/providers/telephony/BlockedNumberProvider.java
++++ b/src/com/android/providers/telephony/BlockedNumberProvider.java
+@@ -28,6 +28,7 @@ import android.net.Uri;
+ import android.os.Binder;
+ import android.os.Bundle;
+ import android.os.Process;
++import android.os.SystemProperties;
+ import android.os.UserHandle;
+ import android.provider.Settings;
+ import android.telecom.TelecomManager;
+@@ -49,6 +50,8 @@ public class BlockedNumberProvider extends ContentProvider {
+     private static final String ID = "_id";
+     private static final String ORIGINAL = "original_number";
+     private static final String E164 = "e164_number";
++    // jbr [compat API 24]: "1" = list seen empty, so telephony and Phone skip the lookup
++    private static final String EMPTY_PROPERTY = "persist.radio.jbr_noblock";
+ 
+     private SQLiteOpenHelper mOpenHelper;
+ 
+@@ -134,8 +137,12 @@ public class BlockedNumberProvider extends ContentProvider {
+     private long[] matches(String number) {
+         final String key = key(number);
+         if (key.length() == 0 || isEmergency(key)) return new long[0];
+-        final Cursor c = mOpenHelper.getReadableDatabase().query(TABLE,
+-                new String[] { ID, ORIGINAL, E164 }, null, null, null, null, null);
++        final Cursor c;
++        synchronized (this) { // not between insert()'s "0" and its row
++            c = mOpenHelper.getReadableDatabase().query(TABLE,
++                    new String[] { ID, ORIGINAL, E164 }, null, null, null, null, null);
++            if (c.getCount() == 0) SystemProperties.set(EMPTY_PROPERTY, "1");
++        }
+         try {
+             long[] ids = new long[c.getCount()];
+             int count = 0;
+@@ -213,7 +220,11 @@ public class BlockedNumberProvider extends ContentProvider {
+         row.put(ORIGINAL, number.trim());
+         final String e164 = values.getAsString(E164);
+         row.put(E164, TextUtils.isEmpty(e164) ? e164(key) : e164);
+-        final long id = mOpenHelper.getWritableDatabase().replace(TABLE, null, row);
++        final long id;
++        synchronized (this) {
++            SystemProperties.set(EMPTY_PROPERTY, "0");
++            id = mOpenHelper.getWritableDatabase().replace(TABLE, null, row);
++        }
+         if (id < 0) return null;
+         notifyChange();
+         return Uri.withAppendedPath(CONTENT_URI, Long.toString(id));
+-- 
+2.56.1
+

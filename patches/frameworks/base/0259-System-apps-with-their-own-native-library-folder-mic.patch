@@ -1,0 +1,82 @@
+From e0b385ae5f4d214d3bf42a77d0eefc78ed3ce65d Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 24 Dec 2026 10:38:48 +0300
+Subject: [PATCH] System apps with their own native library folder: microG and
+ stores, updatable (AC175)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I8e6dc3e6338ff69cef0bc21bafcab6888cd69a85
+---
+ cmds/installd/commands.c                      |  2 +-
+ .../server/pm/PackageManagerService.java      | 28 ++++++++++++++++++-
+ 2 files changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/cmds/installd/commands.c b/cmds/installd/commands.c
+index 426a93b2..8e6f1a69 100644
+--- a/cmds/installd/commands.c
++++ b/cmds/installd/commands.c
+@@ -792,7 +792,7 @@ static void run_dex2oat(int zip_fd, int odex_fd, const char* input_file_name, co
+             execv("/system/bin/dex2oat", (char* const*) jbr_argv);
+         }
+     }
+-    execl("/system/bin/dex2oat", "dex2oat", zip_arg, zloc, oat_arg, oloc, "--instruction-set=arm", "--runtime-arg", "-Xms64m", "--runtime-arg", "-Xmx128m", "--runtime-arg", "-Xnorelocate", (char*) NULL);
++    execl("/system/bin/dex2oat", "dex2oat", zip_arg, zloc, oat_arg, oloc, "--instruction-set=arm", "--runtime-arg", "-Xms64m", "--runtime-arg", "-Xmx384m", "--runtime-arg", "-Xnorelocate", (char*) NULL);
+     ALOGE("execl(dex2oat) failed: %s\n", strerror(errno));
+ }
+ 
+diff --git a/services/java/com/android/server/pm/PackageManagerService.java b/services/java/com/android/server/pm/PackageManagerService.java
+index d24bd4c9..68003bd2 100644
+--- a/services/java/com/android/server/pm/PackageManagerService.java
++++ b/services/java/com/android/server/pm/PackageManagerService.java
+@@ -4119,6 +4119,19 @@ public class PackageManagerService extends IPackageManager.Stub {
+             pkgSetting.uidError = uidError;
+         }
+ 
++        final File bundledLibs = jbrBundledLibDir(scanFile.getPath());
++        if (bundledLibs != null && pkg.applicationInfo.dataDir != null) {
++            pkg.applicationInfo.nativeLibraryDir = bundledLibs.getPath();
++            pkgSetting.nativeLibraryPathString = bundledLibs.getPath();
++            synchronized (mInstallLock) {
++                for (int userId : sUserManager.getUserIds()) {
++                    if (mInstaller.linkNativeLibraryDirectory(pkg.packageName, bundledLibs.getPath(), userId) < 0) {
++                        Slog.w(TAG, "Failed linking bundled library dir (user=" + userId + ")");
++                    }
++                }
++            }
++        }
++
+         String path = scanFile.getPath();
+         /* Note: We don't want to unpack the native binaries for
+          *        system applications, unless they have been updated
+@@ -4135,7 +4148,9 @@ public class PackageManagerService extends IPackageManager.Stub {
+                 File nativeLibraryDir = new File(pkg.applicationInfo.nativeLibraryDir);
+                 final String dataPathString = dataPath.getCanonicalPath();
+ 
+-                if (isSystemApp(pkg) && !isUpdatedSystemApp(pkg)) {
++                if (bundledLibs != null) {
++                    // jbr: nothing to unpack or remove, the libraries are part of the system image
++                } else if (isSystemApp(pkg) && !isUpdatedSystemApp(pkg)) {
+                     /*
+                      * Upgrading from a previous version of the OS sometimes
+                      * leaves native libraries in the /data/data/<app>/lib
+@@ -4505,6 +4520,17 @@ public class PackageManagerService extends IPackageManager.Stub {
+         return pkg;
+     }
+ 
++    /**
++     * jbr [compat API 19]: /system/app/X.apk may have its own native libraries in /system/app-lib/X, so that apps with their
++     * original signature (microG, stores) can be system apps without sharing /system/lib. An update of the app gets
++     * /data/app-lib as usual.
++     */
++    private static File jbrBundledLibDir(String apkPath) {
++        if (apkPath == null || !apkPath.startsWith("/system/app/")) return null;
++        final File dir = new File("/system/app-lib", getApkName(apkPath));
++        return dir.isDirectory() ? dir : null;
++    }
++
+     private void setInternalAppNativeLibraryPath(PackageParser.Package pkg,
+             PackageSetting pkgSetting) {
+         final String apkLibPath = getApkName(pkgSetting.codePathString);
+-- 
+2.56.1
+

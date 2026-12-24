@@ -52,3 +52,4 @@ A coding job should return 100-3,000 changed lines. For the 50K-lines-per-batch 
 
 ## 8. Escalation (return `needs-orchestrator` / `needs-user`)
 Policy contradictions; boot-critical edits (`ContextImpl` static registration, `PhoneWindow`, PMS, init.rc, zygote, linker core paths) unless the package says so explicitly; anything that needs flashing, deleting data, network, secrets; ambiguous Android 10 behaviour you cannot resolve from the supplied references.
+- Subagent briefs must name D-028 (no new exceptions where we are lenient): round s batch X added 47 throws that had to be taken out in review.

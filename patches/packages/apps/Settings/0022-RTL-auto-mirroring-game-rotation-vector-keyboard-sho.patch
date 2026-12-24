@@ -1,0 +1,247 @@
+From 827915a10f3789c76252ec53d4d721b30f8694cd Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 24 Dec 2026 00:48:00 +0300
+Subject: [PATCH] RTL auto-mirroring, game rotation vector, keyboard shortcuts
+ helper, old downloads (AC166-AC169)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ic5abcf2c149665b61b39c41c3cd845a2cd317d80
+---
+ res/values/strings.xml                     |   5 +
+ src/com/android/settings/JbrFreeSpace.java | 141 ++++++++++++++++++++-
+ 2 files changed, 143 insertions(+), 3 deletions(-)
+
+diff --git a/res/values/strings.xml b/res/values/strings.xml
+index 3582cc7..d871a30 100644
+--- a/res/values/strings.xml
++++ b/res/values/strings.xml
+@@ -4469,6 +4469,11 @@
+     <string name="jbr_free_space_used">Last used: %s</string>
+     <string name="jbr_free_space_unused">No record of use</string>
+     <string name="jbr_free_space_sort">Sort by last use</string>
++    <string name="jbr_free_space_downloads">Old downloads</string>
++    <string name="jbr_free_space_downloads_none">Nothing in Download has been left unchanged for %d days.</string>
++    <string name="jbr_free_space_downloads_summary">Files: %1$d, %2$s, unchanged for %3$d days. Tap to choose.</string>
++    <string name="jbr_free_space_delete">Delete</string>
++    <string name="jbr_free_space_delete_confirm">Delete the chosen files (%1$d, %2$s) from Download? This cannot be undone.</string>
+     <string name="jbr_free_space_uninstall">Uninstall</string>
+     <string name="jbr_free_space_clear_one">Delete this app\'s cached data?</string>
+     <string name="jbr_memory_usage_title">Memory usage</string>
+diff --git a/src/com/android/settings/JbrFreeSpace.java b/src/com/android/settings/JbrFreeSpace.java
+index ad53eab..6ccd5e6 100644
+--- a/src/com/android/settings/JbrFreeSpace.java
++++ b/src/com/android/settings/JbrFreeSpace.java
+@@ -20,6 +20,7 @@ import android.os.Environment;
+ import android.os.RemoteException;
+ import android.os.ServiceManager;
+ import android.os.StatFs;
++import android.provider.MediaStore;
+ import android.provider.Settings;
+ import android.text.format.DateUtils;
+ import android.text.format.Formatter;
+@@ -32,6 +33,7 @@ import android.widget.ArrayAdapter;
+ import android.widget.ListView;
+ import android.widget.TextView;
+ 
++import java.io.File;
+ import java.util.ArrayList;
+ import java.util.Collections;
+ import java.util.Comparator;
+@@ -42,6 +44,8 @@ import java.util.Map;
+ /**
+  * jbr [compat API 25]: "Free up space" (ACTION_MANAGE_STORAGE). Lists installed apps by size or by last use. Nothing is
+  * removed without a tap and a confirmation; uninstalling goes through the normal uninstall dialog.
++ * jbr [compat API 26]: also offers the files in Download that have not changed for a long time.
++ * shortcut: a fixed 90 days, internal storage only, and nothing is removed automatically (no photo backup to make that safe).
+  */
+ public class JbrFreeSpace extends ListActivity {
+     private static final class App {
+@@ -54,7 +58,12 @@ public class JbrFreeSpace extends ListActivity {
+ 
+     private final List<App> mApps = new ArrayList<App>();
+     private ArrayAdapter<App> mAdapter;
++    private static final int OLD_DAYS = 90;
++
+     private TextView mHeader;
++    private View mDownloads;
++    private final List<File> mOld = new ArrayList<File>();
++    private long mOldSize;
+     private boolean mByLastUse;
+     private int mGeneration;   // a reload makes older measurements stop
+ 
+@@ -64,6 +73,9 @@ public class JbrFreeSpace extends ListActivity {
+         getWindow().getDecorView().setFilterTouchesWhenObscured(true);   // other apps can open this screen
+         mHeader = (TextView) getLayoutInflater().inflate(android.R.layout.simple_list_item_1, getListView(), false);
+         getListView().addHeaderView(mHeader);
++        mDownloads = getLayoutInflater().inflate(android.R.layout.simple_list_item_2, getListView(), false);
++        ((TextView) mDownloads.findViewById(android.R.id.text1)).setText(R.string.jbr_free_space_downloads);
++        getListView().addHeaderView(mDownloads);
+         mAdapter = new ArrayAdapter<App>(this, android.R.layout.simple_list_item_2, android.R.id.text1, mApps) {
+             @Override
+             public View getView(int position, View convertView, ViewGroup parent) {
+@@ -109,6 +121,7 @@ public class JbrFreeSpace extends ListActivity {
+     private void load() {
+         final int generation = ++mGeneration;
+         showFreeSpace();
++        loadDownloads(generation);
+         new AsyncTask<Void, Void, List<App>>() {
+             @Override
+             protected List<App> doInBackground(Void... params) {
+@@ -138,6 +151,124 @@ public class JbrFreeSpace extends ListActivity {
+         }.execute();
+     }
+ 
++    private static File downloads() {
++        return Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
++    }
++
++    /** Adds the visible files under dir that were last changed before cutoff. */
++    static void findOld(File dir, long cutoff, List<File> out) {
++        File[] files = dir.listFiles();
++        if (files == null) return;   // no storage, or not a folder
++        for (File file : files) {
++            if (file.getName().startsWith(".")) continue;
++            if (file.isDirectory()) {
++                findOld(file, cutoff, out);
++            } else if (file.lastModified() < cutoff) {
++                out.add(file);
++            }
++        }
++    }
++
++    private void loadDownloads(final int generation) {
++        new AsyncTask<Void, Void, List<File>>() {
++            @Override
++            protected List<File> doInBackground(Void... params) {
++                List<File> old = new ArrayList<File>();
++                findOld(downloads(), System.currentTimeMillis() - OLD_DAYS * DateUtils.DAY_IN_MILLIS, old);
++                Collections.sort(old, new Comparator<File>() {
++                    public int compare(File a, File b) {
++                        long x = a.length();
++                        long y = b.length();
++                        return x < y ? 1 : x > y ? -1 : a.getName().compareToIgnoreCase(b.getName());
++                    }
++                });
++                return old;
++            }
++
++            @Override
++            protected void onPostExecute(List<File> old) {
++                if (generation != mGeneration) return;
++                mOld.clear();
++                mOld.addAll(old);
++                mOldSize = 0;
++                for (File file : old) mOldSize += file.length();
++                ((TextView) mDownloads.findViewById(android.R.id.text2)).setText(old.isEmpty()
++                        ? getString(R.string.jbr_free_space_downloads_none, OLD_DAYS)
++                        : getString(R.string.jbr_free_space_downloads_summary, old.size(),
++                                Formatter.formatShortFileSize(JbrFreeSpace.this, mOldSize), OLD_DAYS));
++            }
++        }.execute();
++    }
++
++    /** Nothing is ticked at first: the user picks, then confirms. */
++    private void chooseDownloads() {
++        if (mOld.isEmpty()) return;
++        final List<File> files = new ArrayList<File>(mOld);
++        final boolean[] ticked = new boolean[files.size()];
++        final int skip = downloads().getPath().length() + 1;
++        CharSequence[] labels = new CharSequence[files.size()];
++        for (int i = 0; i < labels.length; i++) {
++            File file = files.get(i);
++            labels[i] = file.getPath().substring(skip) + "\n" + Formatter.formatShortFileSize(this, file.length())
++                    + ", " + DateUtils.formatDateTime(this, file.lastModified(),
++                            DateUtils.FORMAT_SHOW_DATE | DateUtils.FORMAT_SHOW_YEAR | DateUtils.FORMAT_ABBREV_MONTH);
++        }
++        protect(new AlertDialog.Builder(this)
++                .setTitle(R.string.jbr_free_space_downloads)
++                .setMultiChoiceItems(labels, ticked, new DialogInterface.OnMultiChoiceClickListener() {
++                    public void onClick(DialogInterface dialog, int which, boolean checked) {
++                        ticked[which] = checked;
++                    }
++                })
++                .setPositiveButton(R.string.jbr_free_space_delete, new DialogInterface.OnClickListener() {
++                    public void onClick(DialogInterface dialog, int which) {
++                        confirmDelete(files, ticked);
++                    }
++                })
++                .setNegativeButton(android.R.string.cancel, null)
++                .show());
++    }
++
++    private void confirmDelete(List<File> files, boolean[] ticked) {
++        final List<File> chosen = new ArrayList<File>();
++        long size = 0;
++        for (int i = 0; i < ticked.length; i++) {
++            if (!ticked[i]) continue;
++            chosen.add(files.get(i));
++            size += files.get(i).length();
++        }
++        if (chosen.isEmpty()) return;
++        confirm(getString(R.string.jbr_free_space_downloads), getString(R.string.jbr_free_space_delete_confirm,
++                chosen.size(), Formatter.formatShortFileSize(this, size)), new Runnable() {
++            public void run() {
++                new AsyncTask<Void, Void, Void>() {
++                    @Override
++                    protected Void doInBackground(Void... params) {
++                        for (File file : chosen) {
++                            if (!file.delete()) {
++                                Log.w("JbrFreeSpace", "could not delete " + file);
++                                continue;
++                            }
++                            getContentResolver().delete(MediaStore.Files.getContentUri("external"),
++                                    MediaStore.MediaColumns.DATA + "=?", new String[] { file.getPath() });
++                        }
++                        return null;
++                    }
++
++                    @Override
++                    protected void onPostExecute(Void done) {
++                        if (isResumed()) load();
++                    }
++                }.execute();
++            }
++        });
++    }
++
++    /** These delete files, and other apps can open this screen: no taps through an overlay. */
++    private static void protect(AlertDialog dialog) {
++        dialog.getWindow().getDecorView().setFilterTouchesWhenObscured(true);
++    }
++
+     private static Map<String, Long> lastUsed() {
+         Map<String, Long> used = new HashMap<String, Long>();
+         try {
+@@ -216,7 +347,11 @@ public class JbrFreeSpace extends ListActivity {
+             confirmClearAll();
+             return;
+         }
+-        final App app = mApps.get(position - 1);   // position 0 is the header
++        if (position == 1) {
++            chooseDownloads();
++            return;
++        }
++        final App app = mApps.get(position - 2);   // positions 0 and 1 are the headers
+         CharSequence[] choices = { getString(R.string.jbr_free_space_uninstall), getString(R.string.clear_cache_btn_text),
+                 getString(R.string.application_info_label) };
+         new AlertDialog.Builder(this)
+@@ -271,7 +406,7 @@ public class JbrFreeSpace extends ListActivity {
+     }
+ 
+     private void confirm(CharSequence title, String message, final Runnable yes) {
+-        new AlertDialog.Builder(this)
++        protect(new AlertDialog.Builder(this)
+                 .setTitle(title)
+                 .setMessage(message)
+                 .setPositiveButton(android.R.string.ok, new DialogInterface.OnClickListener() {
+@@ -280,6 +415,6 @@ public class JbrFreeSpace extends ListActivity {
+                     }
+                 })
+                 .setNegativeButton(android.R.string.cancel, null)
+-                .show();
++                .show());
+     }
+ }
+-- 
+2.56.1
+

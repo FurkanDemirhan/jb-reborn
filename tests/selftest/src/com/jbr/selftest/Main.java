@@ -58,5 +58,6 @@ public final class Main {
             tp += p; tf += f; te += e; ts += s;
         }
         System.out.println("JBRTEST SUMMARY pass=" + tp + " fail=" + tf + " error=" + te + " skip=" + ts + " classes=" + classes.size());
+        System.exit(0);   // a test may leave a non-daemon thread behind, which would keep app_process alive
     }
 }

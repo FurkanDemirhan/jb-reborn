@@ -41,15 +41,39 @@ public class JobParameters implements Parcelable {
     public PersistableBundle getExtras() { return extras; }
     public Bundle getTransientExtras() { return transientExtras; }
     public boolean isOverrideDeadlineExpired() { return overrideDeadlineExpired; }
-    public android.net.Uri[] getTriggeredContentUris() { return null; }
-    public String[] getTriggeredContentAuthorities() { return null; }
-    public android.net.Network getNetwork() { return null; }
+    private android.net.Uri[] mTriggeredUris;
+    private String[] mTriggeredAuthorities;
+    void setTriggered(android.net.Uri[] uris, String[] authorities) {
+        mTriggeredUris = uris;
+        mTriggeredAuthorities = authorities;
+    }
+    public android.net.Uri[] getTriggeredContentUris() { return mTriggeredUris; }
+    public String[] getTriggeredContentAuthorities() { return mTriggeredAuthorities; }
+    private android.net.Network mNetwork;
+    void setNetwork(android.net.Network network) { mNetwork = network; }
+    public android.net.Network getNetwork() { return mNetwork; }
     public int getStopReason() { return REASON_CANCELED; }
-    public JobWorkItem dequeueWork() { return null; }
-    public void completeWork(JobWorkItem work) { }
+    private Runnable mFinisher;   // jbr [compat API 26]: ends the job once its work queue is drained
+    void setFinisher(Runnable finisher) { mFinisher = finisher; }
+    public JobWorkItem dequeueWork() {
+        final Runnable finisher = mFinisher;
+        return JbrJobScheduler.dequeue(jobId, finisher == null ? null : new Runnable() {
+            public void run() {
+                mFinisher = null;
+                finisher.run();
+            }
+        });
+    }
+    public void completeWork(JobWorkItem work) { JbrJobScheduler.complete(jobId, work); }
     public boolean isExpeditedJob() { return false; }
-    public android.content.ClipData getClipData() { return null; }
-    public int getClipGrantFlags() { return 0; }
+    private android.content.ClipData clipData;
+    private int clipGrantFlags;
+    void setClip(android.content.ClipData clip, int grantFlags) {
+        clipData = clip;
+        clipGrantFlags = grantFlags;
+    }
+    public android.content.ClipData getClipData() { return clipData; }
+    public int getClipGrantFlags() { return clipGrantFlags; }
 
     @Override
     public int describeContents() { return 0; }

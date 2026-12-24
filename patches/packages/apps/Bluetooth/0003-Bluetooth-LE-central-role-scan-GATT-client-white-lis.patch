@@ -1,0 +1,2357 @@
+From d841c4b5b9bf63c07a83cbf4723bebe11204e33d Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 22:13:01 +0300
+Subject: [PATCH] Bluetooth LE central role: scan, GATT client, white list
+ connect; only on controllers with LE (AC157)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I334c6928ac9c02c0d4653861bee535bd41758bea
+---
+ AndroidManifest.xml                           |   7 +
+ jni/Android.mk                                |   3 +-
+ jni/com_android_bluetooth.h                   |   2 +
+ ...oid_bluetooth_btservice_AdapterService.cpp |   5 +
+ jni/com_android_bluetooth_gatt.cpp            | 866 ++++++++++++++++
+ .../android/bluetooth/btservice/Config.java   |   6 +
+ .../android/bluetooth/gatt/ContextMap.java    | 303 ++++++
+ .../android/bluetooth/gatt/GattService.java   | 961 ++++++++++++++++++
+ .../android/bluetooth/gatt/SearchQueue.java   |  92 ++
+ 9 files changed, 2244 insertions(+), 1 deletion(-)
+ create mode 100644 jni/com_android_bluetooth_gatt.cpp
+ create mode 100644 src/com/android/bluetooth/gatt/ContextMap.java
+ create mode 100644 src/com/android/bluetooth/gatt/GattService.java
+ create mode 100644 src/com/android/bluetooth/gatt/SearchQueue.java
+
+diff --git a/AndroidManifest.xml b/AndroidManifest.xml
+index f4c0d3b..839a5b4 100644
+--- a/AndroidManifest.xml
++++ b/AndroidManifest.xml
+@@ -249,6 +249,13 @@
+                 <action android:name="android.bluetooth.IBluetoothHealth" />
+             </intent-filter>
+         </service>
++        <service
++            android:process="@string/process"
++            android:name = ".gatt.GattService">
++            <intent-filter>
++                <action android:name="android.bluetooth.IBluetoothGatt" />
++            </intent-filter>
++        </service>
+         <service
+             android:process="@string/process"
+             android:name = ".pan.PanService"
+diff --git a/jni/Android.mk b/jni/Android.mk
+index 4098907..ee822d9 100644
+--- a/jni/Android.mk
++++ b/jni/Android.mk
+@@ -8,7 +8,8 @@ LOCAL_SRC_FILES:= \
+     com_android_bluetooth_a2dp.cpp \
+     com_android_bluetooth_hid.cpp \
+     com_android_bluetooth_hdp.cpp \
+-    com_android_bluetooth_pan.cpp
++    com_android_bluetooth_pan.cpp \
++    com_android_bluetooth_gatt.cpp
+ 
+ LOCAL_C_INCLUDES += \
+     $(JNI_H_INCLUDE) \
+diff --git a/jni/com_android_bluetooth.h b/jni/com_android_bluetooth.h
+index 2ffe7de..d255b5d 100644
+--- a/jni/com_android_bluetooth.h
++++ b/jni/com_android_bluetooth.h
+@@ -41,6 +41,8 @@ int register_com_android_bluetooth_hdp(JNIEnv* env);
+ 
+ int register_com_android_bluetooth_pan(JNIEnv* env);
+ 
++int register_com_android_bluetooth_gatt(JNIEnv* env);
++
+ }
+ 
+ #endif /* COM_ANDROID_BLUETOOTH_H */
+diff --git a/jni/com_android_bluetooth_btservice_AdapterService.cpp b/jni/com_android_bluetooth_btservice_AdapterService.cpp
+index c32afe1..c9f863f 100755
+--- a/jni/com_android_bluetooth_btservice_AdapterService.cpp
++++ b/jni/com_android_bluetooth_btservice_AdapterService.cpp
+@@ -981,5 +981,10 @@ jint JNI_OnLoad(JavaVM *jvm, void *reserved)
+       return JNI_ERR;
+    }
+ 
++   if ((status = android::register_com_android_bluetooth_gatt(e)) < 0) {
++       ALOGE("jni gatt registration failure: %d", status);
++      return JNI_ERR;
++   }
++
+    return JNI_VERSION_1_6;
+ }
+diff --git a/jni/com_android_bluetooth_gatt.cpp b/jni/com_android_bluetooth_gatt.cpp
+new file mode 100644
+index 0000000..c09a240
+--- /dev/null
++++ b/jni/com_android_bluetooth_gatt.cpp
+@@ -0,0 +1,866 @@
++/*
++ * Copyright (C) 2013 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++
++#define LOG_TAG "BtGatt.JNI"
++
++/* jbr: from Android 4.3, GATT client only */
++
++#define CHECK_CALLBACK_ENV                                                      \
++   if (!checkCallbackThread()) {                                                \
++       error("Callback: '%s' is not called on the correct thread", __FUNCTION__);\
++       return;                                                                  \
++   }
++
++#include "com_android_bluetooth.h"
++#include "hardware/bt_gatt.h"
++#include "utils/Log.h"
++#include "android_runtime/AndroidRuntime.h"
++
++#include <string.h>
++
++#include <cutils/log.h>
++#define info(fmt, ...)  ALOGI ("%s(L%d): " fmt,__FUNCTION__, __LINE__,  ## __VA_ARGS__)
++#define debug(fmt, ...) ALOGD ("%s(L%d): " fmt,__FUNCTION__, __LINE__,  ## __VA_ARGS__)
++#define warn(fmt, ...) ALOGW ("WARNING: %s(L%d): " fmt "##",__FUNCTION__, __LINE__, ## __VA_ARGS__)
++#define error(fmt, ...) ALOGE ("ERROR: %s(L%d): " fmt "##",__FUNCTION__, __LINE__, ## __VA_ARGS__)
++#define asrt(s) if(!(s)) ALOGE ("%s(L%d): ASSERT %s failed! ##",__FUNCTION__, __LINE__, #s)
++
++#define BD_ADDR_LEN 6
++
++#define UUID_PARAMS(uuid_ptr) \
++    uuid_lsb(uuid_ptr),  uuid_msb(uuid_ptr)
++
++#define CHAR_ID_PARAMS(char_ptr) \
++    char_ptr->inst_id, \
++    UUID_PARAMS((&char_ptr->uuid))
++
++#define SRVC_ID_PARAMS(srvc_ptr) \
++    (srvc_ptr->is_primary ? \
++    BTGATT_SERVICE_TYPE_PRIMARY : BTGATT_SERVICE_TYPE_SECONDARY), \
++    CHAR_ID_PARAMS((&srvc_ptr->id))
++
++
++static void set_uuid(uint8_t* uuid, jlong uuid_msb, jlong uuid_lsb)
++{
++    for (int i = 0; i != 8; ++i)
++    {
++        uuid[i]     = (uuid_lsb >> (8 * i)) & 0xFF;
++        uuid[i + 8] = (uuid_msb >> (8 * i)) & 0xFF;
++    }
++}
++
++static uint64_t uuid_lsb(bt_uuid_t* uuid)
++{
++    uint64_t  lsb = 0;
++    int i;
++
++    for (i = 7; i >= 0; i--)
++    {
++        lsb <<= 8;
++        lsb |= uuid->uu[i];
++    }
++
++    return lsb;
++}
++
++static uint64_t uuid_msb(bt_uuid_t* uuid)
++{
++    uint64_t msb = 0;
++    int i;
++
++    for (i = 15; i >= 8; i--)
++    {
++        msb <<= 8;
++        msb |= uuid->uu[i];
++    }
++
++    return msb;
++}
++
++static void bd_addr_str_to_addr(const char* str, uint8_t *bd_addr)
++{
++    int    i;
++    char   c;
++
++    c = *str++;
++    for (i = 0; i < BD_ADDR_LEN; i++)
++    {
++        if (c >= '0' && c <= '9')
++            bd_addr[i] = c - '0';
++        else if (c >= 'a' && c <= 'z')
++            bd_addr[i] = c - 'a' + 10;
++        else   // (c >= 'A' && c <= 'Z')
++            bd_addr[i] = c - 'A' + 10;
++
++        c = *str++;
++        if (c != ':')
++        {
++            bd_addr[i] <<= 4;
++            if (c >= '0' && c <= '9')
++                bd_addr[i] |= c - '0';
++            else if (c >= 'a' && c <= 'z')
++                bd_addr[i] |= c - 'a' + 10;
++            else   // (c >= 'A' && c <= 'Z')
++                bd_addr[i] |= c - 'A' + 10;
++
++            c = *str++;
++        }
++
++        c = *str++;
++    }
++}
++
++static void jstr2bdaddr(JNIEnv* env, bt_bdaddr_t *bda, jstring address)
++{
++    const char* c_bda = env->GetStringUTFChars(address, NULL);
++    if (c_bda != NULL && bda != NULL && strlen(c_bda) == 17)
++    {
++        bd_addr_str_to_addr(c_bda, bda->address);
++        env->ReleaseStringUTFChars(address, c_bda);
++    }
++}
++
++namespace android {
++
++/**
++ * Client callback methods
++ */
++
++static jmethodID method_onClientRegistered;
++static jmethodID method_onScanResult;
++static jmethodID method_onConnected;
++static jmethodID method_onDisconnected;
++static jmethodID method_onReadCharacteristic;
++static jmethodID method_onWriteCharacteristic;
++static jmethodID method_onExecuteCompleted;
++static jmethodID method_onSearchCompleted;
++static jmethodID method_onSearchResult;
++static jmethodID method_onReadDescrExtProp;
++static jmethodID method_onReadDescriptor;
++static jmethodID method_onWriteDescriptor;
++static jmethodID method_onNotify;
++static jmethodID method_onGetCharacteristic;
++static jmethodID method_onGetDescriptor;
++static jmethodID method_onGetIncludedService;
++static jmethodID method_onRegisterForNotifications;
++static jmethodID method_onReadRemoteRssi;
++
++/**
++ * Static variables
++ */
++
++static const btgatt_interface_t *sGattIf = NULL;
++static jobject mCallbacksObj = NULL;
++static JNIEnv *sCallbackEnv = NULL;
++
++static bool checkCallbackThread() {
++    sCallbackEnv = getCallbackEnv();
++
++    JNIEnv* env = AndroidRuntime::getJNIEnv();
++    if (sCallbackEnv != env || sCallbackEnv == NULL) return false;
++    return true;
++}
++
++/**
++ * BTA client callbacks
++ */
++
++void btgattc_register_app_cb(int status, int clientIf, bt_uuid_t *app_uuid)
++{
++    CHECK_CALLBACK_ENV
++    sCallbackEnv->CallVoidMethod(mCallbacksObj, method_onClientRegistered, status,
++        clientIf, UUID_PARAMS(app_uuid));
++    checkAndClearExceptionFromCallback(sCallbackEnv, __FUNCTION__);
++}
++
++void btgattc_scan_result_cb(bt_bdaddr_t* bda, int rssi, uint8_t* adv_data)
++{
++    CHECK_CALLBACK_ENV
++
++    char c_address[32];
++    snprintf(c_address, sizeof(c_address),"%02X:%02X:%02X:%02X:%02X:%02X",
++        bda->address[0], bda->address[1], bda->address[2],
++        bda->address[3], bda->address[4], bda->address[5]);
++
++    jstring address = sCallbackEnv->NewStringUTF(c_address);
++    jbyteArray jb = sCallbackEnv->NewByteArray(62);
++    sCallbackEnv->SetByteArrayRegion(jb, 0, 62, (jbyte *) adv_data);
++
++    sCallbackEnv->CallVoidMethod(mCallbacksObj, method_onScanResult
++        , address, rssi, jb);
++
++    sCallbackEnv->DeleteLocalRef(address);
++    sCallbackEnv->DeleteLocalRef(jb);
++    checkAndClearExceptionFromCallback(sCallbackEnv, __FUNCTION__);
++}
++
++void btgattc_open_cb(int conn_id, int status, int clientIf, bt_bdaddr_t* bda)
++{
++    CHECK_CALLBACK_ENV
++
++    char c_address[32];
++    snprintf(c_address, sizeof(c_address),"%02X:%02X:%02X:%02X:%02X:%02X",
++        bda->address[0], bda->address[1], bda->address[2],
++        bda->address[3], bda->address[4], bda->address[5]);
++
++    jstring address = sCallbackEnv->NewStringUTF(c_address);
++    sCallbackEnv->CallVoidMethod(mCallbacksObj, method_onConnected,
++        clientIf, conn_id, status, address);
++    sCallbackEnv->DeleteLocalRef(address);
++    checkAndClearExceptionFromCallback(sCallbackEnv, __FUNCTION__);
++}
++
++void btgattc_close_cb(int conn_id, int status, int clientIf, bt_bdaddr_t* bda)
++{
++    CHECK_CALLBACK_ENV
++    char c_address[32];
++    snprintf(c_address, sizeof(c_address),"%02X:%02X:%02X:%02X:%02X:%02X",
++        bda->address[0], bda->address[1], bda->address[2],
++        bda->address[3], bda->address[4], bda->address[5]);
++
++    jstring address = sCallbackEnv->NewStringUTF(c_address);
++    sCallbackEnv->CallVoidMethod(mCallbacksObj, method_onDisconnected,
++        clientIf, conn_id, status, address);
++    sCallbackEnv->DeleteLocalRef(address);
++    checkAndClearExceptionFromCallback(sCallbackEnv, __FUNCTION__);
++}
++
++void btgattc_search_complete_cb(int conn_id, int status)
++{
++    CHECK_CALLBACK_ENV
++    sCallbackEnv->CallVoidMethod(mCallbacksObj, method_onSearchCompleted,
++                                 conn_id, status);
++    checkAndClearExceptionFromCallback(sCallbackEnv, __FUNCTION__);
++}
++
++void btgattc_search_result_cb(int conn_id, btgatt_srvc_id_t *srvc_id)
++{
++    CHECK_CALLBACK_ENV
++    sCallbackEnv->CallVoidMethod(mCallbacksObj, method_onSearchResult, conn_id,
++        SRVC_ID_PARAMS(srvc_id));
++    checkAndClearExceptionFromCallback(sCallbackEnv, __FUNCTION__);
++}
++
++void btgattc_get_characteristic_cb(int conn_id, int status,
++                btgatt_srvc_id_t *srvc_id, btgatt_char_id_t *char_id,
++                int char_prop)
++{
++    CHECK_CALLBACK_ENV
++    sCallbackEnv->CallVoidMethod(mCallbacksObj, method_onGetCharacteristic
++        , conn_id, status, SRVC_ID_PARAMS(srvc_id), CHAR_ID_PARAMS(char_id)
++        , char_prop);
++    checkAndClearExceptionFromCallback(sCallbackEnv, __FUNCTION__);
++}
++
++void btgattc_get_descriptor_cb(int conn_id, int status,
++                btgatt_srvc_id_t *srvc_id, btgatt_char_id_t *char_id,
++                bt_uuid_t *descr_id)
++{
++    CHECK_CALLBACK_ENV
++    sCallbackEnv->CallVoidMethod(mCallbacksObj, method_onGetDescriptor
++        , conn_id, status, SRVC_ID_PARAMS(srvc_id), CHAR_ID_PARAMS(char_id)
++        , UUID_PARAMS(descr_id));
++    checkAndClearExceptionFromCallback(sCallbackEnv, __FUNCTION__);
++}
++
++void btgattc_get_included_service_cb(int conn_id, int status,
++                btgatt_srvc_id_t *srvc_id, btgatt_srvc_id_t *incl_srvc_id)
++{
++    CHECK_CALLBACK_ENV
++    sCallbackEnv->CallVoidMethod(mCallbacksObj, method_onGetIncludedService
++        , conn_id, status, SRVC_ID_PARAMS(srvc_id), SRVC_ID_PARAMS(incl_srvc_id));
++    checkAndClearExceptionFromCallback(sCallbackEnv, __FUNCTION__);
++}
++
++void btgattc_register_for_notification_cb(int conn_id, int registered, int status,
++                                          btgatt_srvc_id_t *srvc_id, btgatt_char_id_t *char_id)
++{
++    CHECK_CALLBACK_ENV
++    sCallbackEnv->CallVoidMethod(mCallbacksObj, method_onRegisterForNotifications
++        , conn_id, status, registered, SRVC_ID_PARAMS(srvc_id), CHAR_ID_PARAMS(char_id));
++    checkAndClearExceptionFromCallback(sCallbackEnv, __FUNCTION__);
++}
++
++void btgattc_notify_cb(int conn_id, btgatt_notify_params_t *p_data)
++{
++    CHECK_CALLBACK_ENV
++
++    char c_address[32];
++    snprintf(c_address, sizeof(c_address), "%02X:%02X:%02X:%02X:%02X:%02X",
++        p_data->bda.address[0], p_data->bda.address[1], p_data->bda.address[2],
++        p_data->bda.address[3], p_data->bda.address[4], p_data->bda.address[5]);
++
++    jstring address = sCallbackEnv->NewStringUTF(c_address);
++    jbyteArray jb = sCallbackEnv->NewByteArray(p_data->len);
++    sCallbackEnv->SetByteArrayRegion(jb, 0, p_data->len, (jbyte *) p_data->value);
++
++    sCallbackEnv->CallVoidMethod(mCallbacksObj, method_onNotify
++        , conn_id, address, SRVC_ID_PARAMS((&p_data->srvc_id))
++        , CHAR_ID_PARAMS((&p_data->char_id)), p_data->is_notify, jb);
++
++    sCallbackEnv->DeleteLocalRef(address);
++    sCallbackEnv->DeleteLocalRef(jb);
++    checkAndClearExceptionFromCallback(sCallbackEnv, __FUNCTION__);
++}
++
++void btgattc_read_characteristic_cb(int conn_id, int status, btgatt_read_params_t *p_data)
++{
++    CHECK_CALLBACK_ENV
++
++    jbyteArray jb;
++    if ( status == 0 )      //successful
++    {
++        jb = sCallbackEnv->NewByteArray(p_data->value.len);
++        sCallbackEnv->SetByteArrayRegion(jb, 0, p_data->value.len,
++            (jbyte *) p_data->value.value);
++    } else {
++        uint8_t value = 0;
++        jb = sCallbackEnv->NewByteArray(1);
++        sCallbackEnv->SetByteArrayRegion(jb, 0, 1, (jbyte *) &value);
++    }
++
++    sCallbackEnv->CallVoidMethod(mCallbacksObj, method_onReadCharacteristic
++        , conn_id, status, SRVC_ID_PARAMS((&p_data->srvc_id))
++        , CHAR_ID_PARAMS((&p_data->char_id)), p_data->value_type, jb);
++    sCallbackEnv->DeleteLocalRef(jb);
++    checkAndClearExceptionFromCallback(sCallbackEnv, __FUNCTION__);
++}
++
++void btgattc_write_characteristic_cb(int conn_id, int status, btgatt_write_params_t *p_data)
++{
++    CHECK_CALLBACK_ENV
++    sCallbackEnv->CallVoidMethod(mCallbacksObj, method_onWriteCharacteristic
++        , conn_id, status, SRVC_ID_PARAMS((&p_data->srvc_id))
++        , CHAR_ID_PARAMS((&p_data->char_id)));
++    checkAndClearExceptionFromCallback(sCallbackEnv, __FUNCTION__);
++}
++
++void btgattc_execute_write_cb(int conn_id, int status)
++{
++    CHECK_CALLBACK_ENV
++    sCallbackEnv->CallVoidMethod(mCallbacksObj, method_onExecuteCompleted
++        , conn_id, status);
++    checkAndClearExceptionFromCallback(sCallbackEnv, __FUNCTION__);
++}
++
++void btgattc_read_descriptor_cb(int conn_id, int status, btgatt_read_params_t *p_data)
++{
++    CHECK_CALLBACK_ENV
++
++    jbyteArray jb;
++    if ( p_data->value.len != 0 )
++    {
++        jb = sCallbackEnv->NewByteArray(p_data->value.len);
++        sCallbackEnv->SetByteArrayRegion(jb, 0, p_data->value.len,
++                                (jbyte *) p_data->value.value);
++    } else {
++        jb = sCallbackEnv->NewByteArray(1);
++    }
++
++    sCallbackEnv->CallVoidMethod(mCallbacksObj, method_onReadDescriptor
++        , conn_id, status, SRVC_ID_PARAMS((&p_data->srvc_id))
++        , CHAR_ID_PARAMS((&p_data->char_id)), UUID_PARAMS((&p_data->descr_id))
++        , p_data->value_type, jb);
++
++    sCallbackEnv->DeleteLocalRef(jb);
++    checkAndClearExceptionFromCallback(sCallbackEnv, __FUNCTION__);
++}
++
++void btgattc_write_descriptor_cb(int conn_id, int status, btgatt_write_params_t *p_data)
++{
++    CHECK_CALLBACK_ENV
++    sCallbackEnv->CallVoidMethod(mCallbacksObj, method_onWriteDescriptor
++        , conn_id, status, SRVC_ID_PARAMS((&p_data->srvc_id))
++        , CHAR_ID_PARAMS((&p_data->char_id)), UUID_PARAMS((&p_data->descr_id)));
++    checkAndClearExceptionFromCallback(sCallbackEnv, __FUNCTION__);
++}
++
++void btgattc_remote_rssi_cb(int client_if,bt_bdaddr_t* bda, int rssi, int status)
++{
++    CHECK_CALLBACK_ENV
++
++    char c_address[32];
++    snprintf(c_address, sizeof(c_address),"%02X:%02X:%02X:%02X:%02X:%02X",
++        bda->address[0], bda->address[1], bda->address[2],
++        bda->address[3], bda->address[4], bda->address[5]);
++    jstring address = sCallbackEnv->NewStringUTF(c_address);
++    sCallbackEnv->CallVoidMethod(mCallbacksObj, method_onReadRemoteRssi,
++       client_if, address, rssi, status);
++    sCallbackEnv->DeleteLocalRef(address);
++    checkAndClearExceptionFromCallback(sCallbackEnv, __FUNCTION__);
++}
++
++static const btgatt_client_callbacks_t sGattClientCallbacks = {
++    btgattc_register_app_cb,
++    btgattc_scan_result_cb,
++    btgattc_open_cb,
++    btgattc_close_cb,
++    btgattc_search_complete_cb,
++    btgattc_search_result_cb,
++    btgattc_get_characteristic_cb,
++    btgattc_get_descriptor_cb,
++    btgattc_get_included_service_cb,
++    btgattc_register_for_notification_cb,
++    btgattc_notify_cb,
++    btgattc_read_characteristic_cb,
++    btgattc_write_characteristic_cb,
++    btgattc_read_descriptor_cb,
++    btgattc_write_descriptor_cb,
++    btgattc_execute_write_cb,
++    btgattc_remote_rssi_cb
++};
++
++
++/**
++ * GATT callbacks
++ */
++
++static const btgatt_callbacks_t sGattCallbacks = {
++    sizeof(btgatt_callbacks_t),
++    &sGattClientCallbacks,
++    NULL    /* server: not ported */
++};
++
++/**
++ * Native function definitions
++ */
++
++static void classInitNative(JNIEnv* env, jclass clazz) {
++
++    // Client callbacks
++
++    method_onClientRegistered = env->GetMethodID(clazz, "onClientRegistered", "(IIJJ)V");
++    method_onScanResult = env->GetMethodID(clazz, "onScanResult", "(Ljava/lang/String;I[B)V");
++    method_onConnected   = env->GetMethodID(clazz, "onConnected", "(IIILjava/lang/String;)V");
++    method_onDisconnected = env->GetMethodID(clazz, "onDisconnected", "(IIILjava/lang/String;)V");
++    method_onReadCharacteristic = env->GetMethodID(clazz, "onReadCharacteristic", "(IIIIJJIJJI[B)V");
++    method_onWriteCharacteristic = env->GetMethodID(clazz, "onWriteCharacteristic", "(IIIIJJIJJ)V");
++    method_onExecuteCompleted = env->GetMethodID(clazz, "onExecuteCompleted",  "(II)V");
++    method_onSearchCompleted = env->GetMethodID(clazz, "onSearchCompleted",  "(II)V");
++    method_onSearchResult = env->GetMethodID(clazz, "onSearchResult", "(IIIJJ)V");
++    method_onReadDescriptor = env->GetMethodID(clazz, "onReadDescriptor", "(IIIIJJIJJJJI[B)V");
++    method_onWriteDescriptor = env->GetMethodID(clazz, "onWriteDescriptor", "(IIIIJJIJJJJ)V");
++    method_onNotify = env->GetMethodID(clazz, "onNotify", "(ILjava/lang/String;IIJJIJJZ[B)V");
++    method_onGetCharacteristic = env->GetMethodID(clazz, "onGetCharacteristic", "(IIIIJJIJJI)V");
++    method_onGetDescriptor = env->GetMethodID(clazz, "onGetDescriptor", "(IIIIJJIJJJJ)V");
++    method_onGetIncludedService = env->GetMethodID(clazz, "onGetIncludedService", "(IIIIJJIIJJ)V");
++    method_onRegisterForNotifications = env->GetMethodID(clazz, "onRegisterForNotifications", "(IIIIIJJIJJ)V");
++    method_onReadRemoteRssi = env->GetMethodID(clazz, "onReadRemoteRssi", "(ILjava/lang/String;II)V");
++
++    info("classInitNative: Success!");
++}
++
++static const bt_interface_t* btIf;
++
++static void initializeNative(JNIEnv *env, jobject object) {
++    if(btIf)
++        return;
++
++    if ( (btIf = getBluetoothInterface()) == NULL) {
++        error("Bluetooth module is not loaded");
++        return;
++    }
++
++    if (sGattIf != NULL) {
++         ALOGW("Cleaning up Bluetooth GATT Interface before initializing...");
++         sGattIf->cleanup();
++         sGattIf = NULL;
++    }
++
++    if (mCallbacksObj != NULL) {
++         ALOGW("Cleaning up Bluetooth GATT callback object");
++         env->DeleteGlobalRef(mCallbacksObj);
++         mCallbacksObj = NULL;
++    }
++
++    if ( (sGattIf = (btgatt_interface_t *)
++          btIf->get_profile_interface(BT_PROFILE_GATT_ID)) == NULL) {
++        error("Failed to get Bluetooth GATT Interface");
++        return;
++    }
++
++    bt_status_t status;
++    if ( (status = sGattIf->init(&sGattCallbacks)) != BT_STATUS_SUCCESS) {
++        error("Failed to initialize Bluetooth GATT, status: %d", status);
++        sGattIf = NULL;
++        return;
++    }
++
++    mCallbacksObj = env->NewGlobalRef(object);
++}
++
++static void cleanupNative(JNIEnv *env, jobject object) {
++    bt_status_t status;
++    if (!btIf) return;
++
++    if (sGattIf != NULL) {
++        sGattIf->cleanup();
++        sGattIf = NULL;
++    }
++
++    if (mCallbacksObj != NULL) {
++        env->DeleteGlobalRef(mCallbacksObj);
++        mCallbacksObj = NULL;
++    }
++    btIf = NULL;
++}
++
++/**
++ * Native Client functions
++ */
++
++static int gattClientGetDeviceTypeNative(JNIEnv* env, jobject object, jstring address)
++{
++    if (!sGattIf) return 0;
++    bt_bdaddr_t bda;
++    jstr2bdaddr(env, &bda, address);
++    return sGattIf->client->get_device_type(&bda);
++}
++
++static void gattClientRegisterAppNative(JNIEnv* env, jobject object,
++                                        jlong app_uuid_lsb, jlong app_uuid_msb )
++{
++    bt_uuid_t uuid;
++
++    if (!sGattIf) return;
++    set_uuid(uuid.uu, app_uuid_msb, app_uuid_lsb);
++    sGattIf->client->register_client(&uuid);
++}
++
++static void gattClientUnregisterAppNative(JNIEnv* env, jobject object, jint clientIf)
++{
++    if (!sGattIf) return;
++    sGattIf->client->unregister_client(clientIf);
++}
++
++static void gattClientScanNative(JNIEnv* env, jobject object, jint clientIf, jboolean start)
++{
++    if (!sGattIf) return;
++    sGattIf->client->scan(clientIf, start);
++}
++
++static void gattClientConnectNative(JNIEnv* env, jobject object, jint clientif,
++                                 jstring address, jboolean isDirect)
++{
++    if (!sGattIf) return;
++
++    bt_bdaddr_t bda;
++    jstr2bdaddr(env, &bda, address);
++    sGattIf->client->connect(clientif, &bda, isDirect);
++}
++
++static void gattClientDisconnectNative(JNIEnv* env, jobject object, jint clientIf,
++                                  jstring address, jint conn_id)
++{
++    if (!sGattIf) return;
++    bt_bdaddr_t bda;
++    jstr2bdaddr(env, &bda, address);
++    sGattIf->client->disconnect(clientIf, &bda, conn_id);
++}
++
++static void gattClientRefreshNative(JNIEnv* env, jobject object, jint clientIf,
++                                    jstring address)
++{
++    if (!sGattIf) return;
++
++    bt_bdaddr_t bda;
++    jstr2bdaddr(env, &bda, address);
++    sGattIf->client->refresh(clientIf, &bda);
++}
++
++static void gattClientSearchServiceNative(JNIEnv* env, jobject object, jint conn_id,
++            jboolean search_all, jlong service_uuid_lsb, jlong service_uuid_msb)
++{
++    if (!sGattIf) return;
++
++    bt_uuid_t uuid;
++    set_uuid(uuid.uu, service_uuid_msb, service_uuid_lsb);
++    sGattIf->client->search_service(conn_id, search_all ? 0 : &uuid);
++}
++
++static void gattClientGetCharacteristicNative(JNIEnv* env, jobject object,
++    jint conn_id,
++    jint  service_type, jint  service_id_inst_id,
++    jlong service_id_uuid_lsb, jlong service_id_uuid_msb,
++    jint  char_id_inst_id,
++    jlong char_id_uuid_lsb, jlong char_id_uuid_msb)
++{
++    if (!sGattIf) return;
++
++    btgatt_srvc_id_t srvc_id;
++    srvc_id.id.inst_id = (uint8_t) service_id_inst_id;
++    srvc_id.is_primary = (service_type == BTGATT_SERVICE_TYPE_PRIMARY ? 1 : 0);
++
++    set_uuid(srvc_id.id.uuid.uu, service_id_uuid_msb, service_id_uuid_lsb);
++
++    btgatt_char_id_t char_id;
++    char_id.inst_id = (uint8_t) char_id_inst_id;
++    set_uuid(char_id.uuid.uu, char_id_uuid_msb, char_id_uuid_lsb);
++
++    if (char_id_uuid_lsb == 0)
++    {
++        sGattIf->client->get_characteristic(conn_id, &srvc_id, 0);
++    } else {
++        sGattIf->client->get_characteristic(conn_id, &srvc_id, &char_id);
++    }
++}
++
++static void gattClientGetDescriptorNative(JNIEnv* env, jobject object,
++    jint conn_id,
++    jint  service_type, jint  service_id_inst_id,
++    jlong service_id_uuid_lsb, jlong service_id_uuid_msb,
++    jint  char_id_inst_id,
++    jlong char_id_uuid_lsb, jlong char_id_uuid_msb,
++    jlong descr_id_uuid_lsb, jlong descr_id_uuid_msb)
++{
++    if (!sGattIf) return;
++
++    btgatt_srvc_id_t srvc_id;
++    srvc_id.id.inst_id = (uint8_t) service_id_inst_id;
++    srvc_id.is_primary = (service_type == BTGATT_SERVICE_TYPE_PRIMARY ? 1 : 0);
++    set_uuid(srvc_id.id.uuid.uu, service_id_uuid_msb, service_id_uuid_lsb);
++
++    btgatt_char_id_t char_id;
++    char_id.inst_id = (uint8_t) char_id_inst_id;
++    set_uuid(char_id.uuid.uu, char_id_uuid_msb, char_id_uuid_lsb);
++
++    bt_uuid_t descr_id;
++    set_uuid(descr_id.uu, descr_id_uuid_msb, descr_id_uuid_lsb);
++
++    if (descr_id_uuid_lsb == 0)
++    {
++        sGattIf->client->get_descriptor(conn_id, &srvc_id, &char_id, 0);
++    } else {
++        sGattIf->client->get_descriptor(conn_id, &srvc_id, &char_id, &descr_id);
++    }
++}
++
++static void gattClientGetIncludedServiceNative(JNIEnv* env, jobject object,
++    jint conn_id, jint service_type, jint service_id_inst_id,
++    jlong service_id_uuid_lsb, jlong service_id_uuid_msb,
++    jint incl_service_id_inst_id, jint incl_service_type,
++    jlong incl_service_id_uuid_lsb, jlong incl_service_id_uuid_msb)
++{
++    if (!sGattIf) return;
++
++    btgatt_srvc_id_t srvc_id;
++    srvc_id.id.inst_id = (uint8_t) service_id_inst_id;
++    srvc_id.is_primary = (service_type == BTGATT_SERVICE_TYPE_PRIMARY ? 1 : 0);
++    set_uuid(srvc_id.id.uuid.uu, service_id_uuid_msb, service_id_uuid_lsb);
++
++    btgatt_srvc_id_t  incl_srvc_id;
++    incl_srvc_id.id.inst_id = (uint8_t) incl_service_id_inst_id;
++    incl_srvc_id.is_primary = (incl_service_type == BTGATT_SERVICE_TYPE_PRIMARY ? 1 : 0);
++    set_uuid(incl_srvc_id.id.uuid.uu, incl_service_id_uuid_msb, incl_service_id_uuid_lsb);
++
++    if (incl_service_id_uuid_lsb == 0)
++    {
++        sGattIf->client->get_included_service(conn_id, &srvc_id, 0);
++    } else {
++        sGattIf->client->get_included_service(conn_id, &srvc_id, &incl_srvc_id);
++    }
++}
++
++static void gattClientReadCharacteristicNative(JNIEnv* env, jobject object,
++    jint conn_id, jint  service_type, jint  service_id_inst_id,
++    jlong service_id_uuid_lsb, jlong service_id_uuid_msb,
++    jint  char_id_inst_id,
++    jlong char_id_uuid_lsb, jlong char_id_uuid_msb,
++    jint authReq)
++{
++    if (!sGattIf) return;
++
++    btgatt_srvc_id_t srvc_id;
++    srvc_id.id.inst_id = (uint8_t) service_id_inst_id;
++    srvc_id.is_primary = (service_type == BTGATT_SERVICE_TYPE_PRIMARY ? 1 : 0);
++    set_uuid(srvc_id.id.uuid.uu, service_id_uuid_msb, service_id_uuid_lsb);
++
++    btgatt_char_id_t char_id;
++    char_id.inst_id = (uint8_t) char_id_inst_id;
++    set_uuid(char_id.uuid.uu, char_id_uuid_msb, char_id_uuid_lsb);
++
++    sGattIf->client->read_characteristic(conn_id, &srvc_id, &char_id, authReq);
++}
++
++static void gattClientReadDescriptorNative(JNIEnv* env, jobject object,
++    jint conn_id, jint  service_type, jint  service_id_inst_id,
++    jlong service_id_uuid_lsb, jlong service_id_uuid_msb,
++    jint  char_id_inst_id,
++    jlong char_id_uuid_lsb, jlong char_id_uuid_msb,
++    jlong descr_id_uuid_lsb, jlong descr_id_uuid_msb,
++    jint authReq)
++{
++    if (!sGattIf) return;
++
++    btgatt_srvc_id_t srvc_id;
++    srvc_id.id.inst_id = (uint8_t) service_id_inst_id;
++    srvc_id.is_primary = (service_type == BTGATT_SERVICE_TYPE_PRIMARY ? 1 : 0);
++    set_uuid(srvc_id.id.uuid.uu, service_id_uuid_msb, service_id_uuid_lsb);
++
++    btgatt_char_id_t char_id;
++    char_id.inst_id = (uint8_t) char_id_inst_id;
++    set_uuid(char_id.uuid.uu, char_id_uuid_msb, char_id_uuid_lsb);
++
++    bt_uuid_t descr_id;
++    set_uuid(descr_id.uu, descr_id_uuid_msb, descr_id_uuid_lsb);
++
++    sGattIf->client->read_descriptor(conn_id, &srvc_id, &char_id, &descr_id, authReq);
++}
++
++static void gattClientWriteCharacteristicNative(JNIEnv* env, jobject object,
++    jint conn_id, jint  service_type, jint  service_id_inst_id,
++    jlong service_id_uuid_lsb, jlong service_id_uuid_msb,
++    jint  char_id_inst_id,
++    jlong char_id_uuid_lsb, jlong char_id_uuid_msb,
++    jint write_type, jint auth_req, jbyteArray value)
++{
++    if (!sGattIf) return;
++
++    btgatt_srvc_id_t srvc_id;
++    srvc_id.id.inst_id = (uint8_t) service_id_inst_id;
++    srvc_id.is_primary = (service_type == BTGATT_SERVICE_TYPE_PRIMARY ? 1 : 0);
++    set_uuid(srvc_id.id.uuid.uu, service_id_uuid_msb, service_id_uuid_lsb);
++
++    btgatt_char_id_t char_id;
++    char_id.inst_id = (uint8_t) char_id_inst_id;
++    set_uuid(char_id.uuid.uu, char_id_uuid_msb, char_id_uuid_lsb);
++
++    uint16_t len = (uint16_t) env->GetArrayLength(value);
++    jbyte *p_value = env->GetByteArrayElements(value, NULL);
++    if (p_value == NULL) return;
++
++    sGattIf->client->write_characteristic(conn_id, &srvc_id, &char_id,
++                                    write_type, len, auth_req, (char*)p_value);
++    env->ReleaseByteArrayElements(value, p_value, 0);
++}
++
++static void gattClientExecuteWriteNative(JNIEnv* env, jobject object,
++    jint conn_id, jboolean execute)
++{
++    if (!sGattIf) return;
++    sGattIf->client->execute_write(conn_id, execute ? 1 : 0);
++}
++
++static void gattClientWriteDescriptorNative(JNIEnv* env, jobject object,
++    jint conn_id, jint  service_type, jint service_id_inst_id,
++    jlong service_id_uuid_lsb, jlong service_id_uuid_msb,
++    jint char_id_inst_id,
++    jlong char_id_uuid_lsb, jlong char_id_uuid_msb,
++    jlong descr_id_uuid_lsb, jlong descr_id_uuid_msb,
++    jint write_type, jint auth_req, jbyteArray value)
++{
++    if (!sGattIf) return;
++
++    btgatt_srvc_id_t srvc_id;
++    srvc_id.id.inst_id = (uint8_t) service_id_inst_id;
++    srvc_id.is_primary = (service_type == BTGATT_SERVICE_TYPE_PRIMARY ? 1 : 0);
++    set_uuid(srvc_id.id.uuid.uu, service_id_uuid_msb, service_id_uuid_lsb);
++
++    btgatt_char_id_t char_id;
++    char_id.inst_id = (uint8_t) char_id_inst_id;
++    set_uuid(char_id.uuid.uu, char_id_uuid_msb, char_id_uuid_lsb);
++
++    bt_uuid_t descr_id;
++    set_uuid(descr_id.uu, descr_id_uuid_msb, descr_id_uuid_lsb);
++
++    uint16_t len = (uint16_t) env->GetArrayLength(value);
++    jbyte *p_value = env->GetByteArrayElements(value, NULL);
++    if (p_value == NULL) return;
++
++    sGattIf->client->write_descriptor(conn_id, &srvc_id, &char_id, &descr_id,
++                                    write_type, len, auth_req, (char*)p_value);
++    env->ReleaseByteArrayElements(value, p_value, 0);
++}
++
++static void gattClientRegisterForNotificationsNative(JNIEnv* env, jobject object,
++    jint clientIf, jstring address,
++    jint  service_type, jint service_id_inst_id,
++    jlong service_id_uuid_lsb, jlong service_id_uuid_msb,
++    jint char_id_inst_id,
++    jlong char_id_uuid_lsb, jlong char_id_uuid_msb,
++    jboolean enable)
++{
++    if (!sGattIf) return;
++
++    btgatt_srvc_id_t srvc_id;
++    srvc_id.id.inst_id = (uint8_t) service_id_inst_id;
++    srvc_id.is_primary = (service_type == BTGATT_SERVICE_TYPE_PRIMARY ? 1 : 0);
++    set_uuid(srvc_id.id.uuid.uu, service_id_uuid_msb, service_id_uuid_lsb);
++
++    btgatt_char_id_t char_id;
++    char_id.inst_id = (uint8_t) char_id_inst_id;
++    set_uuid(char_id.uuid.uu, char_id_uuid_msb, char_id_uuid_lsb);
++
++    bt_bdaddr_t bd_addr;
++    const char *c_address = env->GetStringUTFChars(address, NULL);
++    bd_addr_str_to_addr(c_address, bd_addr.address);
++
++    if (enable)
++        sGattIf->client->register_for_notification(clientIf, &bd_addr, &srvc_id, &char_id);
++    else
++        sGattIf->client->deregister_for_notification(clientIf, &bd_addr, &srvc_id, &char_id);
++}
++
++static void gattClientReadRemoteRssiNative(JNIEnv* env, jobject object, jint clientif,
++                                 jstring address)
++{
++    if (!sGattIf) return;
++
++    bt_bdaddr_t bda;
++    jstr2bdaddr(env, &bda, address);
++
++    sGattIf->client->read_remote_rssi(clientif, &bda);
++}
++
++
++/**
++ * JNI function definitinos
++ */
++
++static JNINativeMethod sMethods[] = {
++    {"classInitNative", "()V", (void *) classInitNative},
++    {"initializeNative", "()V", (void *) initializeNative},
++    {"cleanupNative", "()V", (void *) cleanupNative},
++
++    {"gattClientGetDeviceTypeNative", "(Ljava/lang/String;)I", (void *) gattClientGetDeviceTypeNative},
++    {"gattClientRegisterAppNative", "(JJ)V", (void *) gattClientRegisterAppNative},
++    {"gattClientUnregisterAppNative", "(I)V", (void *) gattClientUnregisterAppNative},
++    {"gattClientScanNative", "(IZ)V", (void *) gattClientScanNative},
++    {"gattClientConnectNative", "(ILjava/lang/String;Z)V", (void *) gattClientConnectNative},
++    {"gattClientDisconnectNative", "(ILjava/lang/String;I)V", (void *) gattClientDisconnectNative},
++    {"gattClientRefreshNative", "(ILjava/lang/String;)V", (void *) gattClientRefreshNative},
++    {"gattClientSearchServiceNative", "(IZJJ)V", (void *) gattClientSearchServiceNative},
++    {"gattClientGetCharacteristicNative", "(IIIJJIJJ)V", (void *) gattClientGetCharacteristicNative},
++    {"gattClientGetDescriptorNative", "(IIIJJIJJJJ)V", (void *) gattClientGetDescriptorNative},
++    {"gattClientGetIncludedServiceNative", "(IIIJJIIJJ)V", (void *) gattClientGetIncludedServiceNative},
++    {"gattClientReadCharacteristicNative", "(IIIJJIJJI)V", (void *) gattClientReadCharacteristicNative},
++    {"gattClientReadDescriptorNative", "(IIIJJIJJJJI)V", (void *) gattClientReadDescriptorNative},
++    {"gattClientWriteCharacteristicNative", "(IIIJJIJJII[B)V", (void *) gattClientWriteCharacteristicNative},
++    {"gattClientWriteDescriptorNative", "(IIIJJIJJJJII[B)V", (void *) gattClientWriteDescriptorNative},
++    {"gattClientExecuteWriteNative", "(IZ)V", (void *) gattClientExecuteWriteNative},
++    {"gattClientRegisterForNotificationsNative", "(ILjava/lang/String;IIJJIJJZ)V", (void *) gattClientRegisterForNotificationsNative},
++    {"gattClientReadRemoteRssiNative", "(ILjava/lang/String;)V", (void *) gattClientReadRemoteRssiNative},
++
++};
++
++int register_com_android_bluetooth_gatt(JNIEnv* env)
++{
++    return jniRegisterNativeMethods(env, "com/android/bluetooth/gatt/GattService",
++                                    sMethods, NELEM(sMethods));
++}
++
++}
+diff --git a/src/com/android/bluetooth/btservice/Config.java b/src/com/android/bluetooth/btservice/Config.java
+index d8d1194..9d5518e 100644
+--- a/src/com/android/bluetooth/btservice/Config.java
++++ b/src/com/android/bluetooth/btservice/Config.java
+@@ -24,6 +24,7 @@ import android.util.Log;
+ 
+ import com.android.bluetooth.R;
+ import com.android.bluetooth.a2dp.A2dpService;
++import com.android.bluetooth.gatt.GattService;
+ import com.android.bluetooth.hdp.HealthService;
+ import com.android.bluetooth.hfp.HeadsetService;
+ import com.android.bluetooth.hid.HidService;
+@@ -73,6 +74,11 @@ public class Config {
+                 profiles.add(PROFILE_SERVICES[i]);
+             }
+         }
++        // jbr: LE only where the device config declares it (string: no constant in this API level)
++        if (ctx.getPackageManager().hasSystemFeature("android.hardware.bluetooth_le")) {
++            Log.d(TAG, "Adding GattService");
++            profiles.add(GattService.class);
++        }
+         int totalProfiles = profiles.size();
+         SUPPORTED_PROFILES = new Class[totalProfiles];
+         profiles.toArray(SUPPORTED_PROFILES);
+diff --git a/src/com/android/bluetooth/gatt/ContextMap.java b/src/com/android/bluetooth/gatt/ContextMap.java
+new file mode 100644
+index 0000000..d36331f
+--- /dev/null
++++ b/src/com/android/bluetooth/gatt/ContextMap.java
+@@ -0,0 +1,303 @@
++/*
++ * Copyright (C) 2013 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.android.bluetooth.gatt;
++
++import android.os.IBinder;
++import android.os.IBinder.DeathRecipient;
++import android.os.IInterface;
++import android.os.RemoteException;
++import android.util.Log;
++import java.util.ArrayList;
++import java.util.HashSet;
++import java.util.Iterator;
++import java.util.List;
++import java.util.NoSuchElementException;
++import java.util.Set;
++import java.util.UUID;
++
++/**
++ * Helper class that keeps track of registered GATT applications.
++ * This class manages application callbacks and keeps track of GATT connections.
++ * @hide
++ */
++/*package*/ class ContextMap<T> {
++    private static final String TAG = "BtGatt.ContextMap";
++
++    /**
++     * Connection class helps map connection IDs to device addresses.
++     */
++    class Connection {
++        int connId;
++        String address;
++        int appId;
++
++        Connection(int connId, String address,int appId) {
++            this.connId = connId;
++            this.address = address;
++            this.appId = appId;
++        }
++    }
++
++    /**
++     * Application entry mapping UUIDs to appIDs and callbacks.
++     */
++    class App {
++        /** The UUID of the application */
++        UUID uuid;
++
++        /** The id of the application */
++        int id;
++
++        /** Application callbacks */
++        T callback;
++
++        /** Death receipient */
++        private IBinder.DeathRecipient mDeathRecipient;
++
++        /**
++         * Creates a new app context.
++         */
++        App(UUID uuid, T callback) {
++            this.uuid = uuid;
++            this.callback = callback;
++        }
++
++        /**
++         * Link death recipient
++         */
++        void linkToDeath(IBinder.DeathRecipient deathRecipient) {
++            try {
++                IBinder binder = ((IInterface)callback).asBinder();
++                binder.linkToDeath(deathRecipient, 0);
++                mDeathRecipient = deathRecipient;
++            } catch (RemoteException e) {
++                Log.e(TAG, "Unable to link deathRecipient for app id " + id);
++            }
++        }
++
++        /**
++         * Unlink death recipient
++         */
++        void unlinkToDeath() {
++            if (mDeathRecipient != null) {
++                try {
++                    IBinder binder = ((IInterface)callback).asBinder();
++                    binder.unlinkToDeath(mDeathRecipient,0);
++                } catch (NoSuchElementException e) {
++                    Log.e(TAG, "Unable to unlink deathRecipient for app id " + id);
++                }
++            }
++        }
++    }
++
++    /** Our internal application list */
++    List<App> mApps = new ArrayList<App>();
++
++    /** Internal list of connected devices **/
++    Set<Connection> mConnections = new HashSet<Connection>();
++
++    /**
++     * Add an entry to the application context list.
++     */
++    void add(UUID uuid, T callback) {
++        synchronized (mApps) {
++            mApps.add(new App(uuid, callback));
++        }
++    }
++
++    /**
++     * Remove the context for a given application ID.
++     */
++    void remove(int id) {
++        synchronized (mApps) {
++            Iterator<App> i = mApps.iterator();
++            while(i.hasNext()) {
++                App entry = i.next();
++                if (entry.id == id) {
++                    entry.unlinkToDeath();
++                    i.remove();
++                    break;
++                }
++            }
++        }
++    }
++
++    /**
++     * Add a new connection for a given application ID.
++     */
++    void addConnection(int id, int connId, String address) {
++        synchronized (mConnections) {
++            App entry = getById(id);
++            if (entry != null){
++                mConnections.add(new Connection(connId, address, id));
++            }
++        }
++    }
++
++    /**
++     * Remove a connection with the given ID.
++     */
++    void removeConnection(int id, int connId) {
++        synchronized (mConnections) {
++            Iterator<Connection> i = mConnections.iterator();
++            while(i.hasNext()) {
++                Connection connection = i.next();
++                if (connection.connId == connId) {
++                    i.remove();
++                    break;
++                }
++            }
++        }
++    }
++
++    /**
++     * Get an application context by ID.
++     */
++    App getById(int id) {
++        Iterator<App> i = mApps.iterator();
++        while(i.hasNext()) {
++            App entry = i.next();
++            if (entry.id == id) return entry;
++        }
++        Log.e(TAG, "Context not found for ID " + id);
++        return null;
++    }
++
++    /**
++     * Get an application context by UUID.
++     */
++    App getByUuid(UUID uuid) {
++        Iterator<App> i = mApps.iterator();
++        while(i.hasNext()) {
++            App entry = i.next();
++            if (entry.uuid.equals(uuid)) return entry;
++        }
++        Log.e(TAG, "Context not found for UUID " + uuid);
++        return null;
++    }
++
++    /**
++     * Get the device addresses for all connected devices
++     */
++    Set<String> getConnectedDevices() {
++        Set<String> addresses = new HashSet<String>();
++        Iterator<Connection> i = mConnections.iterator();
++        while(i.hasNext()) {
++            Connection connection = i.next();
++            addresses.add(connection.address);
++        }
++        return addresses;
++    }
++
++    /**
++     * Get an application context by a connection ID.
++     */
++    App getByConnId(int connId) {
++        Iterator<Connection> ii = mConnections.iterator();
++        while(ii.hasNext()) {
++            Connection connection = ii.next();
++            if (connection.connId == connId){
++                return getById(connection.appId);
++            }
++        }
++        return null;
++    }
++
++    /**
++     * Returns a connection ID for a given device address.
++     */
++    Integer connIdByAddress(int id, String address) {
++        App entry = getById(id);
++        if (entry == null) return null;
++
++        Iterator<Connection> i = mConnections.iterator();
++        while(i.hasNext()) {
++            Connection connection = i.next();
++            if (connection.address.equals(address) && connection.appId == id)
++                return connection.connId;
++        }
++        return null;
++    }
++
++    /**
++     * Returns the device address for a given connection ID.
++     */
++    String addressByConnId(int connId) {
++        Iterator<Connection> i = mConnections.iterator();
++        while(i.hasNext()) {
++            Connection connection = i.next();
++            if (connection.connId == connId) return connection.address;
++        }
++        return null;
++    }
++
++    List<Connection> getConnectionByApp(int appId) {
++        List<Connection> currentConnections = new ArrayList<Connection>();
++        Iterator<Connection> i = mConnections.iterator();
++        while(i.hasNext()) {
++            Connection connection = i.next();
++            if (connection.appId == appId)
++                currentConnections.add(connection);
++        }
++        return currentConnections;
++    }
++
++    /**
++     * Erases all application context entries.
++     */
++    void clear() {
++        synchronized (mApps) {
++            Iterator<App> i = mApps.iterator();
++            while(i.hasNext()) {
++                App entry = i.next();
++                entry.unlinkToDeath();
++                i.remove();
++            }
++        }
++
++        synchronized (mConnections) {
++            mConnections.clear();
++        }
++    }
++
++    /**
++     * Logs debug information.
++     */
++    void dump() {
++        StringBuilder b = new StringBuilder();
++        b.append(  "-------------- GATT Context Map ----------------");
++        b.append("\nEntries: " + mApps.size());
++
++        Iterator<App> i = mApps.iterator();
++        while(i.hasNext()) {
++            App entry = i.next();
++            List<Connection> connections = getConnectionByApp(entry.id);
++
++            b.append("\n\nApplication Id: " + entry.id);
++            b.append("\nUUID: " + entry.uuid);
++            b.append("\nConnections: " + connections.size());
++
++            Iterator<Connection> ii = connections.iterator();
++            while(ii.hasNext()) {
++                Connection connection = ii.next();
++                b.append("\n  " + connection.connId + ": " + connection.address);
++            }
++        }
++
++        b.append("\n------------------------------------------------");
++        Log.d(TAG, b.toString());
++    }
++}
+diff --git a/src/com/android/bluetooth/gatt/GattService.java b/src/com/android/bluetooth/gatt/GattService.java
+new file mode 100644
+index 0000000..9983e99
+--- /dev/null
++++ b/src/com/android/bluetooth/gatt/GattService.java
+@@ -0,0 +1,961 @@
++/*
++ * Copyright (C) 2013 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.bluetooth.gatt;
++
++import android.bluetooth.BluetoothAdapter;
++import android.bluetooth.BluetoothDevice;
++import android.bluetooth.BluetoothProfile;
++import android.bluetooth.IBluetoothGatt;
++import android.bluetooth.IBluetoothGattCallback;
++import android.os.IBinder;
++import android.os.IBinder.DeathRecipient;
++import android.os.ParcelUuid;
++import android.os.RemoteException;
++import android.util.Log;
++
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.Iterator;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.UUID;
++import java.util.concurrent.CopyOnWriteArraySet;
++
++import com.android.bluetooth.btservice.ProfileService;
++import com.android.bluetooth.btservice.ProfileService.IProfileServiceBinder;
++
++/**
++ * GATT client and LE scan (jbr: Android 4.3 without the server). Started only on
++ * devices that declare android.hardware.bluetooth_le; see Config.
++ * @hide
++ */
++public class GattService extends ProfileService {
++    private static final boolean DBG = false;
++    private static final String TAG = "BtGatt.GattService";
++    BluetoothAdapter mAdapter = BluetoothAdapter.getDefaultAdapter();
++
++    /**
++     * Search queue to serialize remote onbject inspection.
++     */
++    SearchQueue mSearchQueue = new SearchQueue();
++
++    /**
++     * List of our registered clients.
++     */
++
++    class ClientMap extends ContextMap<IBluetoothGattCallback> {}
++    ClientMap mClientMap = new ClientMap();
++
++    /** clientIf of the scanning clients; scan filters are applied in the app (BluetoothLeScanner). */
++    private final Set<Integer> mScanQueue = new CopyOnWriteArraySet<Integer>();
++
++    /**
++     * Reliable write queue
++     */
++    private Set<String> mReliableQueue = new HashSet<String>();
++
++    static {
++        classInitNative();
++    }
++
++    protected String getName() {
++        return TAG;
++    }
++
++    protected IProfileServiceBinder initBinder() {
++        return new BluetoothGattBinder(this);
++    }
++
++    protected boolean start() {
++        if (DBG) Log.d(TAG, "start()");
++        initializeNative();
++        return true;
++    }
++
++    protected boolean stop() {
++        if (DBG) Log.d(TAG, "stop()");
++        mClientMap.clear();
++        mSearchQueue.clear();
++        mScanQueue.clear();
++        mReliableQueue.clear();
++        return true;
++    }
++
++    protected boolean cleanup() {
++        if (DBG) Log.d(TAG, "cleanup()");
++        cleanupNative();
++        return true;
++    }
++
++    /**
++     * DeathReceipient handlers used to unregister applications that
++     * disconnect ungracefully (ie. crash or forced close).
++     */
++
++    class ClientDeathRecipient implements IBinder.DeathRecipient {
++        int mAppIf;
++
++        public ClientDeathRecipient(int appIf) {
++            mAppIf = appIf;
++        }
++
++        public void binderDied() {
++            if (DBG) Log.d(TAG, "Binder is dead - unregistering client (" + mAppIf + ")!");
++            unregisterClient(mAppIf);
++        }
++    }
++
++    /**
++     * Handlers for incoming service calls
++     */
++    private static class BluetoothGattBinder extends IBluetoothGatt.Stub implements IProfileServiceBinder {
++        private GattService mService;
++
++        public BluetoothGattBinder(GattService svc) {
++            mService = svc;
++        }
++
++        public boolean cleanup()  {
++            mService = null;
++            return true;
++        }
++
++        private GattService getService() {
++            if (mService  != null && mService.isAvailable()) return mService;
++            Log.e(TAG, "getService() - Service requested, but not available!");
++            return null;
++        }
++
++        public List<BluetoothDevice> getDevicesMatchingConnectionStates(int[] states) {
++            GattService service = getService();
++            if (service == null) return new ArrayList<BluetoothDevice>();
++            return service.getDevicesMatchingConnectionStates(states);
++        }
++
++        public void registerClient(ParcelUuid uuid, IBluetoothGattCallback callback) {
++            GattService service = getService();
++            if (service == null) return;
++            service.registerClient(uuid.getUuid(), callback);
++        }
++
++        public void unregisterClient(int clientIf) {
++            GattService service = getService();
++            if (service == null) return;
++            service.unregisterClient(clientIf);
++        }
++
++        public void startScan(int appIf) {
++            GattService service = getService();
++            if (service == null) return;
++            service.startScan(appIf);
++        }
++
++        public void stopScan(int appIf) {
++            GattService service = getService();
++            if (service == null) return;
++            service.stopScan(appIf);
++        }
++
++        public void clientConnect(int clientIf, String address, boolean isDirect) {
++            GattService service = getService();
++            if (service == null) return;
++            service.clientConnect(clientIf, address, isDirect);
++        }
++
++        public void clientDisconnect(int clientIf, String address) {
++            GattService service = getService();
++            if (service == null) return;
++            service.clientDisconnect(clientIf, address);
++        }
++
++        public void refreshDevice(int clientIf, String address) {
++            GattService service = getService();
++            if (service == null) return;
++            service.refreshDevice(clientIf, address);
++        }
++
++        public void discoverServices(int clientIf, String address) {
++            GattService service = getService();
++            if (service == null) return;
++            service.discoverServices(clientIf, address);
++        }
++
++        public void readCharacteristic(int clientIf, String address, int srvcType,
++                                       int srvcInstanceId, ParcelUuid srvcId,
++                                       int charInstanceId, ParcelUuid charId,
++                                       int authReq) {
++            GattService service = getService();
++            if (service == null) return;
++            service.readCharacteristic(clientIf, address, srvcType, srvcInstanceId,
++                                       srvcId.getUuid(), charInstanceId,
++                                       charId.getUuid(), authReq);
++        }
++
++        public void writeCharacteristic(int clientIf, String address, int srvcType,
++                             int srvcInstanceId, ParcelUuid srvcId,
++                             int charInstanceId, ParcelUuid charId,
++                             int writeType, int authReq, byte[] value) {
++            GattService service = getService();
++            if (service == null) return;
++            service.writeCharacteristic(clientIf, address, srvcType, srvcInstanceId,
++                                       srvcId.getUuid(), charInstanceId,
++                                       charId.getUuid(), writeType, authReq,
++                                       value);
++        }
++
++        public void readDescriptor(int clientIf, String address, int srvcType,
++                            int srvcInstanceId, ParcelUuid srvcId,
++                            int charInstanceId, ParcelUuid charId,
++                            ParcelUuid descrId, int authReq) {
++            GattService service = getService();
++            if (service == null) return;
++            service.readDescriptor(clientIf, address, srvcType, srvcInstanceId,
++                                       srvcId.getUuid(), charInstanceId,
++                                       charId.getUuid(), descrId.getUuid(),
++                                       authReq);
++        }
++
++        public void writeDescriptor(int clientIf, String address, int srvcType,
++                            int srvcInstanceId, ParcelUuid srvcId,
++                            int charInstanceId, ParcelUuid charId,
++                            ParcelUuid descrId, int writeType,
++                            int authReq, byte[] value) {
++            GattService service = getService();
++            if (service == null) return;
++            service.writeDescriptor(clientIf, address, srvcType, srvcInstanceId,
++                                       srvcId.getUuid(), charInstanceId,
++                                       charId.getUuid(), descrId.getUuid(),
++                                       writeType, authReq, value);
++        }
++
++        public void beginReliableWrite(int clientIf, String address) {
++            GattService service = getService();
++            if (service == null) return;
++            service.beginReliableWrite(clientIf, address);
++        }
++
++        public void endReliableWrite(int clientIf, String address, boolean execute) {
++            GattService service = getService();
++            if (service == null) return;
++            service.endReliableWrite(clientIf, address, execute);
++        }
++
++        public void registerForNotification(int clientIf, String address, int srvcType,
++                            int srvcInstanceId, ParcelUuid srvcId,
++                            int charInstanceId, ParcelUuid charId,
++                            boolean enable) {
++            GattService service = getService();
++            if (service == null) return;
++            service.registerForNotification(clientIf, address, srvcType, srvcInstanceId,
++                                       srvcId.getUuid(), charInstanceId,
++                                       charId.getUuid(), enable);
++        }
++
++        public void readRemoteRssi(int clientIf, String address) {
++            GattService service = getService();
++            if (service == null) return;
++            service.readRemoteRssi(clientIf, address);
++        }
++
++    };
++
++    /**************************************************************************
++     * Callback functions - CLIENT
++     *************************************************************************/
++
++    void onScanResult(String address, int rssi, byte[] adv_data) {
++        if (DBG) Log.d(TAG, "onScanResult() - address=" + address
++                    + ", rssi=" + rssi);
++
++        for (Integer clientIf : mScanQueue) {
++            ClientMap.App app = mClientMap.getById(clientIf);
++            if (app != null) {
++                try {
++                    app.callback.onScanResult(address, rssi, adv_data);
++                } catch (RemoteException e) {
++                    Log.e(TAG, "Exception: " + e);
++                    mClientMap.remove(clientIf);
++                    mScanQueue.remove(clientIf);
++                }
++            }
++        }
++    }
++
++    void onClientRegistered(int status, int clientIf, long uuidLsb, long uuidMsb)
++            throws RemoteException {
++        UUID uuid = new UUID(uuidMsb, uuidLsb);
++        if (DBG) Log.d(TAG, "onClientRegistered() - UUID=" + uuid + ", clientIf=" + clientIf);
++        ClientMap.App app = mClientMap.getByUuid(uuid);
++        if (app != null) {
++            app.id = clientIf;
++            app.linkToDeath(new ClientDeathRecipient(clientIf));
++            app.callback.onClientRegistered(status, clientIf);
++        }
++    }
++
++    void onConnected(int clientIf, int connId, int status, String address)
++            throws RemoteException  {
++        if (DBG) Log.d(TAG, "onConnected() - clientIf=" + clientIf
++            + ", connId=" + connId + ", address=" + address);
++
++        if (status == 0) mClientMap.addConnection(clientIf, connId, address);
++        ClientMap.App app = mClientMap.getById(clientIf);
++        if (app != null) {
++            app.callback.onClientConnectionState(status, clientIf, true, address);
++        }
++    }
++
++    void onDisconnected(int clientIf, int connId, int status, String address)
++            throws RemoteException {
++        if (DBG) Log.d(TAG, "onDisconnected() - clientIf=" + clientIf
++            + ", connId=" + connId + ", address=" + address);
++
++        mClientMap.removeConnection(clientIf, connId);
++        mSearchQueue.removeConnId(connId);
++        ClientMap.App app = mClientMap.getById(clientIf);
++        if (app != null) {
++            app.callback.onClientConnectionState(status, clientIf, false, address);
++        }
++    }
++
++    void onSearchCompleted(int connId, int status) throws RemoteException {
++        if (DBG) Log.d(TAG, "onSearchCompleted() - connId=" + connId+ ", status=" + status);
++        // We got all services, now let's explore characteristics...
++        continueSearch(connId, status);
++    }
++
++    void onSearchResult(int connId, int srvcType,
++            int srvcInstId, long srvcUuidLsb, long srvcUuidMsb)
++            throws RemoteException {
++        UUID uuid = new UUID(srvcUuidMsb, srvcUuidLsb);
++        String address = mClientMap.addressByConnId(connId);
++
++        if (DBG) Log.d(TAG, "onSearchResult() - address=" + address + ", uuid=" + uuid);
++
++        mSearchQueue.add(connId, srvcType, srvcInstId, srvcUuidLsb, srvcUuidMsb);
++
++        ClientMap.App app = mClientMap.getByConnId(connId);
++        if (app != null) {
++            app.callback.onGetService(address, srvcType, srvcInstId,
++                                        new ParcelUuid(uuid));
++        }
++    }
++
++    void onGetCharacteristic(int connId, int status, int srvcType,
++            int srvcInstId, long srvcUuidLsb, long srvcUuidMsb,
++            int charInstId, long charUuidLsb, long charUuidMsb,
++            int charProp) throws RemoteException {
++
++        UUID srvcUuid = new UUID(srvcUuidMsb, srvcUuidLsb);
++        UUID charUuid = new UUID(charUuidMsb, charUuidLsb);
++        String address = mClientMap.addressByConnId(connId);
++
++        if (DBG) Log.d(TAG, "onGetCharacteristic() - address=" + address
++            + ", status=" + status + ", charUuid=" + charUuid + ", prop=" + charProp);
++
++        if (status == 0) {
++            mSearchQueue.add(connId, srvcType,
++                            srvcInstId, srvcUuidLsb, srvcUuidMsb,
++                            charInstId, charUuidLsb, charUuidMsb);
++
++            ClientMap.App app = mClientMap.getByConnId(connId);
++            if (app != null) {
++                app.callback.onGetCharacteristic(address, srvcType,
++                            srvcInstId, new ParcelUuid(srvcUuid),
++                            charInstId, new ParcelUuid(charUuid), charProp);
++            }
++
++            // Get next characteristic in the current service
++            gattClientGetCharacteristicNative(connId, srvcType,
++                                        srvcInstId, srvcUuidLsb, srvcUuidMsb,
++                                        charInstId, charUuidLsb, charUuidMsb);
++        } else {
++            // Check for included services next
++            gattClientGetIncludedServiceNative(connId,
++                srvcType, srvcInstId, srvcUuidLsb, srvcUuidMsb,
++                0,0,0,0);
++        }
++    }
++
++    void onGetDescriptor(int connId, int status, int srvcType,
++            int srvcInstId, long srvcUuidLsb, long srvcUuidMsb,
++            int charInstId, long charUuidLsb, long charUuidMsb,
++            long descrUuidLsb, long descrUuidMsb) throws RemoteException {
++
++        UUID srvcUuid = new UUID(srvcUuidMsb, srvcUuidLsb);
++        UUID charUuid = new UUID(charUuidMsb, charUuidLsb);
++        UUID descUuid = new UUID(descrUuidMsb, descrUuidLsb);
++        String address = mClientMap.addressByConnId(connId);
++
++        if (DBG) Log.d(TAG, "onGetDescriptor() - address=" + address
++            + ", status=" + status + ", descUuid=" + descUuid);
++
++        if (status == 0) {
++            ClientMap.App app = mClientMap.getByConnId(connId);
++            if (app != null) {
++                app.callback.onGetDescriptor(address, srvcType,
++                            srvcInstId, new ParcelUuid(srvcUuid),
++                            charInstId, new ParcelUuid(charUuid),
++                            new ParcelUuid(descUuid));
++            }
++
++            // Get next descriptor for the current characteristic
++            gattClientGetDescriptorNative(connId, srvcType,
++                                    srvcInstId, srvcUuidLsb, srvcUuidMsb,
++                                    charInstId, charUuidLsb, charUuidMsb,
++                                    descrUuidLsb, descrUuidMsb);
++        } else {
++            // Explore the next service
++            continueSearch(connId, 0);
++        }
++    }
++
++    void onGetIncludedService(int connId, int status, int srvcType,
++            int srvcInstId, long srvcUuidLsb, long srvcUuidMsb, int inclSrvcType,
++            int inclSrvcInstId, long inclSrvcUuidLsb, long inclSrvcUuidMsb)
++            throws RemoteException {
++        UUID srvcUuid = new UUID(srvcUuidMsb, srvcUuidLsb);
++        UUID inclSrvcUuid = new UUID(inclSrvcUuidMsb, inclSrvcUuidLsb);
++        String address = mClientMap.addressByConnId(connId);
++
++        if (DBG) Log.d(TAG, "onGetIncludedService() - address=" + address
++            + ", status=" + status + ", uuid=" + srvcUuid
++            + ", inclUuid=" + inclSrvcUuid);
++
++        if (status == 0) {
++            ClientMap.App app = mClientMap.getByConnId(connId);
++            if (app != null) {
++                app.callback.onGetIncludedService(address,
++                    srvcType, srvcInstId, new ParcelUuid(srvcUuid),
++                    inclSrvcType, inclSrvcInstId, new ParcelUuid(inclSrvcUuid));
++            }
++
++            // Find additional included services
++            gattClientGetIncludedServiceNative(connId,
++                srvcType, srvcInstId, srvcUuidLsb, srvcUuidMsb,
++                inclSrvcType, inclSrvcInstId, inclSrvcUuidLsb, inclSrvcUuidMsb);
++        } else {
++            // Discover descriptors now
++            continueSearch(connId, 0);
++        }
++    }
++
++    void onRegisterForNotifications(int connId, int status, int registered, int srvcType,
++            int srvcInstId, long srvcUuidLsb, long srvcUuidMsb,
++            int charInstId, long charUuidLsb, long charUuidMsb) {
++        UUID srvcUuid = new UUID(srvcUuidMsb, srvcUuidLsb);
++        UUID charUuid = new UUID(charUuidMsb, charUuidLsb);
++        String address = mClientMap.addressByConnId(connId);
++
++        if (DBG) Log.d(TAG, "onRegisterForNotifications() - address=" + address
++            + ", status=" + status + ", registered=" + registered
++            + ", charUuid=" + charUuid);
++    }
++
++    void onNotify(int connId, String address, int srvcType,
++            int srvcInstId, long srvcUuidLsb, long srvcUuidMsb,
++            int charInstId, long charUuidLsb, long charUuidMsb,
++            boolean isNotify, byte[] data) throws RemoteException {
++        UUID srvcUuid = new UUID(srvcUuidMsb, srvcUuidLsb);
++        UUID charUuid = new UUID(charUuidMsb, charUuidLsb);
++
++        if (DBG) Log.d(TAG, "onNotify() - address=" + address
++            + ", charUuid=" + charUuid + ", length=" + data.length);
++
++        ClientMap.App app = mClientMap.getByConnId(connId);
++        if (app != null) {
++            app.callback.onNotify(address, srvcType,
++                        srvcInstId, new ParcelUuid(srvcUuid),
++                        charInstId, new ParcelUuid(charUuid),
++                        data);
++        }
++    }
++
++    void onReadCharacteristic(int connId, int status, int srvcType,
++            int srvcInstId, long srvcUuidLsb, long srvcUuidMsb,
++            int charInstId, long charUuidLsb, long charUuidMsb,
++            int charType, byte[] data) throws RemoteException {
++
++        UUID srvcUuid = new UUID(srvcUuidMsb, srvcUuidLsb);
++        UUID charUuid = new UUID(charUuidMsb, charUuidLsb);
++        String address = mClientMap.addressByConnId(connId);
++
++        if (DBG) Log.d(TAG, "onReadCharacteristic() - address=" + address
++            + ", status=" + status + ", length=" + data.length);
++
++        ClientMap.App app = mClientMap.getByConnId(connId);
++        if (app != null) {
++            app.callback.onCharacteristicRead(address, status, srvcType,
++                        srvcInstId, new ParcelUuid(srvcUuid),
++                        charInstId, new ParcelUuid(charUuid), data);
++        }
++    }
++
++    void onWriteCharacteristic(int connId, int status, int srvcType,
++            int srvcInstId, long srvcUuidLsb, long srvcUuidMsb,
++            int charInstId, long charUuidLsb, long charUuidMsb)
++            throws RemoteException {
++
++        UUID srvcUuid = new UUID(srvcUuidMsb, srvcUuidLsb);
++        UUID charUuid = new UUID(charUuidMsb, charUuidLsb);
++        String address = mClientMap.addressByConnId(connId);
++
++        if (DBG) Log.d(TAG, "onWriteCharacteristic() - address=" + address
++            + ", status=" + status);
++
++        ClientMap.App app = mClientMap.getByConnId(connId);
++        if (app != null) {
++            app.callback.onCharacteristicWrite(address, status, srvcType,
++                        srvcInstId, new ParcelUuid(srvcUuid),
++                        charInstId, new ParcelUuid(charUuid));
++        }
++    }
++
++    void onExecuteCompleted(int connId, int status) throws RemoteException {
++        String address = mClientMap.addressByConnId(connId);
++        if (DBG) Log.d(TAG, "onExecuteCompleted() - address=" + address
++            + ", status=" + status);
++
++        ClientMap.App app = mClientMap.getByConnId(connId);
++        if (app != null) {
++            app.callback.onExecuteWrite(address, status);
++        }
++    }
++
++    void onReadDescriptor(int connId, int status, int srvcType,
++            int srvcInstId, long srvcUuidLsb, long srvcUuidMsb,
++            int charInstId, long charUuidLsb, long charUuidMsb,
++            long descrUuidLsb, long descrUuidMsb,
++            int charType, byte[] data) throws RemoteException {
++
++        UUID srvcUuid = new UUID(srvcUuidMsb, srvcUuidLsb);
++        UUID charUuid = new UUID(charUuidMsb, charUuidLsb);
++        UUID descrUuid = new UUID(descrUuidMsb, descrUuidLsb);
++        String address = mClientMap.addressByConnId(connId);
++
++        if (DBG) Log.d(TAG, "onReadDescriptor() - address=" + address
++            + ", status=" + status + ", length=" + data.length);
++
++        ClientMap.App app = mClientMap.getByConnId(connId);
++        if (app != null) {
++            app.callback.onDescriptorRead(address, status, srvcType,
++                        srvcInstId, new ParcelUuid(srvcUuid),
++                        charInstId, new ParcelUuid(charUuid),
++                        new ParcelUuid(descrUuid), data);
++        }
++    }
++
++    void onWriteDescriptor(int connId, int status, int srvcType,
++            int srvcInstId, long srvcUuidLsb, long srvcUuidMsb,
++            int charInstId, long charUuidLsb, long charUuidMsb,
++            long descrUuidLsb, long descrUuidMsb) throws RemoteException {
++
++        UUID srvcUuid = new UUID(srvcUuidMsb, srvcUuidLsb);
++        UUID charUuid = new UUID(charUuidMsb, charUuidLsb);
++        UUID descrUuid = new UUID(descrUuidMsb, descrUuidLsb);
++        String address = mClientMap.addressByConnId(connId);
++
++        if (DBG) Log.d(TAG, "onWriteDescriptor() - address=" + address
++            + ", status=" + status);
++
++        ClientMap.App app = mClientMap.getByConnId(connId);
++        if (app != null) {
++            app.callback.onDescriptorWrite(address, status, srvcType,
++                        srvcInstId, new ParcelUuid(srvcUuid),
++                        charInstId, new ParcelUuid(charUuid),
++                        new ParcelUuid(descrUuid));
++        }
++    }
++
++    void onReadRemoteRssi(int clientIf, String address,
++                    int rssi, int status) throws RemoteException{
++        if (DBG) Log.d(TAG, "onReadRemoteRssi() - clientIf=" + clientIf + " address=" +
++                     address + ", rssi=" + rssi + ", status=" + status);
++
++        ClientMap.App app = mClientMap.getById(clientIf);
++        if (app != null) {
++            app.callback.onReadRemoteRssi(address, rssi, status);
++        }
++    }
++
++    /**************************************************************************
++     * GATT Service functions - Shared CLIENT/SERVER
++     *************************************************************************/
++
++    List<BluetoothDevice> getDevicesMatchingConnectionStates(int[] states) {
++        enforceCallingOrSelfPermission(BLUETOOTH_PERM, "Need BLUETOOTH permission");
++
++        final int DEVICE_TYPE_BREDR = 0x1;
++
++        Map<BluetoothDevice, Integer> deviceStates = new HashMap<BluetoothDevice,
++                                                                 Integer>();
++
++        // Add paired LE devices
++
++        Set<BluetoothDevice> bondedDevices = mAdapter.getBondedDevices();
++        for (BluetoothDevice device : bondedDevices) {
++            if (getDeviceType(device) != DEVICE_TYPE_BREDR) {
++                deviceStates.put(device, BluetoothProfile.STATE_DISCONNECTED);
++            }
++        }
++
++        // Add connected deviceStates
++
++        Set<String> connectedDevices = new HashSet<String>();
++        connectedDevices.addAll(mClientMap.getConnectedDevices());
++
++        for (String address : connectedDevices ) {
++            BluetoothDevice device = mAdapter.getRemoteDevice(address);
++            if (device != null) {
++                deviceStates.put(device, BluetoothProfile.STATE_CONNECTED);
++            }
++        }
++
++        // Create matching device sub-set
++
++        List<BluetoothDevice> deviceList = new ArrayList<BluetoothDevice>();
++
++        for (Map.Entry<BluetoothDevice, Integer> entry : deviceStates.entrySet()) {
++            for(int state : states) {
++                if (entry.getValue() == state) {
++                    deviceList.add(entry.getKey());
++                }
++            }
++        }
++
++        return deviceList;
++    }
++
++    void startScan(int appIf) {
++        enforceCallingOrSelfPermission(BLUETOOTH_ADMIN_PERM, "Need BLUETOOTH_ADMIN permission");
++
++        mScanQueue.add(appIf);
++        gattClientScanNative(appIf, true);
++    }
++
++    void stopScan(int appIf) {
++        enforceCallingOrSelfPermission(BLUETOOTH_PERM, "Need BLUETOOTH permission");
++
++        mScanQueue.remove(appIf);
++        if (mScanQueue.isEmpty()) gattClientScanNative(appIf, false);
++    }
++
++    /**************************************************************************
++     * GATT Service functions - CLIENT
++     *************************************************************************/
++
++    void registerClient(UUID uuid, IBluetoothGattCallback callback) {
++        enforceCallingOrSelfPermission(BLUETOOTH_PERM, "Need BLUETOOTH permission");
++
++        if (DBG) Log.d(TAG, "registerClient() - UUID=" + uuid);
++        mClientMap.add(uuid, callback);
++        gattClientRegisterAppNative(uuid.getLeastSignificantBits(),
++                                    uuid.getMostSignificantBits());
++    }
++
++    void unregisterClient(int clientIf) {
++        enforceCallingOrSelfPermission(BLUETOOTH_PERM, "Need BLUETOOTH permission");
++
++        if (DBG) Log.d(TAG, "unregisterClient() - clientIf=" + clientIf);
++        mScanQueue.remove(clientIf);
++        mClientMap.remove(clientIf);
++        gattClientUnregisterAppNative(clientIf);
++    }
++
++    void clientConnect(int clientIf, String address, boolean isDirect) {
++        enforceCallingOrSelfPermission(BLUETOOTH_PERM, "Need BLUETOOTH permission");
++
++        if (DBG) Log.d(TAG, "clientConnect() - address=" + address + ", isDirect=" + isDirect);
++        gattClientConnectNative(clientIf, address, isDirect);
++    }
++
++    void clientDisconnect(int clientIf, String address) {
++        enforceCallingOrSelfPermission(BLUETOOTH_PERM, "Need BLUETOOTH permission");
++
++        Integer connId = mClientMap.connIdByAddress(clientIf, address);
++        if (DBG) Log.d(TAG, "clientDisconnect() - address=" + address + ", connId=" + connId);
++
++        gattClientDisconnectNative(clientIf, address, connId != null ? connId : 0);
++    }
++
++    List<String> getConnectedDevices() {
++        enforceCallingOrSelfPermission(BLUETOOTH_PERM, "Need BLUETOOTH permission");
++
++        Set<String> connectedDevAddress = new HashSet<String>();
++        connectedDevAddress.addAll(mClientMap.getConnectedDevices());
++        List<String> connectedDeviceList = new ArrayList<String>(connectedDevAddress);
++        return connectedDeviceList;
++    }
++
++    void refreshDevice(int clientIf, String address) {
++        enforceCallingOrSelfPermission(BLUETOOTH_PERM, "Need BLUETOOTH permission");
++
++        if (DBG) Log.d(TAG, "refreshDevice() - address=" + address);
++        gattClientRefreshNative(clientIf, address);
++    }
++
++    void discoverServices(int clientIf, String address) {
++        enforceCallingOrSelfPermission(BLUETOOTH_PERM, "Need BLUETOOTH permission");
++
++        Integer connId = mClientMap.connIdByAddress(clientIf, address);
++        if (DBG) Log.d(TAG, "discoverServices() - address=" + address + ", connId=" + connId);
++
++        if (connId != null)
++            gattClientSearchServiceNative(connId, true, 0, 0);
++        else
++            Log.e(TAG, "discoverServices() - No connection for " + address + "...");
++    }
++
++    void readCharacteristic(int clientIf, String address, int srvcType,
++                            int srvcInstanceId, UUID srvcUuid,
++                            int charInstanceId, UUID charUuid, int authReq) {
++        enforceCallingOrSelfPermission(BLUETOOTH_PERM, "Need BLUETOOTH permission");
++
++        if (DBG) Log.d(TAG, "readCharacteristic() - address=" + address);
++
++        Integer connId = mClientMap.connIdByAddress(clientIf, address);
++        if (connId != null)
++            gattClientReadCharacteristicNative(connId, srvcType,
++                srvcInstanceId, srvcUuid.getLeastSignificantBits(),
++                srvcUuid.getMostSignificantBits(), charInstanceId,
++                charUuid.getLeastSignificantBits(), charUuid.getMostSignificantBits(),
++                authReq);
++        else
++            Log.e(TAG, "readCharacteristic() - No connection for " + address + "...");
++    }
++
++    void writeCharacteristic(int clientIf, String address, int srvcType,
++                             int srvcInstanceId, UUID srvcUuid,
++                             int charInstanceId, UUID charUuid, int writeType,
++                             int authReq, byte[] value) {
++        enforceCallingOrSelfPermission(BLUETOOTH_PERM, "Need BLUETOOTH permission");
++
++        if (DBG) Log.d(TAG, "writeCharacteristic() - address=" + address);
++
++        if (mReliableQueue.contains(address)) writeType = 3; // Prepared write
++
++        Integer connId = mClientMap.connIdByAddress(clientIf, address);
++        if (connId != null)
++            gattClientWriteCharacteristicNative(connId, srvcType,
++                srvcInstanceId, srvcUuid.getLeastSignificantBits(),
++                srvcUuid.getMostSignificantBits(), charInstanceId,
++                charUuid.getLeastSignificantBits(), charUuid.getMostSignificantBits(),
++                writeType, authReq, value);
++        else
++            Log.e(TAG, "writeCharacteristic() - No connection for " + address + "...");
++    }
++
++    void readDescriptor(int clientIf, String address, int srvcType,
++                            int srvcInstanceId, UUID srvcUuid,
++                            int charInstanceId, UUID charUuid,
++                            UUID descrUuid, int authReq) {
++        enforceCallingOrSelfPermission(BLUETOOTH_PERM, "Need BLUETOOTH permission");
++
++        if (DBG) Log.d(TAG, "readDescriptor() - address=" + address);
++
++        Integer connId = mClientMap.connIdByAddress(clientIf, address);
++        if (connId != null)
++            gattClientReadDescriptorNative(connId, srvcType,
++                srvcInstanceId, srvcUuid.getLeastSignificantBits(),
++                srvcUuid.getMostSignificantBits(), charInstanceId,
++                charUuid.getLeastSignificantBits(), charUuid.getMostSignificantBits(),
++                descrUuid.getLeastSignificantBits(), descrUuid.getMostSignificantBits(),
++                authReq);
++        else
++            Log.e(TAG, "readDescriptor() - No connection for " + address + "...");
++    };
++
++    void writeDescriptor(int clientIf, String address, int srvcType,
++                            int srvcInstanceId, UUID srvcUuid,
++                            int charInstanceId, UUID charUuid,
++                            UUID descrUuid, int writeType,
++                            int authReq, byte[] value) {
++        enforceCallingOrSelfPermission(BLUETOOTH_PERM, "Need BLUETOOTH permission");
++
++        if (DBG) Log.d(TAG, "writeDescriptor() - address=" + address);
++
++        Integer connId = mClientMap.connIdByAddress(clientIf, address);
++        if (connId != null)
++            gattClientWriteDescriptorNative(connId, srvcType,
++                srvcInstanceId, srvcUuid.getLeastSignificantBits(),
++                srvcUuid.getMostSignificantBits(), charInstanceId,
++                charUuid.getLeastSignificantBits(), charUuid.getMostSignificantBits(),
++                descrUuid.getLeastSignificantBits(), descrUuid.getMostSignificantBits(),
++                writeType, authReq, value);
++        else
++            Log.e(TAG, "writeDescriptor() - No connection for " + address + "...");
++    }
++
++    void beginReliableWrite(int clientIf, String address) {
++        enforceCallingOrSelfPermission(BLUETOOTH_PERM, "Need BLUETOOTH permission");
++
++        if (DBG) Log.d(TAG, "beginReliableWrite() - address=" + address);
++        mReliableQueue.add(address);
++    }
++
++    void endReliableWrite(int clientIf, String address, boolean execute) {
++        enforceCallingOrSelfPermission(BLUETOOTH_PERM, "Need BLUETOOTH permission");
++
++        if (DBG) Log.d(TAG, "endReliableWrite() - address=" + address
++                                + " execute: " + execute);
++        mReliableQueue.remove(address);
++
++        Integer connId = mClientMap.connIdByAddress(clientIf, address);
++        if (connId != null) gattClientExecuteWriteNative(connId, execute);
++    }
++
++    void registerForNotification(int clientIf, String address, int srvcType,
++                int srvcInstanceId, UUID srvcUuid,
++                int charInstanceId, UUID charUuid,
++                boolean enable) {
++        enforceCallingOrSelfPermission(BLUETOOTH_PERM, "Need BLUETOOTH permission");
++
++        if (DBG) Log.d(TAG, "registerForNotification() - address=" + address + " enable: " + enable);
++
++        Integer connId = mClientMap.connIdByAddress(clientIf, address);
++        if (connId != null) {
++            gattClientRegisterForNotificationsNative(clientIf, address,
++                srvcType, srvcInstanceId, srvcUuid.getLeastSignificantBits(),
++                srvcUuid.getMostSignificantBits(), charInstanceId,
++                charUuid.getLeastSignificantBits(), charUuid.getMostSignificantBits(),
++                enable);
++        } else {
++            Log.e(TAG, "registerForNotification() - No connection for " + address + "...");
++        }
++    }
++
++    void readRemoteRssi(int clientIf, String address) {
++        enforceCallingOrSelfPermission(BLUETOOTH_PERM, "Need BLUETOOTH permission");
++
++        if (DBG) Log.d(TAG, "readRemoteRssi() - address=" + address);
++        gattClientReadRemoteRssiNative(clientIf, address);
++    }
++
++
++    /**************************************************************************
++     * Private functions
++     *************************************************************************/
++
++    private int getDeviceType(BluetoothDevice device) {
++        int type = gattClientGetDeviceTypeNative(device.getAddress());
++        if (DBG) Log.d(TAG, "getDeviceType() - device=" + device
++            + ", type=" + type);
++        return type;
++    }
++
++    private void continueSearch(int connId, int status) throws RemoteException {
++        if (status == 0 && !mSearchQueue.isEmpty()) {
++            SearchQueue.Entry svc = mSearchQueue.pop();
++
++            if (svc.charUuidLsb == 0) {
++                // Characteristic is up next
++                gattClientGetCharacteristicNative(svc.connId, svc.srvcType,
++                    svc.srvcInstId, svc.srvcUuidLsb, svc.srvcUuidMsb, 0, 0, 0);
++            } else {
++                // Descriptor is up next
++                gattClientGetDescriptorNative(svc.connId, svc.srvcType,
++                    svc.srvcInstId, svc.srvcUuidLsb, svc.srvcUuidMsb,
++                    svc.charInstId, svc.charUuidLsb, svc.charUuidMsb, 0,0);
++            }
++        } else {
++            ClientMap.App app = mClientMap.getByConnId(connId);
++            if (app != null) {
++                app.callback.onSearchComplete(mClientMap.addressByConnId(connId), status);
++            }
++        }
++    }
++
++    /**************************************************************************
++     * Native functions prototypes
++     *************************************************************************/
++
++    private native static void classInitNative();
++    private native void initializeNative();
++    private native void cleanupNative();
++
++    private native int gattClientGetDeviceTypeNative(String address);
++
++    private native void gattClientRegisterAppNative(long app_uuid_lsb,
++                                                    long app_uuid_msb);
++
++    private native void gattClientUnregisterAppNative(int clientIf);
++
++    private native void gattClientScanNative(int clientIf, boolean start);
++
++    private native void gattClientConnectNative(int clientIf, String address,
++            boolean isDirect);
++
++    private native void gattClientDisconnectNative(int clientIf, String address,
++            int conn_id);
++
++    private native void gattClientRefreshNative(int clientIf, String address);
++
++    private native void gattClientSearchServiceNative(int conn_id,
++            boolean search_all, long service_uuid_lsb, long service_uuid_msb);
++
++    private native void gattClientGetCharacteristicNative(int conn_id,
++            int service_type, int service_id_inst_id, long service_id_uuid_lsb,
++            long service_id_uuid_msb, int char_id_inst_id, long char_id_uuid_lsb,
++            long char_id_uuid_msb);
++
++    private native void gattClientGetDescriptorNative(int conn_id,
++            int service_type, int service_id_inst_id, long service_id_uuid_lsb,
++            long service_id_uuid_msb, int char_id_inst_id, long char_id_uuid_lsb,
++            long char_id_uuid_msb, long descr_id_uuid_lsb, long descr_id_uuid_msb);
++
++    private native void gattClientGetIncludedServiceNative(int conn_id,
++            int service_type, int service_id_inst_id,
++            long service_id_uuid_lsb, long service_id_uuid_msb,
++            int incl_service_id_inst_id, int incl_service_type,
++            long incl_service_id_uuid_lsb, long incl_service_id_uuid_msb);
++
++    private native void gattClientReadCharacteristicNative(int conn_id,
++            int service_type, int service_id_inst_id, long service_id_uuid_lsb,
++            long service_id_uuid_msb, int char_id_inst_id, long char_id_uuid_lsb,
++            long char_id_uuid_msb, int authReq);
++
++    private native void gattClientReadDescriptorNative(int conn_id,
++            int service_type, int service_id_inst_id, long service_id_uuid_lsb,
++            long service_id_uuid_msb, int char_id_inst_id, long char_id_uuid_lsb,
++            long char_id_uuid_msb, long descr_id_uuid_lsb, long descr_id_uuid_msb,
++            int authReq);
++
++    private native void gattClientWriteCharacteristicNative(int conn_id,
++            int service_type, int service_id_inst_id, long service_id_uuid_lsb,
++            long service_id_uuid_msb, int char_id_inst_id, long char_id_uuid_lsb,
++            long char_id_uuid_msb, int write_type, int auth_req, byte[] value);
++
++    private native void gattClientWriteDescriptorNative(int conn_id,
++            int service_type, int service_id_inst_id, long service_id_uuid_lsb,
++            long service_id_uuid_msb, int char_id_inst_id, long char_id_uuid_lsb,
++            long char_id_uuid_msb, long descr_id_uuid_lsb, long descr_id_uuid_msb,
++            int write_type, int auth_req, byte[] value);
++
++    private native void gattClientExecuteWriteNative(int conn_id, boolean execute);
++
++    private native void gattClientRegisterForNotificationsNative(int clientIf,
++            String address, int service_type, int service_id_inst_id,
++            long service_id_uuid_lsb, long service_id_uuid_msb,
++            int char_id_inst_id, long char_id_uuid_lsb, long char_id_uuid_msb,
++            boolean enable);
++
++    private native void gattClientReadRemoteRssiNative(int clientIf,
++            String address);
++
++}
+diff --git a/src/com/android/bluetooth/gatt/SearchQueue.java b/src/com/android/bluetooth/gatt/SearchQueue.java
+new file mode 100644
+index 0000000..3064a51
+--- /dev/null
++++ b/src/com/android/bluetooth/gatt/SearchQueue.java
+@@ -0,0 +1,92 @@
++/*
++ * Copyright (C) 2013 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.bluetooth.gatt;
++
++import java.util.ArrayList;
++import java.util.Iterator;
++import java.util.List;
++
++/**
++ * Helper class to store characteristics and descriptors that will be
++ * queued up for future exploration.
++ * @hide
++ */
++/*package*/ class SearchQueue {
++    class Entry {
++        public int connId;
++        public int srvcType;
++        public int srvcInstId;
++        public long srvcUuidLsb;
++        public long srvcUuidMsb;
++        public int charInstId;
++        public long charUuidLsb;
++        public long charUuidMsb;
++    }
++
++    private List<Entry> mEntries = new ArrayList<Entry>();
++
++    void add(int connId, int srvcType,
++            int srvcInstId, long srvcUuidLsb, long srvcUuidMsb) {
++        Entry entry = new Entry();
++        entry.connId = connId;
++        entry.srvcType = srvcType;
++        entry.srvcInstId = srvcInstId;
++        entry.srvcUuidLsb = srvcUuidLsb;
++        entry.srvcUuidMsb = srvcUuidMsb;
++        entry.charUuidLsb = 0;
++        mEntries.add(entry);
++    }
++
++    void add(int connId, int srvcType,
++        int srvcInstId, long srvcUuidLsb, long srvcUuidMsb,
++        int charInstId, long charUuidLsb, long charUuidMsb)
++    {
++        Entry entry = new Entry();
++        entry.connId = connId;
++        entry.srvcType = srvcType;
++        entry.srvcInstId = srvcInstId;
++        entry.srvcUuidLsb = srvcUuidLsb;
++        entry.srvcUuidMsb = srvcUuidMsb;
++        entry.charInstId = charInstId;
++        entry.charUuidLsb = charUuidLsb;
++        entry.charUuidMsb = charUuidMsb;
++        mEntries.add(entry);
++    }
++
++    Entry pop() {
++        Entry entry = mEntries.get(0);
++        mEntries.remove(0);
++        return entry;
++    }
++
++    void removeConnId(int connId) {
++        for (Iterator<Entry> it = mEntries.iterator(); it.hasNext();) {
++            Entry entry = it.next();
++            if (entry.connId == connId) {
++                it.remove();
++            }
++        }
++    }
++
++    boolean isEmpty() {
++        return mEntries.isEmpty();
++    }
++
++    void clear() {
++        mEntries.clear();
++    }
++}
+-- 
+2.56.1
+

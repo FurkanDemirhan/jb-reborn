@@ -1,0 +1,654 @@
+From 0b9f7d6991a74cee320bbe2d290ca867fe62ad93 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 06:36:40 +0300
+Subject: [PATCH] jbr [round s, AC124-AC138]: blocked numbers screen, dialpad
+ suggestions
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I6b0406c3b12439f729aaa9563247b9c2effb9056
+---
+ res/layout/dialpad_fragment.xml               |  46 +++++
+ res/menu/call_details_options.xml             |   6 +
+ res/menu/dialpad_options.xml                  |   8 +
+ res/values/strings.xml                        |   8 +
+ .../android/contacts/CallDetailActivity.java  |  59 ++++++
+ .../contacts/dialpad/DialpadFragment.java     |  73 ++++++++
+ .../contacts/dialpad/DialpadMatcher.java      |  95 ++++++++++
+ .../contacts/dialpad/DialpadSuggestions.java  | 176 ++++++++++++++++++
+ 8 files changed, 471 insertions(+)
+ create mode 100644 src/com/android/contacts/dialpad/DialpadMatcher.java
+ create mode 100644 src/com/android/contacts/dialpad/DialpadSuggestions.java
+
+diff --git a/res/layout/dialpad_fragment.xml b/res/layout/dialpad_fragment.xml
+index 796eb28..1da2712 100644
+--- a/res/layout/dialpad_fragment.xml
++++ b/res/layout/dialpad_fragment.xml
+@@ -56,6 +56,52 @@
+             android:src="@drawable/ic_dial_action_delete" />
+     </LinearLayout>
+ 
++    <!-- jbr [compat API 19]: dialpad suggestions, shown only when switched on -->
++    <LinearLayout
++        android:id="@+id/jbr_suggestions"
++        android:layout_width="match_parent"
++        android:layout_height="48dip"
++        android:orientation="horizontal"
++        android:background="@drawable/dialpad_background"
++        android:visibility="gone">
++        <TextView
++            android:layout_width="0px"
++            android:layout_weight="1"
++            android:layout_height="match_parent"
++            android:gravity="center"
++            android:lines="2"
++            android:ellipsize="end"
++            android:paddingLeft="4dip"
++            android:paddingRight="4dip"
++            android:textAppearance="?android:attr/textAppearanceSmall"
++            android:background="?android:attr/selectableItemBackground"
++            android:visibility="invisible" />
++        <TextView
++            android:layout_width="0px"
++            android:layout_weight="1"
++            android:layout_height="match_parent"
++            android:gravity="center"
++            android:lines="2"
++            android:ellipsize="end"
++            android:paddingLeft="4dip"
++            android:paddingRight="4dip"
++            android:textAppearance="?android:attr/textAppearanceSmall"
++            android:background="?android:attr/selectableItemBackground"
++            android:visibility="invisible" />
++        <TextView
++            android:layout_width="0px"
++            android:layout_weight="1"
++            android:layout_height="match_parent"
++            android:gravity="center"
++            android:lines="2"
++            android:ellipsize="end"
++            android:paddingLeft="4dip"
++            android:paddingRight="4dip"
++            android:textAppearance="?android:attr/textAppearanceSmall"
++            android:background="?android:attr/selectableItemBackground"
++            android:visibility="invisible" />
++    </LinearLayout>
++
+     <!-- Keypad section -->
+     <include layout="@layout/dialpad" />
+ 
+diff --git a/res/menu/call_details_options.xml b/res/menu/call_details_options.xml
+index 63ce8f5..f43b1ac 100644
+--- a/res/menu/call_details_options.xml
++++ b/res/menu/call_details_options.xml
+@@ -31,4 +31,10 @@
+         android:title="@string/recentCalls_editNumberBeforeCall"
+         android:onClick="onMenuEditNumberBeforeCall"
+     />
++    <!-- jbr [compat API 24] -->
++    <item
++        android:id="@+id/menu_jbr_block_number"
++        android:title="@string/jbr_block_number"
++        android:onClick="onMenuJbrBlockNumber"
++    />
+ </menu>
+diff --git a/res/menu/dialpad_options.xml b/res/menu/dialpad_options.xml
+index 6dda8fc..f45dd39 100644
+--- a/res/menu/dialpad_options.xml
++++ b/res/menu/dialpad_options.xml
+@@ -31,6 +31,14 @@
+         android:showAsAction="withText"
+         android:orderInCategory="1" />
+ 
++    <!-- jbr [compat API 19] -->
++    <item
++        android:id="@+id/menu_jbr_suggest"
++        android:title="@string/jbr_dialpad_suggestions"
++        android:checkable="true"
++        android:showAsAction="never"
++        android:orderInCategory="2" />
++
+     <item
+         android:id="@+id/menu_call_settings_dialpad"
+         android:title="@string/call_settings"
+diff --git a/res/values/strings.xml b/res/values/strings.xml
+index 561b5bd..1281728 100644
+--- a/res/values/strings.xml
++++ b/res/values/strings.xml
+@@ -1861,4 +1861,12 @@ connection to the voicemail server is lost. [CHAR LIMIT=64] -->
+          Middle Name, Last Name, Name Suffix).
+          [CHAR LIMIT=NONE] -->
+     <string name="expand_collapse_name_fields_description">Expand or collapse name fields</string>
++
++    <!-- jbr [compat API 19]: dialpad menu switch for name and number suggestions -->
++    <string name="jbr_dialpad_suggestions">Dialpad suggestions</string>
++
++    <!-- jbr [compat API 24]: number blocking in call details -->
++    <string name="jbr_block_number">Block number</string>
++    <string name="jbr_unblock_number">Unblock number</string>
++    <string name="jbr_block_failed">Could not change the blocked numbers</string>
+ </resources>
+diff --git a/src/com/android/contacts/CallDetailActivity.java b/src/com/android/contacts/CallDetailActivity.java
+index 7bb2157..870e735 100644
+--- a/src/com/android/contacts/CallDetailActivity.java
++++ b/src/com/android/contacts/CallDetailActivity.java
+@@ -129,6 +129,9 @@ public class CallDetailActivity extends Activity implements ProximitySensorAware
+ 
+     /** Whether we should show "edit number before call" in the options menu. */
+     private boolean mHasEditNumberBeforeCallOption;
++    // jbr [compat API 24]: number blocking; null while the state of mNumber is unknown
++    private static final Uri JBR_BLOCKED_AUTHORITY = Uri.parse("content://com.android.blockednumber");
++    private Boolean mJbrBlocked;
+     /** Whether we should show "trash" in the options menu. */
+     private boolean mHasTrashOption;
+     /** Whether we should show "remove from call log" in the options menu. */
+@@ -542,6 +545,15 @@ public class CallDetailActivity extends Activity implements ProximitySensorAware
+ 
+                 mHasEditNumberBeforeCallOption =
+                         canPlaceCallsTo && !isSipNumber && !isVoicemailNumber;
++                // jbr [compat API 24]: never offered for emergency or voicemail numbers
++                mJbrBlocked = null;
++                if (mHasEditNumberBeforeCallOption
++                        && android.os.UserHandle.myUserId() == android.os.UserHandle.USER_OWNER
++                        && !PhoneNumberUtils.isEmergencyNumber(mNumber)
++                        && !PhoneNumberUtils.isLocalEmergencyNumber(mNumber,
++                                CallDetailActivity.this)) {
++                    jbrUpdateBlocked(null);
++                }
+                 mHasTrashOption = hasVoicemail();
+                 mHasRemoveFromCallLogOption = !hasVoicemail();
+                 invalidateOptionsMenu();
+@@ -775,6 +787,11 @@ public class CallDetailActivity extends Activity implements ProximitySensorAware
+         menu.findItem(R.id.menu_remove_from_call_log).setVisible(mHasRemoveFromCallLogOption);
+         menu.findItem(R.id.menu_edit_number_before_call).setVisible(mHasEditNumberBeforeCallOption);
+         menu.findItem(R.id.menu_trash).setVisible(mHasTrashOption);
++        // jbr [compat API 24]
++        final MenuItem block = menu.findItem(R.id.menu_jbr_block_number);
++        block.setVisible(mJbrBlocked != null);
++        block.setTitle(Boolean.TRUE.equals(mJbrBlocked)
++                ? R.string.jbr_unblock_number : R.string.jbr_block_number);
+         return super.onPrepareOptionsMenu(menu);
+     }
+ 
+@@ -816,6 +833,48 @@ public class CallDetailActivity extends Activity implements ProximitySensorAware
+                 });
+     }
+ 
++    // jbr [compat API 24]
++    public void onMenuJbrBlockNumber(MenuItem menuItem) {
++        if (mJbrBlocked != null) jbrUpdateBlocked(!mJbrBlocked);
++    }
++
++    /** jbr [compat API 24]: blocks or unblocks mNumber (block != null), then reads its state. */
++    private void jbrUpdateBlocked(final Boolean block) {
++        final String number = mNumber;
++        mAsyncTaskExecutor.submit("jbrBlockedNumber", new AsyncTask<Void, Void, Boolean>() {
++            @Override
++            public Boolean doInBackground(Void... params) {
++                try {
++                    if (Boolean.TRUE.equals(block)) {
++                        final ContentValues values = new ContentValues();
++                        values.put("original_number", number);
++                        getContentResolver().insert(
++                                Uri.withAppendedPath(JBR_BLOCKED_AUTHORITY, "blocked"), values);
++                    } else if (Boolean.FALSE.equals(block)) {
++                        getContentResolver().call(JBR_BLOCKED_AUTHORITY, "unblock", number, null);
++                    }
++                    final Bundle result = getContentResolver().call(
++                            JBR_BLOCKED_AUTHORITY, "is_blocked", number, null);
++                    return result == null ? null : result.getBoolean("blocked");
++                } catch (RuntimeException e) {
++                    Log.w(TAG, "number blocking unavailable: " + e);
++                    return null;
++                }
++            }
++
++            @Override
++            public void onPostExecute(Boolean blocked) {
++                if (!number.equals(mNumber)) return;
++                mJbrBlocked = blocked;
++                if (block != null && !block.equals(blocked)) {
++                    Toast.makeText(CallDetailActivity.this, R.string.jbr_block_failed,
++                            Toast.LENGTH_SHORT).show();
++                }
++                invalidateOptionsMenu();
++            }
++        });
++    }
++
+     public void onMenuEditNumberBeforeCall(MenuItem menuItem) {
+         startActivity(new Intent(Intent.ACTION_DIAL, ContactsUtils.getCallUri(mNumber)));
+     }
+diff --git a/src/com/android/contacts/dialpad/DialpadFragment.java b/src/com/android/contacts/dialpad/DialpadFragment.java
+index 13ebfef..5eba6a0 100644
+--- a/src/com/android/contacts/dialpad/DialpadFragment.java
++++ b/src/com/android/contacts/dialpad/DialpadFragment.java
+@@ -130,6 +130,12 @@ public class DialpadFragment extends Fragment
+     private ListView mDialpadChooser;
+     private DialpadChooserAdapter mDialpadChooserAdapter;
+ 
++    // jbr [compat API 19]: dialpad suggestions, off unless switched on in the dialpad menu
++    private static final String JBR_SUGGEST_SETTING = "jbr_dialpad_suggest";
++    private ViewGroup mSuggestStrip;
++    private DialpadSuggestions mSuggestions;
++    private boolean mSuggestEnabled;
++
+     /**
+      * Regular expression prohibiting manual phone call. Can be empty, which means "no rule".
+      */
+@@ -237,8 +243,39 @@ public class DialpadFragment extends Fragment
+         }
+ 
+         updateDialAndDeleteButtonEnabledState();
++
++        // jbr [compat API 19]: not for numbers put there by an intent or a tapped suggestion
++        if (mSuggestEnabled && mSuggestions != null) {
++            mSuggestions.search(mDigitsFilledByIntent ? null : input);
++        }
++    }
++
++    // jbr [compat API 19]: show or hide the suggestion strip; it keeps its height while on
++    private void updateSuggestStrip() {
++        if (mSuggestStrip == null) return;
++        mSuggestEnabled = Settings.System.getInt(getActivity().getContentResolver(),
++                JBR_SUGGEST_SETTING, 0) != 0;
++        mSuggestStrip.setVisibility(
++                mSuggestEnabled && !dialpadChooserVisible() ? View.VISIBLE : View.GONE);
++        if (mSuggestions != null) {
++            mSuggestions.search(mSuggestEnabled && !mDigitsFilledByIntent
++                    ? mDigits.getText() : null);
++        }
+     }
+ 
++    // jbr [compat API 19]: tapping a suggestion only fills the digits, the user still presses call
++    private final View.OnClickListener mSuggestionClickListener = new View.OnClickListener() {
++        public void onClick(View view) {
++            final Object number = view.getTag();
++            if (number != null) {
++                // a stored number must not trigger the *#..# special sequences
++                mDigitsFilledByIntent = true;
++                setFormattedDigits((String) number, null);
++                mDigits.setSelection(mDigits.length());
++            }
++        }
++    };
++
+     @Override
+     public void onCreate(Bundle state) {
+         super.onCreate(state);
+@@ -323,6 +360,15 @@ public class DialpadFragment extends Fragment
+         mDialpadChooser = (ListView) fragmentView.findViewById(R.id.dialpadChooser);
+         mDialpadChooser.setOnItemClickListener(this);
+ 
++        // jbr [compat API 19]: null in layouts without the strip (landscape)
++        mSuggestStrip = (ViewGroup) fragmentView.findViewById(R.id.jbr_suggestions);
++        if (mSuggestStrip != null) {
++            for (int i = 0; i < mSuggestStrip.getChildCount(); i++) {
++                mSuggestStrip.getChildAt(i).setOnClickListener(mSuggestionClickListener);
++            }
++            mSuggestions = new DialpadSuggestions(getActivity(), mSuggestStrip);
++        }
++
+         return fragmentView;
+     }
+ 
+@@ -566,6 +612,7 @@ public class DialpadFragment extends Fragment
+         stopWatch.lap("hnt");
+ 
+         updateDialAndDeleteButtonEnabledState();
++        updateSuggestStrip(); // jbr [compat API 19]
+ 
+         stopWatch.lap("bes");
+ 
+@@ -602,12 +649,24 @@ public class DialpadFragment extends Fragment
+     @Override
+     public void onStop() {
+         super.onStop();
++        if (mSuggestions != null) mSuggestions.forget(); // jbr [compat API 19]
+         if (mClearDigitsOnStop) {
+             mClearDigitsOnStop = false;
+             mDigits.getText().clear();
+         }
+     }
+ 
++    // jbr [compat API 19]
++    @Override
++    public void onDestroyView() {
++        if (mSuggestions != null) {
++            mSuggestions.destroy();
++            mSuggestions = null;
++        }
++        mSuggestStrip = null;
++        super.onDestroyView();
++    }
++
+     @Override
+     public void onSaveInstanceState(Bundle outState) {
+         super.onSaveInstanceState(outState);
+@@ -648,6 +707,11 @@ public class DialpadFragment extends Fragment
+             return;
+         }
+ 
++        // jbr [compat API 19]: the opt-in switch for dialpad suggestions
++        final MenuItem suggestMenuItem = menu.findItem(R.id.menu_jbr_suggest);
++        suggestMenuItem.setVisible(mSuggestStrip != null && !dialpadChooserVisible());
++        suggestMenuItem.setChecked(mSuggestEnabled);
++
+         final Activity activity = getActivity();
+         if (activity != null && ViewConfiguration.get(activity).hasPermanentMenuKey()) {
+             // Call settings should be available via its parent Activity.
+@@ -1238,6 +1302,7 @@ public class DialpadFragment extends Fragment
+                 mDialpadChooserAdapter = new DialpadChooserAdapter(getActivity());
+             }
+             mDialpadChooser.setAdapter(mDialpadChooserAdapter);
++            if (mSuggestStrip != null) mSuggestStrip.setVisibility(View.GONE); // jbr
+         } else {
+             // Log.i(TAG, "Displaying normal Dialer UI.");
+             if (mDigitsContainer != null) {
+@@ -1248,6 +1313,9 @@ public class DialpadFragment extends Fragment
+             if (mDialpad != null) mDialpad.setVisibility(View.VISIBLE);
+             if (mDialButtonContainer != null) mDialButtonContainer.setVisibility(View.VISIBLE);
+             mDialpadChooser.setVisibility(View.GONE);
++            if (mSuggestStrip != null && mSuggestEnabled) { // jbr
++                mSuggestStrip.setVisibility(View.VISIBLE);
++            }
+         }
+     }
+ 
+@@ -1475,6 +1543,11 @@ public class DialpadFragment extends Fragment
+             case R.id.menu_add_wait:
+                 updateDialString(";");
+                 return true;
++            case R.id.menu_jbr_suggest: // jbr [compat API 19]
++                Settings.System.putInt(getActivity().getContentResolver(),
++                        JBR_SUGGEST_SETTING, mSuggestEnabled ? 0 : 1);
++                updateSuggestStrip();
++                return true;
+             default:
+                 return false;
+         }
+diff --git a/src/com/android/contacts/dialpad/DialpadMatcher.java b/src/com/android/contacts/dialpad/DialpadMatcher.java
+new file mode 100644
+index 0000000..187fc56
+--- /dev/null
++++ b/src/com/android/contacts/dialpad/DialpadMatcher.java
+@@ -0,0 +1,95 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.contacts.dialpad;
++
++import java.text.Normalizer;
++
++/** jbr [compat API 19]: T9 name and number matching for the dialpad suggestions (pure Java). */
++final class DialpadMatcher {
++    private static final String T9 = "22233344455566677778889999"; // a..z
++
++    /** A contact number, with its name precomputed as keypad digits. */
++    static final class Entry {
++        final String name;
++        final String number;
++        private final String mKeys;      // keypad digits of the name, separators removed
++        private final int[] mWordStarts; // offsets of each word in mKeys
++        private final String mDigits;    // digits of the number
++
++        Entry(String name, String number) {
++            this.name = name;
++            this.number = number;
++            mDigits = digits(number);
++            final String s = name == null ? "" : Normalizer.normalize(name, Normalizer.Form.NFD);
++            final StringBuilder keys = new StringBuilder(s.length());
++            final int[] starts = new int[s.length()];
++            int words = 0;
++            boolean inWord = false;
++            for (int i = 0; i < s.length(); i++) {
++                final char c = s.charAt(i);
++                if (Character.getType(c) == Character.NON_SPACING_MARK) continue;
++                final char key = key(c);
++                if (key == 0) {
++                    inWord = false;
++                    continue;
++                }
++                if (!inWord) {
++                    starts[words++] = keys.length();
++                    inWord = true;
++                }
++                keys.append(key);
++            }
++            mKeys = keys.toString();
++            mWordStarts = new int[words];
++            System.arraycopy(starts, 0, mWordStarts, 0, words);
++        }
++
++        /** 0 = the name matches from the start of a word, 1 = the number matches, -1 = neither. */
++        int match(String query) {
++            for (int start : mWordStarts) {
++                if (mKeys.startsWith(query, start)) return 0;
++            }
++            return mDigits.contains(query) ? 1 : -1;
++        }
++    }
++
++    private static char key(char c) {
++        if (c >= '0' && c <= '9') return c;
++        char l = Character.toLowerCase(c);
++        // letters that NFD does not decompose
++        if (l == '\u0131') l = 'i';
++        else if (l == '\u00f8') l = 'o';
++        else if (l == '\u0142') l = 'l';
++        else if (l == '\u0111') l = 'd';
++        else if (l == '\u00df') l = 's';
++        return l >= 'a' && l <= 'z' ? T9.charAt(l - 'a') : 0;
++    }
++
++    /** The ASCII digits of s, everything else dropped. */
++    static String digits(CharSequence s) {
++        if (s == null) return "";
++        final StringBuilder out = new StringBuilder(s.length());
++        for (int i = 0; i < s.length(); i++) {
++            final char c = s.charAt(i);
++            if (c >= '0' && c <= '9') out.append(c);
++        }
++        return out.toString();
++    }
++
++    private DialpadMatcher() {
++    }
++}
+diff --git a/src/com/android/contacts/dialpad/DialpadSuggestions.java b/src/com/android/contacts/dialpad/DialpadSuggestions.java
+new file mode 100644
+index 0000000..68efa8b
+--- /dev/null
++++ b/src/com/android/contacts/dialpad/DialpadSuggestions.java
+@@ -0,0 +1,176 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.contacts.dialpad;
++
++import android.content.Context;
++import android.database.Cursor;
++import android.os.Handler;
++import android.os.HandlerThread;
++import android.os.Looper;
++import android.os.Message;
++import android.provider.ContactsContract.CommonDataKinds.Phone;
++import android.provider.ContactsContract.Contacts;
++import android.text.TextUtils;
++import android.util.Log;
++import android.view.View;
++import android.view.ViewGroup;
++import android.widget.TextView;
++
++import java.util.ArrayList;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Set;
++
++/**
++ * jbr [compat API 19]: the suggestion strip above the dialpad. The contact numbers are read once
++ * per dialer session on a background thread and matched in memory; nothing runs until the first
++ * key press with the feature on.
++ */
++class DialpadSuggestions implements Handler.Callback {
++    private static final String TAG = "DialpadSuggestions";
++    private static final int MSG_SEARCH = 1;
++    private static final int MSG_FORGET = 2;
++    private static final int DELAY_MS = 150;
++    private static final int MIN_DIGITS = 2;
++    // shortcut: only the 3000 most contacted numbers are searched
++    private static final int MAX_NUMBERS = 3000;
++
++    private final Context mContext;
++    private final ViewGroup mStrip;
++    private final Handler mMain = new Handler(Looper.getMainLooper());
++    private HandlerThread mThread;
++    private Handler mWorker;
++    private List<DialpadMatcher.Entry> mEntries; // worker thread only
++    private int mSequence; // main thread only
++
++    /** @param strip holds one TextView per suggestion; their tag is set to the number */
++    DialpadSuggestions(Context context, ViewGroup strip) {
++        mContext = context.getApplicationContext();
++        mStrip = strip;
++    }
++
++    void search(CharSequence input) {
++        final String query = DialpadMatcher.digits(input);
++        mSequence++;
++        if (mWorker != null) mWorker.removeMessages(MSG_SEARCH);
++        if (query.length() < MIN_DIGITS) {
++            show(null);
++            return;
++        }
++        if (mWorker == null) {
++            mThread = new HandlerThread(TAG, android.os.Process.THREAD_PRIORITY_BACKGROUND);
++            mThread.start();
++            mWorker = new Handler(mThread.getLooper(), this);
++        }
++        mWorker.sendMessageDelayed(mWorker.obtainMessage(MSG_SEARCH, mSequence, 0, query),
++                DELAY_MS);
++    }
++
++    /** Drops the cached numbers so that the next search reads the contacts again. */
++    void forget() {
++        if (mWorker != null) mWorker.sendEmptyMessage(MSG_FORGET);
++    }
++
++    void destroy() {
++        mSequence++;
++        if (mThread != null) {
++            mThread.quit();
++            mThread = null;
++            mWorker = null;
++        }
++    }
++
++    public boolean handleMessage(Message msg) {
++        if (msg.what == MSG_FORGET) {
++            mEntries = null;
++            return true;
++        }
++        try {
++            if (mEntries == null) mEntries = load();
++            final String query = (String) msg.obj;
++            final int max = mStrip.getChildCount();
++            final List<DialpadMatcher.Entry> names = new ArrayList<DialpadMatcher.Entry>(max);
++            final List<DialpadMatcher.Entry> numbers = new ArrayList<DialpadMatcher.Entry>(max);
++            for (DialpadMatcher.Entry entry : mEntries) {
++                final int match = entry.match(query);
++                if (match == 0) {
++                    names.add(entry);
++                    if (names.size() == max) break;
++                } else if (match == 1 && numbers.size() < max) {
++                    numbers.add(entry);
++                }
++            }
++            for (int i = 0; i < numbers.size() && names.size() < max; i++) {
++                names.add(numbers.get(i));
++            }
++            final int sequence = msg.arg1;
++            mMain.post(new Runnable() {
++                public void run() {
++                    if (sequence == mSequence) show(names);
++                }
++            });
++        } catch (RuntimeException e) {
++            // suggestions are optional: never take the dialer down
++            Log.w(TAG, "search failed", e);
++        }
++        return true;
++    }
++
++    private List<DialpadMatcher.Entry> load() {
++        final List<DialpadMatcher.Entry> entries = new ArrayList<DialpadMatcher.Entry>();
++        final Cursor c = mContext.getContentResolver().query(Phone.CONTENT_URI,
++                new String[] { Phone.DISPLAY_NAME, Phone.NUMBER }, null, null,
++                Contacts.TIMES_CONTACTED + " DESC, " + Phone.DISPLAY_NAME);
++        if (c == null) return entries;
++        final Set<String> seen = new HashSet<String>(); // one person synced from two accounts
++        try {
++            while (entries.size() < MAX_NUMBERS && c.moveToNext()) {
++                final String number = c.getString(1);
++                if (number != null
++                        && seen.add(c.getString(0) + '\n' + DialpadMatcher.digits(number))) {
++                    entries.add(new DialpadMatcher.Entry(c.getString(0), number));
++                }
++            }
++        } finally {
++            c.close();
++        }
++        return entries;
++    }
++
++    private void show(List<DialpadMatcher.Entry> entries) {
++        for (int i = 0; i < mStrip.getChildCount(); i++) {
++            final TextView view = (TextView) mStrip.getChildAt(i);
++            if (entries != null && i < entries.size()) {
++                final DialpadMatcher.Entry entry = entries.get(i);
++                CharSequence name = entry.name == null ? entry.number : entry.name;
++                // a long name must not wrap and push the number out of the second line
++                final int width = view.getWidth() - view.getPaddingLeft() - view.getPaddingRight();
++                if (width > 0) {
++                    name = TextUtils.ellipsize(name, view.getPaint(), width,
++                            TextUtils.TruncateAt.END);
++                }
++                view.setText(name + "\n" + entry.number);
++                view.setTag(entry.number);
++                view.setVisibility(View.VISIBLE);
++            } else {
++                view.setText(null);
++                view.setTag(null);
++                view.setVisibility(View.INVISIBLE);
++            }
++        }
++    }
++}
+-- 
+2.56.1
+

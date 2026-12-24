@@ -1,0 +1,277 @@
+From e72be9c4c7338168105f41828ae19dcb5f5d7083 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 24 Dec 2026 15:44:41 +0300
+Subject: [PATCH] jbr: volume steps (AC188), output buffer counts (AC189),
+ frame size on a surface (AC194)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I5c868004c842426df0a871fd9726a6b6bbcb2dd8
+---
+ include/media/stagefright/OMXCodec.h         |  5 ++
+ media/libstagefright/ACodec.cpp              | 10 ++-
+ media/libstagefright/MediaCodec.cpp          |  4 +-
+ media/libstagefright/OMXCodec.cpp            | 25 ++++++-
+ services/audioflinger/AudioPolicyService.cpp | 74 +++++++++++++++++++-
+ services/audioflinger/AudioPolicyService.h   |  6 ++
+ 6 files changed, 120 insertions(+), 4 deletions(-)
+
+diff --git a/include/media/stagefright/OMXCodec.h b/include/media/stagefright/OMXCodec.h
+index 583c3b3..c70277c 100644
+--- a/include/media/stagefright/OMXCodec.h
++++ b/include/media/stagefright/OMXCodec.h
+@@ -114,6 +114,11 @@ struct OMXCodec : public MediaSource,
+             uint32_t flags,
+             Vector<CodecNameAndQuirks> *matchingCodecNamesAndQuirks);
+ 
++    // jbr [AC189]: raises nBufferCountActual to what the window needs. For a port that is about to be enabled again:
++    // the spec allows the change only while it is disabled, and Marvell's components insist on that.
++    static status_t reserveOutputBuffers(
++            const sp<IOMX> &omx, IOMX::node_id node, ANativeWindow *window);
++
+     static uint32_t getComponentQuirks(
+             const MediaCodecList *list, size_t index);
+ 
+diff --git a/media/libstagefright/ACodec.cpp b/media/libstagefright/ACodec.cpp
+index 65a4a90..d2575e0 100644
+--- a/media/libstagefright/ACodec.cpp
++++ b/media/libstagefright/ACodec.cpp
+@@ -2911,6 +2911,8 @@ bool ACodec::BaseState::onOMXFillBufferDone(
+                 mCodec->mSkipCutBuffer->submit(info->mData);
+             }
+             info->mData->meta()->setInt64("timeUs", timeUs);
++            // jbr [AC194]: the ABuffer of a surface buffer is empty; apps skip frames whose size is 0
++            info->mData->meta()->setInt32("jbr-size", mCodec->mNativeWindow == NULL ? -1 : (int32_t) rangeLength);
+ 
+             sp<AMessage> notify = mCodec->mNotify->dup();
+             notify->setInt32("what", ACodec::kWhatDrainThisBuffer);
+@@ -3227,7 +3229,8 @@ void ACodec::LoadedState::stateEntered() {
+ 
+ void ACodec::LoadedState::onShutdown(bool keepComponentAllocated) {
+     if (!keepComponentAllocated) {
+-        CHECK_EQ(mCodec->mOMX->freeNode(mCodec->mNode), (status_t)OK);
++        const status_t err = mCodec->mOMX->freeNode(mCodec->mNode);
++        ALOGE_IF(err != OK, "[%s] freeNode failed: %d", mCodec->mComponentName.c_str(), err);   // jbr [AC189]: was a CHECK
+ 
+         mCodec->mNativeWindow.clear();
+         mCodec->mNode = NULL;
+@@ -3686,6 +3689,11 @@ bool ACodec::OutputPortSettingsChangedState::onOMXEvent(
+                 CHECK(mCodec->mBuffers[kPortIndexOutput].isEmpty());
+                 mCodec->mDealer[kPortIndexOutput].clear();
+ 
++                if (mCodec->mNativeWindow != NULL && OMXCodec::reserveOutputBuffers(
++                        mCodec->mOMX, mCodec->mNode, mCodec->mNativeWindow.get()) != OK) {
++                    ALOGW("could not reserve output buffers");   // jbr [AC189]: tried again below
++                }
++
+                 CHECK_EQ(mCodec->mOMX->sendCommand(
+                             mCodec->mNode, OMX_CommandPortEnable, kPortIndexOutput),
+                          (status_t)OK);
+diff --git a/media/libstagefright/MediaCodec.cpp b/media/libstagefright/MediaCodec.cpp
+index c187ffc..77a728e 100644
+--- a/media/libstagefright/MediaCodec.cpp
++++ b/media/libstagefright/MediaCodec.cpp
+@@ -423,7 +423,9 @@ bool MediaCodec::handleDequeueOutputBuffer(uint32_t replyID, bool newRequest) {
+ 
+         response->setSize("index", index);
+         response->setSize("offset", buffer->offset());
+-        response->setSize("size", buffer->size());
++        int32_t surfaceSize;   // jbr [AC194]
++        response->setSize("size", buffer->meta()->findInt32("jbr-size", &surfaceSize) && surfaceSize >= 0
++                ? surfaceSize : buffer->size());
+ 
+         int64_t timeUs;
+         CHECK(buffer->meta()->findInt64("timeUs", &timeUs));
+diff --git a/media/libstagefright/OMXCodec.cpp b/media/libstagefright/OMXCodec.cpp
+index d0066cc..3ac4302 100755
+--- a/media/libstagefright/OMXCodec.cpp
++++ b/media/libstagefright/OMXCodec.cpp
+@@ -1449,7 +1449,8 @@ OMXCodec::~OMXCodec() {
+     CHECK(mState == LOADED || mState == ERROR || mState == LOADED_TO_IDLE);
+ 
+     status_t err = mOMX->freeNode(mNode);
+-    CHECK_EQ(err, (status_t)OK);
++    // jbr [AC189]: was a CHECK, which took mediaserver down with every other player
++    ALOGE_IF(err != OK, "[%s] freeNode failed: %d", mComponentName, err);
+ 
+     mNode = NULL;
+     setState(DEAD);
+@@ -1706,6 +1707,25 @@ status_t OMXCodec::applyRotation() {
+     return err;
+ }
+ 
++// static
++status_t OMXCodec::reserveOutputBuffers(
++        const sp<IOMX> &omx, IOMX::node_id node, ANativeWindow *window) {
++    OMX_PARAM_PORTDEFINITIONTYPE def;
++    InitOMXParams(&def);
++    def.nPortIndex = kPortIndexOutput;
++    status_t err = omx->getParameter(node, OMX_IndexParamPortDefinition, &def, sizeof(def));
++
++    int minUndequeuedBufs = 0;
++    if (err == OK) {
++        err = window->query(window, NATIVE_WINDOW_MIN_UNDEQUEUED_BUFFERS, &minUndequeuedBufs);
++    }
++    if (err == OK && def.nBufferCountActual < def.nBufferCountMin + minUndequeuedBufs) {
++        def.nBufferCountActual = def.nBufferCountMin + minUndequeuedBufs;
++        err = omx->setParameter(node, OMX_IndexParamPortDefinition, &def, sizeof(def));
++    }
++    return err;
++}
++
+ status_t OMXCodec::allocateOutputBuffersFromNativeWindow() {
+     // Get the number of buffers needed.
+     OMX_PARAM_PORTDEFINITIONTYPE def;
+@@ -2507,6 +2527,9 @@ void OMXCodec::onCmdComplete(OMX_COMMANDTYPE cmd, OMX_U32 data) {
+                     mOutputPortSettingsHaveChanged = formatChanged;
+                 }
+ 
++                if (mNativeWindow != NULL && reserveOutputBuffers(mOMX, mNode, mNativeWindow.get()) != OK) {
++                    CODEC_LOGE("could not reserve output buffers");   // jbr [AC189]: tried again below
++                }
+                 status_t err = enablePortAsync(portIndex);
+                 if (err != OK) {
+                     CODEC_LOGE("enablePortAsync(%ld) failed (err = %d)", portIndex, err);
+diff --git a/services/audioflinger/AudioPolicyService.cpp b/services/audioflinger/AudioPolicyService.cpp
+index 8b99bd2..70560e3 100644
+--- a/services/audioflinger/AudioPolicyService.cpp
++++ b/services/audioflinger/AudioPolicyService.cpp
+@@ -22,6 +22,7 @@
+ #define __STDC_LIMIT_MACROS
+ #include <stdint.h>
+ 
++#include <math.h>
+ #include <sys/time.h>
+ #include <binder/IServiceManager.h>
+ #include <utils/Log.h>
+@@ -56,13 +57,16 @@ namespace {
+ // ----------------------------------------------------------------------------
+ 
+ AudioPolicyService::AudioPolicyService()
+-    : BnAudioPolicyService() , mpAudioPolicyDev(NULL) , mpAudioPolicy(NULL)
++    : BnAudioPolicyService() , mpAudioPolicyDev(NULL) , mpAudioPolicy(NULL), mPolicyPassesSteps(false)
+ {
+     char value[PROPERTY_VALUE_MAX];
+     const struct hw_module_t *module;
+     int forced_val;
+     int rc;
+ 
++    memset(mStepMin, 0, sizeof(mStepMin));
++    memset(mStepMax, 0, sizeof(mStepMax));
++
+     Mutex::Autolock _l(mLock);
+ 
+     // start tone playback thread
+@@ -80,6 +84,7 @@ AudioPolicyService::AudioPolicyService()
+     if (rc)
+         return;
+ 
++    mPolicyPassesSteps = strncmp(module->name, "Marvell", 7) == 0;   // jbr [AC188]
+     rc = mpAudioPolicyDev->create_audio_policy(mpAudioPolicyDev, &aps_ops, this,
+                                                &mpAudioPolicy);
+     ALOGE_IF(rc, "couldn't create audio policy (%s)", strerror(-rc));
+@@ -370,6 +375,8 @@ status_t AudioPolicyService::initStreamVolume(audio_stream_type_t stream,
+         return BAD_VALUE;
+     }
+     Mutex::Autolock _l(mLock);
++    mStepMin[stream] = indexMin;   // jbr [AC188]
++    mStepMax[stream] = indexMax;
+     mpAudioPolicy->init_stream_volume(mpAudioPolicy, stream, indexMin, indexMax);
+     return NO_ERROR;
+ }
+@@ -1010,11 +1017,76 @@ void AudioPolicyService::setParameters(audio_io_handle_t ioHandle,
+                                            delayMs);
+ }
+ 
++/*
++ * jbr [AC188]: AudioFlinger clamps anything above 1.0, so a step taken as an amplitude means full volume at every
++ * step but 0. Same curves as AudioPolicyManagerBase::sVolumeProfiles in hardware/libhardware_legacy.
++ * shortcut: ring tones on a headset are 6 dB lower as in AOSP, but not limited to the current music volume.
++ */
++float AudioPolicyService::amplitudeForStep(audio_stream_type_t stream, float step)
++{
++    struct Point { int index; float dB; };
++    static const Point kDefault[] = { {1, -49.5f}, {33, -33.5f}, {66, -17.0f}, {100, 0.0f} };
++    static const Point kMedia[] = { {1, -58.0f}, {20, -40.0f}, {60, -17.0f}, {100, 0.0f} };
++    static const Point kSpeakerMedia[] = { {1, -56.0f}, {20, -34.0f}, {60, -11.0f}, {100, 0.0f} };
++    static const Point kSpeakerSonification[] = { {1, -29.7f}, {33, -20.1f}, {66, -10.2f}, {100, 0.0f} };
++    static const Point kSystem[] = { {1, -24.0f}, {33, -18.0f}, {66, -12.0f}, {100, -6.0f} };
++    static const Point kHeadsetSystem[] = { {1, -30.0f}, {33, -26.0f}, {66, -22.0f}, {100, -18.0f} };
++    static const Point kVoice[] = { {0, -42.0f}, {33, -28.0f}, {66, -14.0f}, {100, 0.0f} };
++    static const Point kSpeakerVoice[] = { {0, -24.0f}, {33, -16.0f}, {66, -8.0f}, {100, 0.0f} };
++
++    if (uint32_t(stream) >= AUDIO_STREAM_CNT || mStepMax[stream] <= mStepMin[stream]) {
++        return step > 0 ? 1.0f : 0.0f;   // no range yet: AudioService sends it at boot
++    }
++    // called back by the policy with mLock held, so ask the module directly
++    const audio_devices_t device = mpAudioPolicy != NULL ?
++            mpAudioPolicy->get_devices_for_stream(mpAudioPolicy, stream) : AUDIO_DEVICE_OUT_SPEAKER;
++    const bool headset = (device & AUDIO_DEVICE_OUT_SPEAKER) == 0 && (device & (AUDIO_DEVICE_OUT_WIRED_HEADSET |
++            AUDIO_DEVICE_OUT_WIRED_HEADPHONE | AUDIO_DEVICE_OUT_BLUETOOTH_SCO | AUDIO_DEVICE_OUT_BLUETOOTH_SCO_HEADSET |
++            AUDIO_DEVICE_OUT_BLUETOOTH_A2DP | AUDIO_DEVICE_OUT_BLUETOOTH_A2DP_HEADPHONES)) != 0;
++    const bool speaker = !headset && device != AUDIO_DEVICE_OUT_EARPIECE;
++
++    const Point *curve;
++    float factor = 1.0f;
++    switch (stream) {
++    case AUDIO_STREAM_VOICE_CALL:
++    case AUDIO_STREAM_BLUETOOTH_SCO:
++        curve = speaker ? kSpeakerVoice : kVoice;
++        break;
++    case AUDIO_STREAM_SYSTEM:
++    case AUDIO_STREAM_ENFORCED_AUDIBLE:
++    case AUDIO_STREAM_DTMF:
++        curve = headset ? kHeadsetSystem : kSystem;
++        break;
++    case AUDIO_STREAM_RING:
++    case AUDIO_STREAM_ALARM:
++    case AUDIO_STREAM_NOTIFICATION:
++        curve = speaker ? kSpeakerSonification : kDefault;
++        if (headset) factor = 0.5f;
++        break;
++    default:   // music, speech and Samsung's own streams (FM radio)
++        curve = speaker ? kSpeakerMedia : kMedia;
++        break;
++    }
++
++    const int index = (int)(100 * (step - mStepMin[stream]) / (mStepMax[stream] - mStepMin[stream]));
++    if (index < curve[0].index) return 0.0f;
++    if (index >= curve[3].index) return factor * exp(curve[3].dB * 0.115129f);
++    int i = 0;
++    while (index >= curve[i + 1].index) i++;
++    const float dB = curve[i].dB + (index - curve[i].index) * (curve[i + 1].dB - curve[i].dB)
++            / (curve[i + 1].index - curve[i].index);
++    return factor * exp(dB * 0.115129f);   // 10^(dB/20)
++}
++
+ int AudioPolicyService::setStreamVolume(audio_stream_type_t stream,
+                                         float volume,
+                                         audio_io_handle_t output,
+                                         int delayMs)
+ {
++    if (mPolicyPassesSteps) {
++        volume = amplitudeForStep(stream, volume);
++        ALOGV("setStreamVolume() stream %d output %d amplitude %f", stream, output, volume);
++    }
+     return (int)mAudioCommandThread->volumeCommand(stream, volume,
+                                                    output, delayMs);
+ }
+diff --git a/services/audioflinger/AudioPolicyService.h b/services/audioflinger/AudioPolicyService.h
+index 63f9549..8cb1187 100644
+--- a/services/audioflinger/AudioPolicyService.h
++++ b/services/audioflinger/AudioPolicyService.h
+@@ -314,6 +314,12 @@ private:
+     sp<AudioCommandThread> mTonePlaybackThread;     // tone playback thread
+     struct audio_policy_device *mpAudioPolicyDev;
+     struct audio_policy *mpAudioPolicy;
++
++    // jbr [AC188]: the Marvell/Samsung policy module passes the volume step (0..max) where AOSP expects an amplitude
++    float amplitudeForStep(audio_stream_type_t stream, float step);
++    bool mPolicyPassesSteps;
++    int mStepMin[AUDIO_STREAM_CNT];
++    int mStepMax[AUDIO_STREAM_CNT];
+     KeyedVector< audio_source_t, InputSourceDesc* > mInputSources;
+     KeyedVector< audio_io_handle_t, InputDesc* > mInputs;
+ };
+-- 
+2.56.1
+

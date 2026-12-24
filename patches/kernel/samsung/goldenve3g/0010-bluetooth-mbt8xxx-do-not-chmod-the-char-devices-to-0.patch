@@ -1,0 +1,147 @@
+From 53ffc18f7edca7daf2e794be9a79d21448bcd9ba Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 17:29:30 +0300
+Subject: [PATCH] bluetooth: mbt8xxx: do not chmod the char devices to 0666
+
+The driver made /dev/mbtchar*, /dev/mfmchar*, /dev/mnfcchar* and
+/dev/mdebugchar* world-writable after ueventd had set them up, giving any app
+raw access to the Bluetooth/FM controller. ueventd.pxa988.rc already sets
+mbtchar (0660 system bluetooth) and mfmchar (0660 system system); the other
+two have no rule and no user-space user, so they stay root-only.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+---
+ drivers/marvell/sd8787/mbtc_src/bt/bt_main.c  | 12 +---
+ drivers/marvell/sd8787/mbtc_src/bt/mbt_char.c | 57 -------------------
+ drivers/marvell/sd8787/mbtc_src/bt/mbt_char.h |  2 -
+ 3 files changed, 1 insertion(+), 70 deletions(-)
+
+diff --git a/drivers/marvell/sd8787/mbtc_src/bt/bt_main.c b/drivers/marvell/sd8787/mbtc_src/bt/bt_main.c
+index db62cb6d..ed14c728 100755
+--- a/drivers/marvell/sd8787/mbtc_src/bt/bt_main.c
++++ b/drivers/marvell/sd8787/mbtc_src/bt/bt_main.c
+@@ -1834,9 +1834,8 @@ sbi_register_conf_dpc(bt_private * priv)
+ 		register_char_dev(char_dev, chardev_class, MODULE_NAME,
+ 				  mbt_dev->name);
+ 
+-		/** chmod & chown for BT char device */
++		/** chown for BT char device; ueventd sets the mode */
+ 		mbtchar_chown(dev_file, AID_SYSTEM, AID_BLUETOOTH);
+-		mbtchar_chmod(dev_file, 0666);
+ 
+ 		/** create proc device */
+ 		snprintf(priv->bt_dev.m_dev[BT_SEQ].name,
+@@ -1893,9 +1892,6 @@ sbi_register_conf_dpc(bt_private * priv)
+ 		register_char_dev(char_dev, chardev_class,
+ 				  MODULE_NAME, fm_dev->name);
+ 
+-		/** chmod for FM char device */
+-		mbtchar_chmod(dev_file, 0666);
+-
+ 		/** create proc device */
+ 		snprintf(priv->bt_dev.m_dev[FM_SEQ].name,
+ 			 sizeof(priv->bt_dev.m_dev[FM_SEQ].name), fm_dev->name);
+@@ -1949,9 +1945,6 @@ sbi_register_conf_dpc(bt_private * priv)
+ 		register_char_dev(char_dev, chardev_class, MODULE_NAME,
+ 				  nfc_dev->name);
+ 
+-		/** chmod for NFC char device */
+-		mbtchar_chmod(dev_file, 0666);
+-
+ 		/** create proc device */
+ 		snprintf(priv->bt_dev.m_dev[NFC_SEQ].name,
+ 			 sizeof(priv->bt_dev.m_dev[NFC_SEQ].name),
+@@ -2002,9 +1995,6 @@ sbi_register_conf_dpc(bt_private * priv)
+ 		register_char_dev(char_dev, chardev_class, MODULE_NAME,
+ 				  debug_dev->name);
+ 
+-		/** chmod for debug char device */
+-		mbtchar_chmod(dev_file, 0666);
+-
+ 		/** create proc device */
+ 		snprintf(priv->bt_dev.m_dev[DEBUG_SEQ].name,
+ 			 sizeof(priv->bt_dev.m_dev[DEBUG_SEQ].name),
+diff --git a/drivers/marvell/sd8787/mbtc_src/bt/mbt_char.c b/drivers/marvell/sd8787/mbtc_src/bt/mbt_char.c
+index da1a7989..5e2566b2 100755
+--- a/drivers/marvell/sd8787/mbtc_src/bt/mbt_char.c
++++ b/drivers/marvell/sd8787/mbtc_src/bt/mbt_char.c
+@@ -60,63 +60,6 @@ chardev_put(struct char_dev *dev)
+ 	}
+ }
+ 
+-/**
+- *	@brief Changes permissions of the dev
+- *
+- *	@param name	pointer to character
+- *	@param mode		mode_t type data
+- *	@return			0--success otherwise failure
+- */
+-int
+-mbtchar_chmod(char *name, mode_t mode)
+-{
+-	struct path path;
+-	struct inode *inode;
+-	struct iattr newattrs;
+-	int ret;
+-	int retrycount = 0;
+-
+-	ENTER();
+-	do {
+-		os_sched_timeout(30);
+-		ret = kern_path(name, LOOKUP_FOLLOW, &path);
+-		if (++retrycount >= 10) {
+-			PRINTM(ERROR,
+-			       "mbtchar_chmod(): fail to get kern_path\n");
+-			LEAVE();
+-			return -EFAULT;
+-		}
+-	} while (ret);
+-	inode = path.dentry->d_inode;
+-
+-	mutex_lock(&inode->i_mutex);
+-	ret = mnt_want_write(path.mnt);
+-	if (ret)
+-		goto out_unlock;
+-	newattrs.ia_mode = (mode & S_IALLUGO) | (inode->i_mode & ~S_IALLUGO);
+-	newattrs.ia_valid = ATTR_MODE | ATTR_CTIME;
+-	if (inode->i_op->setattr)
+-		ret = inode->i_op->setattr(path.dentry, &newattrs);
+-	else
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 35)
+-		ret = simple_setattr(path.dentry, &newattrs);
+-#else
+-		ret = inode_setattr(inode, &newattrs);
+-#endif
+-
+-	mutex_unlock(&inode->i_mutex);
+-	mnt_drop_write(path.mnt);
+-
+-	path_put(&path);
+-	LEAVE();
+-	return ret;
+-out_unlock:
+-	mutex_unlock(&inode->i_mutex);
+-	mnt_drop_write(path.mnt);
+-	path_put(&path);
+-	return ret;
+-}
+-
+ /**
+  *	@brief Changes ownership of the dev
+  *
+diff --git a/drivers/marvell/sd8787/mbtc_src/bt/mbt_char.h b/drivers/marvell/sd8787/mbtc_src/bt/mbt_char.h
+index 33c8ca59..910ddb62 100755
+--- a/drivers/marvell/sd8787/mbtc_src/bt/mbt_char.h
++++ b/drivers/marvell/sd8787/mbtc_src/bt/mbt_char.h
+@@ -46,8 +46,6 @@ struct char_dev {
+ 	struct kobject kobj;
+ };
+ 
+-/** Changes permissions of the dev */
+-int mbtchar_chmod(char *name, mode_t mode);
+ 
+ /** Changes ownership of the dev */
+ int mbtchar_chown(char *name, uid_t user, gid_t group);
+-- 
+2.56.1
+

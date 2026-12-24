@@ -2444,4 +2444,26 @@ public final class CameraCharacteristics extends CameraMetadata<CameraCharacteri
     public static final int LENS_FACING_FRONT = 0;
     public static final int LENS_FACING_BACK = 1;
     public static final int LENS_FACING_EXTERNAL = 2;
+
+    // jbr [API 28-29]: one physical camera per id, no session keys, no permission-gated keys
+    public java.util.Set<String> getPhysicalCameraIds() {
+        return Collections.emptySet();
+    }
+
+    public List<CaptureRequest.Key<?>> getAvailableSessionKeys() {
+        return null;
+    }
+
+    public List<CaptureRequest.Key<?>> getAvailablePhysicalCameraRequestKeys() {
+        return null;
+    }
+
+    public List<Key<?>> getKeysNeedingPermission() {
+        return Collections.emptyList();
+    }
+
+    public android.hardware.camera2.params.RecommendedStreamConfigurationMap
+            getRecommendedStreamConfigurationMap(int usecase) {
+        return null;
+    }
 }

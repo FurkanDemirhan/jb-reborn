@@ -37,7 +37,48 @@ public class RestrictionsManager {
     public static final int RESULT_ERROR_NETWORK = 2;
     public static final int RESULT_NO_RESPONSE = 3;
     public static final int RESULT_UNKNOWN_REQUEST = 4;
-    public static android.os.Bundle convertRestrictionsToBundle(java.util.List<android.content.RestrictionEntry> p0) { return null; }
+    public static android.os.Bundle convertRestrictionsToBundle(java.util.List<android.content.RestrictionEntry> p0) {
+        final android.os.Bundle bundle = new android.os.Bundle();
+        if (p0 == null) return bundle;
+        for (RestrictionEntry entry : p0) {
+            final String key = entry.getKey();
+            switch (entry.getType()) {
+                case RestrictionEntry.TYPE_BOOLEAN:
+                    bundle.putBoolean(key, entry.getSelectedState());
+                    break;
+                case RestrictionEntry.TYPE_CHOICE:
+                case RestrictionEntry.TYPE_CHOICE_LEVEL:
+                case RestrictionEntry.TYPE_MULTI_SELECT:
+                    bundle.putStringArray(key, entry.getAllSelectedStrings());
+                    break;
+                case RestrictionEntry.TYPE_INTEGER:
+                    bundle.putInt(key, entry.getIntValue());
+                    break;
+                case RestrictionEntry.TYPE_STRING:
+                case RestrictionEntry.TYPE_NULL:
+                    bundle.putString(key, entry.getSelectedString());
+                    break;
+                case RestrictionEntry.TYPE_BUNDLE:
+                    bundle.putBundle(key, convertRestrictionsToBundle(entry.getRestrictions() == null
+                            ? null : java.util.Arrays.asList(entry.getRestrictions())));
+                    break;
+                case RestrictionEntry.TYPE_BUNDLE_ARRAY:
+                    final RestrictionEntry[] items = entry.getRestrictions();
+                    final android.os.Bundle[] array =
+                            new android.os.Bundle[items == null ? 0 : items.length];
+                    for (int i = 0; i < array.length; i++) {
+                        array[i] = items[i].getRestrictions() == null ? new android.os.Bundle()
+                                : convertRestrictionsToBundle(
+                                        java.util.Arrays.asList(items[i].getRestrictions()));
+                    }
+                    bundle.putParcelableArray(key, array);
+                    break;
+                default:   // Android 10 throws for an unknown type; skip it
+                    break;
+            }
+        }
+        return bundle;
+    }
     public android.content.Intent createLocalApprovalIntent() { return null; }
     public android.os.Bundle getApplicationRestrictions() { return new android.os.Bundle(); }   // jbr: no restrictions provider on this platform
     public java.util.List<android.content.RestrictionEntry> getManifestRestrictions(String p0) { return java.util.Collections.emptyList(); }

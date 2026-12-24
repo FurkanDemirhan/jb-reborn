@@ -12,10 +12,16 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ProviderInfo;
 import android.database.Cursor;
+import android.content.pm.PackageManager;
 import android.net.Uri;
+import android.os.Binder;
+import android.os.Bundle;
+import android.os.Process;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -26,10 +32,64 @@ import java.util.Set;
 public abstract class SliceProvider extends ContentProvider {
     public static final String SLICE_TYPE = "vnd.android.slice";
 
+    private final String[] mAutoGrantPermissions;
+
     public SliceProvider(String... autoGrantPermissions) {
+        mAutoGrantPermissions = autoGrantPermissions;
     }
 
     public SliceProvider() {
+        mAutoGrantPermissions = new String[0];
+    }
+
+    /**
+     * Serves {@link SliceManager#bindSlice} and {@link SliceManager#mapIntentToUri}.
+     * There is no SliceManagerService to record user grants, so only this app, the system and
+     * holders of an auto-grant permission get a slice.
+     */
+    @Override
+    public Bundle call(String method, String arg, Bundle extras) {
+        boolean bind = "bind_slice".equals(method);
+        boolean bindIntent = "map_slice".equals(method);
+        boolean mapOnly = "map_only".equals(method);
+        if (extras == null || (!bind && !bindIntent && !mapOnly)) {
+            return super.call(method, arg, extras);
+        }
+        Uri uri;
+        if (bind) {
+            uri = extras.getParcelable("slice_uri");
+        } else {
+            Intent intent = extras.getParcelable("slice_intent");
+            if (intent == null) return null;
+            uri = onMapIntentToUri(intent);
+        }
+        Bundle result = new Bundle();
+        if (mapOnly) {
+            result.putParcelable("slice", uri);
+            return result;
+        }
+        Slice slice = null;
+        if (uri != null && mayBind()) {
+            ArrayList<SliceSpec> specs = extras.getParcelableArrayList("supported_specs");
+            Set<SliceSpec> supported = new HashSet<SliceSpec>();
+            if (specs != null) supported.addAll(specs);
+            slice = onBindSlice(uri, supported);
+        }
+        result.putParcelable("slice", slice);
+        return result;
+    }
+
+    private boolean mayBind() {
+        int uid = Binder.getCallingUid();
+        if (uid == Process.myUid() || uid == Process.SYSTEM_UID) return true;
+        if (mAutoGrantPermissions == null) return false;
+        for (int i = 0; i < mAutoGrantPermissions.length; i++) {
+            if (getContext().checkPermission(mAutoGrantPermissions[i], Binder.getCallingPid(), uid)
+                    == PackageManager.PERMISSION_GRANTED) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Override
@@ -65,7 +125,7 @@ public abstract class SliceProvider extends ContentProvider {
     }
 
     public Slice onBindSlice(Uri sliceUri, Set<SliceSpec> supportedSpecs) {
-        return null;
+        return onBindSlice(sliceUri, new ArrayList<SliceSpec>(supportedSpecs));
     }
 
     public Slice onBindSlice(Uri sliceUri, List<SliceSpec> supportedSpecs) {

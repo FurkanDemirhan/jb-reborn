@@ -36,7 +36,7 @@ import java.util.HashMap;
  * jbr [compat API 21], hand-written (the generated stub passed a null Context to View and drew nothing): a standalone app bar —
  * navigation button, logo, title/subtitle, custom children, action items and an overflow popup — built from 4.2 Holo
  * widgets (actionButtonStyle / actionOverflowButtonStyle / ActionBar text appearances), so it looks like the Holo action bar.
- * shortcut: no collapsible action views (expandActionView) and no RTL mirroring; LTR layout only, upgrade if an app needs either.
+ * shortcut: no RTL mirroring; LTR layout only, upgrade if an app needs either.
  * @hide
  */
 public class Toolbar extends ViewGroup {
@@ -57,6 +57,11 @@ public class Toolbar extends ViewGroup {
     private TextView mSubtitleView;
     private LinearLayout mMenuView;
     private ImageButton mOverflowButton;
+    // jbr [compat API 21]: collapsible action view (SearchView etc.)
+    private ImageButton mCollapseButton;
+    private MenuItemImpl mExpandedItem;
+    private View mExpandedView;
+    private final ArrayList<View> mHidden = new ArrayList<View>();
     private Drawable mOverflowIcon;
     private PopupMenu mOverflowPopup;
 
@@ -70,7 +75,9 @@ public class Toolbar extends ViewGroup {
     private int mPopupTheme;
 
     private MenuBuilder mMenu;
+    private Presenter mPresenter;   // jbr: MenuBuilder holds presenters weakly
     private OnMenuItemClickListener mOnMenuItemClickListener;
+    boolean mJbrWrapWidth;   // set by ActionMenuView
     private final ArrayList<View> mTmpCustom = new ArrayList<View>();
 
     public Toolbar(Context context) { this(context, null); }
@@ -208,6 +215,7 @@ public class Toolbar extends ViewGroup {
             mNavButton = new ImageButton(getContext(), null, com.android.internal.R.attr.actionButtonStyle);
             mNavButton.setScaleType(ImageView.ScaleType.CENTER);
             addSystemView(mNavButton);
+            mNavButton.setVisibility(GONE);   // shown only once it has an icon, as Android 10
         }
     }
 
@@ -232,13 +240,40 @@ public class Toolbar extends ViewGroup {
     public void setLogoDescription(CharSequence description) { if (mLogoView != null) mLogoView.setContentDescription(description); }
 
     public CharSequence getCollapseContentDescription() { return mCollapseDescription; }
-    public void setCollapseContentDescription(int resId) { mCollapseDescription = resId != 0 ? getContext().getText(resId) : null; }
-    public void setCollapseContentDescription(CharSequence description) { mCollapseDescription = description; }
+    public void setCollapseContentDescription(int resId) { setCollapseContentDescription(resId != 0 ? getContext().getText(resId) : null); }
+    public void setCollapseContentDescription(CharSequence description) {
+        mCollapseDescription = description;
+        if (mCollapseButton != null && description != null) mCollapseButton.setContentDescription(description);
+    }
     public Drawable getCollapseIcon() { return mCollapseIcon; }
-    public void setCollapseIcon(int resId) { mCollapseIcon = getContext().getResources().getDrawable(resId); }
-    public void setCollapseIcon(Drawable icon) { mCollapseIcon = icon; }
-    public boolean hasExpandedActionView() { return false; }
-    public void collapseActionView() { }
+    public void setCollapseIcon(int resId) { setCollapseIcon(getContext().getResources().getDrawable(resId)); }
+    public void setCollapseIcon(Drawable icon) {
+        mCollapseIcon = icon;
+        if (mCollapseButton != null && icon != null) mCollapseButton.setImageDrawable(icon);
+    }
+    public boolean hasExpandedActionView() { return mExpandedItem != null; }
+    public void collapseActionView() { if (mExpandedItem != null) mExpandedItem.collapseActionView(); }
+
+    private void ensureCollapseButton() {
+        if (mCollapseButton != null) return;
+        mCollapseButton = new ImageButton(getContext(), null, com.android.internal.R.attr.actionButtonStyle);
+        mCollapseButton.setScaleType(ImageView.ScaleType.CENTER);
+        if (mCollapseIcon != null) {
+            mCollapseButton.setImageDrawable(mCollapseIcon);
+        } else {
+            TypedValue tv = new TypedValue();
+            if (getContext().getTheme().resolveAttribute(android.R.attr.homeAsUpIndicator, tv, true) && tv.resourceId != 0) {
+                mCollapseButton.setImageResource(tv.resourceId);
+            } else {
+                mCollapseButton.setImageDrawable(getContext().getResources().getDrawable(android.R.drawable.ic_menu_revert));
+            }
+        }
+        mCollapseButton.setContentDescription(mCollapseDescription != null ? mCollapseDescription
+                : getContext().getText(com.android.internal.R.string.action_bar_up_description));
+        mCollapseButton.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { collapseActionView(); }
+        });
+    }
 
     // ---- insets --------------------------------------------------------------------------------------------------------
     public int getContentInsetStart() { return mInsetStart; }
@@ -266,6 +301,7 @@ public class Toolbar extends ViewGroup {
     public void setOverflowIcon(Drawable icon) { mOverflowIcon = icon; if (mOverflowButton != null) mOverflowButton.setImageDrawable(icon); }
     public boolean isOverflowMenuShowing() { return mOverflowPopup != null; }
     public boolean showOverflowMenu() {
+        if (mExpandedItem != null) return false;   // jbr: the menu is hidden while an action view is expanded
         if (mOverflowButton == null || mOverflowButton.getVisibility() != VISIBLE) return false;
         showOverflow(mOverflowButton);
         return true;
@@ -290,7 +326,8 @@ public class Toolbar extends ViewGroup {
             }
             public void onMenuModeChange(MenuBuilder menu) { }
         });
-        mMenu.addMenuPresenter(new Presenter());
+        mPresenter = new Presenter();
+        mMenu.addMenuPresenter(mPresenter);
     }
 
     private boolean hasActionViews() { return mMenuView != null && mMenuView.getChildCount() > 0; }
@@ -316,7 +353,8 @@ public class Toolbar extends ViewGroup {
             if (item != null) item.setIsActionButton(action);
             if (!action) { overflow = true; continue; }
             budget--;
-            View v = item.getActionView();
+            // jbr [compat API 21]: a collapsible action view shows as a button until expanded, as Android 10
+            View v = !mJbrWrapWidth && item.hasCollapsibleActionView() ? null : item.getActionView();
             if (v == null) {
                 Drawable icon = item.getIcon();
                 if (icon != null && !item.showsTextAsAction()) {
@@ -403,8 +441,43 @@ public class Toolbar extends ViewGroup {
         }
         public void onCloseMenu(MenuBuilder menu, boolean allMenusAreClosing) { }
         public boolean flagActionItems() { return false; }
-        public boolean expandItemActionView(MenuBuilder menu, MenuItemImpl item) { return false; }
-        public boolean collapseItemActionView(MenuBuilder menu, MenuItemImpl item) { return false; }
+        public boolean expandItemActionView(MenuBuilder menu, MenuItemImpl item) {
+            View view = item.getActionView();
+            if (mJbrWrapWidth || view == null) return false;
+            if (mExpandedItem == item) return true;   // jbr: a second expand would hide the collapse button's copy
+            if (mExpandedItem != null) collapseItemActionView(menu, mExpandedItem);
+            if (view.getParent() instanceof ViewGroup) ((ViewGroup) view.getParent()).removeView(view);
+            for (int i = getChildCount() - 1; i >= 0; i--) {
+                mHidden.add(getChildAt(i));
+                removeViewAt(i);
+            }
+            ensureCollapseButton();
+            addSystemView(mCollapseButton);
+            LayoutParams lp = (LayoutParams) generateDefaultLayoutParams();
+            lp.gravity = Gravity.START | Gravity.CENTER_VERTICAL;
+            addView(view, lp);
+            mExpandedItem = item;
+            mExpandedView = view;
+            item.setActionViewExpanded(true);
+            if (view instanceof android.view.CollapsibleActionView) ((android.view.CollapsibleActionView) view).onActionViewExpanded();
+            return true;
+        }
+        public boolean collapseItemActionView(MenuBuilder menu, MenuItemImpl item) {
+            if (mExpandedItem != item) return false;
+            if (mExpandedView instanceof android.view.CollapsibleActionView) {
+                ((android.view.CollapsibleActionView) mExpandedView).onActionViewCollapsed();
+            }
+            removeView(mExpandedView);
+            removeView(mCollapseButton);
+            for (int i = mHidden.size() - 1; i >= 0; i--) {
+                if (mHidden.get(i).getParent() == null) addView(mHidden.get(i));
+            }
+            mHidden.clear();
+            mExpandedItem = null;
+            mExpandedView = null;
+            item.setActionViewExpanded(false);
+            return true;
+        }
         public int getId() { return 0; }
         public Parcelable onSaveInstanceState() { return null; }
         public void onRestoreInstanceState(Parcelable state) { }
@@ -414,7 +487,12 @@ public class Toolbar extends ViewGroup {
     private void addSystemView(View v) {
         LayoutParams lp = (LayoutParams) generateDefaultLayoutParams();
         lp.mSystem = true;
-        addView(v, lp);
+        if (mExpandedItem != null) {   // jbr: created while expanded (setSubtitle, menu): show it after collapse
+            v.setLayoutParams(lp);
+            mHidden.add(0, v);
+        } else {
+            addView(v, lp);
+        }
     }
 
     private static boolean shown(View v) { return v != null && v.getParent() != null && v.getVisibility() != GONE; }
@@ -440,9 +518,10 @@ public class Toolbar extends ViewGroup {
         final int wrapW = MeasureSpec.makeMeasureSpec(width, MeasureSpec.AT_MOST);
 
         int used = getPaddingLeft() + getPaddingRight();
-        if (shown(mNavButton)) { mNavButton.measure(MeasureSpec.makeMeasureSpec(inner, MeasureSpec.AT_MOST), exactH); used += mNavButton.getMeasuredWidth(); }
+        final View lead = shown(mCollapseButton) ? mCollapseButton : mNavButton;   // jbr: collapse replaces navigation
+        if (shown(lead)) { lead.measure(MeasureSpec.makeMeasureSpec(inner, MeasureSpec.AT_MOST), exactH); used += lead.getMeasuredWidth(); }
         if (shown(mMenuView)) { mMenuView.measure(wrapW, exactH); used += mMenuView.getMeasuredWidth(); }
-        int start = shown(mNavButton) ? Math.max(getCurrentContentInsetStart(), getPaddingLeft() + mNavButton.getMeasuredWidth()) - getPaddingLeft() - mNavButton.getMeasuredWidth() : getCurrentContentInsetStart();
+        int start = shown(lead) ? Math.max(getCurrentContentInsetStart(), getPaddingLeft() + lead.getMeasuredWidth()) - getPaddingLeft() - lead.getMeasuredWidth() : getCurrentContentInsetStart();
         used += Math.max(0, start) + (shown(mMenuView) ? 0 : getCurrentContentInsetEnd());
         if (shown(mLogoView)) { mLogoView.measure(wrapW, childH); used += mLogoView.getMeasuredWidth(); }
 
@@ -467,7 +546,7 @@ public class Toolbar extends ViewGroup {
                 height = Math.max(height, c.getMeasuredHeight() + getPaddingTop() + getPaddingBottom());
             }
         }
-        setMeasuredDimension(resolveSize(width, widthMeasureSpec), height);
+        setMeasuredDimension(resolveSize(mJbrWrapWidth ? used : width, widthMeasureSpec), height);
     }
 
     @Override
@@ -475,7 +554,8 @@ public class Toolbar extends ViewGroup {
         final int w = r - l, h = b - t;
         final int top = getPaddingTop(), bottom = h - getPaddingBottom();
         int left = getPaddingLeft(), right = w - getPaddingRight();
-        if (shown(mNavButton)) left = place(mNavButton, left, top, bottom, Gravity.CENTER_VERTICAL);
+        final View lead = shown(mCollapseButton) ? mCollapseButton : mNavButton;
+        if (shown(lead)) left = place(lead, left, top, bottom, Gravity.CENTER_VERTICAL);
         left = Math.max(left, getCurrentContentInsetStart());
         if (shown(mMenuView)) {
             int mw = mMenuView.getMeasuredWidth();

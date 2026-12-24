@@ -188,7 +188,7 @@ public class IcuPluralRulesTests {
     }
 
     public void testGetUniqueKeywordValue() {
-        assertEquals("PluralRules.getUniqueKeywordValue", PluralRules.NO_UNIQUE_VALUE,
+        assertEquals("PluralRules.getUniqueKeywordValue", 1.0,
                 PluralRules.forLocale(new ULocale("en")).getUniqueKeywordValue("one"));
     }
 

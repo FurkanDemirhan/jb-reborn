@@ -351,6 +351,11 @@ public final class CaptureRequest extends CameraMetadata<CaptureRequest.Key<?>>
         return Collections.unmodifiableCollection(mSurfaceSet);
     }
 
+    /** jbr [API 23]: no reprocessing on legacy devices */
+    public boolean isReprocess() {
+        return false;
+    }
+
     /**
      * A builder for capture requests.
      *
@@ -443,6 +448,17 @@ public final class CaptureRequest extends CameraMetadata<CaptureRequest.Key<?>>
          */
         public void setTag(Object tag) {
             mRequest.mUserTag = tag;
+        }
+
+        // jbr [API 28]: there are no physical sub-cameras, so no physical camera id is valid (as A10)
+        public <T> Builder setPhysicalCameraKey(Key<T> key, T value, String physicalCameraId) {
+            throw new IllegalArgumentException(
+                    "Physical camera id: " + physicalCameraId + " is not valid!");
+        }
+
+        public <T> T getPhysicalCameraKey(Key<T> key, String physicalCameraId) {
+            throw new IllegalArgumentException(
+                    "Physical camera id: " + physicalCameraId + " is not valid!");
         }
 
         /**

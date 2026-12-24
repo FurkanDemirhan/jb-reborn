@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""api-diff: run the members we implemented on a device and compare the results with real Android 10.
+"""api-diff: run the members we implemented, and those 4.2.2 already had (status base), on a device and compare the results with real Android 10.
 usage: scripts/api-diff.py build                      (docker: tests/apidiff/Probe.java -> artifacts/apidiff/probe.jar)
        scripts/api-diff.py run ours [--serial S]      our ROM (phone or QEMU over adb)
        scripts/api-diff.py run ref  --serial S        an Android 10 device / emulator
@@ -27,7 +27,7 @@ BROKEN = ("!UnsupportedOperationException", "!NoSuchMethodError", "!NoSuchFieldE
 def targets():
     out = []
     for x in csv.DictReader(open(os.path.join(DOC, "members.csv"))):
-        if x["scope"] == "in" and x["status"] in ("done", "partial", "stub") and x["type"] != "constructor" and (SAFE.match(x["cls"]) or DATA.match(x["cls"])):
+        if x["scope"] == "in" and x["status"] in ("base", "done", "partial", "stub") and x["type"] != "constructor" and (SAFE.match(x["cls"]) or DATA.match(x["cls"])):
             out.append((x["cls"], x["member"], x["type"], x["status"]))
     return out
 
@@ -53,7 +53,7 @@ def run(name, serial):
         subprocess.run(adb + ["push", os.path.join(ART, fn), d + "/" + fn], check=True, capture_output=True)
     subprocess.run(adb + ["shell", "chmod 644 %s/*" % d], check=True, capture_output=True)
     root = "uid=0" in subprocess.run(adb + ["shell", "id"], capture_output=True, text=True).stdout
-    out, start = [], 0
+    out, start, crashes = [], 0, collections.Counter()
     for attempt in range(200):                       # a native crash or a hang ends the process: skip that target and go on
         cmd = "cd / && CLASSPATH=%s/probe.jar app_process /system/bin Probe %s/targets.tsv %d %s/hints.tsv" % (d, d, start, d)
         if root: cmd = "su shell sh -c '%s'" % cmd
@@ -67,6 +67,9 @@ def run(name, serial):
         start = int(begun[-1]) + 1
         out.append("\nR\t%s\t%s\tCRASH\n" % (begun[-1], t[int(begun[-1])][1]))
         print("crash at %s.%s, resuming" % t[int(begun[-1])][:2], flush=True)
+        c = t[start - 1][0]; crashes[c] += 1
+        while crashes[c] >= 3 and start < len(t) and t[start][0] == c:   # the probe cannot build this class: do not restart for every member
+            out.append("R\t%d\t%s\tCRASH\n" % (start, t[start][1])); start += 1
     else: sys.exit("gave up after 200 crashes")
     with open(os.path.join(ART, name + ".tsv"), "w") as f:
         for ln in "".join(out).split("\n"):
@@ -128,7 +131,22 @@ def difference(o, a):
     """differs = wrong value or we throw; lenient = only the error handling differs; tostring = one side has no toString()"""
     if a.startswith("!"): return "lenient"
     if o.startswith("!"): return "differs"
-    return "tostring" if OBJ.fullmatch(o) or OBJ.fullmatch(a) else "differs"
+    (ov, _, ot), (av, _, at) = o.partition("\u00a7"), a.partition("\u00a7")
+    return "tostring" if ot == at and (OBJ.fullmatch(ov) or OBJ.fullmatch(av)) else "differs"
+
+def align(o, a):
+    """a result is value[\u00a7state\u00a7k=v..][\u00a7calls\u00a7..]: compare only what both sides reported (we may lack a getter: the tracker's job)"""
+    def split(r):
+        p = r.split("\u00a7")
+        return p[0], {t: v.split("\u00a6") for t, v in zip(p[1::2], p[2::2])}
+    (ov, os_), (av, as_) = split(o), split(a)
+    if ov.startswith("built ") and av.startswith("built ") and ("state" in os_) != ("state" in as_): return ("nobuild", "nobuild")
+    if "state" in os_ and "state" in as_:
+        keys = {x.partition("=")[0] for x in os_["state"]} & {x.partition("=")[0] for x in as_["state"]}
+        ov, av = (v + "".join(" " + x for x in s["state"] if x.partition("=")[0] in keys) for v, s in ((ov, os_), (av, as_)))
+    if "calls" in os_ and "calls" in as_:
+        ov, av = (v + " calls " + " ".join(s["calls"]) for v, s in ((ov, os_), (av, as_)))
+    return (ov, av)
 
 def judge(ours, ref):
     """(verdict, signature, ours, reference) for one member; ref None = no reference run"""
@@ -136,7 +154,7 @@ def judge(ours, ref):
     how = lambda r: r.partition("~~")[0] if "~~" in r else ""   # how the probe built the receiver
     val = lambda r: r.partition("~~")[2] if "~~" in r else r
     if ref is not None:
-        cmp = [(s, val(r), val(ref[s])) for s, r in sorted(ours.items()) if s in ref and not s.startswith("now(") and how(r) == how(ref[s]) and val(r) not in skip and val(ref[s]) not in skip]
+        cmp = [(s,) + align(val(r), val(ref[s])) for s, r in sorted(ours.items()) if s in ref and not s.startswith("now(") and how(r) == how(ref[s]) and val(r) not in skip and val(ref[s]) not in skip]
         cmp = [x for x in cmp if x[2] not in ("CRASH", "TIMEOUT", "!NoMethod", "nobuild") and x[1] != "nobuild"]   # one side could not run it
         bad = [x for x in cmp if x[1] != x[2]]
         for kind in ("differs", "lenient", "tostring"):
@@ -145,6 +163,7 @@ def judge(ours, ref):
         if cmp: return ("match", "", "", "")
     ours = {s: val(r) for s, r in ours.items()}
     for s, r in sorted(ours.items()):
+        if r == "CRASH" and ref and "CRASH" in ref.values(): return ("untested", s, r, "CRASH")   # Android 10 crashes too: the probe built an invalid object
         if r in ("CRASH", "TIMEOUT"): return (r.lower(), s, r, "")
         if ref is None:
             if r.startswith(BROKEN): return ("throws", s, r, "")
@@ -186,10 +205,16 @@ def selfcheck():
     assert judge({"setX(int,)#1": "set 7 before 0 after 0"}, None)[0] == "setter-lost"
     assert judge({"setX(int,)#1": "set 7 before 0 after 7"}, None)[0] == "ran"
     assert judge({"a()#0": "this"}, {"a()#0": "!IllegalArgumentException"})[0] == "lenient"
+    assert judge({"a": "CRASH"}, {"a": "CRASH"})[0] == "untested" and judge({"a": "CRASH"}, {"a()#0": "1"})[0] == "crash"
     assert judge({"a()#0": "<Color>"}, {"a()#0": "Color(0)"})[0] == "tostring" and judge({"a()#0": "1"}, {"a()#0": "CRASH"})[0] == "ran"
     assert judge({"a()#0": "of()~~1"}, {"a()#0": "of()~~1"})[0] == "match" and judge({"a()#0": "of()~~1"}, {"a()#0": "ctor()~~2"})[0] == "ran"
     assert judge({"a()#0": "nobuild"}, {"a()#0": "built 7 get 7"})[0] == "ran" and judge({"a()#0": "built 7 get 0"}, {"a()#0": "built 7 get 7"})[0] == "differs"
     assert judge({"a()#0": "NORECV"}, None)[0] == "untested" and judge({"a()#0": "!UnsupportedOperationException"}, None)[0] == "throws"
+    S, C = "\u00a7state\u00a7", "\u00a7calls\u00a7"
+    v = lambda o, a: judge({"a()#0": o}, {"a()#0": a})[0]
+    assert v("void <X>" + S + "getA=1\u00a6getB=2", "void <X>" + S + "getA=1") == "match" and v("void <X>" + S + "getA=1", "void <X>" + S + "getA=2") == "differs"
+    assert v("void <X>", "void <X>" + S + "getA=2") == "match" and v("void" + C + "", "void" + C + "run()") == "differs"
+    assert v("built 7" + S + "getA=1", "built 7 get 7") == "ran" and v("<X>" + C, "X(1)") == "tostring"
     assert DATA.match("android.bluetooth.le.ScanSettings.Builder") and DATA.match("android.media.PlaybackParams") and not DATA.match("android.os.PowerManager") and not DATA.match("android.provider.Settings.System")
     print("ok")
 

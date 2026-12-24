@@ -1,0 +1,492 @@
+From a6ed1197a4331f1067e9139dff93799c1584f4b1 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 14:32:42 +0300
+Subject: [PATCH] jbr [AC152/AC153]: encoders report their output format first,
+ playback speed without a pitch, USB drive volumes
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ic14e0d9c29f74db4f82accf9a020e62aff8d6675
+---
+ core/java/android/media/PlaybackParams.java   |   9 ++
+ core/java/android/os/Environment.java         |  21 +++-
+ .../android/os/storage/StorageManager.java    |   9 +-
+ .../android/os/storage/StorageVolume.java     |  29 ++++-
+ media/java/android/media/AudioTrack.java      |   2 +-
+ media/java/android/media/MediaCodec.java      |  61 +++++++++-
+ media/java/android/media/MediaPlayer.java     |   4 +-
+ .../AndroidManifest.xml                       |   1 +
+ .../ExternalStorageProvider.java              |   2 +-
+ packages/SystemUI/res/values/strings.xml      |   8 ++
+ .../systemui/usb/StorageNotification.java     | 104 ++++++++++++++++++
+ 11 files changed, 239 insertions(+), 11 deletions(-)
+
+diff --git a/core/java/android/media/PlaybackParams.java b/core/java/android/media/PlaybackParams.java
+index 358d9994..d562c2ff 100644
+--- a/core/java/android/media/PlaybackParams.java
++++ b/core/java/android/media/PlaybackParams.java
+@@ -248,4 +248,13 @@ public final class PlaybackParams implements Parcelable {
+         dest.writeFloat(mPitch);
+         dest.writeFloat(mSpeed);
+     }
++
++    // jbr: the getters throw for a value the app did not set; these return the default, 1.0
++    float jbrSpeed() {
++        return mSpeed;
++    }
++
++    float jbrPitch() {
++        return mPitch;
++    }
+ }
+diff --git a/core/java/android/os/Environment.java b/core/java/android/os/Environment.java
+index bca65c5a..7ee70e3a 100644
+--- a/core/java/android/os/Environment.java
++++ b/core/java/android/os/Environment.java
+@@ -707,17 +707,30 @@ public class Environment {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static String getExternalStorageState(java.io.File p0) { return getExternalStorageState(); /* shortcut: one volume, any path reports the primary volume state */ }
++    public static String getExternalStorageState(java.io.File p0) { return getStorageState(p0); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static String getStorageState(java.io.File p0) { return getExternalStorageState();   /* shortcut: one volume, any path reports the primary volume state */ }
++    public static String getStorageState(java.io.File p0) {
++        String usb = jbrUsbRoot(p0);
++        return usb != null ? StorageVolume.jbrState(usb)
++                : getExternalStorageState();   /* shortcut: any non-USB path reports the primary volume state */
++    }
++
++    /** The mount point of the USB drive holding {@code path}, or null if it is not on one. */
++    private static String jbrUsbRoot(java.io.File path) {
++        if (path == null) return null;
++        String p = path.getAbsolutePath();
++        if (!p.startsWith(StorageVolume.USB_PATH_PREFIX)) return null;
++        int end = p.indexOf('/', StorageVolume.USB_PATH_PREFIX.length());
++        return end < 0 ? p : p.substring(0, end);
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static boolean isExternalStorageEmulated(java.io.File p0) { return isExternalStorageEmulated(); /* shortcut: one volume, the path is ignored */ }
++    public static boolean isExternalStorageEmulated(java.io.File p0) { return jbrUsbRoot(p0) == null && isExternalStorageEmulated(); /* shortcut: any non-USB path counts as primary */ }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -732,7 +745,7 @@ public class Environment {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static boolean isExternalStorageRemovable(java.io.File p0) { return isExternalStorageRemovable(); /* shortcut: one volume, the path is ignored */ }
++    public static boolean isExternalStorageRemovable(java.io.File p0) { return jbrUsbRoot(p0) != null || isExternalStorageRemovable(); /* shortcut: any non-USB path counts as primary */ }
+     /**
+      * jbr [compat stub]: API 18-29 field, default value only.
+      * @hide
+diff --git a/core/java/android/os/storage/StorageManager.java b/core/java/android/os/storage/StorageManager.java
+index 63dd4ad1..3bc18469 100644
+--- a/core/java/android/os/storage/StorageManager.java
++++ b/core/java/android/os/storage/StorageManager.java
+@@ -738,7 +738,14 @@ public class StorageManager
+      * jbr [compat stub]: API 18-29 method, returns volume list.
+      * @hide
+      */
+-    public java.util.List<android.os.storage.StorageVolume> getStorageVolumes() { return java.util.Collections.unmodifiableList(java.util.Arrays.asList(getVolumeList())); }
++    public java.util.List<android.os.storage.StorageVolume> getStorageVolumes() {
++        final java.util.ArrayList<StorageVolume> volumes = new java.util.ArrayList<StorageVolume>();
++        for (StorageVolume v : getVolumeList()) {
++            // jbr: an empty USB port is not a volume
++            if (!v.isUsb() || StorageVolume.isPresent(getVolumeState(v.getPath()))) volumes.add(v);
++        }
++        return java.util.Collections.unmodifiableList(volumes);
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/os/storage/StorageVolume.java b/core/java/android/os/storage/StorageVolume.java
+index b75c1b7f..fa39cf30 100644
+--- a/core/java/android/os/storage/StorageVolume.java
++++ b/core/java/android/os/storage/StorageVolume.java
+@@ -91,7 +91,34 @@ public class StorageVolume implements Parcelable {
+      */
+     /** jbr compat API 24: the mount state of this volume ({@link android.os.Environment#MEDIA_MOUNTED} etc.). */
+     public String getState() {
+-        return isPrimary() ? android.os.Environment.getExternalStorageState() : android.os.Environment.MEDIA_MOUNTED;
++        return isPrimary() ? android.os.Environment.getExternalStorageState() : jbrState(getPath());
++    }
++
++    /**
++     * jbr: USB drives are mounted at /storage/usbdisk&lt;n&gt; (the port's vold.fstab and storage_list.xml).
++     * @hide
++     */
++    public static final String USB_PATH_PREFIX = "/storage/usbdisk";
++
++    /** @hide */
++    public boolean isUsb() {
++        return mPath.getPath().startsWith(USB_PATH_PREFIX);
++    }
++
++    /** @hide jbr: mount state of the volume mounted at {@code path} */
++    public static String jbrState(String path) {
++        try {
++            return IMountService.Stub.asInterface(android.os.ServiceManager.getService("mount"))
++                    .getVolumeState(path);
++        } catch (Exception e) {
++            return android.os.Environment.MEDIA_REMOVED;
++        }
++    }
++
++    /** @hide jbr: false while nothing is plugged in */
++    public static boolean isPresent(String state) {
++        return !android.os.Environment.MEDIA_REMOVED.equals(state)
++                && !android.os.Environment.MEDIA_BAD_REMOVAL.equals(state);
+     }
+ 
+     /** jbr compat API 24: no volume UUIDs on this platform (the primary volume answers null like on A10). */
+diff --git a/media/java/android/media/AudioTrack.java b/media/java/android/media/AudioTrack.java
+index 10834d3d..c32b8361 100644
+--- a/media/java/android/media/AudioTrack.java
++++ b/media/java/android/media/AudioTrack.java
+@@ -1518,7 +1518,7 @@ public class AudioTrack implements AudioRouting   // jbr [compat API 24]
+     public void setPlaybackParams(android.media.PlaybackParams params) {
+         mJbrPlaybackParams = params;
+         if (params == null || mState == STATE_UNINITIALIZED) return;
+-        float speed = params.getSpeed(), pitch = params.getPitch();
++        float speed = params.jbrSpeed(), pitch = params.jbrPitch();
+         if (!(speed > 0 && pitch > 0)) return;   // speed 0 is not "pause" here
+         // 1/1 is applied only to undo an earlier change, so a setPlaybackRate() by the app is left alone
+         if (speed == 1.0f && pitch == 1.0f && !mJbrResampled && mJbrStretch == 1000) return;
+diff --git a/media/java/android/media/MediaCodec.java b/media/java/android/media/MediaCodec.java
+index 3fe04ad5..f317d5d8 100644
+--- a/media/java/android/media/MediaCodec.java
++++ b/media/java/android/media/MediaCodec.java
+@@ -288,6 +288,9 @@ final public class MediaCodec {
+ 
+         native_configure(keys, values, surface, crypto, flags);
+         mJbrHasSurface = surface != null;
++        mJbrHeld = null;
++        mJbrEncoderFormat = null;
++        mJbrEncoderFormatDue = (flags & CONFIGURE_FLAG_ENCODE) != 0;
+     }
+ 
+     private native final void native_configure(
+@@ -320,6 +323,7 @@ final public class MediaCodec {
+         synchronized (mJbrLock) {
+             mJbrGeneration++;
+         }
++        mJbrHeld = null;
+         native_stop();
+     }
+ 
+@@ -333,6 +337,7 @@ final public class MediaCodec {
+     public final void flush() {
+         synchronized (mJbrLock) {
+             mJbrGeneration++;   // asynchronous mode: callbacks resume at the next start()
++            mJbrHeld = null;
+             native_flush();
+         }
+     }
+@@ -585,11 +590,59 @@ final public class MediaCodec {
+      */
+     public final int dequeueOutputBuffer(
+             BufferInfo info, long timeoutUs) {
+-        int index = native_dequeueOutputBuffer(info, timeoutUs);
++        int index;
++        BufferInfo held = mJbrHeld;
++        if (held != null) {
++            mJbrHeld = null;
++            index = mJbrHeldIndex;
++            info.set(held.offset, held.size, held.presentationTimeUs, held.flags);
++        } else {
++            index = native_dequeueOutputBuffer(info, timeoutUs);
++            if (index >= 0 && mJbrEncoderFormatDue) {
++                mJbrEncoderFormatDue = false;
++                mJbrEncoderFormat = jbrEncoderFormat(index, info);
++                mJbrHeldIndex = index;
++                held = new BufferInfo();
++                held.set(info.offset, info.size, info.presentationTimeUs, info.flags);
++                mJbrHeld = held;
++                return INFO_OUTPUT_FORMAT_CHANGED;
++            }
++        }
+         if (index >= 0 && mJbrRenderListener != null) jbrRememberPts(index, info.presentationTimeUs);
+         return index;
+     }
+ 
++    // jbr [compat API 18]: since Android 4.3 an encoder reports its output format before its first buffer, and callers add
++    // the muxer track there. 4.2.2 reports it for decoders only, so the first buffer is held back for one call.
++    private boolean mJbrEncoderFormatDue;
++    private MediaFormat mJbrEncoderFormat;
++    private BufferInfo mJbrHeld;
++    private int mJbrHeldIndex;
++
++    private MediaFormat jbrEncoderFormat(int index, BufferInfo info) {
++        MediaFormat format = new MediaFormat(new java.util.HashMap<String, Object>(mJbrCfg.getMap()));
++        if ((info.flags & BUFFER_FLAG_CODEC_CONFIG) == 0 || info.size <= 0) return format;
++        ByteBuffer source = getOutputBuffers()[index].duplicate();
++        source.limit(info.offset + info.size);
++        source.position(info.offset);
++        byte[] csd = new byte[info.size];
++        source.get(csd);
++        int split = "video/avc".equalsIgnoreCase(format.getString(MediaFormat.KEY_MIME)) ? jbrSecondNal(csd) : -1;
++        format.setByteBuffer("csd-0", ByteBuffer.wrap(split < 0 ? csd : java.util.Arrays.copyOfRange(csd, 0, split)));
++        if (split >= 0) {
++            format.setByteBuffer("csd-1", ByteBuffer.wrap(java.util.Arrays.copyOfRange(csd, split, csd.length)));
++        }
++        return format;
++    }
++
++    /** Offset of the second start code (the PPS after the SPS), or -1. @hide */
++    static int jbrSecondNal(byte[] csd) {
++        for (int i = 4; i + 4 <= csd.length; i++) {
++            if (csd[i] == 0 && csd[i + 1] == 0 && csd[i + 2] == 0 && csd[i + 3] == 1) return i;
++        }
++        return -1;
++    }
++
+     private native final int native_dequeueOutputBuffer(BufferInfo info, long timeoutUs);
+ 
+     /**
+@@ -613,6 +666,9 @@ final public class MediaCodec {
+      * {@link #INFO_OUTPUT_FORMAT_CHANGED}
+      */
+     public final MediaFormat getOutputFormat() {
++        if (mJbrEncoderFormat != null) {
++            return new MediaFormat(new java.util.HashMap<String, Object>(mJbrEncoderFormat.getMap()));
++        }
+         return new MediaFormat(getOutputFormatNative());
+     }
+ 
+@@ -963,6 +1019,9 @@ final public class MediaCodec {
+         jbrReleaseInputSurface();
+         mJbrSurfaceMode = false;
+         mJbrCfg = null;
++        mJbrHeld = null;
++        mJbrEncoderFormat = null;
++        mJbrEncoderFormatDue = false;
+         setCallback(null, null);
+         native_release();
+         if (mJbrName != null) {
+diff --git a/media/java/android/media/MediaPlayer.java b/media/java/android/media/MediaPlayer.java
+index d3db94f1..ca712ae1 100644
+--- a/media/java/android/media/MediaPlayer.java
++++ b/media/java/android/media/MediaPlayer.java
+@@ -2793,7 +2793,7 @@ public class MediaPlayer implements AudioRouting
+     public android.media.MediaTimestamp getTimestamp() {
+         // jbr [compat API 23]: as Android 10, built from the position and the playback speed
+         try {
+-            float speed = mJbrPlaybackParams != null && mJbrSpeedSent ? mJbrPlaybackParams.getSpeed() : 1f;
++            float speed = mJbrPlaybackParams != null && mJbrSpeedSent ? mJbrPlaybackParams.jbrSpeed() : 1f;
+             return new MediaTimestamp(getCurrentPosition() * 1000L, System.nanoTime(), isPlaying() ? speed : 0f);
+         } catch (IllegalStateException e) {
+             return null;
+@@ -2994,7 +2994,7 @@ public class MediaPlayer implements AudioRouting
+     private void jbrApplyPlaybackParams() {
+         PlaybackParams params = mJbrPlaybackParams;
+         if (params == null) return;
+-        float speed = params.getSpeed(), pitch = params.getPitch();
++        float speed = params.jbrSpeed(), pitch = params.jbrPitch();
+         if (!(speed > 0 && pitch > 0) || (speed == 1.0f && pitch == 1.0f && !mJbrSpeedSent)) return;
+         Parcel request = Parcel.obtain();
+         try {
+diff --git a/packages/ExternalStorageProvider/AndroidManifest.xml b/packages/ExternalStorageProvider/AndroidManifest.xml
+index edd62559..22f9b6a9 100644
+--- a/packages/ExternalStorageProvider/AndroidManifest.xml
++++ b/packages/ExternalStorageProvider/AndroidManifest.xml
+@@ -21,6 +21,7 @@
+             <intent-filter>
+                 <action android:name="android.intent.action.MEDIA_MOUNTED" />
+                 <action android:name="android.intent.action.MEDIA_UNMOUNTED" />
++                <action android:name="android.intent.action.MEDIA_BAD_REMOVAL" />
+                 <data android:scheme="file" />
+             </intent-filter>
+         </receiver>
+diff --git a/packages/ExternalStorageProvider/src/com/android/externalstorage/ExternalStorageProvider.java b/packages/ExternalStorageProvider/src/com/android/externalstorage/ExternalStorageProvider.java
+index 911a2e42..437aa5a8 100644
+--- a/packages/ExternalStorageProvider/src/com/android/externalstorage/ExternalStorageProvider.java
++++ b/packages/ExternalStorageProvider/src/com/android/externalstorage/ExternalStorageProvider.java
+@@ -141,7 +141,7 @@ public class ExternalStorageProvider extends DocumentsProvider {
+                 final RootInfo root = new RootInfo();
+                 root.rootId = rootId;
+                 root.flags = Root.FLAG_SUPPORTS_CREATE | Root.FLAG_LOCAL_ONLY | Root.FLAG_SUPPORTS_SEARCH;
+-                if (!ROOT_ID_PRIMARY_EMULATED.equals(rootId)) root.flags |= Root.FLAG_ADVANCED;   // jbr [C97]: internal storage always listed
++                if (!ROOT_ID_PRIMARY_EMULATED.equals(rootId) && !volume.isUsb()) root.flags |= Root.FLAG_ADVANCED;   // jbr [C97]: internal storage and USB drives always listed
+                 if (ROOT_ID_PRIMARY_EMULATED.equals(rootId)) {
+                     root.title = getContext().getString(R.string.root_internal_storage);
+                 } else {
+diff --git a/packages/SystemUI/res/values/strings.xml b/packages/SystemUI/res/values/strings.xml
+index fdb5f793..3c033cd1 100644
+--- a/packages/SystemUI/res/values/strings.xml
++++ b/packages/SystemUI/res/values/strings.xml
+@@ -581,4 +581,12 @@
+     <string name="jbr_projection_start">Start now</string>
+     <string name="jbr_projection_active_title">Screen capture is on</string>
+     <string name="jbr_projection_active_text">Tap to stop</string>
++    <!-- jbr: USB drive on an OTG adapter -->
++    <string name="jbr_usb_drive_title">USB storage</string>
++    <string name="jbr_usb_drive_checking">Preparing the drive\u2026</string>
++    <string name="jbr_usb_drive_mounted">Ready. Unmount before unplugging.</string>
++    <string name="jbr_usb_drive_unmount">Unmount</string>
++    <string name="jbr_usb_drive_safe">You can unplug the drive now.</string>
++    <string name="jbr_usb_drive_unreadable">Damaged or unsupported drive (FAT32 only).</string>
++    <string name="jbr_usb_drive_bad_removal">Unplugged without unmounting. Files may be damaged.</string>
+ </resources>
+diff --git a/packages/SystemUI/src/com/android/systemui/usb/StorageNotification.java b/packages/SystemUI/src/com/android/systemui/usb/StorageNotification.java
+index 06696feb..e11bbe66 100644
+--- a/packages/SystemUI/src/com/android/systemui/usb/StorageNotification.java
++++ b/packages/SystemUI/src/com/android/systemui/usb/StorageNotification.java
+@@ -19,24 +19,37 @@ package com.android.systemui.usb;
+ import android.app.Notification;
+ import android.app.NotificationManager;
+ import android.app.PendingIntent;
++import android.content.BroadcastReceiver;
+ import android.content.Context;
+ import android.content.Intent;
++import android.content.IntentFilter;
+ import android.content.res.Resources;
++import android.net.Uri;
+ import android.os.Environment;
+ import android.os.Handler;
+ import android.os.HandlerThread;
++import android.os.RemoteException;
++import android.os.ServiceManager;
+ import android.os.UserHandle;
++import android.os.storage.IMountService;
+ import android.os.storage.StorageEventListener;
+ import android.os.storage.StorageManager;
++import android.os.storage.StorageVolume;
+ import android.provider.Settings;
+ import android.util.Slog;
+ 
++import java.io.File;
++
++import com.android.systemui.R;
++
+ public class StorageNotification extends StorageEventListener {
+     private static final String TAG = "StorageNotification";
+     private static final boolean DEBUG = false;
+ 
+     private static final boolean POP_UMS_ACTIVITY_ON_CONNECT = true;
+ 
++    private static final String ACTION_UNMOUNT_USB = "com.android.systemui.usb.UNMOUNT_USB";
++
+     /**
+      * Binder context for this service
+      */
+@@ -79,6 +92,36 @@ public class StorageNotification extends StorageEventListener {
+         mAsyncEventHandler = new Handler(thr.getLooper());
+ 
+         onUsbMassStorageConnectionChanged(connected);
++
++        // jbr: the permission keeps other apps from unmounting drives through this receiver
++        IntentFilter unmount = new IntentFilter(ACTION_UNMOUNT_USB);
++        unmount.addDataScheme("file");
++        context.registerReceiver(new BroadcastReceiver() {
++            @Override
++            public void onReceive(Context c, Intent intent) {
++                try {
++                    // force, as Settings does: apps with open files on the drive are stopped
++                    IMountService.Stub.asInterface(ServiceManager.getService("mount"))
++                            .unmountVolume(intent.getData().getPath(), true, false);
++                } catch (RemoteException e) {
++                    Slog.w(TAG, "unmount failed", e);
++                }
++            }
++        }, unmount, android.Manifest.permission.MOUNT_UNMOUNT_FILESYSTEMS, mAsyncEventHandler);
++
++        // jbr: a drive plugged in at boot may be mounted before we listen
++        mAsyncEventHandler.post(new Runnable() {
++            @Override
++            public void run() {
++                for (StorageVolume volume : mStorageManager.getVolumeList()) {
++                    if (volume.isUsb() && Environment.MEDIA_MOUNTED.equals(
++                            mStorageManager.getVolumeState(volume.getPath()))) {
++                        updateUsbDriveNotification(volume.getPath(), Environment.MEDIA_REMOVED,
++                                Environment.MEDIA_MOUNTED);
++                    }
++                }
++            }
++        });
+     }
+ 
+     /*
+@@ -131,6 +174,10 @@ public class StorageNotification extends StorageEventListener {
+     private void onStorageStateChangedAsync(String path, String oldState, String newState) {
+         if (DEBUG) Slog.i(TAG, String.format(
+                 "Media {%s} state changed from {%s} -> {%s}", path, oldState, newState));
++        if (path.startsWith(StorageVolume.USB_PATH_PREFIX)) {
++            updateUsbDriveNotification(path, oldState, newState);
++            return;
++        }
+         if (newState.equals(Environment.MEDIA_SHARED)) {
+             /*
+              * Storage is now shared. Modify the UMS notification
+@@ -254,6 +301,63 @@ public class StorageNotification extends StorageEventListener {
+         }
+     }
+ 
++    /**
++     * jbr: one notification per USB drive. It never offers to format the drive.
++     */
++    private void updateUsbDriveNotification(String path, String oldState, String state) {
++        NotificationManager nm = (NotificationManager) mContext
++                .getSystemService(Context.NOTIFICATION_SERVICE);
++        if (nm == null) {
++            return;
++        }
++        final int id = com.android.internal.R.drawable.stat_notify_sdcard_usb;
++        int title = R.string.jbr_usb_drive_title;
++        int text = 0;
++        boolean ongoing = false;
++        boolean mounted = false;
++        if (Environment.MEDIA_CHECKING.equals(state)) {
++            text = R.string.jbr_usb_drive_checking;
++            ongoing = true;
++        } else if (Environment.MEDIA_MOUNTED.equals(state)
++                || Environment.MEDIA_MOUNTED_READ_ONLY.equals(state)) {
++            text = R.string.jbr_usb_drive_mounted;
++            ongoing = true;
++            mounted = true;
++        } else if (Environment.MEDIA_UNMOUNTED.equals(state)
++                && Environment.MEDIA_MOUNTED.equals(oldState)) {
++            text = R.string.jbr_usb_drive_safe;
++        } else if (Environment.MEDIA_NOFS.equals(state)
++                || Environment.MEDIA_UNMOUNTABLE.equals(state)) {
++            text = R.string.jbr_usb_drive_unreadable;
++        } else if (Environment.MEDIA_BAD_REMOVAL.equals(state)) {
++            text = R.string.jbr_usb_drive_bad_removal;
++        }
++        if (text == 0) {
++            nm.cancelAsUser(path, id, UserHandle.ALL);
++            return;
++        }
++        Intent settings = new Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS)
++                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
++        Notification.Builder builder = new Notification.Builder(mContext)
++                .setSmallIcon(id)
++                .setWhen(0)
++                .setTicker(mContext.getText(title))
++                .setContentTitle(mContext.getText(title))
++                .setContentText(mContext.getText(text))
++                .setContentIntent(PendingIntent.getActivityAsUser(mContext, 0, settings, 0,
++                        null, UserHandle.CURRENT))
++                .setOngoing(ongoing)
++                .setAutoCancel(!ongoing);
++        if (mounted) {
++            Intent unmount = new Intent(ACTION_UNMOUNT_USB, Uri.fromFile(new File(path)))
++                    .setPackage(mContext.getPackageName());
++            builder.addAction(android.R.drawable.ic_menu_close_clear_cancel,
++                    mContext.getText(R.string.jbr_usb_drive_unmount),
++                    PendingIntent.getBroadcast(mContext, 0, unmount, 0));
++        }
++        nm.notifyAsUser(path, id, builder.build(), UserHandle.ALL);
++    }
++
+     /**
+      * Update the state of the USB mass storage notification
+      */
+-- 
+2.56.1
+

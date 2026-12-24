@@ -1,0 +1,111 @@
+From a7bde3fdb0c4815ce86b7bb37fc7e3f70b64f98f Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 24 Dec 2026 16:54:00 +0300
+Subject: [PATCH] jbr: API rest round 1 (AC196), accessibility button, keyboard
+ order, HCI log (AC197), faster colour modes
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I26a7726be11006e98b82c246580b74656a37cac8
+---
+ .../android/settings/DevelopmentSettings.java | 20 +++++++++++++++++++
+ src/com/android/settings/JbrFeaturePrefs.java | 12 +++++++++++
+ .../android/settings/JbrPrintServices.java    |  1 +
+ 3 files changed, 33 insertions(+)
+
+diff --git a/src/com/android/settings/DevelopmentSettings.java b/src/com/android/settings/DevelopmentSettings.java
+index 5e7573f..409b12b 100644
+--- a/src/com/android/settings/DevelopmentSettings.java
++++ b/src/com/android/settings/DevelopmentSettings.java
+@@ -157,6 +157,7 @@ public class DevelopmentSettings extends PreferenceFragment
+     private Preference mDebugAppPref;
+     private CheckBoxPreference mWaitForDebugger;
+     private CheckBoxPreference mVerifyAppsOverUsb;
++    private CheckBoxPreference mJbrBtSnoop;
+ 
+     private CheckBoxPreference mStrictMode;
+     private CheckBoxPreference mPointerLocation;
+@@ -223,6 +224,7 @@ public class DevelopmentSettings extends PreferenceFragment
+         mAllPrefs.add(mDebugAppPref);
+         mWaitForDebugger = findAndInitCheckboxPref(WAIT_FOR_DEBUGGER_KEY);
+         mVerifyAppsOverUsb = findAndInitCheckboxPref(VERIFY_APPS_OVER_USB_KEY);
++        jbrAddBtSnoop();
+         if (!showVerifierSetting()) {
+             PreferenceGroup debugDebuggingCategory = (PreferenceGroup)
+                     findPreference(DEBUG_DEBUGGING_CATEGORY_KEY);
+@@ -297,6 +299,19 @@ public class DevelopmentSettings extends PreferenceFragment
+         }
+     }
+ 
++    // jbr [compat API 19] [AC197]: Bluedroid reads the property when Bluetooth is turned on
++    private void jbrAddBtSnoop() {
++        PreferenceGroup category = (PreferenceGroup) findPreference(DEBUG_DEBUGGING_CATEGORY_KEY);
++        if (category == null || !android.os.Process.myUserHandle().equals(UserHandle.OWNER)) return;
++        mJbrBtSnoop = new CheckBoxPreference(getActivity());
++        mJbrBtSnoop.setPersistent(false);
++        mJbrBtSnoop.setTitle("Bluetooth HCI snoop log");
++        mJbrBtSnoop.setSummary("Record Bluetooth traffic to /data/misc/bluedroid. Turn Bluetooth off and on to apply.");
++        category.addPreference(mJbrBtSnoop);
++        mAllPrefs.add(mJbrBtSnoop);
++        mResetCbPrefs.add(mJbrBtSnoop);
++    }
++
+     private CheckBoxPreference findAndInitCheckboxPref(String key) {
+         CheckBoxPreference pref = (CheckBoxPreference) findPreference(key);
+         if (pref == null) {
+@@ -398,6 +413,9 @@ public class DevelopmentSettings extends PreferenceFragment
+     }
+ 
+     private void updateAllOptions() {
++        if (mJbrBtSnoop != null) {
++            updateCheckBox(mJbrBtSnoop, "1".equals(SystemProperties.get("persist.sys.jbr.btsnoop")));
++        }
+         final Context context = getActivity();
+         final ContentResolver cr = context.getContentResolver();
+         mHaveDebugSettings = false;
+@@ -1049,6 +1067,8 @@ public class DevelopmentSettings extends PreferenceFragment
+             startActivityForResult(new Intent(getActivity(), AppPicker.class), RESULT_DEBUG_APP);
+         } else if (preference == mWaitForDebugger) {
+             writeDebuggerOptions();
++        } else if (preference == mJbrBtSnoop) {
++            SystemProperties.set("persist.sys.jbr.btsnoop", mJbrBtSnoop.isChecked() ? "1" : "0");
+         } else if (preference == mVerifyAppsOverUsb) {
+             writeVerifyAppsOverUsbOptions();
+         } else if (preference == mStrictMode) {
+diff --git a/src/com/android/settings/JbrFeaturePrefs.java b/src/com/android/settings/JbrFeaturePrefs.java
+index 46a9fd5..5357e30 100644
+--- a/src/com/android/settings/JbrFeaturePrefs.java
++++ b/src/com/android/settings/JbrFeaturePrefs.java
+@@ -156,6 +156,18 @@ final class JbrFeaturePrefs {
+                 "Quick Settings tiles that installed apps offer.");
+         screenOfSystemUi(c, "com.android.systemui.JbrShortcutChooser", "Volume keys shortcut",
+                 "Turn an accessibility service on or off by holding both volume keys.");
++        CheckBoxPreference a11yButton = new CheckBoxPreference(mActivity);   // jbr [compat API 26] [AC197]
++        a11yButton.setTitle("Accessibility button");
++        a11yButton.setSummary("A button for the service chosen above. Phones without on-screen keys show it floating; drag to move.");
++        a11yButton.setPersistent(false);
++        a11yButton.setChecked(Settings.Global.getInt(mCr, "jbr_a11y_button", 0) == 1);
++        a11yButton.setOnPreferenceChangeListener(new Preference.OnPreferenceChangeListener() {
++            public boolean onPreferenceChange(Preference pref, Object value) {
++                Settings.Global.putInt(mCr, "jbr_a11y_button", Boolean.TRUE.equals(value) ? 1 : 0);
++                return true;
++            }
++        });
++        c.addPreference(a11yButton);
+ 
+         c = category("Background and system");
+         Preference files = new Preference(mActivity);   // jbr [compat API 23]: the file browser of DocumentsUI
+diff --git a/src/com/android/settings/JbrPrintServices.java b/src/com/android/settings/JbrPrintServices.java
+index b525cf0..d5ee6b0 100644
+--- a/src/com/android/settings/JbrPrintServices.java
++++ b/src/com/android/settings/JbrPrintServices.java
+@@ -72,6 +72,7 @@ public class JbrPrintServices extends ListActivity {
+     @Override
+     public void onCreate(Bundle savedInstanceState) {
+         super.onCreate(savedInstanceState);
++        getListView(); // creates the list, which addContentView() looks for
+         TextView empty = new TextView(this);
+         empty.setText(R.string.jbr_print_services_empty);
+         empty.setPadding(32, 32, 32, 32);
+-- 
+2.56.1
+

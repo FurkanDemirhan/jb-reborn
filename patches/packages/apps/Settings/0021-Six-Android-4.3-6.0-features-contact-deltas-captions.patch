@@ -1,0 +1,209 @@
+From a1274664881ae04e3a7a715d412b62e7192198a4 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 23:52:58 +0300
+Subject: [PATCH] Six Android 4.3-6.0 features: contact deltas, captions, DND
+ on volume keys, USB charging only, wake for notifications, lock screen seek
+ bar (AC159-AC164)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Id5938bc178890cee04a379a005e79cc7c77358ed
+---
+ AndroidManifest.xml                           |   9 ++
+ .../android/settings/JbrCaptionSettings.java  | 100 ++++++++++++++++++
+ src/com/android/settings/JbrFeaturePrefs.java |  26 +++++
+ .../settings/deviceinfo/UsbSettings.java      |   6 +-
+ 4 files changed, 140 insertions(+), 1 deletion(-)
+ create mode 100644 src/com/android/settings/JbrCaptionSettings.java
+
+diff --git a/AndroidManifest.xml b/AndroidManifest.xml
+index 93f6108..6f3cfac 100644
+--- a/AndroidManifest.xml
++++ b/AndroidManifest.xml
+@@ -1518,6 +1518,15 @@
+             </intent-filter>
+         </receiver>
+ 
++        <!-- jbr [compat API 19]: caption preferences -->
++        <activity android:name="JbrCaptionSettings" android:label="Captions"
++            android:theme="@android:style/Theme.Holo">
++            <intent-filter>
++                <action android:name="android.settings.CAPTIONING_SETTINGS" />
++                <category android:name="android.intent.category.DEFAULT" />
++            </intent-filter>
++        </activity>
++
+         <!-- jbr [r12]: per-app permissions and device idle exemptions -->
+         <activity android:name="JbrAppControl" android:label="App permissions"
+             android:theme="@android:style/Theme.Holo">
+diff --git a/src/com/android/settings/JbrCaptionSettings.java b/src/com/android/settings/JbrCaptionSettings.java
+new file mode 100644
+index 0000000..25c16f7
+--- /dev/null
++++ b/src/com/android/settings/JbrCaptionSettings.java
+@@ -0,0 +1,100 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package com.android.settings;
++
++import android.os.Bundle;
++import android.preference.CheckBoxPreference;
++import android.preference.ListPreference;
++import android.preference.Preference;
++import android.preference.PreferenceActivity;
++import android.preference.PreferenceScreen;
++import android.provider.Settings;
++import android.view.accessibility.CaptioningManager;
++
++import java.util.Locale;
++import java.util.Map;
++import java.util.TreeMap;
++
++/**
++ * jbr [compat API 19]: caption preferences, also opened by apps through android.settings.CAPTIONING_SETTINGS.
++ * shortcut: English-only literal strings, like Settings &gt; JB-Reborn.
++ */
++public class JbrCaptionSettings extends PreferenceActivity implements Preference.OnPreferenceChangeListener {
++    private CheckBoxPreference mEnabled;
++
++    @Override
++    protected void onCreate(Bundle savedInstanceState) {
++        super.onCreate(savedInstanceState);
++        PreferenceScreen screen = getPreferenceManager().createPreferenceScreen(this);
++
++        mEnabled = new CheckBoxPreference(this);
++        mEnabled.setTitle("Show captions");
++        mEnabled.setSummary("Video apps that support the system setting show captions in the style chosen here.");
++        mEnabled.setPersistent(false);
++        mEnabled.setChecked(Settings.Secure.getInt(getContentResolver(), CaptioningManager.KEY_ENABLED, 0) == 1);
++        mEnabled.setOnPreferenceChangeListener(this);
++        screen.addPreference(mEnabled);
++
++        TreeMap<String, String> languages = new TreeMap<String, String>();   // display name -> stored value
++        for (String code : getAssets().getLocales()) {
++            Locale l = CaptioningManager.jbrLocale(code);
++            if (l != null) languages.put(l.getDisplayName(), code);
++        }
++        CharSequence[] names = new CharSequence[languages.size() + 1];
++        CharSequence[] codes = new CharSequence[names.length];
++        names[0] = "Default";
++        codes[0] = "";
++        int i = 1;
++        for (Map.Entry<String, String> e : languages.entrySet()) {
++            names[i] = e.getKey();
++            codes[i++] = e.getValue();
++        }
++        String locale = Settings.Secure.getString(getContentResolver(), CaptioningManager.KEY_LOCALE);
++        add(screen, CaptioningManager.KEY_LOCALE, "Caption language", names, codes, locale == null ? "" : locale);
++
++        add(screen, CaptioningManager.KEY_FONT_SCALE, "Caption text size",
++                new CharSequence[] { "Very small", "Small", "Normal", "Large", "Very large" },
++                new CharSequence[] { "0.25", "0.5", "1.0", "1.5", "2.0" },
++                Float.toString(Settings.Secure.getFloat(getContentResolver(), CaptioningManager.KEY_FONT_SCALE, 1.0f)));
++
++        add(screen, CaptioningManager.KEY_PRESET, "Caption style",
++                new CharSequence[] { "Set by app", "White on black", "Black on white", "Yellow on black", "Yellow on blue" },
++                new CharSequence[] { "4", "0", "1", "2", "3" },
++                Integer.toString(Settings.Secure.getInt(getContentResolver(), CaptioningManager.KEY_PRESET, 0)));
++
++        setPreferenceScreen(screen);
++    }
++
++    private void add(PreferenceScreen screen, String key, String title, CharSequence[] labels, CharSequence[] values,
++            String current) {
++        ListPreference p = new ListPreference(this);
++        p.setKey(key);
++        p.setTitle(title);
++        p.setDialogTitle(title);
++        p.setEntries(labels);
++        p.setEntryValues(values);
++        p.setPersistent(false);
++        p.setValue(current);
++        p.setSummary(p.getEntry());
++        p.setOnPreferenceChangeListener(this);
++        screen.addPreference(p);
++    }
++
++    @Override
++    public boolean onPreferenceChange(Preference preference, Object value) {
++        if (preference == mEnabled) {
++            Settings.Secure.putInt(getContentResolver(), CaptioningManager.KEY_ENABLED, Boolean.TRUE.equals(value) ? 1 : 0);
++        } else {
++            ListPreference p = (ListPreference) preference;
++            Settings.Secure.putString(getContentResolver(), p.getKey(), (String) value);
++            int i = p.findIndexOfValue((String) value);
++            if (i >= 0) p.setSummary(p.getEntries()[i]);
++        }
++        return true;
++    }
++}
+diff --git a/src/com/android/settings/JbrFeaturePrefs.java b/src/com/android/settings/JbrFeaturePrefs.java
+index 6b1b7b5..5b61f7f 100644
+--- a/src/com/android/settings/JbrFeaturePrefs.java
++++ b/src/com/android/settings/JbrFeaturePrefs.java
+@@ -111,8 +111,21 @@ final class JbrFeaturePrefs {
+         access.setSummary("Apps that may read and dismiss your notifications (watches, media controls).");
+         access.setIntent(new Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS"));
+         c.addPreference(access);
++        toggle(c, "jbr_ambient_notification", "Wake screen for notifications", "A new notification shows the lock screen "
++                + "for a few seconds. Not while the phone is in a pocket or face down, or for one that Do not disturb silences.");
++
++        c = category("Sound and media");
++        toggle(c, "jbr_volume_modes", "Do not disturb on volume keys",
++                "All, Priority and None buttons under the ringer and notification volume popup.");
++        toggle(c, "jbr_lockscreen_seekbar", "Music position on lock screen",
++                "A seek bar under the lock screen music controls, for apps that report where they are.");
+ 
+         c = category("Text and accessibility");
++        Preference captions = new Preference(mActivity);   // jbr [compat API 19]
++        captions.setTitle("Captions");
++        captions.setSummary("Show captions, language, text size and style.");
++        captions.setIntent(new Intent(mActivity, JbrCaptionSettings.class));
++        c.addPreference(captions);
+         toggle(c, "jbr_floating_text_toolbar", "Floating copy/paste bar",
+                 "Show cut, copy and paste in a bar next to the selected text, not at the top of the screen.");
+         toggle(c, "jbr_high_contrast_text", "High contrast text", "Draw a black or white edge around text. Open apps change when reopened.");
+@@ -129,6 +142,19 @@ final class JbrFeaturePrefs {
+                 "Turn an accessibility service on or off by holding both volume keys.");
+ 
+         c = category("Background and system");
++        CheckBoxPreference usb = new CheckBoxPreference(mActivity);   // jbr: read by UsbDeviceManager (Settings.Global)
++        usb.setTitle("USB charging only");
++        usb.setSummary("A computer gets no access to files when you plug in. Turn on MTP or PTP for one connection in "
++                + "Settings > Storage > USB computer connection.");
++        usb.setPersistent(false);
++        usb.setChecked(Settings.Global.getInt(mCr, "jbr_usb_charging_only", 0) == 1);
++        usb.setOnPreferenceChangeListener(new Preference.OnPreferenceChangeListener() {
++            public boolean onPreferenceChange(Preference pref, Object value) {
++                Settings.Global.putInt(mCr, "jbr_usb_charging_only", Boolean.TRUE.equals(value) ? 1 : 0);
++                return true;
++            }
++        });
++        c.addPreference(usb);
+         toggle(c, "jbr_app_standby", "App standby", "On battery, apps unused for two days wait with their alarms and syncs.");
+         toggle(c, "jbr_alarm_batching", "Batch app alarms", "Newer apps' inexact alarms wake the phone together.");
+         toggle(c, "jbr_clipboard_focus", "Private clipboard", "Only the app on screen and the keyboard can read what you copied.");
+diff --git a/src/com/android/settings/deviceinfo/UsbSettings.java b/src/com/android/settings/deviceinfo/UsbSettings.java
+index b8290fc..6b029a5 100644
+--- a/src/com/android/settings/deviceinfo/UsbSettings.java
++++ b/src/com/android/settings/deviceinfo/UsbSettings.java
+@@ -58,7 +58,11 @@ public class UsbSettings extends SettingsPreferenceFragment {
+                mUsbAccessoryMode = intent.getBooleanExtra(UsbManager.USB_FUNCTION_ACCESSORY, false);
+                Log.e(TAG, "UsbAccessoryMode " + mUsbAccessoryMode);
+             }
+-            updateToggles(mUsbManager.getDefaultFunction());
++            // jbr: with "USB charging only" the default function is not what this connection uses
++            boolean chargingOnly = Settings.Global.getInt(getContentResolver(), "jbr_usb_charging_only", 0) == 1;
++            updateToggles(!chargingOnly ? mUsbManager.getDefaultFunction()
++                    : intent.getBooleanExtra(UsbManager.USB_FUNCTION_MTP, false) ? UsbManager.USB_FUNCTION_MTP
++                    : intent.getBooleanExtra(UsbManager.USB_FUNCTION_PTP, false) ? UsbManager.USB_FUNCTION_PTP : "");
+         }
+     };
+ 
+-- 
+2.56.1
+

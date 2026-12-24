@@ -70,6 +70,14 @@ public interface TextClassifier {
      */
     int getMaxGenerateLinksTextLength();
 
+    /** jbr: Android 10 default methods; abstract here (Java 7), implemented by {@link #NO_OP}. */
+    TextLinks generateLinks(TextLinks.Request request);
+    TextLanguage detectLanguage(TextLanguage.Request request);
+    ConversationActions suggestConversationActions(ConversationActions.Request request);
+    void onSelectionEvent(SelectionEvent event);
+    void onTextClassifierEvent(TextClassifierEvent event);
+    void destroy();
+
     /**
      * Argument checks shared by the request builders (Android 10 TextClassifier.Utils).
      * @hide

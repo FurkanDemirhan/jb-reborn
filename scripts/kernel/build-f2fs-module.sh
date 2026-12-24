@@ -1,4 +1,5 @@
 #!/bin/sh
+# OUTDATED since kernel 3.4.113-jbr1 (2026-12-23): this builds against 3.4.5. Do not just change the version string: build f2fs inside the jbr-dev kernel tree.
 # Build f2fs.ko (Linux 3.4.5 donor tree = Koloses/kernel_i8200 fs/f2fs) for the STOCK prebuilt GT-I8200 kernel
 # (vermagic "3.4.5-2848715 SMP preempt mod_unload ARMv7", no MODVERSIONS => no CRC check).
 # Run inside the builder:  docker run --rm -u 0 -v $PWD:/w -v $PWD/artifacts/device-ref/koloses:/src:ro -w /w jbr-builder /w/scripts/kernel/build-f2fs-module.sh

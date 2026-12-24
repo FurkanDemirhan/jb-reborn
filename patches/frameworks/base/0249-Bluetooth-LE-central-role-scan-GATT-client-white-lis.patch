@@ -1,0 +1,1087 @@
+From 0aa2e88dde54b14161366c3a57830b07763215e1 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 22:13:01 +0300
+Subject: [PATCH] Bluetooth LE central role: scan, GATT client, white list
+ connect; only on controllers with LE (AC157)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I6a1c8c0ac980e4e8ed51f9182fe705b99bd89375
+---
+ Android.mk                                    |   2 +
+ .../android/bluetooth/BluetoothAdapter.java   |  58 ++-
+ .../android/bluetooth/BluetoothDevice.java    |  48 +-
+ .../java/android/bluetooth/BluetoothGatt.java | 441 ++++++++++++++++--
+ .../android/bluetooth/BluetoothGattProxy.java | 112 +++++
+ .../android/bluetooth/IBluetoothGatt.aidl     |  64 +++
+ .../bluetooth/IBluetoothGattCallback.aidl     |  65 +++
+ .../bluetooth/le/BluetoothLeScanner.java      | 173 ++++++-
+ 8 files changed, 891 insertions(+), 72 deletions(-)
+ create mode 100644 core/java/android/bluetooth/BluetoothGattProxy.java
+ create mode 100644 core/java/android/bluetooth/IBluetoothGatt.aidl
+ create mode 100644 core/java/android/bluetooth/IBluetoothGattCallback.aidl
+
+diff --git a/Android.mk b/Android.mk
+index f1903808..61f8b001 100644
+--- a/Android.mk
++++ b/Android.mk
+@@ -90,6 +90,8 @@ LOCAL_SRC_FILES += \
+ 	core/java/android/bluetooth/IBluetooth.aidl \
+ 	core/java/android/bluetooth/IBluetoothA2dp.aidl \
+ 	core/java/android/bluetooth/IBluetoothCallback.aidl \
++	core/java/android/bluetooth/IBluetoothGatt.aidl \
++	core/java/android/bluetooth/IBluetoothGattCallback.aidl \
+ 	core/java/android/bluetooth/IBluetoothHeadset.aidl \
+ 	core/java/android/bluetooth/IBluetoothHeadsetPhone.aidl \
+ 	core/java/android/bluetooth/IBluetoothHealth.aidl \
+diff --git a/core/java/android/bluetooth/BluetoothAdapter.java b/core/java/android/bluetooth/BluetoothAdapter.java
+index 728250a0..c59f99a9 100755
+--- a/core/java/android/bluetooth/BluetoothAdapter.java
++++ b/core/java/android/bluetooth/BluetoothAdapter.java
+@@ -1482,6 +1482,49 @@ public final class BluetoothAdapter {
+     }
+     // jbr-stubgen-classes end
+ 
++    // jbr [compat API 18]: LE scan through BluetoothLeScanner; false without LE, as before
++    private static final java.util.HashMap<LeScanCallback, android.bluetooth.le.ScanCallback> sLeScans =
++            new java.util.HashMap<LeScanCallback, android.bluetooth.le.ScanCallback>();
++
++    /** @hide */
++    public boolean startLeScan(LeScanCallback callback) {
++        return startLeScan(null, callback);
++    }
++
++    /** @hide */
++    public boolean startLeScan(final java.util.UUID[] serviceUuids, final LeScanCallback callback) {
++        if (callback == null || !BluetoothGattProxy.isUsable()) return false;
++        android.bluetooth.le.ScanCallback scan = new android.bluetooth.le.ScanCallback() {
++            @Override
++            public void onScanResult(int callbackType, android.bluetooth.le.ScanResult result) {
++                android.bluetooth.le.ScanRecord record = result.getScanRecord();
++                if (record == null) return;
++                if (serviceUuids != null) {    // all of them must be advertised
++                    java.util.List<android.os.ParcelUuid> found = record.getServiceUuids();
++                    for (java.util.UUID uuid : serviceUuids) {
++                        if (found == null || !found.contains(new android.os.ParcelUuid(uuid))) return;
++                    }
++                }
++                callback.onLeScan(result.getDevice(), result.getRssi(), record.getBytes());
++            }
++        };
++        synchronized (sLeScans) {
++            if (sLeScans.containsKey(callback)) return false;
++            sLeScans.put(callback, scan);
++        }
++        getBluetoothLeScanner().startScan(scan);
++        return true;
++    }
++
++    /** @hide */
++    public void stopLeScan(LeScanCallback callback) {
++        android.bluetooth.le.ScanCallback scan;
++        synchronized (sLeScans) {
++            scan = sLeScans.remove(callback);
++        }
++        if (scan != null) getBluetoothLeScanner().stopScan(scan);
++    }
++
+     // jbr-stubgen begin
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+@@ -1543,20 +1586,5 @@ public final class BluetoothAdapter {
+      * @hide
+      */
+     public android.bluetooth.BluetoothServerSocket listenUsingL2capChannel() throws java.io.IOException { return null; }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public boolean startLeScan(android.bluetooth.BluetoothAdapter.LeScanCallback p0) { return false; }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public boolean startLeScan(java.util.UUID[] p0, android.bluetooth.BluetoothAdapter.LeScanCallback p1) { return false; }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public void stopLeScan(android.bluetooth.BluetoothAdapter.LeScanCallback p0) {  }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/bluetooth/BluetoothDevice.java b/core/java/android/bluetooth/BluetoothDevice.java
+index 1aad7fb5..eec75f84 100755
+--- a/core/java/android/bluetooth/BluetoothDevice.java
++++ b/core/java/android/bluetooth/BluetoothDevice.java
+@@ -1175,28 +1175,36 @@ public final class BluetoothDevice implements Parcelable {
+ 
+ 
+ 
++
++    // jbr [compat API 18-26]: GATT client; null without LE, as before. Transport and PHY are ignored.
++    /** @hide */
++    public BluetoothGatt connectGatt(android.content.Context context, boolean autoConnect,
++            BluetoothGattCallback callback) {
++        return connectGatt(context, autoConnect, callback, 0, 1, null);
++    }
++
++    /** @hide */
++    public BluetoothGatt connectGatt(android.content.Context context, boolean autoConnect,
++            BluetoothGattCallback callback, int transport) {
++        return connectGatt(context, autoConnect, callback, transport, 1, null);
++    }
++
++    /** @hide */
++    public BluetoothGatt connectGatt(android.content.Context context, boolean autoConnect,
++            BluetoothGattCallback callback, int transport, int phy) {
++        return connectGatt(context, autoConnect, callback, transport, phy, null);
++    }
++
++    /** @hide */
++    public BluetoothGatt connectGatt(android.content.Context context, boolean autoConnect,
++            BluetoothGattCallback callback, int transport, int phy, android.os.Handler handler) {
++        if (callback == null || !BluetoothGattProxy.isUsable()) return null;
++        BluetoothGatt gatt = new BluetoothGatt(this, callback, handler);
++        gatt.open(autoConnect);
++        return gatt;
++    }
+ 
+     // jbr-stubgen begin
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public android.bluetooth.BluetoothGatt connectGatt(android.content.Context p0, boolean p1, android.bluetooth.BluetoothGattCallback p2) { return null; }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public android.bluetooth.BluetoothGatt connectGatt(android.content.Context p0, boolean p1, android.bluetooth.BluetoothGattCallback p2, int p3) { return null; }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public android.bluetooth.BluetoothGatt connectGatt(android.content.Context p0, boolean p1, android.bluetooth.BluetoothGattCallback p2, int p3, int p4) { return null; }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public android.bluetooth.BluetoothGatt connectGatt(android.content.Context p0, boolean p1, android.bluetooth.BluetoothGattCallback p2, int p3, int p4, android.os.Handler p5) { return null; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/bluetooth/BluetoothGatt.java b/core/java/android/bluetooth/BluetoothGatt.java
+index 559d3270..f8906a1f 100644
+--- a/core/java/android/bluetooth/BluetoothGatt.java
++++ b/core/java/android/bluetooth/BluetoothGatt.java
+@@ -1,12 +1,37 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/*
++ * Copyright (C) 2013 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
+ 
+ package android.bluetooth;
+ 
++import android.os.Handler;
++import android.os.ParcelUuid;
++import android.os.RemoteException;
++
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.List;
++import java.util.UUID;
++
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [compat API 18]: GATT client, after Android 4.3. One operation at a time, as on Android.
++ * Not in this stack: pairing, MTU, connection priority, PHY.
++ * Only BluetoothDevice.connectGatt() creates one, and only on LE devices.
+  * @hide
+  */
+-public final class BluetoothGatt implements android.bluetooth.BluetoothProfile {
++public final class BluetoothGatt implements BluetoothProfile {
+     public static final int CONNECTION_PRIORITY_BALANCED = 0;
+     public static final int CONNECTION_PRIORITY_HIGH = 1;
+     public static final int CONNECTION_PRIORITY_LOW_POWER = 2;
+@@ -20,28 +45,390 @@ public final class BluetoothGatt implements android.bluetooth.BluetoothProfile {
+     public static final int GATT_REQUEST_NOT_SUPPORTED = 6;
+     public static final int GATT_SUCCESS = 0;
+     public static final int GATT_WRITE_NOT_PERMITTED = 3;
+-    public void abortReliableWrite() {  }
+-    public void abortReliableWrite(android.bluetooth.BluetoothDevice p0) {  }
+-    public boolean beginReliableWrite() { return false; }
+-    public void close() {  }
+-    public boolean connect() { return false; }
+-    public void disconnect() {  }
+-    public boolean discoverServices() { return false; }
+-    public boolean executeReliableWrite() { return false; }
+-    public java.util.List<android.bluetooth.BluetoothDevice> getConnectedDevices() { return java.util.Collections.emptyList(); }
+-    public int getConnectionState(android.bluetooth.BluetoothDevice p0) { return 0; }
+-    public android.bluetooth.BluetoothDevice getDevice() { return null; }
+-    public java.util.List<android.bluetooth.BluetoothDevice> getDevicesMatchingConnectionStates(int[] p0) { return java.util.Collections.emptyList(); }
+-    public android.bluetooth.BluetoothGattService getService(java.util.UUID p0) { return null; }
+-    public java.util.List<android.bluetooth.BluetoothGattService> getServices() { return java.util.Collections.emptyList(); }
+-    public boolean readCharacteristic(android.bluetooth.BluetoothGattCharacteristic p0) { return false; }
+-    public boolean readDescriptor(android.bluetooth.BluetoothGattDescriptor p0) { return false; }
+-    public void readPhy() {  }
+-    public boolean readRemoteRssi() { return false; }
+-    public boolean requestConnectionPriority(int p0) { return false; }
+-    public boolean requestMtu(int p0) { return false; }
+-    public boolean setCharacteristicNotification(android.bluetooth.BluetoothGattCharacteristic p0, boolean p1) { return false; }
+-    public void setPreferredPhy(int p0, int p1, int p2) {  }
+-    public boolean writeCharacteristic(android.bluetooth.BluetoothGattCharacteristic p0) { return false; }
+-    public boolean writeDescriptor(android.bluetooth.BluetoothGattDescriptor p0) { return false; }
++
++    private final BluetoothDevice mDevice;
++    private final BluetoothGattCallback mCallback;
++    private final Handler mHandler;    // null: callbacks on the binder thread
++    private final List<BluetoothGattService> mServices = new ArrayList<BluetoothGattService>();
++    private IBluetoothGatt mService;
++    private int mClientIf;
++    private boolean mAutoConnect;
++    private boolean mClosed;
++    private boolean mBusy;
++
++    /** @hide */
++    BluetoothGatt(BluetoothDevice device, BluetoothGattCallback callback, Handler handler) {
++        mDevice = device;
++        mCallback = callback;
++        mHandler = handler;
++    }
++
++    /** Registers with GattService; the connection starts when that is answered. */
++    void open(boolean autoConnect) {
++        mAutoConnect = autoConnect;
++        BluetoothGattProxy.call(new BluetoothGattProxy.Action() {
++            public void run(IBluetoothGatt gatt) throws RemoteException {
++                synchronized (BluetoothGatt.this) {
++                    if (mClosed) return;
++                    mService = gatt;
++                }
++                gatt.registerClient(new ParcelUuid(UUID.randomUUID()), mBinderCallback);
++            }
++        });
++    }
++
++    public BluetoothDevice getDevice() {
++        return mDevice;
++    }
++
++    public boolean connect() {
++        if (!ready()) return false;
++        try {
++            mService.clientConnect(mClientIf, mDevice.getAddress(), false);
++        } catch (RemoteException e) {
++            return false;
++        }
++        return true;
++    }
++
++    public void disconnect() {
++        if (!ready()) return;
++        try {
++            mService.clientDisconnect(mClientIf, mDevice.getAddress());
++        } catch (RemoteException e) {
++        }
++    }
++
++    public synchronized void close() {
++        mClosed = true;
++        if (mClientIf == 0) return;    // not registered yet: onClientRegistered() releases
++        try {
++            mService.unregisterClient(mClientIf);
++        } catch (RemoteException e) {
++        }
++        mClientIf = 0;
++    }
++
++    public boolean discoverServices() {
++        if (!begin()) return false;
++        mServices.clear();
++        try {
++            mService.discoverServices(mClientIf, mDevice.getAddress());
++        } catch (RemoteException e) {
++            return end(false);
++        }
++        return true;
++    }
++
++    public List<BluetoothGattService> getServices() {
++        return new ArrayList<BluetoothGattService>(mServices);
++    }
++
++    public BluetoothGattService getService(UUID uuid) {
++        for (BluetoothGattService service : mServices) {
++            if (service.getUuid().equals(uuid)) return service;
++        }
++        return null;
++    }
++
++    public boolean readCharacteristic(BluetoothGattCharacteristic c) {
++        if (c == null || c.getService() == null
++                || (c.getProperties() & BluetoothGattCharacteristic.PROPERTY_READ) == 0 || !begin()) {
++            return false;
++        }
++        BluetoothGattService s = c.getService();
++        try {
++            mService.readCharacteristic(mClientIf, mDevice.getAddress(), s.getType(), s.getInstanceId(),
++                    new ParcelUuid(s.getUuid()), c.getInstanceId(), new ParcelUuid(c.getUuid()), 0);
++        } catch (RemoteException e) {
++            return end(false);
++        }
++        return true;
++    }
++
++    public boolean writeCharacteristic(BluetoothGattCharacteristic c) {
++        final int writable = BluetoothGattCharacteristic.PROPERTY_WRITE
++                | BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE
++                | BluetoothGattCharacteristic.PROPERTY_SIGNED_WRITE;
++        if (c == null || c.getService() == null || c.getValue() == null
++                || (c.getProperties() & writable) == 0 || !begin()) {
++            return false;
++        }
++        BluetoothGattService s = c.getService();
++        try {
++            mService.writeCharacteristic(mClientIf, mDevice.getAddress(), s.getType(), s.getInstanceId(),
++                    new ParcelUuid(s.getUuid()), c.getInstanceId(), new ParcelUuid(c.getUuid()),
++                    c.getWriteType(), 0, c.getValue());
++        } catch (RemoteException e) {
++            return end(false);
++        }
++        return true;
++    }
++
++    public boolean readDescriptor(BluetoothGattDescriptor d) {
++        BluetoothGattCharacteristic c = d == null ? null : d.getCharacteristic();
++        if (c == null || c.getService() == null || !begin()) return false;
++        BluetoothGattService s = c.getService();
++        try {
++            mService.readDescriptor(mClientIf, mDevice.getAddress(), s.getType(), s.getInstanceId(),
++                    new ParcelUuid(s.getUuid()), c.getInstanceId(), new ParcelUuid(c.getUuid()),
++                    new ParcelUuid(d.getUuid()), 0);
++        } catch (RemoteException e) {
++            return end(false);
++        }
++        return true;
++    }
++
++    public boolean writeDescriptor(BluetoothGattDescriptor d) {
++        BluetoothGattCharacteristic c = d == null ? null : d.getCharacteristic();
++        if (c == null || c.getService() == null || d.getValue() == null || !begin()) return false;
++        BluetoothGattService s = c.getService();
++        try {
++            mService.writeDescriptor(mClientIf, mDevice.getAddress(), s.getType(), s.getInstanceId(),
++                    new ParcelUuid(s.getUuid()), c.getInstanceId(), new ParcelUuid(c.getUuid()),
++                    new ParcelUuid(d.getUuid()), c.getWriteType(), 0, d.getValue());
++        } catch (RemoteException e) {
++            return end(false);
++        }
++        return true;
++    }
++
++    public boolean setCharacteristicNotification(BluetoothGattCharacteristic c, boolean enable) {
++        if (c == null || c.getService() == null || !ready()) return false;
++        BluetoothGattService s = c.getService();
++        try {
++            mService.registerForNotification(mClientIf, mDevice.getAddress(), s.getType(), s.getInstanceId(),
++                    new ParcelUuid(s.getUuid()), c.getInstanceId(), new ParcelUuid(c.getUuid()), enable);
++        } catch (RemoteException e) {
++            return false;
++        }
++        return true;
++    }
++
++    public boolean beginReliableWrite() {
++        if (!ready()) return false;
++        try {
++            mService.beginReliableWrite(mClientIf, mDevice.getAddress());
++        } catch (RemoteException e) {
++            return false;
++        }
++        return true;
++    }
++
++    public boolean executeReliableWrite() {
++        if (!begin()) return false;
++        try {
++            mService.endReliableWrite(mClientIf, mDevice.getAddress(), true);
++        } catch (RemoteException e) {
++            return end(false);
++        }
++        return true;
++    }
++
++    public void abortReliableWrite() {
++        if (!ready()) return;
++        try {
++            mService.endReliableWrite(mClientIf, mDevice.getAddress(), false);
++        } catch (RemoteException e) {
++        }
++    }
++
++    public void abortReliableWrite(BluetoothDevice device) {
++        abortReliableWrite();
++    }
++
++    public boolean readRemoteRssi() {
++        if (!ready()) return false;
++        try {
++            mService.readRemoteRssi(mClientIf, mDevice.getAddress());
++        } catch (RemoteException e) {
++            return false;
++        }
++        return true;
++    }
++
++    public boolean requestConnectionPriority(int connectionPriority) { return false; }
++    public boolean requestMtu(int mtu) { return false; }
++    public void readPhy() { }
++    public void setPreferredPhy(int txPhy, int rxPhy, int phyOptions) { }
++
++    public int getConnectionState(BluetoothDevice device) { return 0; }
++    public List<BluetoothDevice> getConnectedDevices() { return Collections.emptyList(); }
++    public List<BluetoothDevice> getDevicesMatchingConnectionStates(int[] states) { return Collections.emptyList(); }
++
++    private synchronized boolean ready() {
++        return !mClosed && mClientIf != 0;
++    }
++
++    private synchronized boolean begin() {
++        if (!ready() || mBusy) return false;
++        mBusy = true;
++        return true;
++    }
++
++    private synchronized boolean end(boolean result) {
++        mBusy = false;
++        return result;
++    }
++
++    private void deliver(Runnable r) {
++        if (mHandler != null) mHandler.post(r);
++        else r.run();
++    }
++
++    private BluetoothGattService findService(int type, int instanceId, ParcelUuid uuid) {
++        for (BluetoothGattService s : mServices) {
++            if (s.getType() == type && s.getInstanceId() == instanceId && s.getUuid().equals(uuid.getUuid())) {
++                return s;
++            }
++        }
++        return null;
++    }
++
++    private BluetoothGattCharacteristic findCharacteristic(int type, int srvcInstanceId, ParcelUuid srvcUuid,
++            int instanceId, ParcelUuid uuid) {
++        BluetoothGattService s = findService(type, srvcInstanceId, srvcUuid);
++        if (s == null) return null;
++        for (BluetoothGattCharacteristic c : s.getCharacteristics()) {
++            if (c.getInstanceId() == instanceId && c.getUuid().equals(uuid.getUuid())) return c;
++        }
++        return null;
++    }
++
++    private final IBluetoothGattCallback.Stub mBinderCallback = new IBluetoothGattCallback.Stub() {
++        public void onClientRegistered(int status, int clientIf) {
++            synchronized (BluetoothGatt.this) {
++                mClientIf = clientIf;
++                if (mClosed) {
++                    close();
++                    return;
++                }
++                if (status == GATT_SUCCESS) {
++                    try {
++                        mService.clientConnect(clientIf, mDevice.getAddress(), !mAutoConnect);
++                        return;
++                    } catch (RemoteException e) {
++                    }
++                }
++            }
++            onClientConnectionState(GATT_FAILURE, clientIf, false, mDevice.getAddress());
++        }
++
++        public void onClientConnectionState(final int status, int clientIf, boolean connected, String address) {
++            if (!address.equals(mDevice.getAddress())) return;
++            // the service says "connected" for a failed open too
++            final int newState = connected && status == GATT_SUCCESS ? STATE_CONNECTED : STATE_DISCONNECTED;
++            if (newState == STATE_DISCONNECTED) end(false);
++            deliver(new Runnable() { public void run() {
++                mCallback.onConnectionStateChange(BluetoothGatt.this, status, newState);
++            } });
++        }
++
++        public void onScanResult(String address, int rssi, byte[] advData) { }
++
++        public void onGetService(String address, int srvcType, int srvcInstId, ParcelUuid srvcUuid) {
++            mServices.add(new BluetoothGattService(mDevice, srvcUuid.getUuid(), srvcInstId, srvcType));
++        }
++
++        public void onGetIncludedService(String address, int srvcType, int srvcInstId, ParcelUuid srvcUuid,
++                int inclSrvcType, int inclSrvcInstId, ParcelUuid inclSrvcUuid) {
++            BluetoothGattService s = findService(srvcType, srvcInstId, srvcUuid);
++            BluetoothGattService included = findService(inclSrvcType, inclSrvcInstId, inclSrvcUuid);
++            if (s != null && included != null) s.addIncludedService(included);
++        }
++
++        public void onGetCharacteristic(String address, int srvcType, int srvcInstId, ParcelUuid srvcUuid,
++                int charInstId, ParcelUuid charUuid, int charProps) {
++            BluetoothGattService s = findService(srvcType, srvcInstId, srvcUuid);
++            if (s != null) {
++                s.addCharacteristic(new BluetoothGattCharacteristic(s, charUuid.getUuid(), charInstId, charProps, 0));
++            }
++        }
++
++        public void onGetDescriptor(String address, int srvcType, int srvcInstId, ParcelUuid srvcUuid,
++                int charInstId, ParcelUuid charUuid, ParcelUuid descrUuid) {
++            BluetoothGattCharacteristic c = findCharacteristic(srvcType, srvcInstId, srvcUuid, charInstId, charUuid);
++            if (c != null) c.addDescriptor(new BluetoothGattDescriptor(c, descrUuid.getUuid(), 0, 0));
++        }
++
++        public void onSearchComplete(String address, final int status) {
++            end(false);
++            deliver(new Runnable() { public void run() {
++                mCallback.onServicesDiscovered(BluetoothGatt.this, status);
++            } });
++        }
++
++        public void onCharacteristicRead(String address, final int status, int srvcType, int srvcInstId,
++                ParcelUuid srvcUuid, int charInstId, ParcelUuid charUuid, final byte[] value) {
++            final BluetoothGattCharacteristic c =
++                    findCharacteristic(srvcType, srvcInstId, srvcUuid, charInstId, charUuid);
++            end(false);
++            if (c == null) return;
++            deliver(new Runnable() { public void run() {
++                if (status == GATT_SUCCESS) c.setValue(value);
++                mCallback.onCharacteristicRead(BluetoothGatt.this, c, status);
++            } });
++        }
++
++        public void onCharacteristicWrite(String address, final int status, int srvcType, int srvcInstId,
++                ParcelUuid srvcUuid, int charInstId, ParcelUuid charUuid) {
++            final BluetoothGattCharacteristic c =
++                    findCharacteristic(srvcType, srvcInstId, srvcUuid, charInstId, charUuid);
++            end(false);
++            if (c == null) return;
++            deliver(new Runnable() { public void run() {
++                mCallback.onCharacteristicWrite(BluetoothGatt.this, c, status);
++            } });
++        }
++
++        public void onExecuteWrite(String address, final int status) {
++            end(false);
++            deliver(new Runnable() { public void run() {
++                mCallback.onReliableWriteCompleted(BluetoothGatt.this, status);
++            } });
++        }
++
++        public void onDescriptorRead(String address, final int status, int srvcType, int srvcInstId,
++                ParcelUuid srvcUuid, int charInstId, ParcelUuid charUuid, final ParcelUuid descrUuid,
++                final byte[] value) {
++            BluetoothGattCharacteristic c =
++                    findCharacteristic(srvcType, srvcInstId, srvcUuid, charInstId, charUuid);
++            final BluetoothGattDescriptor d = c == null ? null : c.getDescriptor(descrUuid.getUuid());
++            end(false);
++            if (d == null) return;
++            deliver(new Runnable() { public void run() {
++                if (status == GATT_SUCCESS) d.setValue(value);
++                mCallback.onDescriptorRead(BluetoothGatt.this, d, status);
++            } });
++        }
++
++        public void onDescriptorWrite(String address, final int status, int srvcType, int srvcInstId,
++                ParcelUuid srvcUuid, int charInstId, ParcelUuid charUuid, ParcelUuid descrUuid) {
++            BluetoothGattCharacteristic c =
++                    findCharacteristic(srvcType, srvcInstId, srvcUuid, charInstId, charUuid);
++            final BluetoothGattDescriptor d = c == null ? null : c.getDescriptor(descrUuid.getUuid());
++            end(false);
++            if (d == null) return;
++            deliver(new Runnable() { public void run() {
++                mCallback.onDescriptorWrite(BluetoothGatt.this, d, status);
++            } });
++        }
++
++        public void onNotify(String address, int srvcType, int srvcInstId, ParcelUuid srvcUuid,
++                int charInstId, ParcelUuid charUuid, final byte[] value) {
++            final BluetoothGattCharacteristic c =
++                    findCharacteristic(srvcType, srvcInstId, srvcUuid, charInstId, charUuid);
++            if (c == null) return;
++            deliver(new Runnable() { public void run() {
++                c.setValue(value);
++                mCallback.onCharacteristicChanged(BluetoothGatt.this, c);
++            } });
++        }
++
++        public void onReadRemoteRssi(String address, final int rssi, final int status) {
++            deliver(new Runnable() { public void run() {
++                mCallback.onReadRemoteRssi(BluetoothGatt.this, rssi, status);
++            } });
++        }
++    };
+ }
+diff --git a/core/java/android/bluetooth/BluetoothGattProxy.java b/core/java/android/bluetooth/BluetoothGattProxy.java
+new file mode 100644
+index 00000000..3426baec
+--- /dev/null
++++ b/core/java/android/bluetooth/BluetoothGattProxy.java
+@@ -0,0 +1,112 @@
++/*
++ * Copyright (C) 2013 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.bluetooth;
++
++import android.app.AppGlobals;
++import android.app.Application;
++import android.content.ComponentName;
++import android.content.Intent;
++import android.content.ServiceConnection;
++import android.os.IBinder;
++import android.os.RemoteException;
++import android.util.Log;
++
++import java.util.ArrayList;
++
++/**
++ * jbr: this process's connection to GattService in the Bluetooth app. Android 4.3 gets the binder
++ * from the system server; binding it here leaves BluetoothManagerService untouched.
++ * @hide
++ */
++public final class BluetoothGattProxy {
++    private static final String TAG = "BluetoothGattProxy";
++
++    /** A call on the service, run when it is bound. @hide */
++    public interface Action {
++        void run(IBluetoothGatt gatt) throws RemoteException;
++    }
++
++    private static final ArrayList<Action> sPending = new ArrayList<Action>();
++    private static IBluetoothGatt sService;
++    private static boolean sBound;
++
++    /** TRUE where the device config declares LE; everything LE answers as before elsewhere. @hide */
++    public static boolean isLeSupported() {
++        try {
++            return AppGlobals.getPackageManager().hasSystemFeature("android.hardware.bluetooth_le");
++        } catch (RemoteException e) {
++            return false;
++        }
++    }
++
++    /** LE supported, Bluetooth on and a process that can bind services. @hide */
++    public static boolean isUsable() {
++        if (!isLeSupported() || AppGlobals.getInitialApplication() == null) return false;
++        BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
++        return adapter != null && adapter.isEnabled();
++    }
++
++    /** @hide */
++    public static void call(Action action) {
++        IBluetoothGatt service;
++        synchronized (sPending) {
++            service = sService;
++            if (service == null) {
++                sPending.add(action);
++                if (!sBound) {
++                    Application app = AppGlobals.getInitialApplication();
++                    sBound = app != null && app.bindService(
++                            new Intent(IBluetoothGatt.class.getName()), sConnection, 0);
++                    if (!sBound) Log.e(TAG, "Cannot bind GattService");
++                }
++                return;
++            }
++        }
++        run(service, action);
++    }
++
++    private static void run(IBluetoothGatt service, Action action) {
++        try {
++            action.run(service);
++        } catch (RemoteException e) {
++            Log.e(TAG, "GattService call failed", e);
++        }
++    }
++
++    private static final ServiceConnection sConnection = new ServiceConnection() {
++        public void onServiceConnected(ComponentName name, IBinder binder) {
++            IBluetoothGatt service = IBluetoothGatt.Stub.asInterface(binder);
++            ArrayList<Action> pending;
++            synchronized (sPending) {
++                sService = service;
++                pending = new ArrayList<Action>(sPending);
++                sPending.clear();
++            }
++            for (Action action : pending) run(service, action);
++        }
++
++        public void onServiceDisconnected(ComponentName name) {
++            // Bluetooth off destroys GattService, and the system forgets a binding without AUTO_CREATE:
++            // drop it, so that the next call binds again
++            synchronized (sPending) {
++                sService = null;
++                sBound = false;
++                AppGlobals.getInitialApplication().unbindService(this);
++            }
++        }
++    };
++}
+diff --git a/core/java/android/bluetooth/IBluetoothGatt.aidl b/core/java/android/bluetooth/IBluetoothGatt.aidl
+new file mode 100644
+index 00000000..cd91cf47
+--- /dev/null
++++ b/core/java/android/bluetooth/IBluetoothGatt.aidl
+@@ -0,0 +1,64 @@
++/*
++ * Copyright (C) 2013 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.bluetooth;
++
++import android.bluetooth.BluetoothDevice;
++import android.os.ParcelUuid;
++
++import android.bluetooth.IBluetoothGattCallback;
++
++/**
++ * API for interacting with BLE / GATT (jbr: Android 4.3 without the server)
++ * @hide
++ */
++interface IBluetoothGatt {
++    List<BluetoothDevice> getDevicesMatchingConnectionStates(in int[] states);
++
++    void startScan(in int appIf);
++    void stopScan(in int appIf);
++
++    void registerClient(in ParcelUuid appId, in IBluetoothGattCallback callback);
++    void unregisterClient(in int clientIf);
++    void clientConnect(in int clientIf, in String address, in boolean isDirect);
++    void clientDisconnect(in int clientIf, in String address);
++    void refreshDevice(in int clientIf, in String address);
++    void discoverServices(in int clientIf, in String address);
++    void readCharacteristic(in int clientIf, in String address, in int srvcType,
++                            in int srvcInstanceId, in ParcelUuid srvcId,
++                            in int charInstanceId, in ParcelUuid charId,
++                            in int authReq);
++    void writeCharacteristic(in int clientIf, in String address, in int srvcType,
++                            in int srvcInstanceId, in ParcelUuid srvcId,
++                            in int charInstanceId, in ParcelUuid charId,
++                            in int writeType, in int authReq, in byte[] value);
++    void readDescriptor(in int clientIf, in String address, in int srvcType,
++                            in int srvcInstanceId, in ParcelUuid srvcId,
++                            in int charInstanceId, in ParcelUuid charId,
++                            in ParcelUuid descrUuid, in int authReq);
++    void writeDescriptor(in int clientIf, in String address, in int srvcType,
++                            in int srvcInstanceId, in ParcelUuid srvcId,
++                            in int charInstanceId, in ParcelUuid charId,
++                            in ParcelUuid descrId, in int writeType,
++                            in int authReq, in byte[] value);
++    void registerForNotification(in int clientIf, in String address, in int srvcType,
++                            in int srvcInstanceId, in ParcelUuid srvcId,
++                            in int charInstanceId, in ParcelUuid charId,
++                            in boolean enable);
++    void beginReliableWrite(in int clientIf, in String address);
++    void endReliableWrite(in int clientIf, in String address, in boolean execute);
++    void readRemoteRssi(in int clientIf, in String address);
++}
+diff --git a/core/java/android/bluetooth/IBluetoothGattCallback.aidl b/core/java/android/bluetooth/IBluetoothGattCallback.aidl
+new file mode 100644
+index 00000000..fc521726
+--- /dev/null
++++ b/core/java/android/bluetooth/IBluetoothGattCallback.aidl
+@@ -0,0 +1,65 @@
++/*
++ * Copyright (C) 2013 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package android.bluetooth;
++
++import android.os.ParcelUuid;
++
++
++/**
++ * Callback definitions for interacting with BLE / GATT
++ * @hide
++ */
++interface IBluetoothGattCallback {
++    void onClientRegistered(in int status, in int clientIf);
++    void onClientConnectionState(in int status, in int clientIf,
++                                 in boolean connected, in String address);
++    void onScanResult(in String address, in int rssi, in byte[] advData);
++    void onGetService(in String address, in int srvcType, in int srvcInstId,
++                      in ParcelUuid srvcUuid);
++    void onGetIncludedService(in String address, in int srvcType, in int srvcInstId,
++                              in ParcelUuid srvcUuid, in int inclSrvcType,
++                              in int inclSrvcInstId, in ParcelUuid inclSrvcUuid);
++    void onGetCharacteristic(in String address, in int srvcType,
++                             in int srvcInstId, in ParcelUuid srvcUuid,
++                             in int charInstId, in ParcelUuid charUuid,
++                             in int charProps);
++    void onGetDescriptor(in String address, in int srvcType,
++                             in int srvcInstId, in ParcelUuid srvcUuid,
++                             in int charInstId, in ParcelUuid charUuid,
++                             in ParcelUuid descrUuid);
++    void onSearchComplete(in String address, in int status);
++    void onCharacteristicRead(in String address, in int status, in int srvcType,
++                             in int srvcInstId, in ParcelUuid srvcUuid,
++                             in int charInstId, in ParcelUuid charUuid,
++                             in byte[] value);
++    void onCharacteristicWrite(in String address, in int status, in int srvcType,
++                             in int srvcInstId, in ParcelUuid srvcUuid,
++                             in int charInstId, in ParcelUuid charUuid);
++    void onExecuteWrite(in String address, in int status);
++    void onDescriptorRead(in String address, in int status, in int srvcType,
++                             in int srvcInstId, in ParcelUuid srvcUuid,
++                             in int charInstId, in ParcelUuid charUuid,
++                             in ParcelUuid descrUuid, in byte[] value);
++    void onDescriptorWrite(in String address, in int status, in int srvcType,
++                             in int srvcInstId, in ParcelUuid srvcUuid,
++                             in int charInstId, in ParcelUuid charUuid,
++                             in ParcelUuid descrUuid);
++    void onNotify(in String address, in int srvcType,
++                             in int srvcInstId, in ParcelUuid srvcUuid,
++                             in int charInstId, in ParcelUuid charUuid,
++                             in byte[] value);
++    void onReadRemoteRssi(in String address, in int rssi, in int status);
++}
+diff --git a/core/java/android/bluetooth/le/BluetoothLeScanner.java b/core/java/android/bluetooth/le/BluetoothLeScanner.java
+index e82c5901..85918e28 100644
+--- a/core/java/android/bluetooth/le/BluetoothLeScanner.java
++++ b/core/java/android/bluetooth/le/BluetoothLeScanner.java
+@@ -1,10 +1,39 @@
+-/* jbr [compat API 21] PLACEHOLDER: this tree\'s Bluedroid is built without BLE/GATT (BLE_INCLUDED / BTA_GATT_INCLUDED = FALSE, no btif gatt, no GattService), so there is nothing to scan with yet.
+- * The scanner object exists (apps assert getBluetoothLeScanner() != null) and reports SCAN_FAILED_FEATURE_UNSUPPORTED until the LE stack is backported (docs/HANDOFF.md backlog "BLE stack").
+- * When the stack exists, startScan()/stopScan() must delegate to it on devices that declare android.hardware.bluetooth_le; this class is then the only place to change. */
++/*
++ * Copyright (C) 2014 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
+ package android.bluetooth.le;
+ 
++import android.bluetooth.BluetoothAdapter;
++import android.bluetooth.BluetoothGattProxy;
++import android.bluetooth.IBluetoothGatt;
++import android.bluetooth.IBluetoothGattCallback;
++import android.os.Handler;
++import android.os.Looper;
++import android.os.ParcelUuid;
++import android.os.RemoteException;
++import android.os.SystemClock;
++
++import java.util.HashMap;
++import java.util.List;
++import java.util.UUID;
++
+ /**
+- * jbr [compat]: LE scanner that always reports "feature unsupported".
++ * jbr [compat API 21]: LE scan over GattService. Filters are applied here; ScanSettings (mode,
++ * report delay, callback type) are ignored: every advertisement is reported at once.
++ * Without LE the scanner reports "feature unsupported" as before.
+  * @hide
+  */
+ public final class BluetoothLeScanner {
+@@ -12,15 +41,139 @@ public final class BluetoothLeScanner {
+     public static final String EXTRA_ERROR_CODE = "android.bluetooth.le.extra.ERROR_CODE";
+     public static final String EXTRA_LIST_SCAN_RESULT = "android.bluetooth.le.extra.LIST_SCAN_RESULT";
+ 
+-    private static void fail(final ScanCallback cb) {
++    // static: every getBluetoothLeScanner() call returns a new object
++    private static final HashMap<ScanCallback, Client> sClients = new HashMap<ScanCallback, Client>();
++
++    private static void fail(final ScanCallback cb, final int error) {
+         if (cb == null) return;
+-        new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() { public void run() { cb.onScanFailed(ScanCallback.SCAN_FAILED_FEATURE_UNSUPPORTED); } });
++        new Handler(Looper.getMainLooper()).post(new Runnable() { public void run() { cb.onScanFailed(error); } });
+     }
+ 
+     public void flushPendingScanResults(ScanCallback callback) { }
+-    public void startScan(ScanCallback callback) { fail(callback); }
+-    public void startScan(java.util.List<ScanFilter> filters, ScanSettings settings, ScanCallback callback) { fail(callback); }
+-    public int startScan(java.util.List<ScanFilter> filters, ScanSettings settings, android.app.PendingIntent callbackIntent) { return ScanCallback.SCAN_FAILED_FEATURE_UNSUPPORTED; }
+-    public void stopScan(ScanCallback callback) { }
++
++    public void startScan(ScanCallback callback) { startScan(null, null, callback); }
++
++    public void startScan(List<ScanFilter> filters, ScanSettings settings, ScanCallback callback) {
++        if (!BluetoothGattProxy.isLeSupported()) {
++            fail(callback, ScanCallback.SCAN_FAILED_FEATURE_UNSUPPORTED);
++            return;
++        }
++        if (callback == null) return;
++        if (!BluetoothGattProxy.isUsable()) {
++            fail(callback, ScanCallback.SCAN_FAILED_INTERNAL_ERROR);
++            return;
++        }
++        final Client client;
++        synchronized (sClients) {
++            if (sClients.containsKey(callback)) {
++                fail(callback, ScanCallback.SCAN_FAILED_ALREADY_STARTED);
++                return;
++            }
++            client = new Client(filters, callback);
++            sClients.put(callback, client);
++        }
++        BluetoothGattProxy.call(new BluetoothGattProxy.Action() {
++            public void run(IBluetoothGatt gatt) throws RemoteException {
++                if (!client.mStopped) gatt.registerClient(new ParcelUuid(UUID.randomUUID()), client);
++            }
++        });
++    }
++
++    public int startScan(List<ScanFilter> filters, ScanSettings settings, android.app.PendingIntent callbackIntent) {
++        return ScanCallback.SCAN_FAILED_FEATURE_UNSUPPORTED;
++    }
++
++    public void stopScan(ScanCallback callback) {
++        final Client client;
++        synchronized (sClients) {
++            client = sClients.remove(callback);
++        }
++        if (client == null) return;
++        client.mStopped = true;
++        BluetoothGattProxy.call(new BluetoothGattProxy.Action() {
++            public void run(IBluetoothGatt gatt) throws RemoteException {
++                client.release(gatt);
++            }
++        });
++    }
++
+     public void stopScan(android.app.PendingIntent callbackIntent) { }
++
++    private static final class Client extends IBluetoothGattCallback.Stub {
++        private final List<ScanFilter> mFilters;
++        private final ScanCallback mCallback;
++        private final Handler mHandler = new Handler(Looper.getMainLooper());
++        private int mClientIf;
++        volatile boolean mStopped;
++
++        Client(List<ScanFilter> filters, ScanCallback callback) {
++            mFilters = filters;
++            mCallback = callback;
++        }
++
++        synchronized void release(IBluetoothGatt gatt) throws RemoteException {
++            if (mClientIf == 0) return;    // not registered yet: onClientRegistered() releases
++            gatt.stopScan(mClientIf);
++            gatt.unregisterClient(mClientIf);
++            mClientIf = 0;
++        }
++
++        public void onClientRegistered(final int status, final int clientIf) {
++            if (status != 0) {
++                synchronized (sClients) {
++                    sClients.remove(mCallback);
++                }
++                fail(mCallback, ScanCallback.SCAN_FAILED_APPLICATION_REGISTRATION_FAILED);
++                return;
++            }
++            BluetoothGattProxy.call(new BluetoothGattProxy.Action() {
++                public void run(IBluetoothGatt gatt) throws RemoteException {
++                    synchronized (Client.this) {
++                        mClientIf = clientIf;
++                        if (mStopped) release(gatt);
++                        else gatt.startScan(clientIf);
++                    }
++                }
++            });
++        }
++
++        public void onScanResult(String address, int rssi, byte[] advData) {
++            BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
++            if (mStopped || adapter == null) return;
++            final ScanResult result = new ScanResult(adapter.getRemoteDevice(address),
++                    ScanRecord.parseFromBytes(advData), rssi, SystemClock.elapsedRealtimeNanos());
++            if (mFilters != null && !mFilters.isEmpty()) {
++                boolean match = false;
++                for (ScanFilter filter : mFilters) match |= filter.matches(result);
++                if (!match) return;
++            }
++            mHandler.post(new Runnable() {
++                public void run() {
++                    if (!mStopped) mCallback.onScanResult(ScanSettings.CALLBACK_TYPE_ALL_MATCHES, result);
++                }
++            });
++        }
++
++        public void onClientConnectionState(int status, int clientIf, boolean connected, String address) { }
++        public void onGetService(String address, int srvcType, int srvcInstId, ParcelUuid srvcUuid) { }
++        public void onGetIncludedService(String address, int srvcType, int srvcInstId, ParcelUuid srvcUuid,
++                int inclSrvcType, int inclSrvcInstId, ParcelUuid inclSrvcUuid) { }
++        public void onGetCharacteristic(String address, int srvcType, int srvcInstId, ParcelUuid srvcUuid,
++                int charInstId, ParcelUuid charUuid, int charProps) { }
++        public void onGetDescriptor(String address, int srvcType, int srvcInstId, ParcelUuid srvcUuid,
++                int charInstId, ParcelUuid charUuid, ParcelUuid descrUuid) { }
++        public void onSearchComplete(String address, int status) { }
++        public void onCharacteristicRead(String address, int status, int srvcType, int srvcInstId,
++                ParcelUuid srvcUuid, int charInstId, ParcelUuid charUuid, byte[] value) { }
++        public void onCharacteristicWrite(String address, int status, int srvcType, int srvcInstId,
++                ParcelUuid srvcUuid, int charInstId, ParcelUuid charUuid) { }
++        public void onExecuteWrite(String address, int status) { }
++        public void onDescriptorRead(String address, int status, int srvcType, int srvcInstId,
++                ParcelUuid srvcUuid, int charInstId, ParcelUuid charUuid, ParcelUuid descrUuid, byte[] value) { }
++        public void onDescriptorWrite(String address, int status, int srvcType, int srvcInstId,
++                ParcelUuid srvcUuid, int charInstId, ParcelUuid charUuid, ParcelUuid descrUuid) { }
++        public void onNotify(String address, int srvcType, int srvcInstId, ParcelUuid srvcUuid,
++                int charInstId, ParcelUuid charUuid, byte[] value) { }
++        public void onReadRemoteRssi(String address, int rssi, int status) { }
++    }
+ }
+-- 
+2.56.1
+

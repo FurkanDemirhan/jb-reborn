@@ -1,0 +1,1912 @@
+From 811496f8d929b38a14a85fb06a271c23af6ab082 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 24 Dec 2026 16:36:17 +0300
+Subject: [PATCH] jbr: VP9, HEVC, Opus encoder (AC191); languages, classifier,
+ colours, printing (AC195)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ic3f74224c9c4e6b382e9d8d04c97f37121ed1ecb
+---
+ core/java/android/app/ActivityThread.java     |   2 +
+ core/java/android/app/ContextImpl.java        |   2 +-
+ .../android/content/res/AssetManager.java     |   3 +
+ .../android/content/res/Configuration.java    |  26 ++
+ core/java/android/content/res/Resources.java  |  35 ++-
+ core/java/android/os/LocaleList.java          |  51 +++-
+ core/java/android/print/PrintJob.java         |  19 +-
+ core/java/android/print/PrintJobInfo.java     |  20 ++
+ .../print/PrinterCapabilitiesInfo.java        |  31 +++
+ .../printservice/JbrPrintProtocol.java        |  38 +++
+ .../android/printservice/PrintDocument.java   |  45 +++-
+ core/java/android/printservice/PrintJob.java  | 154 ++++++++++--
+ .../android/printservice/PrintService.java    | 137 ++++++++++-
+ .../printservice/PrinterDiscoverySession.java | 119 +++++++--
+ .../textclassifier/JbrTextClassifier.java     | 232 ++++++++++++++++++
+ .../TextClassificationManager.java            |  14 +-
+ core/java/android/widget/Editor.java          |  69 ++++++
+ core/java/android/widget/TextView.java        |   8 +-
+ .../android/internal/app/LocalePicker.java    |  20 +-
+ core/jni/android_util_AssetManager.cpp        |  29 +++
+ core/res/AndroidManifest.xml                  |   4 +
+ core/res/res/values/strings.xml               |   4 +
+ core/res/res/values/symbols.xml               |   3 +
+ include/androidfw/AssetManager.h              |   1 +
+ include/androidfw/ResourceTypes.h             |   1 +
+ jbr-compat-classes.list                       |   5 +
+ libs/androidfw/AssetManager.cpp               |  10 +
+ libs/androidfw/ResourceTypes.cpp              |  26 ++
+ media/java/android/media/MediaCodecInfo.java  |  38 ++-
+ .../src/com/android/systemui/JbrSchedule.java |   7 +-
+ .../policy/impl/PhoneWindowManager.java       |  42 +++-
+ .../server/am/ActivityManagerService.java     |  18 ++
+ 32 files changed, 1123 insertions(+), 90 deletions(-)
+ create mode 100644 core/java/android/printservice/JbrPrintProtocol.java
+ create mode 100644 core/java/android/view/textclassifier/JbrTextClassifier.java
+
+diff --git a/core/java/android/app/ActivityThread.java b/core/java/android/app/ActivityThread.java
+index 562f7263..e6102b49 100644
+--- a/core/java/android/app/ActivityThread.java
++++ b/core/java/android/app/ActivityThread.java
+@@ -3901,6 +3901,7 @@ public final class ActivityThread {
+         // set it for java, this also affects newly created Resources
+         if (config.locale != null) {
+             Locale.setDefault(config.locale);
++            android.os.LocaleList.setSystemList(config.getLocales()); // jbr [AC195]
+         }
+ 
+         Resources.updateSystemConfiguration(config, defaultDisplayMetrics, compat);
+@@ -4327,6 +4328,7 @@ public final class ActivityThread {
+          * Initialize the default locale in this process for the reasons we set the time zone.
+          */
+         Locale.setDefault(data.config.locale);
++        android.os.LocaleList.setSystemList(data.config.getLocales()); // jbr [AC195]
+ 
+         /*
+          * Update the system configuration since its preloaded and might not
+diff --git a/core/java/android/app/ContextImpl.java b/core/java/android/app/ContextImpl.java
+index ed8bbff6..de9ea3f9 100644
+--- a/core/java/android/app/ContextImpl.java
++++ b/core/java/android/app/ContextImpl.java
+@@ -567,7 +567,7 @@ class ContextImpl extends Context {
+         registerService("captioning", new ServiceFetcher() {
+                 public Object createService(ContextImpl ctx) { return new android.view.accessibility.CaptioningManager(ctx.getOuterContext()); }});   // jbr: reads Settings.Secure
+         registerService("textclassification", new ServiceFetcher() {
+-                public Object createService(ContextImpl ctx) { return new android.view.textclassifier.TextClassificationManager(); }});
++                public Object createService(ContextImpl ctx) { return new android.view.textclassifier.TextClassificationManager(ctx); }});
+         registerService(USAGE_STATS_SERVICE, new ServiceFetcher() {
+                 public Object createService(ContextImpl ctx) { return new android.app.usage.UsageStatsManager(); }});
+         registerService(NETWORK_STATS_SERVICE, new ServiceFetcher() {
+diff --git a/core/java/android/content/res/AssetManager.java b/core/java/android/content/res/AssetManager.java
+index 95cf6e13..42ebddbc 100644
+--- a/core/java/android/content/res/AssetManager.java
++++ b/core/java/android/content/res/AssetManager.java
+@@ -647,6 +647,9 @@ public final class AssetManager {
+      */
+     public native final String[] getLocales();
+ 
++    /** {@hide} jbr [AC195]: {@link #getLocales} without the framework's own resources. */
++    public native final String[] getNonSystemLocales();
++
+     /**
+      * Change the configuation used when retrieving resources.  Not for use by
+      * applications.
+diff --git a/core/java/android/content/res/Configuration.java b/core/java/android/content/res/Configuration.java
+index ab389fb3..3f280a06 100644
+--- a/core/java/android/content/res/Configuration.java
++++ b/core/java/android/content/res/Configuration.java
+@@ -730,6 +730,7 @@ public final class Configuration implements Parcelable, Comparable<Configuration
+         fontScale = 1;
+         mcc = mnc = 0;
+         locale = null;
++        mLocaleList = null;
+         userSetLocale = false;
+         touchscreen = TOUCHSCREEN_UNDEFINED;
+         keyboard = KEYBOARD_UNDEFINED;
+@@ -762,6 +763,7 @@ public final class Configuration implements Parcelable, Comparable<Configuration
+      */
+     public int updateFrom(Configuration delta) {
+         int changed = 0;
++        final android.os.LocaleList oldLocales = extraLocales();
+         if (delta.fontScale > 0 && fontScale != delta.fontScale) {
+             changed |= ActivityInfo.CONFIG_FONT_SCALE;
+             fontScale = delta.fontScale;
+@@ -785,6 +787,17 @@ public final class Configuration implements Parcelable, Comparable<Configuration
+             // 2 most significant bits in screenLayout).
+             setLayoutDirection(locale);
+         }
++        // jbr [AC195]: the language list travels with the locale; a changed list is a locale change too
++        if (delta.locale != null) {
++            if (delta.mLocaleList != null && delta.locale.equals(delta.mLocaleList.get(0))) {
++                mLocaleList = delta.mLocaleList;
++            } else if ((changed & ActivityInfo.CONFIG_LOCALE) != 0) {
++                mLocaleList = null;
++            }
++            if (!libcore.util.Objects.equal(oldLocales, extraLocales())) {
++                changed |= ActivityInfo.CONFIG_LOCALE;
++            }
++        }
+         if (delta.userSetLocale && (!userSetLocale || ((changed & ActivityInfo.CONFIG_LOCALE) != 0)))
+         {
+             userSetLocale = true;
+@@ -929,6 +942,9 @@ public final class Configuration implements Parcelable, Comparable<Configuration
+                 && (locale == null || !locale.equals(delta.locale))) {
+             changed |= ActivityInfo.CONFIG_LOCALE;
+             changed |= ActivityInfo.CONFIG_LAYOUT_DIRECTION;
++        } else if (delta.locale != null && delta.mLocaleList != null
++                && !libcore.util.Objects.equal(extraLocales(), delta.extraLocales())) {
++            changed |= ActivityInfo.CONFIG_LOCALE; // jbr [AC195]
+         }
+         if (delta.touchscreen != TOUCHSCREEN_UNDEFINED
+                 && touchscreen != delta.touchscreen) {
+@@ -1073,6 +1089,9 @@ public final class Configuration implements Parcelable, Comparable<Configuration
+         dest.writeInt(compatScreenHeightDp);
+         dest.writeInt(compatSmallestScreenWidthDp);
+         dest.writeInt(seq);
++        // jbr [AC195]: appended; null unless a list was set
++        dest.writeString(mLocaleList != null && locale != null && locale.equals(mLocaleList.get(0))
++                ? mLocaleList.toLanguageTags() : null);
+     }
+ 
+     public void readFromParcel(Parcel source) {
+@@ -1101,6 +1120,8 @@ public final class Configuration implements Parcelable, Comparable<Configuration
+         compatScreenHeightDp = source.readInt();
+         compatSmallestScreenWidthDp = source.readInt();
+         seq = source.readInt();
++        String tags = source.readString(); // jbr [AC195]
++        mLocaleList = tags == null ? null : android.os.LocaleList.parseTags(tags);
+     }
+     
+     public static final Parcelable.Creator<Configuration> CREATOR
+@@ -1231,6 +1252,11 @@ public final class Configuration implements Parcelable, Comparable<Configuration
+         mLocaleList = locales;
+     }
+ 
++    /** jbr [AC195]: the list when it holds more than {@link #locale}, else null. */
++    private android.os.LocaleList extraLocales() {
++        return mLocaleList != null && mLocaleList.size() > 1 && mLocaleList.get(0).equals(locale) ? mLocaleList : null;
++    }
++
+     public void setLocale(Locale loc) {
+         locale = loc;
+         userSetLocale = true;
+diff --git a/core/java/android/content/res/Resources.java b/core/java/android/content/res/Resources.java
+index 2180d044..45c3a5ff 100755
+--- a/core/java/android/content/res/Resources.java
++++ b/core/java/android/content/res/Resources.java
+@@ -316,12 +316,20 @@ public class Resources {
+     private NativePluralRules getPluralRule() {
+         synchronized (mSync) {
+             if (mPluralRule == null) {
+-                mPluralRule = NativePluralRules.forLocale(mConfiguration.locale);
++                mPluralRule = NativePluralRules.forLocale(formatLocale());
+             }
+             return mPluralRule;
+         }
+     }
+ 
++    // jbr [AC195]: set only while the resources come from a language behind the first one
++    private Locale mFallbackLocale;
++
++    private Locale formatLocale() {
++        final Locale fallback = mFallbackLocale;
++        return fallback != null ? fallback : mConfiguration.locale;
++    }
++
+     private static int attrForQuantityCode(int quantityCode) {
+         switch (quantityCode) {
+             case NativePluralRules.ZERO: return 0x01000005;
+@@ -388,7 +396,7 @@ public class Resources {
+      */
+     public String getString(int id, Object... formatArgs) throws NotFoundException {
+         String raw = getString(id);
+-        return String.format(mConfiguration.locale, raw, formatArgs);
++        return String.format(formatLocale(), raw, formatArgs);
+     }
+ 
+     /**
+@@ -416,7 +424,7 @@ public class Resources {
+     public String getQuantityString(int id, int quantity, Object... formatArgs)
+             throws NotFoundException {
+         String raw = getQuantityText(id, quantity).toString();
+-        return String.format(mConfiguration.locale, raw, formatArgs);
++        return String.format(formatLocale(), raw, formatArgs);
+     }
+ 
+     /**
+@@ -1718,11 +1726,21 @@ public class Resources {
+             }
+             mMetrics.scaledDensity = mMetrics.density * mConfiguration.fontScale;
+ 
++            // jbr [AC195]: with several system languages, an app without the first gets the next it has (Android 7)
++            Locale resourceLocale = mConfiguration.locale;
++            mFallbackLocale = null;
++            if (resourceLocale != null && mConfiguration.getLocales().size() > 1) {
++                final Locale chosen = android.os.LocaleList.chooseForResources(
++                        mConfiguration.getLocales(), mAssets.getNonSystemLocales());
++                if (!chosen.equals(resourceLocale)) {
++                    mFallbackLocale = resourceLocale = chosen;
++                }
++            }
+             String locale = null;
+-            if (mConfiguration.locale != null) {
+-                locale = mConfiguration.locale.getLanguage();
+-                if (mConfiguration.locale.getCountry() != null) {
+-                    locale += "-" + mConfiguration.locale.getCountry();
++            if (resourceLocale != null) {
++                locale = resourceLocale.getLanguage();
++                if (resourceLocale.getCountry() != null) {
++                    locale += "-" + resourceLocale.getCountry();
+                 }
+             }
+             int width, height;
+@@ -1765,7 +1783,8 @@ public class Resources {
+         }
+         synchronized (mSync) {
+             if (mPluralRule != null) {
+-                mPluralRule = NativePluralRules.forLocale(config.locale);
++                mPluralRule = NativePluralRules.forLocale(
++                        mFallbackLocale != null ? mFallbackLocale : config.locale);
+             }
+         }
+     }
+diff --git a/core/java/android/os/LocaleList.java b/core/java/android/os/LocaleList.java
+index 45820c9c..82ded8db 100644
+--- a/core/java/android/os/LocaleList.java
++++ b/core/java/android/os/LocaleList.java
+@@ -10,6 +10,7 @@ public final class LocaleList implements Parcelable {
+     private static final Locale[] NONE = new Locale[0];
+     private static final LocaleList EMPTY = new LocaleList();
+     private static LocaleList sDefault;
++    private static LocaleList sSystem; // jbr [AC195]: the system's language list, null with one language
+     private final Locale[] mList;
+ 
+     public LocaleList(Locale... list) {
+@@ -81,12 +82,60 @@ public final class LocaleList implements Parcelable {
+     public static synchronized LocaleList getDefault() {
+         Locale l = Locale.getDefault();
+         if (sDefault == null || sDefault.isEmpty() || !sDefault.get(0).equals(l)) {
+-            sDefault = new LocaleList(l);
++            // jbr [AC195]: Android 10 puts a Locale.setDefault() first and keeps the system's languages behind it
++            sDefault = sSystem == null ? new LocaleList(l) : new LocaleList(l, sSystem);
+         }
+         return sDefault;
+     }
+ 
+     public static LocaleList getAdjustedDefault() { return getDefault(); }
++
++    /** @hide jbr [AC195]: called by ActivityThread with the list of the system configuration. */
++    public static synchronized void setSystemList(LocaleList locales) {
++        sSystem = locales != null && locales.size() > 1 ? locales : null;
++        sDefault = null;
++    }
++
++    /** @hide jbr [AC195]: stored or parcelled tags; bad and repeated entries are dropped, never throws. */
++    public static LocaleList parseTags(String tags) {
++        if (tags == null || tags.length() == 0 || tags.length() > 1024) return EMPTY;
++        java.util.ArrayList<Locale> out = new java.util.ArrayList<Locale>();
++        for (String tag : tags.split(",")) {
++            Locale l = Locale.forLanguageTag(tag);
++            if (l.getLanguage().length() > 0 && !out.contains(l)) out.add(l);
++        }
++        return new LocaleList(out.toArray(new Locale[out.size()]));
++    }
++
++    /**
++     * @hide jbr [AC195]: the language the resources of an app are taken from: the first of {@code prefs} the app
++     * ({@code supported}: "ll_CC", "ll" or "" for the default resources) has. Default resources count as English.
++     */
++    public static Locale chooseForResources(LocaleList prefs, String[] supported) {
++        Locale first = prefs.get(0);
++        if (prefs.size() < 2 || supported == null) return first;
++        boolean translated = false;
++        for (String s : supported) translated |= s.length() >= 2;
++        if (!translated) return first; // nothing to choose from: the framework's strings stay in the first language
++        for (Locale p : prefs.mList) {
++            String lang = p.getLanguage();
++            String otherCountry = null;
++            for (String s : supported) {
++                if (s.length() < 2 || !s.startsWith(lang) || (s.length() > 2 && s.charAt(2) != '_' && s.charAt(2) != '-')) continue;
++                String country = s.length() >= 5 ? s.substring(3, 5) : "";
++                if (country.length() == 0 || country.equals(p.getCountry())) return p;
++                if (lang.equals("zh") && isTraditional(country) != isTraditional(p.getCountry())) continue;
++                if (otherCountry == null) otherCountry = country;
++            }
++            if (lang.equals("en")) return p;
++            if (otherCountry != null) return new Locale(lang, otherCountry);
++        }
++        return first;
++    }
++
++    private static boolean isTraditional(String country) {
++        return country.equals("TW") || country.equals("HK") || country.equals("MO");
++    }
+     public static boolean isPseudoLocale(Locale locale) { return false; }
+     public static boolean isPseudoLocale(android.icu.util.ULocale locale) { return locale != null && isPseudoLocale(locale.toLocale()); }
+ 
+diff --git a/core/java/android/print/PrintJob.java b/core/java/android/print/PrintJob.java
+index 7008dfcc..6c1bfade 100644
+--- a/core/java/android/print/PrintJob.java
++++ b/core/java/android/print/PrintJob.java
+@@ -3,8 +3,8 @@
+ package android.print;
+ 
+ /**
+- * jbr [compat API 19]: one "save as PDF" job. Settings shows the confirmation and opens the file in Downloads;
+- * the adapter then lays out and writes all pages into it, on the app's main thread as on Android.
++ * jbr [compat API 19]: one print job of this app. Settings shows the dialog (save as PDF, or a print service's printer)
++ * and opens the file; the adapter then lays out and writes all pages into it, on the app's main thread as on Android.
+  * @hide
+  */
+ public final class PrintJob {
+@@ -18,7 +18,8 @@ public final class PrintJob {
+     private final long mCreated = System.currentTimeMillis();
+     private final String mLabel;
+     private final PrintDocumentAdapter mAdapter;
+-    private final PrintAttributes mAttributes;
++    private PrintAttributes mAttributes; // jbr [AC195]: the dialog may replace it with the chosen printer's
++    private PrintDocumentInfo mDocumentInfo;
+     private final android.os.CancellationSignal mSignal = new android.os.CancellationSignal();
+     private volatile int mState = PrintJobInfo.STATE_CREATED;
+     // main thread only
+@@ -42,6 +43,8 @@ public final class PrintJob {
+                 if (msg.what == GO) {
+                     mOut = (android.os.ParcelFileDescriptor) msg.getData().getParcelable("fd");
+                     mSettings = msg.replyTo;
++                    PrintAttributes chosen = (PrintAttributes) msg.getData().getParcelable("attributes"); // jbr [AC195]
++                    if (chosen != null) mAttributes = chosen;
+                     if (mOut == null || mState == PrintJobInfo.STATE_CANCELED) {
+                         finish(PrintJobInfo.STATE_FAILED);
+                     } else {
+@@ -77,6 +80,7 @@ public final class PrintJob {
+                 new PrintDocumentAdapter.LayoutResultCallback() {
+                     @Override
+                     public void onLayoutFinished(PrintDocumentInfo info, boolean changed) {
++                        mDocumentInfo = info; // jbr [AC195]: a print service is given it
+                         mMain.post(new Runnable() {
+                             public void run() {
+                                 write();
+@@ -135,7 +139,14 @@ public final class PrintJob {
+         }
+         if (mSettings != null) {
+             try {
+-                mSettings.send(android.os.Message.obtain(null, mState == PrintJobInfo.STATE_COMPLETED ? SAVED : FAILED));
++                android.os.Message result = android.os.Message.obtain(
++                        null, mState == PrintJobInfo.STATE_COMPLETED ? SAVED : FAILED);
++                if (mDocumentInfo != null) {
++                    android.os.Bundle data = new android.os.Bundle(); // jbr [AC195]
++                    data.putParcelable("info", mDocumentInfo);
++                    result.setData(data);
++                }
++                mSettings.send(result);
+             } catch (android.os.RemoteException e) {
+                 // Settings is gone: no confirmation message, the file is there
+             }
+diff --git a/core/java/android/print/PrintJobInfo.java b/core/java/android/print/PrintJobInfo.java
+index 44fbed79..b9a38103 100644
+--- a/core/java/android/print/PrintJobInfo.java
++++ b/core/java/android/print/PrintJobInfo.java
+@@ -55,6 +55,10 @@ public final class PrintJobInfo implements android.os.Parcelable {
+         mCopies = in.readInt();
+         mAttributes = in.readParcelable(PrintAttributes.class.getClassLoader());
+         mAdvancedOptions = in.readBundle();
++        // jbr [AC195]: appended, the job goes to a print service in another process
++        mId = in.readParcelable(PrintJobId.class.getClassLoader());
++        mPrinterId = in.readParcelable(PrinterId.class.getClassLoader());
++        mPages = in.createTypedArray(PageRange.CREATOR);
+     }
+     public int describeContents() { return 0; }
+     public int getAdvancedIntOption(String p0) { return mAdvancedOptions != null ? mAdvancedOptions.getInt(p0, 0) : 0; }
+@@ -75,6 +79,22 @@ public final class PrintJobInfo implements android.os.Parcelable {
+         p0.writeInt(mCopies);
+         p0.writeParcelable(mAttributes, p1);
+         p0.writeBundle(mAdvancedOptions);
++        p0.writeParcelable(mId, p1);
++        p0.writeParcelable(mPrinterId, p1);
++        p0.writeTypedArray(mPages, p1);
++    }
++    /** @hide jbr [AC195]: a job for a print service, one copy of all pages. */
++    public static PrintJobInfo jbrCreate(PrintJobId id, String label, PrinterId printer, PrintAttributes attributes) {
++        PrintJobInfo info = new PrintJobInfo(id, label, STATE_QUEUED, System.currentTimeMillis(), attributes);
++        info.mPrinterId = printer;
++        info.mPages = new PageRange[] { PageRange.ALL_PAGES };
++        return info;
++    }
++    /** @hide jbr [AC195] */
++    public PrintJobInfo jbrWithState(int state) {
++        PrintJobInfo info = new PrintJobInfo(this);
++        info.mState = state;
++        return info;
+     }
+     /**
+      * jbr [compat stub]. @hide
+diff --git a/core/java/android/print/PrinterCapabilitiesInfo.java b/core/java/android/print/PrinterCapabilitiesInfo.java
+index 80775208..a44a38e1 100644
+--- a/core/java/android/print/PrinterCapabilitiesInfo.java
++++ b/core/java/android/print/PrinterCapabilitiesInfo.java
+@@ -24,6 +24,16 @@ public final class PrinterCapabilitiesInfo implements android.os.Parcelable {
+         mColorModes = in.readInt();
+         mDuplexModes = in.readInt();
+         mDefaults = in.readParcelable(PrintAttributes.class.getClassLoader());
++        // jbr [AC195]: the lists cross processes too (print service to print dialog)
++        for (int n = in.readInt(); n > 0; n--) {
++            mMediaSizes.add(new PrintAttributes.MediaSize(in.readString(), in.readString(), in.readInt(), in.readInt()));
++        }
++        for (int n = in.readInt(); n > 0; n--) {
++            mResolutions.add(new PrintAttributes.Resolution(in.readString(), in.readString(), in.readInt(), in.readInt()));
++        }
++        if (in.readInt() != 0) {
++            mMinMargins = new PrintAttributes.Margins(in.readInt(), in.readInt(), in.readInt(), in.readInt());
++        }
+     }
+     public int describeContents() { return 0; }
+     public int getColorModes() { return mColorModes; }
+@@ -36,6 +46,27 @@ public final class PrinterCapabilitiesInfo implements android.os.Parcelable {
+         p0.writeInt(mColorModes);
+         p0.writeInt(mDuplexModes);
+         p0.writeParcelable(mDefaults, p1);
++        p0.writeInt(mMediaSizes.size());
++        for (PrintAttributes.MediaSize size : mMediaSizes) {
++            p0.writeString(size.mId);
++            p0.writeString(size.mLabel);
++            p0.writeInt(size.mWidthMils);
++            p0.writeInt(size.mHeightMils);
++        }
++        p0.writeInt(mResolutions.size());
++        for (PrintAttributes.Resolution r : mResolutions) {
++            p0.writeString(r.mId);
++            p0.writeString(r.mLabel);
++            p0.writeInt(r.mHorizontalDpi);
++            p0.writeInt(r.mVerticalDpi);
++        }
++        p0.writeInt(mMinMargins != null ? 1 : 0);
++        if (mMinMargins != null) {
++            p0.writeInt(mMinMargins.mLeftMils);
++            p0.writeInt(mMinMargins.mTopMils);
++            p0.writeInt(mMinMargins.mRightMils);
++            p0.writeInt(mMinMargins.mBottomMils);
++        }
+     }
+     /**
+      * jbr [compat stub]. @hide
+diff --git a/core/java/android/printservice/JbrPrintProtocol.java b/core/java/android/printservice/JbrPrintProtocol.java
+new file mode 100644
+index 00000000..e878ad0a
+--- /dev/null
++++ b/core/java/android/printservice/JbrPrintProtocol.java
+@@ -0,0 +1,38 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package android.printservice;
++
++/**
++ * jbr [AC195]: the Messenger protocol between the print host (the Settings app) and a PrintService in another app. Both
++ * ends are part of the ROM, so it is private.
++ *
++ * @hide
++ */
++public final class JbrPrintProtocol {
++    // host to service
++    public static final int START_DISCOVERY = 1; // replyTo: where the printers are reported
++    public static final int TRACK_PRINTER = 2;   // data PRINTER_ID
++    public static final int UNTRACK_PRINTER = 3; // data PRINTER_ID
++    public static final int STOP_DISCOVERY = 4;
++    public static final int QUEUE_JOB = 5;       // replyTo; data JOB, DOCUMENT_INFO, DOCUMENT
++    public static final int CANCEL_JOB = 6;      // data JOB_ID
++    // service to host
++    public static final int PRINTERS_ADDED = 1;   // data PRINTERS
++    public static final int PRINTERS_REMOVED = 2; // data PRINTERS (ids)
++    public static final int JOB_STATE = 3;        // data JOB_ID, STATUS; arg1 PrintJobInfo state, arg2 percent or -1
++
++    public static final String PRINTER_ID = "printerId";
++    public static final String PRINTERS = "printers";
++    public static final String JOB = "job";
++    public static final String JOB_ID = "jobId";
++    public static final String DOCUMENT_INFO = "documentInfo";
++    public static final String DOCUMENT = "document";
++    public static final String STATUS = "status";
++
++    private JbrPrintProtocol() { }
++}
+diff --git a/core/java/android/printservice/PrintDocument.java b/core/java/android/printservice/PrintDocument.java
+index 890cd0f0..699580b1 100644
+--- a/core/java/android/printservice/PrintDocument.java
++++ b/core/java/android/printservice/PrintDocument.java
+@@ -1,12 +1,47 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
+-
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
+ package android.printservice;
+ 
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [AC195]: the document of a queued job, an already written PDF file.
++ *
+  * @hide
+  */
+ public final class PrintDocument {
+-    public android.os.ParcelFileDescriptor getData() { return null; }
+-    public android.print.PrintDocumentInfo getInfo() { return null; }
++    private final android.print.PrintDocumentInfo mInfo;
++    private android.os.ParcelFileDescriptor mData;
++
++    PrintDocument(android.os.ParcelFileDescriptor data, android.print.PrintDocumentInfo info) {
++        mData = data;
++        mInfo = info;
++    }
++
++    /** A descriptor of its own, at the start of the document; the service closes it. */
++    public android.os.ParcelFileDescriptor getData() {
++        if (mData == null) return null;
++        try {
++            new java.io.FileInputStream(mData.getFileDescriptor()).getChannel().position(0);
++            return mData.dup();
++        } catch (java.io.IOException e) {
++            android.util.Log.w("PrintDocument", "cannot open the document", e);
++            return null;
++        }
++    }
++
++    public android.print.PrintDocumentInfo getInfo() { return mInfo; }
++
++    void jbrClose() {
++        if (mData == null) return;
++        try {
++            mData.close();
++        } catch (java.io.IOException e) {
++            // nothing left to do with it
++        }
++        mData = null;
++    }
+ }
+diff --git a/core/java/android/printservice/PrintJob.java b/core/java/android/printservice/PrintJob.java
+index 226e435a..c4ccc23c 100644
+--- a/core/java/android/printservice/PrintJob.java
++++ b/core/java/android/printservice/PrintJob.java
+@@ -1,32 +1,136 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
+-
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
+ package android.printservice;
+ 
++import android.os.Bundle;
++import android.os.Message;
++import android.os.Messenger;
++import android.os.RemoteException;
++import android.print.PrintJobId;
++import android.print.PrintJobInfo;
++
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [AC195]: a job handed to a print service. The state changes are those of Android 10.
++ *
+  * @hide
+  */
+ public final class PrintJob {
+-    public boolean block(String p0) { return false; }
+-    public boolean cancel() { return false; }
+-    public boolean complete() { return false; }
+-    public boolean fail(String p0) { return false; }
+-    public int getAdvancedIntOption(String p0) { return 0; }
+-    public String getAdvancedStringOption(String p0) { return null; }
+-    public android.printservice.PrintDocument getDocument() { return null; }
+-    public android.print.PrintJobId getId() { return null; }
+-    public android.print.PrintJobInfo getInfo() { return null; }
+-    public String getTag() { return null; }
+-    public boolean hasAdvancedOption(String p0) { return false; }
+-    public boolean isBlocked() { return false; }
+-    public boolean isCancelled() { return false; }
+-    public boolean isCompleted() { return false; }
+-    public boolean isFailed() { return false; }
+-    public boolean isQueued() { return false; }
+-    public boolean isStarted() { return false; }
+-    public void setProgress(float p0) {  }
+-    public void setStatus(CharSequence p0) {  }
+-    public void setStatus(int p0) {  }
+-    public boolean setTag(String p0) { return false; }
+-    public boolean start() { return false; }
++    private final PrintService mService;
++    private final PrintJobInfo mInfo;
++    private final PrintDocument mDocument;
++    private final Messenger mHost;
++    private int mState = PrintJobInfo.STATE_QUEUED;
++    private int mPercent = -1;
++    private CharSequence mStatus;
++    private String mTag;
++
++    PrintJob(PrintService service, PrintJobInfo info, PrintDocument document, Messenger host) {
++        mService = service;
++        mInfo = info;
++        mDocument = document;
++        mHost = host;
++    }
++
++    public PrintJobId getId() { return mInfo.getId(); }
++    public synchronized PrintJobInfo getInfo() { return mInfo.jbrWithState(mState); }
++    public PrintDocument getDocument() { return mDocument; }
++
++    public synchronized boolean isQueued() { return mState == PrintJobInfo.STATE_QUEUED; }
++    public synchronized boolean isStarted() { return mState == PrintJobInfo.STATE_STARTED; }
++    public synchronized boolean isBlocked() { return mState == PrintJobInfo.STATE_BLOCKED; }
++    public synchronized boolean isCompleted() { return mState == PrintJobInfo.STATE_COMPLETED; }
++    public synchronized boolean isFailed() { return mState == PrintJobInfo.STATE_FAILED; }
++    public synchronized boolean isCancelled() { return mState == PrintJobInfo.STATE_CANCELED; }
++
++    public boolean start() { return move(PrintJobInfo.STATE_STARTED, null); }
++    public boolean block(String reason) { return move(PrintJobInfo.STATE_BLOCKED, reason); }
++    public boolean complete() { return move(PrintJobInfo.STATE_COMPLETED, null); }
++    public boolean fail(String error) { return move(PrintJobInfo.STATE_FAILED, error); }
++    public boolean cancel() { return move(PrintJobInfo.STATE_CANCELED, null); }
++
++    /** queued -> started <-> blocked; started -> completed; any unfinished job may fail or be cancelled. */
++    private static boolean canMove(int from, int to) {
++        boolean waiting = from == PrintJobInfo.STATE_QUEUED || from == PrintJobInfo.STATE_BLOCKED;
++        boolean started = from == PrintJobInfo.STATE_STARTED;
++        switch (to) {
++            case PrintJobInfo.STATE_STARTED: return waiting;
++            case PrintJobInfo.STATE_BLOCKED: return started || from == PrintJobInfo.STATE_BLOCKED;
++            case PrintJobInfo.STATE_COMPLETED: return started;
++            case PrintJobInfo.STATE_FAILED:
++            case PrintJobInfo.STATE_CANCELED: return waiting || started;
++            default: return false;
++        }
++    }
++
++    private boolean move(int to, CharSequence status) {
++        synchronized (this) {
++            if (!canMove(mState, to)) return false;
++            mState = to;
++            mStatus = status;
++        }
++        report();
++        if (to == PrintJobInfo.STATE_COMPLETED || to == PrintJobInfo.STATE_FAILED || to == PrintJobInfo.STATE_CANCELED) {
++            if (mDocument != null) mDocument.jbrClose();
++            if (mService != null) mService.jbrFinished(this);
++        }
++        return true;
++    }
++
++    private void report() {
++        if (mHost == null) return;
++        Message m = Message.obtain(null, JbrPrintProtocol.JOB_STATE);
++        Bundle data = new Bundle();
++        synchronized (this) {
++            m.arg1 = mState;
++            m.arg2 = mPercent;
++            data.putParcelable(JbrPrintProtocol.JOB_ID, mInfo.getId());
++            data.putString(JbrPrintProtocol.STATUS, mStatus == null ? null : mStatus.toString());
++        }
++        m.setData(data);
++        try {
++            mHost.send(m);
++        } catch (RemoteException e) {
++            // the host is gone
++        }
++    }
++
++    public void setProgress(float progress) {
++        synchronized (this) {
++            int percent = progress >= 0 && progress <= 1 ? (int) (progress * 100) : -1;
++            if (percent == mPercent) return;
++            mPercent = percent;
++        }
++        report();
++    }
++
++    public void setStatus(CharSequence status) {
++        synchronized (this) {
++            mStatus = status;
++        }
++        report();
++    }
++
++    public void setStatus(int statusResId) {
++        setStatus(statusResId == 0 || mService == null ? null : mService.getString(statusResId));
++    }
++
++    public synchronized boolean setTag(String tag) {
++        if (mState == PrintJobInfo.STATE_COMPLETED || mState == PrintJobInfo.STATE_FAILED
++                || mState == PrintJobInfo.STATE_CANCELED) {
++            return false;
++        }
++        mTag = tag;
++        return true;
++    }
++
++    public synchronized String getTag() { return mTag; }
++
++    public boolean hasAdvancedOption(String key) { return mInfo.hasAdvancedOption(key); }
++    public String getAdvancedStringOption(String key) { return mInfo.getAdvancedStringOption(key); }
++    public int getAdvancedIntOption(String key) { return mInfo.getAdvancedIntOption(key); }
+ }
+diff --git a/core/java/android/printservice/PrintService.java b/core/java/android/printservice/PrintService.java
+index 1c57fb77..f4eb431c 100644
+--- a/core/java/android/printservice/PrintService.java
++++ b/core/java/android/printservice/PrintService.java
+@@ -1,9 +1,34 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
+-
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
+ package android.printservice;
+ 
++import android.content.ComponentName;
++import android.content.Context;
++import android.content.Intent;
++import android.os.Bundle;
++import android.os.Handler;
++import android.os.IBinder;
++import android.os.Message;
++import android.os.Messenger;
++import android.print.PrintDocumentInfo;
++import android.print.PrintJobId;
++import android.print.PrintJobInfo;
++import android.print.PrinterId;
++
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [AC195]: a print service. The print dialog of Settings binds it (it must require BIND_PRINT_SERVICE) only while
++ * the user prints; callbacks run on the main thread as on Android.
++ *
+  * @hide
+  */
+ public abstract class PrintService extends android.app.Service {
+@@ -14,14 +39,102 @@ public abstract class PrintService extends android.app.Service {
+     public static final String EXTRA_SELECT_PRINTER = "android.printservice.extra.SELECT_PRINTER";
+     public static final String SERVICE_INTERFACE = "android.printservice.PrintService";
+     public static final String SERVICE_META_DATA = "android.printservice";
++
++    private final Map<PrintJobId, PrintJob> mJobs = new LinkedHashMap<PrintJobId, PrintJob>();
++    private PrinterDiscoverySession mSession;
++    private Messenger mMessenger;
++    private boolean mConnected;
++
+     public PrintService() { }
+-    protected void attachBaseContext(android.content.Context p0) {  }
+-    public android.print.PrinterId generatePrinterId(String p0) { return null; }
+-    public java.util.List<android.printservice.PrintJob> getActivePrintJobs() { return java.util.Collections.emptyList(); }
+-    public android.os.IBinder onBind(android.content.Intent p0) { return null; }
+-    protected void onConnected() {  }
+-    protected abstract android.printservice.PrinterDiscoverySession onCreatePrinterDiscoverySession();
+-    protected void onDisconnected() {  }
+-    protected abstract void onPrintJobQueued(android.printservice.PrintJob p0);
+-    protected abstract void onRequestCancelPrintJob(android.printservice.PrintJob p0);
++
++    protected void attachBaseContext(Context base) {
++        super.attachBaseContext(base);
++        mMessenger = new Messenger(new Handler(base.getMainLooper()) {
++            @Override
++            public void handleMessage(Message msg) {
++                jbrHandle(msg);
++            }
++        });
++    }
++
++    public IBinder onBind(Intent intent) {
++        return mMessenger.getBinder();
++    }
++
++    @Override
++    public boolean onUnbind(Intent intent) {
++        jbrStopDiscovery();
++        if (mConnected) {
++            mConnected = false;
++            onDisconnected();
++        }
++        return false;
++    }
++
++    private void jbrHandle(Message msg) {
++        if (!mConnected) {
++            mConnected = true;
++            onConnected();
++        }
++        Bundle data = msg.getData();
++        switch (msg.what) {
++            case JbrPrintProtocol.START_DISCOVERY:
++                if (mSession == null) mSession = onCreatePrinterDiscoverySession();
++                if (mSession != null) mSession.jbrStart(msg.replyTo);
++                break;
++            case JbrPrintProtocol.TRACK_PRINTER:
++            case JbrPrintProtocol.UNTRACK_PRINTER:
++                if (mSession != null) {
++                    mSession.jbrTrack((PrinterId) data.getParcelable(JbrPrintProtocol.PRINTER_ID),
++                            msg.what == JbrPrintProtocol.TRACK_PRINTER);
++                }
++                break;
++            case JbrPrintProtocol.STOP_DISCOVERY:
++                jbrStopDiscovery();
++                break;
++            case JbrPrintProtocol.QUEUE_JOB: {
++                PrintJobInfo info = (PrintJobInfo) data.getParcelable(JbrPrintProtocol.JOB);
++                android.os.ParcelFileDescriptor fd =
++                        (android.os.ParcelFileDescriptor) data.getParcelable(JbrPrintProtocol.DOCUMENT);
++                if (info == null || info.getId() == null || fd == null) break;
++                PrintJob job = new PrintJob(this, info, new PrintDocument(fd,
++                        (PrintDocumentInfo) data.getParcelable(JbrPrintProtocol.DOCUMENT_INFO)), msg.replyTo);
++                mJobs.put(info.getId(), job);
++                onPrintJobQueued(job);
++                break;
++            }
++            case JbrPrintProtocol.CANCEL_JOB: {
++                PrintJob job = mJobs.get(data.getParcelable(JbrPrintProtocol.JOB_ID));
++                if (job != null) onRequestCancelPrintJob(job);
++                break;
++            }
++            default:
++                break;
++        }
++    }
++
++    private void jbrStopDiscovery() {
++        if (mSession == null) return;
++        PrinterDiscoverySession session = mSession;
++        mSession = null;
++        session.jbrDestroy();
++    }
++
++    void jbrFinished(PrintJob job) {
++        mJobs.remove(job.getId());
++    }
++
++    protected void onConnected() { }
++    protected void onDisconnected() { }
++    protected abstract PrinterDiscoverySession onCreatePrinterDiscoverySession();
++    protected abstract void onRequestCancelPrintJob(PrintJob printJob);
++    protected abstract void onPrintJobQueued(PrintJob printJob);
++
++    public final List<PrintJob> getActivePrintJobs() {
++        return new ArrayList<PrintJob>(mJobs.values());
++    }
++
++    public final PrinterId generatePrinterId(String localId) {
++        return new PrinterId(new ComponentName(getPackageName(), getClass().getName()), localId);
++    }
+ }
+diff --git a/core/java/android/printservice/PrinterDiscoverySession.java b/core/java/android/printservice/PrinterDiscoverySession.java
+index dc28fb9f..e131d12d 100644
+--- a/core/java/android/printservice/PrinterDiscoverySession.java
++++ b/core/java/android/printservice/PrinterDiscoverySession.java
+@@ -1,24 +1,113 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
+-
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
+ package android.printservice;
+ 
++import android.os.Bundle;
++import android.os.Message;
++import android.os.Messenger;
++import android.os.RemoteException;
++import android.print.PrinterId;
++import android.print.PrinterInfo;
++
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [AC195]: printers found by a print service, reported to the print dialog while it is open.
++ *
+  * @hide
+  */
+ public abstract class PrinterDiscoverySession {
++    private final Map<PrinterId, PrinterInfo> mPrinters = new LinkedHashMap<PrinterId, PrinterInfo>();
++    private final List<PrinterId> mTracked = new ArrayList<PrinterId>();
++    private Messenger mHost;
++    private boolean mStarted;
++    private boolean mDestroyed;
++
+     public PrinterDiscoverySession() { }
+-    public void addPrinters(java.util.List<android.print.PrinterInfo> p0) {  }
+-    public java.util.List<android.print.PrinterInfo> getPrinters() { return java.util.Collections.emptyList(); }
+-    public java.util.List<android.print.PrinterId> getTrackedPrinters() { return java.util.Collections.emptyList(); }
+-    public boolean isDestroyed() { return false; }
+-    public boolean isPrinterDiscoveryStarted() { return false; }
+-    public abstract void onDestroy();
+-    public void onRequestCustomPrinterIcon(android.print.PrinterId p0, android.os.CancellationSignal p1, android.printservice.CustomPrinterIconCallback p2) {  }
+-    public abstract void onStartPrinterDiscovery(java.util.List<android.print.PrinterId> p0);
+-    public abstract void onStartPrinterStateTracking(android.print.PrinterId p0);
++
++    public final List<PrinterInfo> getPrinters() { return new ArrayList<PrinterInfo>(mPrinters.values()); }
++    public final List<PrinterId> getTrackedPrinters() { return new ArrayList<PrinterId>(mTracked); }
++    public final boolean isDestroyed() { return mDestroyed; }
++    public final boolean isPrinterDiscoveryStarted() { return mStarted; }
++
++    public final void addPrinters(List<PrinterInfo> printers) {
++        if (mDestroyed || printers == null) return;
++        ArrayList<PrinterInfo> added = new ArrayList<PrinterInfo>();
++        for (PrinterInfo printer : printers) {
++            if (printer == null || printer.getId() == null) continue;
++            mPrinters.put(printer.getId(), printer);
++            added.add(printer);
++        }
++        report(JbrPrintProtocol.PRINTERS_ADDED, added);
++    }
++
++    public final void removePrinters(List<PrinterId> ids) {
++        if (mDestroyed || ids == null) return;
++        ArrayList<PrinterId> removed = new ArrayList<PrinterId>();
++        for (PrinterId id : ids) {
++            if (mPrinters.remove(id) != null) removed.add(id);
++        }
++        report(JbrPrintProtocol.PRINTERS_REMOVED, removed);
++    }
++
++    private void report(int what, ArrayList<? extends android.os.Parcelable> list) {
++        if (mHost == null || list.isEmpty()) return;
++        Message m = Message.obtain(null, what);
++        Bundle data = new Bundle();
++        data.putParcelableArrayList(JbrPrintProtocol.PRINTERS, list);
++        m.setData(data);
++        try {
++            mHost.send(m);
++        } catch (RemoteException e) {
++            mHost = null;
++        }
++    }
++
++    void jbrStart(Messenger host) {
++        mHost = host;
++        if (!mStarted) {
++            mStarted = true;
++            onStartPrinterDiscovery(new ArrayList<PrinterId>());
++        } else {
++            report(JbrPrintProtocol.PRINTERS_ADDED, new ArrayList<PrinterInfo>(mPrinters.values()));
++        }
++    }
++
++    void jbrTrack(PrinterId id, boolean track) {
++        if (id == null) return;
++        if (track && !mTracked.contains(id)) {
++            mTracked.add(id);
++            onStartPrinterStateTracking(id);
++        } else if (!track && mTracked.remove(id)) {
++            onStopPrinterStateTracking(id);
++        }
++    }
++
++    void jbrDestroy() {
++        for (PrinterId id : getTrackedPrinters()) jbrTrack(id, false);
++        if (mStarted) {
++            mStarted = false;
++            onStopPrinterDiscovery();
++        }
++        mDestroyed = true;
++        mHost = null;
++        onDestroy();
++    }
++
++    public abstract void onStartPrinterDiscovery(List<PrinterId> priorityList);
+     public abstract void onStopPrinterDiscovery();
+-    public abstract void onStopPrinterStateTracking(android.print.PrinterId p0);
+-    public abstract void onValidatePrinters(java.util.List<android.print.PrinterId> p0);
+-    public void removePrinters(java.util.List<android.print.PrinterId> p0) {  }
++    public abstract void onValidatePrinters(List<PrinterId> printerIds);
++    public abstract void onStartPrinterStateTracking(PrinterId printerId);
++    public void onRequestCustomPrinterIcon(PrinterId printerId, android.os.CancellationSignal cancellationSignal,
++            CustomPrinterIconCallback callback) { }
++    public abstract void onStopPrinterStateTracking(PrinterId printerId);
++    public abstract void onDestroy();
+ }
+diff --git a/core/java/android/view/textclassifier/JbrTextClassifier.java b/core/java/android/view/textclassifier/JbrTextClassifier.java
+new file mode 100644
+index 00000000..ad6daae8
+--- /dev/null
++++ b/core/java/android/view/textclassifier/JbrTextClassifier.java
+@@ -0,0 +1,232 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package android.view.textclassifier;
++
++import android.app.PendingIntent;
++import android.app.RemoteAction;
++import android.content.Context;
++import android.content.Intent;
++import android.graphics.drawable.Icon;
++import android.net.Uri;
++import android.os.LocaleList;
++import android.util.Patterns;
++
++import com.android.internal.util.Preconditions;
++
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.List;
++import java.util.Map;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++
++/**
++ * jbr [AC195]: the system text classifier: rules for phone numbers, e-mail addresses and web addresses, no model and
++ * no network. Postal addresses, dates and flight numbers are not detected (no rule without frequent wrong matches).
++ *
++ * @hide
++ */
++public final class JbrTextClassifier implements TextClassifier {
++    private static final int MAX_LINK_TEXT = 10000;
++    private static final int WINDOW = 1000; // characters looked at on each side of a selection
++
++    private static final Pattern WEB = Pattern.compile(
++            "(?i)(?:(?:https?|rtsp)://[^\\s<>\"]+"
++            + "|(?<![\\w@.\\-])(?:www\\.(?:[a-z0-9\\-]+\\.)+[a-z]{2,}"
++            + "|(?:[a-z0-9\\-]+\\.)+(?:com|org|net|edu|gov|io|de|tr|uk|fr|nl|it|es|ru|jp|info|biz|me|tv|app|dev))"
++            + "(?![\\w@\\-]|\\.\\w)(?:[/?#][^\\s<>\"]*)?)");
++    private static final Pattern PHONE = Pattern.compile(
++            "(?<![\\w.,+/\\-])(?:\\+|\\(\\+?)?\\d(?:[ .()\\-]{0,2}\\d){5,14}(?![\\w/]|[.,:\\-]\\d)");
++    private static final Pattern US_PHONE =
++            Pattern.compile("(?:1[ .\\-])?\\d{3}([ .\\-])\\d{3}\\1\\d{4}|\\d{3}-\\d{4}");
++
++    private final Context mContext;
++    private volatile boolean mDestroyed;
++
++    JbrTextClassifier(Context context) {
++        mContext = context;
++    }
++
++    /** One recognised entity; {@code type} is a TextClassifier.TYPE_* string. */
++    private static final class Entity {
++        final int start, end;
++        final String type;
++        Entity(int start, int end, String type) {
++            this.start = start;
++            this.end = end;
++            this.type = type;
++        }
++    }
++
++    private static List<Entity> find(String text) {
++        List<Entity> found = new ArrayList<Entity>();
++        Matcher m = WEB.matcher(text);
++        while (m.find()) {
++            int end = m.end();
++            while (end > m.start()) {
++                char c = text.charAt(end - 1);
++                // punctuation that ends the sentence, and a closing bracket with no opening one in the address
++                if (".,;:!?'".indexOf(c) < 0 && !(c == ')' && text.substring(m.start(), end).indexOf('(') < 0)) break;
++                end--;
++            }
++            add(found, m.start(), end, TYPE_URL);
++        }
++        m = Patterns.EMAIL_ADDRESS.matcher(text);
++        while (m.find()) add(found, m.start(), m.end(), TYPE_EMAIL);
++        m = PHONE.matcher(text);
++        while (m.find()) {
++            if (isPhone(m.group())) add(found, m.start(), m.end(), TYPE_PHONE);
++        }
++        return found;
++    }
++
++    // of two overlapping matches the longer one wins (an address inside a URL, a domain inside an e-mail address)
++    private static void add(List<Entity> found, int start, int end, String type) {
++        for (int i = found.size() - 1; i >= 0; i--) {
++            Entity e = found.get(i);
++            if (start < e.end && e.start < end) {
++                if (e.end - e.start >= end - start) return;
++                found.remove(i);
++            }
++        }
++        found.add(new Entity(start, end, type));
++    }
++
++    // a bare run of digits is more often an order or account number than a phone number
++    private static boolean isPhone(String s) {
++        int digits = 0;
++        for (int i = 0; i < s.length(); i++) {
++            if (Character.isDigit(s.charAt(i))) digits++;
++        }
++        if (digits > 15 || s.matches("\\d+\\.\\d+")) return false;
++        if (s.startsWith("+") || s.startsWith("(+")) return digits >= 8;
++        if (s.startsWith("(") || s.startsWith("0")) return digits >= 9;
++        return US_PHONE.matcher(s).matches();
++    }
++
++    /** The entity that covers [start, end), or null. */
++    private static Entity entityAt(CharSequence text, int start, int end) {
++        int from = Math.max(0, start - WINDOW);
++        int to = (int) Math.min(text.length(), (long) end + WINDOW);
++        if (end - start > WINDOW) return null;
++        for (Entity e : find(text.subSequence(from, to).toString())) {
++            if (e.start + from <= start && e.end + from >= end) return new Entity(e.start + from, e.end + from, e.type);
++        }
++        return null;
++    }
++
++    private void checkNotDestroyed() {
++        if (mDestroyed) throw new IllegalStateException("This TextClassification session has been destroyed");
++    }
++
++    @Override
++    public TextSelection suggestSelection(CharSequence text, int startIndex, int endIndex, LocaleList defaultLocales) {
++        checkNotDestroyed();
++        Utils.checkArgument(text, startIndex, endIndex);
++        Entity e = entityAt(text, startIndex, endIndex);
++        if (e == null) return new TextSelection.Builder(startIndex, endIndex).build();
++        return new TextSelection.Builder(e.start, e.end).setEntityType(e.type, 1f).build();
++    }
++
++    @Override
++    public TextClassification classifyText(CharSequence text, int startIndex, int endIndex, LocaleList defaultLocales) {
++        checkNotDestroyed();
++        Utils.checkArgument(text, startIndex, endIndex);
++        String selected = text.subSequence(startIndex, endIndex).toString();
++        TextClassification.Builder result = new TextClassification.Builder().setText(selected);
++        String value = selected.trim();
++        if (value.length() == 0) return result.build();
++        int from = startIndex + selected.indexOf(value);
++        Entity e = entityAt(text, from, from + value.length());
++        // only a selection that is exactly the entity is classified as it
++        if (e == null || e.start != from || e.end != from + value.length()) return result.build();
++        result.setEntityType(e.type, 1f);
++        if (mContext != null) addAction(result, e.type, value);
++        return result.build();
++    }
++
++    private void addAction(TextClassification.Builder result, String type, String value) {
++        Intent intent;
++        int label, icon;
++        if (TYPE_PHONE.equals(type)) {
++            intent = new Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", value, null));
++            label = com.android.internal.R.string.jbr_assist_call;
++            icon = android.R.drawable.sym_action_call;
++        } else if (TYPE_EMAIL.equals(type)) {
++            intent = new Intent(Intent.ACTION_SENDTO, Uri.fromParts("mailto", value, null));
++            label = com.android.internal.R.string.jbr_assist_email;
++            icon = android.R.drawable.sym_action_email;
++        } else {
++            Uri uri = Uri.parse(value.indexOf("://") < 0 ? "http://" + value : value);
++            intent = new Intent(Intent.ACTION_VIEW, uri.normalizeScheme());
++            label = com.android.internal.R.string.jbr_assist_open;
++            icon = android.R.drawable.ic_menu_view;
++        }
++        // as Android: no action that nothing on the device can take
++        if (mContext.getPackageManager().resolveActivity(intent, 0) == null) return;
++        CharSequence title = mContext.getText(label);
++        result.setIntent(intent).setLabel(title.toString())
++                .setIcon(mContext.getResources().getDrawable(icon));
++        result.addAction(new RemoteAction(Icon.createWithResource("android", icon), title, title,
++                PendingIntent.getActivity(mContext, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT)));
++    }
++
++    @Override
++    public TextLinks generateLinks(TextLinks.Request request) {
++        Preconditions.checkNotNull(request);
++        checkNotDestroyed();
++        String text = request.getText().toString();
++        Preconditions.checkArgument(text.length() <= MAX_LINK_TEXT, "text too long");
++        TextLinks.Builder links = new TextLinks.Builder(text);
++        List<String> wanted = new ArrayList<String>();
++        Collections.addAll(wanted, TYPE_PHONE, TYPE_EMAIL, TYPE_URL);
++        TextClassifier.EntityConfig config = request.getEntityConfig();
++        if (config != null) wanted = new ArrayList<String>(config.resolveEntityListModifications(wanted));
++        for (Entity e : find(text)) {
++            if (!wanted.contains(e.type)) continue;
++            Map<String, Float> scores = Collections.singletonMap(e.type, 1f);
++            links.addLink(e.start, e.end, scores);
++        }
++        return links.build();
++    }
++
++    @Override
++    public TextLanguage detectLanguage(TextLanguage.Request request) {
++        Preconditions.checkNotNull(request);
++        checkNotDestroyed();
++        return new TextLanguage.Builder().build();
++    }
++
++    @Override
++    public ConversationActions suggestConversationActions(ConversationActions.Request request) {
++        Preconditions.checkNotNull(request);
++        checkNotDestroyed();
++        return new ConversationActions(Collections.<ConversationAction>emptyList(), null);
++    }
++
++    @Override
++    public void onSelectionEvent(SelectionEvent event) { }
++
++    @Override
++    public void onTextClassifierEvent(TextClassifierEvent event) { }
++
++    @Override
++    public void destroy() {
++        mDestroyed = true;
++    }
++
++    @Override
++    public boolean isDestroyed() {
++        return mDestroyed;
++    }
++
++    @Override
++    public int getMaxGenerateLinksTextLength() {
++        return MAX_LINK_TEXT;
++    }
++}
+diff --git a/core/java/android/view/textclassifier/TextClassificationManager.java b/core/java/android/view/textclassifier/TextClassificationManager.java
+index 4a4b2310..0760f42a 100644
+--- a/core/java/android/view/textclassifier/TextClassificationManager.java
++++ b/core/java/android/view/textclassifier/TextClassificationManager.java
+@@ -9,6 +9,13 @@ package android.view.textclassifier;
+  */
+ public final class TextClassificationManager {
+     private android.view.textclassifier.TextClassifier mTextClassifier;
++    private final android.content.Context mContext;
++    private android.view.textclassifier.TextClassifier mJbrDefault;
++
++    public TextClassificationManager() { this(null); }
++
++    /** @hide jbr [AC195] */
++    public TextClassificationManager(android.content.Context context) { mContext = context; }
+ 
+     /**
+      * jbr [compat API 26]: sessions are the no-op classifier here, never null.
+@@ -18,14 +25,17 @@ public final class TextClassificationManager {
+         final TextClassificationSessionFactory factory = mJbrSessionFactory;
+         final TextClassifier session =
+                 factory == null ? null : factory.createTextClassificationSession(p0);
++        if (factory == null) return new JbrTextClassifier(mContext); // jbr [AC195]: a session of its own
+         return session != null ? session : TextClassifier.NO_OP;
+     }
+ 
+     /**
+      * @hide
+      */
+-    public android.view.textclassifier.TextClassifier getTextClassifier() {
+-        return mTextClassifier != null ? mTextClassifier : android.view.textclassifier.TextClassifier.NO_OP;
++    public synchronized android.view.textclassifier.TextClassifier getTextClassifier() {
++        if (mTextClassifier != null) return mTextClassifier;
++        if (mJbrDefault == null) mJbrDefault = new JbrTextClassifier(mContext); // jbr [AC195]
++        return mJbrDefault;
+     }
+ 
+     public void setTextClassificationSessionFactory(android.view.textclassifier.TextClassificationSessionFactory p0) {
+diff --git a/core/java/android/widget/Editor.java b/core/java/android/widget/Editor.java
+index 1bb8c463..cf55e07e 100644
+--- a/core/java/android/widget/Editor.java
++++ b/core/java/android/widget/Editor.java
+@@ -662,6 +662,15 @@ public class Editor {
+             }
+         }
+ 
++        // jbr [AC195]: Android 8 smart selection takes the whole phone number or address
++        if (mTextView.getContext().getApplicationInfo().targetSdkVersion >= 26) {
++            final android.view.textclassifier.TextSelection smart = suggestSelection(selectionStart, selectionEnd);
++            if (smart != null) {
++                selectionStart = smart.getSelectionStartIndex();
++                selectionEnd = smart.getSelectionEndIndex();
++            }
++        }
++
+         Selection.setSelection((Spannable) mTextView.getText(), selectionStart, selectionEnd);
+         return selectionEnd > selectionStart;
+     }
+@@ -2687,6 +2696,59 @@ public class Editor {
+         }
+     }
+ 
++    // jbr [AC195]: the classifier's action for the selection (Call, Email, Open)
++    private Intent mAssistIntent;
++
++    /** The built-in classifier's answer; an app's own classifier expects a worker thread and is not called here. */
++    private android.view.textclassifier.TextSelection suggestSelection(int start, int end) {
++        final android.view.textclassifier.TextClassifier classifier = mTextView.getTextClassifier();
++        if (!(classifier instanceof android.view.textclassifier.JbrTextClassifier)
++                || classifier.isDestroyed() || hasPasswordTransformationMethod()
++                || start < 0 || end <= start || end > mTextView.getText().length()) {
++            return null;
++        }
++        return classifier.suggestSelection(mTextView.getText(), start, end, null);
++    }
++
++    private void updateAssistItem(Menu menu) {
++        menu.removeItem(android.R.id.textAssist);
++        mAssistIntent = null;
++        final int a = mTextView.getSelectionStart();
++        final int b = mTextView.getSelectionEnd();
++        final android.view.textclassifier.TextSelection whole = suggestSelection(Math.min(a, b), Math.max(a, b));
++        if (whole == null || whole.getEntityCount() == 0) return;
++        final android.view.textclassifier.TextClassification result = mTextView.getTextClassifier().classifyText(
++                mTextView.getText(), whole.getSelectionStartIndex(), whole.getSelectionEndIndex(), null);
++        if (result.getIntent() == null || result.getLabel() == null) return;
++        mAssistIntent = result.getIntent();
++        menu.add(0, android.R.id.textAssist, 0, result.getLabel()).
++                setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS | MenuItem.SHOW_AS_ACTION_WITH_TEXT);
++    }
++
++    private void startAssist(ActionMode mode) {
++        final Intent intent = new Intent(mAssistIntent);
++        if (!(mTextView.getContext() instanceof android.app.Activity)) {
++            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
++        }
++        try {
++            mTextView.getContext().startActivity(intent);
++        } catch (RuntimeException e) { // no activity, or not allowed to start it
++            Log.w(TextView.LOG_TAG, "text action failed: " + e.getClass().getSimpleName());
++        }
++        mode.finish();
++    }
++
++    /** jbr [AC195]: a handle was dragged and let go. */
++    private void onSelectionHandleReleased() {
++        if (mSelectionActionMode == null) return;
++        final boolean had = mAssistIntent != null;
++        updateAssistItem(mSelectionActionMode.getMenu());
++        // the floating bar copies the menu; rebuild it only when the entry came, went or may have changed
++        if (mSelectionActionMode instanceof JbrFloatingToolbar && (had || mAssistIntent != null)) {
++            mSelectionActionMode.invalidate();
++        }
++    }
++
+     /**
+      * An ActionMode Callback class that is used to provide actions while in text selection mode.
+      *
+@@ -2750,6 +2812,8 @@ public class Editor {
+ 
+             styledAttributes.recycle();
+ 
++            updateAssistItem(menu); // jbr [AC195]: before the app's callback, which may remove it
++
+             if (mCustomSelectionActionModeCallback != null) {
+                 if (!mCustomSelectionActionModeCallback.onCreateActionMode(mode, menu)) {
+                     // The custom mode can choose to cancel the action mode
+@@ -2780,6 +2844,10 @@ public class Editor {
+                  mCustomSelectionActionModeCallback.onActionItemClicked(mode, item)) {
+                 return true;
+             }
++            if (item.getItemId() == android.R.id.textAssist && mAssistIntent != null) {
++                startAssist(mode); // jbr [AC195]
++                return true;
++            }
+             return mTextView.onTextContextMenuItem(item.getItemId());
+         }
+ 
+@@ -3190,6 +3258,7 @@ public class Editor {
+                 case MotionEvent.ACTION_UP:
+                     filterOnTouchUp();
+                     mIsDragging = false;
++                    onSelectionHandleReleased(); // jbr [AC195]
+                     break;
+ 
+                 case MotionEvent.ACTION_CANCEL:
+diff --git a/core/java/android/widget/TextView.java b/core/java/android/widget/TextView.java
+index ba5c045c..00f5405e 100644
+--- a/core/java/android/widget/TextView.java
++++ b/core/java/android/widget/TextView.java
+@@ -9513,7 +9513,13 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.view.textclassifier.TextClassifier getTextClassifier() { return mJbrTextClassifier != null ? mJbrTextClassifier : android.view.textclassifier.TextClassifier.NO_OP; }
++    public android.view.textclassifier.TextClassifier getTextClassifier() {
++        if (mJbrTextClassifier != null) return mJbrTextClassifier;
++        // jbr [AC195]: the system classifier, as Android 8
++        android.view.textclassifier.TextClassificationManager manager = (android.view.textclassifier.TextClassificationManager)
++                getContext().getSystemService("textclassification");
++        return manager != null ? manager.getTextClassifier() : android.view.textclassifier.TextClassifier.NO_OP;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/com/android/internal/app/LocalePicker.java b/core/java/com/android/internal/app/LocalePicker.java
+index f173327f..2b4bd7f0 100644
+--- a/core/java/com/android/internal/app/LocalePicker.java
++++ b/core/java/com/android/internal/app/LocalePicker.java
+@@ -234,6 +234,18 @@ public class LocalePicker extends ListFragment {
+         }
+     }
+ 
++    /** jbr [AC195]: replaces the system's ordered language list; the first entry is the system language. */
++    public static void updateLocales(android.os.LocaleList locales) {
++        try {
++            IActivityManager am = ActivityManagerNative.getDefault();
++            Configuration config = am.getConfiguration();
++            config.setLocales(locales);
++            am.updateConfiguration(config);
++            BackupManager.dataChanged("com.android.providers.settings");
++        } catch (RemoteException e) {
++        }
++    }
++
+     /**
+      * Requests the system to update the system locale. Note that the system looks halted
+      * for a while during the Locale migration, so the caller need to take care of it.
+@@ -245,7 +257,13 @@ public class LocalePicker extends ListFragment {
+ 
+             // Will set userSetLocale to indicate this isn't some passing default - the user
+             // wants this remembered
+-            config.setLocale(locale);
++            // jbr [AC195]: further languages stay behind the chosen one
++            android.os.LocaleList old = config.getLocales();
++            if (old.size() > 1) {
++                config.setLocales(new android.os.LocaleList(locale, old));
++            } else {
++                config.setLocale(locale);
++            }
+ 
+             am.updateConfiguration(config);
+             // Trigger the dirty bit for the Settings Provider.
+diff --git a/core/jni/android_util_AssetManager.cpp b/core/jni/android_util_AssetManager.cpp
+index d4229510..73149636 100644
+--- a/core/jni/android_util_AssetManager.cpp
++++ b/core/jni/android_util_AssetManager.cpp
+@@ -503,6 +503,33 @@ static jobjectArray android_content_AssetManager_getLocales(JNIEnv* env, jobject
+     return result;
+ }
+ 
++// jbr [AC195]
++static jobjectArray android_content_AssetManager_getNonSystemLocales(JNIEnv* env, jobject clazz)
++{
++    AssetManager* am = assetManagerForJavaObject(env, clazz);
++    if (am == NULL) {
++        return NULL;
++    }
++
++    Vector<String8> locales;
++    am->getNonSystemLocales(&locales);
++
++    const int N = locales.size();
++    jobjectArray result = env->NewObjectArray(N, g_stringClass, NULL);
++    if (result == NULL) {
++        return NULL;
++    }
++    for (int i=0; i<N; i++) {
++        jstring str = env->NewStringUTF(locales[i].string());
++        if (str == NULL) {
++            return NULL;
++        }
++        env->SetObjectArrayElement(result, i, str);
++        env->DeleteLocalRef(str);
++    }
++    return result;
++}
++
+ static void android_content_AssetManager_setConfiguration(JNIEnv* env, jobject clazz,
+                                                           jint mcc, jint mnc,
+                                                           jstring locale, jint orientation,
+@@ -1648,6 +1675,8 @@ static JNINativeMethod gAssetManagerMethods[] = {
+         (void*) android_content_AssetManager_setLocale },
+     { "getLocales",      "()[Ljava/lang/String;",
+         (void*) android_content_AssetManager_getLocales },
++    { "getNonSystemLocales", "()[Ljava/lang/String;",
++        (void*) android_content_AssetManager_getNonSystemLocales },
+     { "setConfiguration", "(IILjava/lang/String;IIIIIIIIIIIIII)V",
+         (void*) android_content_AssetManager_setConfiguration },
+     { "getResourceIdentifier","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I",
+diff --git a/core/res/AndroidManifest.xml b/core/res/AndroidManifest.xml
+index c5113b3b..f32b7569 100644
+--- a/core/res/AndroidManifest.xml
++++ b/core/res/AndroidManifest.xml
+@@ -1782,6 +1782,10 @@
+     <permission android:name="android.permission.BIND_CHOOSER_TARGET_SERVICE"
+         android:protectionLevel="signature" />
+ 
++    <!-- @hide jbr [AC195]: only the system may bind a PrintService (API 19) -->
++    <permission android:name="android.permission.BIND_PRINT_SERVICE"
++        android:protectionLevel="signature" />
++
+     <!-- @hide jbr [compat API 26]: only the system may bind an AutofillService -->
+     <permission android:name="android.permission.BIND_AUTOFILL_SERVICE"
+         android:protectionLevel="signature" />
+diff --git a/core/res/res/values/strings.xml b/core/res/res/values/strings.xml
+index 4c66f88c..559a7b62 100755
+--- a/core/res/res/values/strings.xml
++++ b/core/res/res/values/strings.xml
+@@ -347,6 +347,10 @@
+     <string name="global_action_power_off">Power off</string>
+     <!-- jbr [C63]: power menu reboot item -->
+     <string name="global_action_reboot">Reboot</string>
++    <!-- jbr [AC195]: actions for a selected phone number, e-mail address or web address [CHAR LIMIT=12] -->
++    <string name="jbr_assist_call">Call</string>
++    <string name="jbr_assist_email">Email</string>
++    <string name="jbr_assist_open">Open</string>
+     <string name="global_action_screenshot">Screenshot</string>
+ 
+     <!-- label for item that generates a bug report in the phone options dialog -->
+diff --git a/core/res/res/values/symbols.xml b/core/res/res/values/symbols.xml
+index afce317d..b974fab7 100644
+--- a/core/res/res/values/symbols.xml
++++ b/core/res/res/values/symbols.xml
+@@ -1410,6 +1410,9 @@
+   <java-symbol type="string" name="faceunlock_multiple_failures" />
+   <java-symbol type="string" name="global_action_power_off" />
+   <java-symbol type="string" name="global_action_reboot" /><!-- jbr [C63] -->
++  <java-symbol type="string" name="jbr_assist_call" /><!-- jbr [AC195] -->
++  <java-symbol type="string" name="jbr_assist_email" />
++  <java-symbol type="string" name="jbr_assist_open" />
+   <java-symbol type="string" name="global_action_screenshot" />
+   <java-symbol type="string" name="global_actions_airplane_mode_off_status" />
+   <java-symbol type="string" name="global_actions_airplane_mode_on_status" />
+diff --git a/include/androidfw/AssetManager.h b/include/androidfw/AssetManager.h
+index d153c315..f2295eb4 100644
+--- a/include/androidfw/AssetManager.h
++++ b/include/androidfw/AssetManager.h
+@@ -217,6 +217,7 @@ public:
+      * Get the known locales for this asset manager object.
+      */
+     void getLocales(Vector<String8>* locales) const;
++    void getNonSystemLocales(Vector<String8>* locales) const; // jbr [AC195]
+ 
+ private:
+     struct asset_path
+diff --git a/include/androidfw/ResourceTypes.h b/include/androidfw/ResourceTypes.h
+index 48f5bf3e..a3b3ac78 100644
+--- a/include/androidfw/ResourceTypes.h
++++ b/include/androidfw/ResourceTypes.h
+@@ -1533,6 +1533,7 @@ public:
+     void getConfigurations(Vector<ResTable_config>* configs) const;
+ 
+     void getLocales(Vector<String8>* locales) const;
++    void getNonSystemLocales(Vector<String8>* locales) const; // jbr [AC195]
+ 
+     // Generate an idmap.
+     //
+diff --git a/jbr-compat-classes.list b/jbr-compat-classes.list
+index ce1406d3..e0e32f27 100644
+--- a/jbr-compat-classes.list
++++ b/jbr-compat-classes.list
+@@ -1223,7 +1223,10 @@ android/print/pdf/PrintedPdfDocument.class
+ android/printservice/CustomPrinterIconCallback.class
+ android/printservice/PrintDocument.class
+ android/printservice/PrintJob.class
++android/printservice/JbrPrintProtocol.class
++android/printservice/PrintService$*.class
+ android/printservice/PrintService.class
++android/printservice/PrinterDiscoverySession$*.class
+ android/printservice/PrinterDiscoverySession.class
+ android/provider/BlockedNumberContract$BlockedNumbers.class
+ android/provider/BlockedNumberContract.class
+@@ -1816,6 +1819,8 @@ android/view/textclassifier/ConversationActions$Request$Builder.class
+ android/view/textclassifier/ConversationActions$Request.class
+ android/view/textclassifier/ConversationActions$*.class
+ android/view/textclassifier/ConversationActions.class
++android/view/textclassifier/JbrTextClassifier$*.class
++android/view/textclassifier/JbrTextClassifier.class
+ android/view/textclassifier/SelectionEvent$*.class
+ android/view/textclassifier/SelectionEvent.class
+ android/view/textclassifier/TextClassification$Builder.class
+diff --git a/libs/androidfw/AssetManager.cpp b/libs/androidfw/AssetManager.cpp
+index 0bd85d5c..44f552e3 100644
+--- a/libs/androidfw/AssetManager.cpp
++++ b/libs/androidfw/AssetManager.cpp
+@@ -784,6 +784,16 @@ void AssetManager::getLocales(Vector<String8>* locales) const
+     }
+ }
+ 
++// jbr [AC195]
++void AssetManager::getNonSystemLocales(Vector<String8>* locales) const
++{
++    // loads the table: a new Resources asks before anything else has
++    const ResTable* res = getResTable(false);
++    if (res != NULL) {
++        res->getNonSystemLocales(locales);
++    }
++}
++
+ /*
+  * Open a non-asset file as if it were an asset, searching for it in the
+  * specified app.
+diff --git a/libs/androidfw/ResourceTypes.cpp b/libs/androidfw/ResourceTypes.cpp
+index fd40271b..80bb0de1 100644
+--- a/libs/androidfw/ResourceTypes.cpp
++++ b/libs/androidfw/ResourceTypes.cpp
+@@ -4837,6 +4837,32 @@ void ResTable::getLocales(Vector<String8>* locales) const
+     }
+ }
+ 
++// jbr [AC195]: getLocales() without the framework package (id 0x01)
++void ResTable::getNonSystemLocales(Vector<String8>* locales) const
++{
++    for (size_t i=0; i<mPackageGroups.size(); i++) {
++        const PackageGroup* packageGroup = mPackageGroups[i];
++        if (packageGroup->id == 0x01) continue;
++        for (size_t j=0; j<packageGroup->packages.size(); j++) {
++            const Package* package = packageGroup->packages[j];
++            for (size_t k=0; k<package->types.size(); k++) {
++                const Type* type = package->types[k];
++                if (type == NULL) continue;
++                for (size_t l=0; l<type->configs.size(); l++) {
++                    const ResTable_config config = type->configs[l]->config;
++                    char locale[6];
++                    config.getLocale(locale);
++                    size_t m;
++                    for (m=0; m<locales->size(); m++) {
++                        if (0 == strcmp(locale, (*locales)[m].string())) break;
++                    }
++                    if (m == locales->size()) locales->add(String8(locale));
++                }
++            }
++        }
++    }
++}
++
+ ssize_t ResTable::getEntry(
+     const Package* package, int typeIndex, int entryIndex,
+     const ResTable_config* config,
+diff --git a/media/java/android/media/MediaCodecInfo.java b/media/java/android/media/MediaCodecInfo.java
+index c3811e9e..6447cce2 100644
+--- a/media/java/android/media/MediaCodecInfo.java
++++ b/media/java/android/media/MediaCodecInfo.java
+@@ -170,6 +170,7 @@ public final class MediaCodecInfo {
+      * @hide
+      */
+     public android.media.MediaCodecInfo.AudioCapabilities getAudioCapabilities() { return mJbrMime != null && mJbrMime.startsWith("audio/") ? new AudioCapabilities(mJbrMime, mJbrEncoder) : null; }
++    boolean mJbrSlow;      // jbr [AC191]
+     boolean mJbrEncoder;   // set by getCapabilitiesForType(); false for createFromProfileLevel()
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+@@ -195,7 +196,7 @@ public final class MediaCodecInfo {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.media.MediaCodecInfo.VideoCapabilities getVideoCapabilities() { return mJbrMime != null && mJbrMime.startsWith("video/") ? new VideoCapabilities() : null; }
++    public android.media.MediaCodecInfo.VideoCapabilities getVideoCapabilities() { return mJbrMime != null && mJbrMime.startsWith("video/") ? new VideoCapabilities(mJbrSlow) : null; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -339,6 +340,8 @@ public final class MediaCodecInfo {
+         if (c != null) {
+             c.mJbrMime = type;
+             c.mJbrEncoder = isEncoder();
++            c.mJbrSlow = isSoftwareOnly()
++                    && ("video/x-vnd.on2.vp9".equalsIgnoreCase(type) || "video/hevc".equalsIgnoreCase(type));
+         }
+         return c;
+     }
+@@ -456,7 +459,12 @@ public final class MediaCodecInfo {
+                 channels = encoder ? 2 : 8;
+                 rates = RATES_MPEG;
+             } else if (m.equals("audio/opus")) {
+-                rates = new int[] { 48000 };
++                if (encoder) {   // jbr [AC191]: the rates libopus encodes, mono or stereo
++                    channels = 2;
++                    rates = new int[] { 8000, 12000, 16000, 24000, 48000 };
++                } else {
++                    rates = new int[] { 48000 };
++                }
+             } else if (m.startsWith("audio/g711")) {
+                 channels = 6;
+                 max = 48000;
+@@ -505,24 +513,32 @@ public final class MediaCodecInfo {
+      * jbr [compat stub]. @hide
+      */
+     public static final class VideoCapabilities {
+-        public boolean areSizeAndRateSupported(int p0, int p1, double p2) { return isSizeSupported(p0, p1) && p2 <= 60; }
++        // jbr [AC191]: software VP9 and HEVC promise less, or players prefer them to the hardware's H.264 and stutter
++        private final int mLong, mShort, mFps;
++        VideoCapabilities(boolean slow) {
++            mLong = slow ? 854 : 1280;
++            mShort = slow ? 480 : 720;
++            mFps = slow ? 30 : 60;
++        }
++        public boolean areSizeAndRateSupported(int p0, int p1, double p2) { return isSizeSupported(p0, p1) && p2 <= mFps; }
+         public android.util.Range<java.lang.Double> getAchievableFrameRatesFor(int p0, int p1) { return null; }
+         public android.util.Range<java.lang.Integer> getBitrateRange() { return new android.util.Range<Integer>(1, 20000000); }
+         public int getHeightAlignment() { return 2; }
+-        public android.util.Range<java.lang.Integer> getSupportedFrameRates() { return new android.util.Range<Integer>(1, 60); }
+-        public android.util.Range<java.lang.Double> getSupportedFrameRatesFor(int p0, int p1) { return new android.util.Range<Double>(1.0, 60.0); }
+-        public android.util.Range<java.lang.Integer> getSupportedHeights() { return new android.util.Range<Integer>(2, 1280); }
+-        public android.util.Range<java.lang.Integer> getSupportedHeightsFor(int p0) { return new android.util.Range<Integer>(2, p0 > 720 ? 720 : 1280); }
++        public android.util.Range<java.lang.Integer> getSupportedFrameRates() { return new android.util.Range<Integer>(1, mFps); }
++        public android.util.Range<java.lang.Double> getSupportedFrameRatesFor(int p0, int p1) { return new android.util.Range<Double>(1.0, (double) mFps); }
++        public android.util.Range<java.lang.Integer> getSupportedHeights() { return new android.util.Range<Integer>(2, mLong); }
++        public android.util.Range<java.lang.Integer> getSupportedHeightsFor(int p0) { return new android.util.Range<Integer>(2, p0 > mShort ? mShort : mLong); }
+         public java.util.List<android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint> getSupportedPerformancePoints() {
++            if (mFps < 60) return java.util.Arrays.asList(PerformancePoint.SD_24, PerformancePoint.SD_30);
+             return java.util.Arrays.asList(
+                     PerformancePoint.SD_24, PerformancePoint.SD_30, PerformancePoint.SD_60,
+                     PerformancePoint.HD_24, PerformancePoint.HD_30, PerformancePoint.HD_60);
+         }
+-        public android.util.Range<java.lang.Integer> getSupportedWidths() { return new android.util.Range<Integer>(2, 1280); }
+-        public android.util.Range<java.lang.Integer> getSupportedWidthsFor(int p0) { return new android.util.Range<Integer>(2, p0 > 720 ? 720 : 1280); }
++        public android.util.Range<java.lang.Integer> getSupportedWidths() { return new android.util.Range<Integer>(2, mLong); }
++        public android.util.Range<java.lang.Integer> getSupportedWidthsFor(int p0) { return new android.util.Range<Integer>(2, p0 > mShort ? mShort : mLong); }
+         public int getWidthAlignment() { return 2; }
+-        public boolean isSizeSupported(int p0, int p1) {   // jbr [C62]: up to 1280x720 in either orientation
+-            return p0 >= 2 && p1 >= 2 && Math.max(p0, p1) <= 1280 && Math.min(p0, p1) <= 720;
++        public boolean isSizeSupported(int p0, int p1) {   // jbr [C62]: in either orientation
++            return p0 >= 2 && p1 >= 2 && Math.max(p0, p1) <= mLong && Math.min(p0, p1) <= mShort;
+         }
+         /**
+          * jbr [compat stub]. @hide
+diff --git a/packages/SystemUI/src/com/android/systemui/JbrSchedule.java b/packages/SystemUI/src/com/android/systemui/JbrSchedule.java
+index 8407f900..a956a544 100644
+--- a/packages/SystemUI/src/com/android/systemui/JbrSchedule.java
++++ b/packages/SystemUI/src/com/android/systemui/JbrSchedule.java
+@@ -19,7 +19,8 @@ import android.provider.Settings;
+ import java.util.Calendar;
+ 
+ /**
+- * jbr: daily schedules for Night Light (Android 7.1) and Do Not Disturb (Android 5.0 "downtime"). Off by default.
++ * jbr: daily schedules for Night Light (Android 7.1), Do Not Disturb (Android 5.0 "downtime") and wind-down greyscale
++ * (Android 9). Off by default.
+  * A schedule is "startHour-endHour" in Settings.System; it switches only at its two boundaries, so a manual change in between stays.
+  */
+ public class JbrSchedule extends SystemUI {
+@@ -33,11 +34,13 @@ public class JbrSchedule extends SystemUI {
+                 // schedule changed: apply it now
+                 Settings.System.putInt(mCr, "jbr_night_light_schedule_state", -1);
+                 Settings.System.putInt(mCr, "jbr_dnd_schedule_state", -1);
++                Settings.System.putInt(mCr, "jbr_greyscale_schedule_state", -1);
+                 sync();
+             }
+         };
+         mCr.registerContentObserver(Settings.System.getUriFor("jbr_night_light_schedule"), false, obs);
+         mCr.registerContentObserver(Settings.System.getUriFor("jbr_dnd_schedule"), false, obs);
++        mCr.registerContentObserver(Settings.System.getUriFor("jbr_greyscale_schedule"), false, obs);
+         IntentFilter filter = new IntentFilter(Intent.ACTION_TIME_TICK);
+         filter.addAction(Intent.ACTION_TIME_CHANGED);
+         filter.addAction(Intent.ACTION_TIMEZONE_CHANGED);
+@@ -67,6 +70,8 @@ public class JbrSchedule extends SystemUI {
+         int hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
+         int night = edge("jbr_night_light_schedule", hour);
+         if (night >= 0) Settings.System.putInt(mCr, "jbr_night_light", night);
++        int grey = edge("jbr_greyscale_schedule", hour); // jbr [AC195]
++        if (grey >= 0) Settings.System.putInt(mCr, "jbr_greyscale", grey);
+         int dnd = edge("jbr_dnd_schedule", hour);
+         // priority only while inside; leave a stricter mode the user chose alone
+         if (dnd == 1 && Settings.Global.getInt(mCr, "zen_mode", 0) == 0) Settings.Global.putInt(mCr, "zen_mode", 1);
+diff --git a/policy/src/com/android/internal/policy/impl/PhoneWindowManager.java b/policy/src/com/android/internal/policy/impl/PhoneWindowManager.java
+index 79ad3764..821ed58e 100755
+--- a/policy/src/com/android/internal/policy/impl/PhoneWindowManager.java
++++ b/policy/src/com/android/internal/policy/impl/PhoneWindowManager.java
+@@ -330,6 +330,11 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+     private static final String JBR_GESTURE_BACK = "jbr_gesture_back";
+     private static final String JBR_FORCE_DARK = "jbr_force_dark";
+     private static final String JBR_NIGHT_LIGHT = "jbr_night_light";
++    // jbr [AC195]: colour correction (the Android keys) and wind-down greyscale
++    private static final String JBR_GREYSCALE = "jbr_greyscale";
++    private static final String DALTONIZER_ENABLED = "accessibility_display_daltonizer_enabled";
++    private static final String DALTONIZER = "accessibility_display_daltonizer";
++    private int mColorMode = 0; // jbr: guarded by mLock
+ 
+     // The last window we were told about in focusChanged.
+     WindowState mFocusedWindow;
+@@ -613,7 +618,7 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+                     disableGestureBack();
+                     break;
+                 case MSG_SYNC_FORCE_DARK:
+-                    syncSfMode(msg.arg2, msg.arg1 != 0);
++                    syncSfMode(msg.arg2, msg.arg1);
+                     break;
+             }
+         }
+@@ -667,6 +672,15 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+             resolver.registerContentObserver(Settings.System.getUriFor(
+                     JBR_NIGHT_LIGHT), false, this,
+                     UserHandle.USER_ALL);
++            resolver.registerContentObserver(Settings.System.getUriFor(
++                    JBR_GREYSCALE), false, this,
++                    UserHandle.USER_ALL);
++            resolver.registerContentObserver(Settings.Secure.getUriFor(
++                    DALTONIZER_ENABLED), false, this,
++                    UserHandle.USER_ALL);
++            resolver.registerContentObserver(Settings.Secure.getUriFor(
++                    DALTONIZER), false, this,
++                    UserHandle.USER_ALL);
+             updateSettings();
+         }
+ 
+@@ -1297,6 +1311,11 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+                     mHandler.obtainMessage(MSG_SYNC_FORCE_DARK,
+                             nightLight != 0 ? 1 : 0, 1015).sendToTarget();
+                 }
++                int colorMode = readColorMode(resolver);
++                if (mColorMode != colorMode) {
++                    mColorMode = colorMode;
++                    mHandler.obtainMessage(MSG_SYNC_FORCE_DARK, colorMode, 1016).sendToTarget();
++                }
+             }
+             // use screen off timeout setting as the timeout for the lockscreen
+             mLockScreenTimeout = Settings.System.getIntForUser(resolver,
+@@ -1385,7 +1404,24 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+         }
+     }
+ 
+-    private void syncSfMode(int code, boolean enabled) {
++    /** jbr [AC195]: SurfaceFlinger colour matrix: 0 off, 1 greyscale, 2 protan, 3 deutan, 4 tritan. */
++    private static int readColorMode(ContentResolver resolver) {
++        if (Settings.System.getIntForUser(resolver, JBR_GREYSCALE, 0, UserHandle.USER_CURRENT) != 0) {
++            return 1;
++        }
++        if (Settings.Secure.getIntForUser(resolver, DALTONIZER_ENABLED, 0, UserHandle.USER_CURRENT) == 0) {
++            return 0;
++        }
++        switch (Settings.Secure.getIntForUser(resolver, DALTONIZER, 12, UserHandle.USER_CURRENT)) {
++            case 0: return 1;
++            case 11: return 2;
++            case 12: return 3;
++            case 13: return 4;
++            default: return 0;
++        }
++    }
++
++    private void syncSfMode(int code, int value) {
+         IBinder sf = ServiceManager.getService("SurfaceFlinger");
+         if (sf == null) {
+             return;
+@@ -1393,7 +1429,7 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+         Parcel data = Parcel.obtain();
+         try {
+             data.writeInterfaceToken("android.ui.ISurfaceComposer");
+-            data.writeInt(enabled ? 1 : 0);
++            data.writeInt(value);
+             sf.transact(code, data, null, 0);
+         } catch (RemoteException ex) {
+             Slog.w(TAG, "syncSfMode failed", ex);
+diff --git a/services/java/com/android/server/am/ActivityManagerService.java b/services/java/com/android/server/am/ActivityManagerService.java
+index 7facae31..2671738c 100644
+--- a/services/java/com/android/server/am/ActivityManagerService.java
++++ b/services/java/com/android/server/am/ActivityManagerService.java
+@@ -7893,6 +7893,12 @@ public final class ActivityManagerService extends ActivityManagerNative
+ 
+         Configuration configuration = new Configuration();
+         Settings.System.getConfiguration(resolver, configuration);
++        // jbr [AC195]: the other languages; ignored if the first one no longer is the system language
++        final android.os.LocaleList stored = android.os.LocaleList.parseTags(
++                Settings.System.getString(resolver, "system_locales"));
++        if (stored.size() > 1 && stored.get(0).equals(mConfiguration.locale)) {
++            configuration.setLocales(stored);
++        }
+ 
+         synchronized (this) {
+             mDebugApp = mOrigDebugApp = debugApp;
+@@ -12618,6 +12624,18 @@ public final class ActivityManagerService extends ActivityManagerNative
+                                      values.userSetLocale);
+                 }
+ 
++                // jbr [AC195]: remember the language list (written outside the lock: it calls a provider)
++                if (!initLocale && (changes & ActivityInfo.CONFIG_LOCALE) != 0
++                        && (mConfiguration.getLocales().size() > 1 || newConfig.getLocales().size() > 1)) {
++                    final String tags = newConfig.getLocales().size() > 1
++                            ? newConfig.getLocales().toLanguageTags() : "";
++                    mHandler.post(new Runnable() {
++                        public void run() {
++                            Settings.System.putString(mContext.getContentResolver(), "system_locales", tags);
++                        }
++                    });
++                }
++
+                 mConfigurationSeq++;
+                 if (mConfigurationSeq <= 0) {
+                     mConfigurationSeq = 1;
+-- 
+2.56.1
+

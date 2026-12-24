@@ -1,0 +1,748 @@
+From 6b4675535c4aac810cd8c5202951fd04c3ae8826 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 24 Dec 2026 10:09:08 +0300
+Subject: [PATCH] Dark theme for apps, file copy/move, Data saver exceptions,
+ lock screen notification gestures, status bar icon chooser, per-app SMS
+ sending (AC174)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ie7d8984f2ba8578844d6fb23d9f442abd172e7a8
+---
+ .../android/net/NetworkPolicyManager.java     |  15 ++
+ .../com/android/internal/app/JbrAppPerms.java |   4 +-
+ packages/DocumentsUI/AndroidManifest.xml      |   2 +
+ .../DocumentsUI/res/menu/mode_directory.xml   |   8 +
+ packages/DocumentsUI/res/values/strings.xml   |  10 ++
+ .../documentsui/DirectoryFragment.java        |  17 ++
+ .../documentsui/DocumentsActivity.java        |  28 +++
+ .../com/android/documentsui/JbrCopyTask.java  | 166 ++++++++++++++++++
+ .../systemui/JbrLockNotifications.java        |  94 ++++++++--
+ .../systemui/statusbar/StatusBarIconView.java |   9 +-
+ .../statusbar/phone/PhoneStatusBar.java       |  17 ++
+ .../android/server/UiModeManagerService.java  |  24 ++-
+ .../net/NetworkPolicyManagerService.java      |  12 +-
+ 13 files changed, 383 insertions(+), 23 deletions(-)
+ create mode 100644 packages/DocumentsUI/src/com/android/documentsui/JbrCopyTask.java
+
+diff --git a/core/java/android/net/NetworkPolicyManager.java b/core/java/android/net/NetworkPolicyManager.java
+index 2cd1f9bd..aa15fd8a 100644
+--- a/core/java/android/net/NetworkPolicyManager.java
++++ b/core/java/android/net/NetworkPolicyManager.java
+@@ -45,6 +45,21 @@ public class NetworkPolicyManager {
+     public static final int POLICY_NONE = 0x0;
+     /** Reject network usage on metered networks when application in background. */
+     public static final int POLICY_REJECT_METERED_BACKGROUND = 0x1;
++    /** jbr [compat API 24]: may use metered networks in the background while Data saver is on (Android 10 value). */
++    public static final int POLICY_ALLOW_METERED_BACKGROUND = 0x4;
++
++    /** @hide jbr: should a uid with this policy be kept off metered networks? */
++    public static boolean jbrRejectsMetered(int uidPolicy, boolean foreground, boolean restrictBackground) {
++        if (foreground) return false;
++        return (uidPolicy & POLICY_REJECT_METERED_BACKGROUND) != 0
++                || (restrictBackground && (uidPolicy & POLICY_ALLOW_METERED_BACKGROUND) == 0);
++    }
++
++    /** @hide jbr: ConnectivityManager.RESTRICT_BACKGROUND_STATUS_*: 1 disabled, 2 whitelisted, 3 enabled. */
++    public static int jbrRestrictStatus(int uidPolicy, boolean restrictBackground) {
++        if (jbrRejectsMetered(uidPolicy, false, restrictBackground)) return 3;
++        return restrictBackground ? 2 : 1;
++    }
+ 
+     /** All network traffic should be allowed. */
+     public static final int RULE_ALLOW_ALL = 0x0;
+diff --git a/core/java/com/android/internal/app/JbrAppPerms.java b/core/java/com/android/internal/app/JbrAppPerms.java
+index 544f9963..52a6c487 100644
+--- a/core/java/com/android/internal/app/JbrAppPerms.java
++++ b/core/java/com/android/internal/app/JbrAppPerms.java
+@@ -13,7 +13,8 @@ import android.util.Slog;
+ /**
+  * jbr [r12]: per-app permission revoke (Android 6.0 "App permissions"). Nothing is revoked by default, and then every check
+  * here returns false. A revoked app keeps the manifest permission but gets no data, as Android 6+ treats apps written before
+- * runtime permissions: no locations, empty contact/call log/calendar/SMS results, camera and microphone refused.
++ * runtime permissions: no locations, empty contact/call log/calendar/SMS results, camera and microphone refused,
++ * text messages reported as not sent.
+  * The list is Settings.Secure {@link #KEY} = "package/group,package/group"; only WRITE_SECURE_SETTINGS holders can change it.
+  */
+ public final class JbrAppPerms {
+@@ -26,6 +27,7 @@ public final class JbrAppPerms {
+     public static final String CALL_LOG = "call_log";
+     public static final String CALENDAR = "calendar";
+     public static final String SMS = "sms";
++    public static final String SMS_SEND = "sms_send";   // a failed-send result, as with no signal
+ 
+     private static final String TAG = "JbrAppPerms";
+ 
+diff --git a/packages/DocumentsUI/AndroidManifest.xml b/packages/DocumentsUI/AndroidManifest.xml
+index 7d84d40d..e4c92852 100644
+--- a/packages/DocumentsUI/AndroidManifest.xml
++++ b/packages/DocumentsUI/AndroidManifest.xml
+@@ -3,6 +3,8 @@
+ 
+     <uses-permission android:name="android.permission.MANAGE_DOCUMENTS" />
+     <uses-permission android:name="android.permission.REMOVE_TASKS" />
++    <!-- jbr: drop media library entries of files deleted or moved in the file browser -->
++    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
+ 
+     <application
+         android:name=".DocumentsApplication"
+diff --git a/packages/DocumentsUI/res/menu/mode_directory.xml b/packages/DocumentsUI/res/menu/mode_directory.xml
+index 0a3645f5..ff3c720b 100644
+--- a/packages/DocumentsUI/res/menu/mode_directory.xml
++++ b/packages/DocumentsUI/res/menu/mode_directory.xml
+@@ -29,4 +29,12 @@
+         android:icon="@drawable/ic_menu_delete"
+         android:title="@string/menu_delete"
+         android:showAsAction="always" />
++    <item
++        android:id="@+id/menu_jbr_copy"
++        android:title="@string/menu_jbr_copy"
++        android:showAsAction="never" />
++    <item
++        android:id="@+id/menu_jbr_move"
++        android:title="@string/menu_jbr_move"
++        android:showAsAction="never" />
+ </menu>
+diff --git a/packages/DocumentsUI/res/values/strings.xml b/packages/DocumentsUI/res/values/strings.xml
+index c25c4909..4df2b068 100644
+--- a/packages/DocumentsUI/res/values/strings.xml
++++ b/packages/DocumentsUI/res/values/strings.xml
+@@ -100,4 +100,14 @@
+     <!-- Title of dialog when prompting user to select an app to share documents with [CHAR LIMIT=32] -->
+     <string name="share_via">Share via</string>
+ 
++
++    <!-- jbr: file browser copy and move -->
++    <string name="menu_jbr_copy">Copy to\u2026</string>
++    <string name="menu_jbr_move">Move to\u2026</string>
++    <string name="jbr_copying">Copying\u2026</string>
++    <string name="jbr_moving">Moving\u2026</string>
++    <string name="jbr_copied">Files copied: %1$d</string>
++    <string name="jbr_moved">Files moved: %1$d</string>
++    <string name="jbr_copy_failed">%1$d of %2$d files could not be copied</string>
++    <string name="jbr_move_failed">%1$d of %2$d files could not be moved</string>
+ </resources>
+diff --git a/packages/DocumentsUI/src/com/android/documentsui/DirectoryFragment.java b/packages/DocumentsUI/src/com/android/documentsui/DirectoryFragment.java
+index b2b2bd85..b610872d 100644
+--- a/packages/DocumentsUI/src/com/android/documentsui/DirectoryFragment.java
++++ b/packages/DocumentsUI/src/com/android/documentsui/DirectoryFragment.java
+@@ -451,6 +451,8 @@ public class DirectoryFragment extends Fragment {
+             open.setVisible(!manageMode);
+             share.setVisible(manageMode);
+             delete.setVisible(manageMode);
++            menu.findItem(R.id.menu_jbr_copy).setVisible(manageMode);
++            menu.findItem(R.id.menu_jbr_move).setVisible(manageMode);
+ 
+             return true;
+         }
+@@ -484,6 +486,20 @@ public class DirectoryFragment extends Fragment {
+                 mode.finish();
+                 return true;
+ 
++            } else if (id == R.id.menu_jbr_copy || id == R.id.menu_jbr_move) {
++                final boolean move = id == R.id.menu_jbr_move;
++                if (move) {
++                    for (DocumentInfo doc : docs) {
++                        if (!doc.isDeleteSupported()) {   // nothing is touched if one cannot be moved
++                            Toast.makeText(getActivity(), R.string.toast_failed_delete, Toast.LENGTH_SHORT).show();
++                            return true;
++                        }
++                    }
++                }
++                DocumentsActivity.get(DirectoryFragment.this).jbrCopyTo(docs, move);
++                mode.finish();
++                return true;
++
+             } else {
+                 return false;
+             }
+@@ -585,6 +601,7 @@ public class DirectoryFragment extends Fragment {
+                 client = DocumentsApplication.acquireUnstableProviderOrThrow(
+                         resolver, doc.derivedUri.getAuthority());
+                 DocumentsContract.deleteDocument(client, doc.derivedUri);
++                JbrCopyTask.mediaChanged(context, doc.authority, doc.documentId);   // jbr
+             } catch (Exception e) {
+                 Log.w(TAG, "Failed to delete " + doc);
+                 hadTrouble = true;
+diff --git a/packages/DocumentsUI/src/com/android/documentsui/DocumentsActivity.java b/packages/DocumentsUI/src/com/android/documentsui/DocumentsActivity.java
+index f33fda91..1208d77d 100644
+--- a/packages/DocumentsUI/src/com/android/documentsui/DocumentsActivity.java
++++ b/packages/DocumentsUI/src/com/android/documentsui/DocumentsActivity.java
+@@ -88,6 +88,7 @@ import libcore.io.IoUtils;
+ 
+ import java.io.FileNotFoundException;
+ import java.io.IOException;
++import java.util.ArrayList;
+ import java.util.Arrays;
+ import java.util.Collection;
+ import java.util.HashMap;
+@@ -100,6 +101,12 @@ public class DocumentsActivity extends Activity {
+     private static final String EXTRA_STATE = "state";
+ 
+     private static final int CODE_FORWARD = 42;
++    // jbr [compat API 23]: files waiting for the folder of "Copy to" / "Move to"
++    private static final int CODE_JBR_COPY = 43;
++    private static final String EXTRA_JBR_COPY = "jbr_copy";
++    private static final String EXTRA_JBR_MOVE = "jbr_move";
++    private ArrayList<DocumentInfo> mJbrCopy;
++    private boolean mJbrMove;
+ 
+     private boolean mShowAsDialog;
+ 
+@@ -186,6 +193,8 @@ public class DocumentsActivity extends Activity {
+ 
+         if (icicle != null) {
+             mState = icicle.getParcelable(EXTRA_STATE);
++            mJbrCopy = icicle.getParcelableArrayList(EXTRA_JBR_COPY);
++            mJbrMove = icicle.getBoolean(EXTRA_JBR_MOVE);
+         } else {
+             buildDefaultState();
+         }
+@@ -714,6 +723,17 @@ public class DocumentsActivity extends Activity {
+     protected void onSaveInstanceState(Bundle state) {
+         super.onSaveInstanceState(state);
+         state.putParcelable(EXTRA_STATE, mState);
++        state.putParcelableArrayList(EXTRA_JBR_COPY, mJbrCopy);
++        state.putBoolean(EXTRA_JBR_MOVE, mJbrMove);
++    }
++
++    /** jbr: ask for the folder with our own tree picker; the copy starts when it returns. */
++    void jbrCopyTo(ArrayList<DocumentInfo> docs, boolean move) {
++        mJbrCopy = docs;
++        mJbrMove = move;
++        startActivityForResult(new Intent(this, DocumentsActivity.class)
++                .setAction(Intent.ACTION_OPEN_DOCUMENT_TREE)
++                .putExtra(DocumentsContract.EXTRA_SHOW_ADVANCED, true), CODE_JBR_COPY);
+     }
+ 
+     @Override
+@@ -951,6 +971,14 @@ public class DocumentsActivity extends Activity {
+     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+         Log.d(TAG, "onActivityResult() code=" + resultCode);
+ 
++        if (requestCode == CODE_JBR_COPY) {
++            if (resultCode == RESULT_OK && data != null && data.getData() != null && mJbrCopy != null) {
++                new JbrCopyTask(this, mJbrCopy, data.getData(), mJbrMove).execute();
++            }
++            mJbrCopy = null;
++            return;
++        }
++
+         // Only relay back results when not canceled; otherwise stick around to
+         // let the user pick another app/backend.
+         if (requestCode == CODE_FORWARD && resultCode != RESULT_CANCELED) {
+diff --git a/packages/DocumentsUI/src/com/android/documentsui/JbrCopyTask.java b/packages/DocumentsUI/src/com/android/documentsui/JbrCopyTask.java
+new file mode 100644
+index 00000000..68196367
+--- /dev/null
++++ b/packages/DocumentsUI/src/com/android/documentsui/JbrCopyTask.java
+@@ -0,0 +1,166 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++
++package com.android.documentsui;
++
++import android.content.ContentProviderClient;
++import android.content.ContentResolver;
++import android.content.Context;
++import android.content.Intent;
++import android.net.Uri;
++import android.os.AsyncTask;
++import android.os.Environment;
++import android.os.ParcelFileDescriptor;
++import android.provider.DocumentsContract;
++import android.provider.MediaStore;
++import android.util.Log;
++import android.widget.Toast;
++
++import com.android.documentsui.model.DocumentInfo;
++
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.util.ArrayList;
++
++/**
++ * jbr [compat API 23]: "Copy to" and "Move to" of the file browser. A source is deleted only after its copy is complete
++ * and synced; a failed copy is removed.
++ * shortcut: no service and no progress bar, so a very large copy may be cut off if the system needs the memory (the
++ * source stays). Files only, folders cannot be selected.
++ */
++final class JbrCopyTask extends AsyncTask<Void, Void, Integer> {
++    private static final String TAG = "JbrCopyTask";
++
++    private final Context mContext;
++    private final ArrayList<DocumentInfo> mDocs;
++    private final Uri mTree;
++    private final boolean mMove;
++
++    JbrCopyTask(Context context, ArrayList<DocumentInfo> docs, Uri tree, boolean move) {
++        mContext = context.getApplicationContext();
++        mDocs = docs;
++        mTree = tree;
++        mMove = move;
++    }
++
++    @Override
++    protected void onPreExecute() {
++        Toast.makeText(mContext, mMove ? R.string.jbr_moving : R.string.jbr_copying, Toast.LENGTH_SHORT).show();
++    }
++
++    /** Returns how many files failed. */
++    @Override
++    protected Integer doInBackground(Void... unused) {
++        final ContentResolver resolver = mContext.getContentResolver();
++        final Uri folder = DocumentsContract.buildDocumentUriUsingTree(mTree, DocumentsContract.getTreeDocumentId(mTree));
++        int failed = 0;
++        for (DocumentInfo doc : mDocs) {
++            if (mMove && isIn(doc, folder)) continue;   // already there: a copy would only rename it to "name (1)"
++            try {
++                copy(resolver, doc, folder);
++                if (mMove) {
++                    delete(resolver, doc.derivedUri);
++                    mediaChanged(mContext, doc.authority, doc.documentId);
++                }
++            } catch (Exception e) {
++                Log.w(TAG, "failed for " + doc, e);
++                failed++;
++            }
++        }
++        return failed;
++    }
++
++    /** Path style ids ("primary:DCIM/a.jpg") only; for other providers a move within one folder still renames. */
++    private static boolean isIn(DocumentInfo doc, Uri folder) {
++        final String id = doc.documentId;
++        final int cut = Math.max(id.lastIndexOf('/'), id.indexOf(':') + 1);
++        return doc.authority.equals(folder.getAuthority())
++                && id.substring(0, cut).equals(DocumentsContract.getDocumentId(folder));
++    }
++
++    private void copy(ContentResolver resolver, DocumentInfo doc, Uri folder) throws Exception {
++        final ContentProviderClient client = DocumentsApplication.acquireUnstableProviderOrThrow(
++                resolver, folder.getAuthority());
++        Uri target = null;
++        boolean done = false;
++        try {
++            target = DocumentsContract.createDocument(client, folder, doc.mimeType, doc.displayName);
++            if (target == null) throw new IOException("cannot create the file");
++            final InputStream in = resolver.openInputStream(doc.derivedUri);
++            try {
++                final ParcelFileDescriptor pfd = resolver.openFileDescriptor(target, "w");
++                final FileOutputStream out = new ParcelFileDescriptor.AutoCloseOutputStream(pfd);
++                try {
++                    final byte[] buffer = new byte[64 * 1024];
++                    long total = 0;
++                    for (int n; (n = in.read(buffer)) != -1; total += n) {
++                        out.write(buffer, 0, n);
++                    }
++                    if (doc.size > 0 && total < doc.size) throw new IOException("short read");
++                    out.getFD().sync();
++                } finally {
++                    out.close();
++                }
++            } finally {
++                in.close();
++            }
++            done = true;
++            mediaChanged(mContext, target.getAuthority(), DocumentsContract.getDocumentId(target));
++        } finally {
++            if (!done && target != null) {
++                try {
++                    DocumentsContract.deleteDocument(client, target);
++                } catch (Exception e) {
++                    Log.w(TAG, "cannot remove the partial file", e);
++                }
++            }
++            ContentProviderClient.releaseQuietly(client);
++        }
++    }
++
++    private static void delete(ContentResolver resolver, Uri uri) throws Exception {
++        final ContentProviderClient client = DocumentsApplication.acquireUnstableProviderOrThrow(
++                resolver, uri.getAuthority());
++        try {
++            DocumentsContract.deleteDocument(client, uri);
++        } finally {
++            ContentProviderClient.releaseQuietly(client);
++        }
++    }
++
++    /**
++     * 4.2 has no media scan on file changes: scan a new file, drop the entry of a removed one, or Gallery and Music keep
++     * showing the old state until a reboot. shortcut: internal storage only, other volumes wait for the next full scan.
++     */
++    static void mediaChanged(Context context, String authority, String documentId) {
++        if (!"com.android.externalstorage.documents".equals(authority) || !documentId.startsWith("primary:")) return;
++        final String relative = "/" + documentId.substring("primary:".length());
++        final File file = new File(Environment.getExternalStorageDirectory() + relative);
++        try {
++            if (file.exists()) {
++                context.sendBroadcast(new Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, Uri.fromFile(file)));
++            } else {
++                // not a scan: 4.2 would add an entry for the missing file. Media rows hold the path below the FUSE layer
++                context.getContentResolver().delete(MediaStore.Files.getContentUri("external"), "_data=? OR _data=?",
++                        new String[] { file.getPath(), Environment.getMediaStorageDirectory() + relative });
++            }
++        } catch (RuntimeException e) {
++            Log.w(TAG, "media library not updated for " + documentId, e);
++        }
++    }
++
++    @Override
++    protected void onPostExecute(Integer failed) {
++        final String text = failed == 0
++                ? mContext.getString(mMove ? R.string.jbr_moved : R.string.jbr_copied, mDocs.size())
++                : mContext.getString(mMove ? R.string.jbr_move_failed : R.string.jbr_copy_failed, failed, mDocs.size());
++        Toast.makeText(mContext, text, Toast.LENGTH_LONG).show();
++    }
++}
+diff --git a/packages/SystemUI/src/com/android/systemui/JbrLockNotifications.java b/packages/SystemUI/src/com/android/systemui/JbrLockNotifications.java
+index 13bc75c6..66fb7caf 100644
+--- a/packages/SystemUI/src/com/android/systemui/JbrLockNotifications.java
++++ b/packages/SystemUI/src/com/android/systemui/JbrLockNotifications.java
+@@ -1,7 +1,9 @@
+ package com.android.systemui;
+ 
++import android.app.ActivityManagerNative;
+ import android.app.KeyguardManager;
+ import android.app.Notification;
++import android.app.PendingIntent;
+ import android.content.BroadcastReceiver;
+ import android.content.Context;
+ import android.content.Intent;
+@@ -12,15 +14,21 @@ import android.graphics.PixelFormat;
+ import android.graphics.drawable.Drawable;
+ import android.os.Handler;
+ import android.os.PowerManager;
++import android.os.RemoteException;
++import android.os.ServiceManager;
+ import android.provider.Settings;
+ import android.text.TextUtils;
+ import android.util.Log;
++import android.view.GestureDetector;
+ import android.view.Gravity;
++import android.view.MotionEvent;
++import android.view.View;
+ import android.view.WindowManager;
+ import android.widget.ImageView;
+ import android.widget.LinearLayout;
+ import android.widget.TextView;
+ 
++import com.android.internal.statusbar.IStatusBarService;
+ import com.android.internal.statusbar.StatusBarNotification;
+ import com.android.systemui.statusbar.NotificationData;
+ 
+@@ -29,15 +37,17 @@ import java.util.ArrayList;
+ /**
+  * jbr [r12]: notifications on the lock screen (5.0). Settings.Secure jbr_lockscreen_notifications: 0 off (default),
+  * 1 show but hide contents while the lock is secure (unless the notification is public), 2 show contents.
+- * A display-only card above the keyguard: touches pass through to it, so unlocking is never in the way. It is shown only
+- * while KeyguardViewMediator says the lock screen itself is visible (not covered by a call, alarm or camera).
+- * shortcut: no tap-to-open or swipe-to-dismiss; phone status bar only.
++ * A card above the keyguard, shown only while KeyguardViewMediator says the lock screen itself is visible (not covered by
++ * a call, alarm or camera). Without a PIN, pattern or password: double tap a row to open it, swipe it sideways to dismiss.
++ * shortcut: with a secure lock the card stays display-only, because it lies over the PIN and pattern keys; give it its own
++ * room in the keyguard layout to change that. Phone status bar only.
+  */
+ public class JbrLockNotifications extends SystemUI {
+     private static final String TAG = "JbrLockNotifications";
+     private static final String KEY = "jbr_lockscreen_notifications";
+     private static final String ACTION_LOCKSCREEN = "android.intent.action.JBR_LOCKSCREEN_VISIBLE";
+     private static final int MAX_ROWS = 3;
++    private static final int MAX_ROWS_TOUCHABLE = 2;   // a touchable card must end above the unlock handle
+ 
+     private static JbrLockNotifications sInstance;
+     private static NotificationData sData;
+@@ -111,7 +121,9 @@ public class JbrLockNotifications extends SystemUI {
+             hide();
+             return;
+         }
+-        final boolean hideContents = mode != 2 && keyguard.isKeyguardSecure();
++        final boolean secure = keyguard.isKeyguardSecure();
++        final boolean hideContents = mode != 2 && secure;
++        final int rows = secure ? MAX_ROWS : MAX_ROWS_TOUCHABLE;
+ 
+         for (int i = sData.size() - 1; i >= 0; i--) {   // the last entry is the top one
+             final StatusBarNotification sbn = sData.get(i).notification;
+@@ -133,22 +145,22 @@ public class JbrLockNotifications extends SystemUI {
+         card.removeAllViews();
+         card.setOrientation(LinearLayout.VERTICAL);
+         card.setPadding(pad, 0, pad, 0);
+-        for (int i = 0; i < Math.min(shown.size(), MAX_ROWS); i++) {
+-            addRow(card, shown.get(i), hideContents, density);
++        for (int i = 0; i < Math.min(shown.size(), rows); i++) {
++            addRow(card, shown.get(i), hideContents, density, !secure);
+         }
+-        if (shown.size() > MAX_ROWS) {
+-            final TextView more = text("+" + (shown.size() - MAX_ROWS) + " more", 12, 0xFFAAAAAA);
++        if (shown.size() > rows) {
++            final TextView more = text("+" + (shown.size() - rows) + " more", 12, 0xFFAAAAAA);
+             more.setBackgroundColor(0xB0000000);
+             more.setPadding(pad, pad / 2, pad, pad / 2);
+             card.addView(more);
+         }
+-        if (card == mCard) return;
++        if (card == mCard) return;   // secure or not cannot change while it is up: unlocking removes it
+ 
+         final WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                 WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                 WindowManager.LayoutParams.TYPE_KEYGUARD_DIALOG,
+-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+-                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
++                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
++                        | (secure ? WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE : 0),
+                 PixelFormat.TRANSLUCENT);
+         lp.gravity = Gravity.TOP;
+         lp.y = mContext.getResources().getDisplayMetrics().heightPixels * 45 / 100;   // under the clock
+@@ -157,7 +169,8 @@ public class JbrLockNotifications extends SystemUI {
+         mCard = card;
+     }
+ 
+-    private void addRow(LinearLayout card, StatusBarNotification sbn, boolean hideContents, float density) {
++    private void addRow(LinearLayout card, final StatusBarNotification sbn, boolean hideContents, float density,
++            boolean touchable) {
+         final PackageManager pm = mContext.getPackageManager();
+         CharSequence app = sbn.pkg;
+         Drawable icon = null;
+@@ -197,6 +210,63 @@ public class JbrLockNotifications extends SystemUI {
+                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+         rowParams.bottomMargin = Math.round(2 * density);
+         card.addView(row, rowParams);
++        if (touchable) addGestures(row, sbn);
++    }
++
++    /** Double tap opens (a single tap would fire in a pocket), a sideways fling dismisses what can be cleared. */
++    private void addGestures(final View row, final StatusBarNotification sbn) {
++        final GestureDetector detector = new GestureDetector(mContext, new GestureDetector.SimpleOnGestureListener() {
++            @Override
++            public boolean onDown(MotionEvent e) {
++                return true;
++            }
++
++            @Override
++            public boolean onDoubleTap(MotionEvent e) {
++                open(sbn);
++                return true;
++            }
++
++            @Override
++            public boolean onFling(MotionEvent down, MotionEvent up, float vx, float vy) {
++                if (down == null || up == null) return false;
++                final float dx = Math.abs(up.getX() - down.getX());
++                if (dx > row.getWidth() / 4 && dx > 2 * Math.abs(up.getY() - down.getY()) && sbn.isClearable()) {
++                    try {
++                        barService().onNotificationClear(sbn.pkg, sbn.tag, sbn.id);
++                    } catch (RemoteException e) {
++                        Log.w(TAG, "cannot dismiss", e);
++                    }
++                }
++                return true;
++            }
++        });
++        row.setOnTouchListener(new View.OnTouchListener() {
++            @Override
++            public boolean onTouch(View v, MotionEvent event) {
++                return detector.onTouchEvent(event);
++            }
++        });
++    }
++
++    private static IStatusBarService barService() {
++        return IStatusBarService.Stub.asInterface(ServiceManager.getService(Context.STATUS_BAR_SERVICE));
++    }
++
++    /** As a tap in the shade (BaseStatusBar.NotificationClicker): unlock, send, let the service auto-cancel. */
++    private void open(StatusBarNotification sbn) {
++        final PendingIntent intent = sbn.notification.contentIntent;
++        if (intent == null) return;
++        try {
++            ActivityManagerNative.getDefault().resumeAppSwitches();
++            ActivityManagerNative.getDefault().dismissKeyguardOnNextActivity();
++            intent.send();
++            barService().onNotificationClick(sbn.pkg, sbn.tag, sbn.id);
++        } catch (PendingIntent.CanceledException e) {
++            Log.w(TAG, "cannot open " + sbn.pkg, e);
++        } catch (RemoteException e) {
++            Log.w(TAG, "cannot open " + sbn.pkg, e);
++        }
+     }
+ 
+     private TextView text(CharSequence s, int sp, int color) {
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/StatusBarIconView.java b/packages/SystemUI/src/com/android/systemui/statusbar/StatusBarIconView.java
+index dbc55c84..54b9cf11 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/StatusBarIconView.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/StatusBarIconView.java
+@@ -50,6 +50,7 @@ public class StatusBarIconView extends AnimatedImageView {
+     private int mNumberY;
+     private String mNumberText;
+     private Notification mNotification;
++    private boolean mJbrHidden;   // jbr [compat API 23]: the user's icon list, see PhoneStatusBar.jbrHideIcons
+ 
+     public StatusBarIconView(Context context, String slot, Notification notification) {
+         super(context);
+@@ -144,11 +145,17 @@ public class StatusBarIconView extends AnimatedImageView {
+             invalidate();
+         }
+         if (!visibilityEquals) {
+-            setVisibility(icon.visible ? VISIBLE : GONE);
++            setVisibility(icon.visible && !mJbrHidden ? VISIBLE : GONE);
+         }
+         return true;
+     }
+ 
++    /** jbr: hide this system icon when its slot is in the comma list {@code hidden}, or show it again. */
++    public void jbrApplyHidden(String hidden) {
++        mJbrHidden = hidden != null && ("," + hidden + ",").contains("," + mSlot + ",");
++        setVisibility(mIcon != null && mIcon.visible && !mJbrHidden ? VISIBLE : GONE);
++    }
++
+     private Drawable getIcon(StatusBarIcon icon) {
+         return getIcon(getContext(), icon);
+     }
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java
+index c3c81d4a..ef8671b6 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java
+@@ -499,6 +499,7 @@ public class PhoneStatusBar extends BaseStatusBar {
+         mBatteryController = new BatteryController(mContext);
+         mBatteryController.addIconView((ImageView)mStatusBarView.findViewById(R.id.battery));
+         jbrSetupBatteryPercent();
++        jbrWatchHiddenIcons();
+         jbrSetupSections();   // jbr
+         mNetworkController = new NetworkController(mContext);
+         mBluetoothController = new BluetoothController(mContext);
+@@ -907,9 +908,25 @@ public class PhoneStatusBar extends BaseStatusBar {
+                 + " icon=" + icon);
+         StatusBarIconView view = new StatusBarIconView(mContext, slot, null);
+         view.set(icon);
++        view.jbrApplyHidden(mJbrHiddenIcons);
+         mStatusIcons.addView(view, viewIndex, new LinearLayout.LayoutParams(mIconSize, mIconSize));
+     }
+ 
++    private String mJbrHiddenIcons;   // jbr [compat API 23]: Settings.Secure "icon_blacklist", slot names
++
++    private void jbrWatchHiddenIcons() {
++        final android.database.ContentObserver observer = new android.database.ContentObserver(mHandler) {
++            @Override public void onChange(boolean selfChange) {
++                mJbrHiddenIcons = Settings.Secure.getString(mContext.getContentResolver(), "icon_blacklist");
++                for (int i = 0; i < mStatusIcons.getChildCount(); i++) {
++                    ((StatusBarIconView) mStatusIcons.getChildAt(i)).jbrApplyHidden(mJbrHiddenIcons);
++                }
++            }
++        };
++        mContext.getContentResolver().registerContentObserver(Settings.Secure.getUriFor("icon_blacklist"), false, observer);
++        observer.onChange(false);
++    }
++
+     public void updateIcon(String slot, int index, int viewIndex,
+             StatusBarIcon old, StatusBarIcon icon) {
+         if (SPEW) Slog.d(TAG, "updateIcon slot=" + slot + " index=" + index + " viewIndex=" + viewIndex
+diff --git a/services/java/com/android/server/UiModeManagerService.java b/services/java/com/android/server/UiModeManagerService.java
+index 0e456f15..4f1ededf 100644
+--- a/services/java/com/android/server/UiModeManagerService.java
++++ b/services/java/com/android/server/UiModeManagerService.java
+@@ -31,6 +31,7 @@ import android.content.Intent;
+ import android.content.IntentFilter;
+ import android.content.pm.PackageManager;
+ import android.content.res.Configuration;
++import android.database.ContentObserver;
+ import android.os.BatteryManager;
+ import android.os.Binder;
+ import android.os.Handler;
+@@ -75,6 +76,9 @@ final class UiModeManagerService extends IUiModeManager.Stub {
+     private final boolean mTelevision;
+ 
+     private boolean mComputedNightMode;
++    // jbr [compat API 29]: opt-in "Dark theme for apps". shortcut: the owner user's switch; phones have one user.
++    private static final String JBR_DARK = "jbr_dark_theme";
++    private boolean mJbrDark;
+     private int mCurUiMode = 0;
+     private int mSetUiMode = 0;
+ 
+@@ -179,6 +183,20 @@ final class UiModeManagerService extends IUiModeManager.Stub {
+                 Settings.Secure.UI_NIGHT_MODE, UiModeManager.MODE_NIGHT_AUTO);
+ 
+         mTwilightService.registerListener(mTwilightListener, mHandler);
++
++        mJbrDark = Settings.System.getInt(context.getContentResolver(), JBR_DARK, 0) == 1;
++        context.getContentResolver().registerContentObserver(Settings.System.getUriFor(JBR_DARK), false,
++                new ContentObserver(mHandler) {
++                    @Override
++                    public void onChange(boolean selfChange) {
++                        synchronized (mLock) {
++                            mJbrDark = Settings.System.getInt(mContext.getContentResolver(), JBR_DARK, 0) == 1;
++                            if (mSystemReady) {
++                                updateLocked(0, 0);
++                            }
++                        }
++                    }
++                });
+     }
+ 
+     @Override // Binder call
+@@ -252,7 +270,7 @@ final class UiModeManagerService extends IUiModeManager.Stub {
+     @Override // Binder call
+     public int getNightMode() {
+         synchronized (mLock) {
+-            return mNightMode;
++            return mJbrDark ? UiModeManager.MODE_NIGHT_YES : mNightMode;
+         }
+     }
+ 
+@@ -326,6 +344,10 @@ final class UiModeManagerService extends IUiModeManager.Stub {
+                 + "; uiMode=" + uiMode);
+         }
+ 
++        if (mJbrDark) {
++            uiMode = (uiMode & ~Configuration.UI_MODE_NIGHT_MASK) | Configuration.UI_MODE_NIGHT_YES;
++        }
++
+         mCurUiMode = uiMode;
+         if (!mHoldingConfiguration) {
+             mConfiguration.uiMode = uiMode;
+diff --git a/services/java/com/android/server/net/NetworkPolicyManagerService.java b/services/java/com/android/server/net/NetworkPolicyManagerService.java
+index 251fefb1..6746b1d9 100644
+--- a/services/java/com/android/server/net/NetworkPolicyManagerService.java
++++ b/services/java/com/android/server/net/NetworkPolicyManagerService.java
+@@ -98,6 +98,7 @@ import android.net.INetworkStatsService;
+ import android.net.NetworkIdentity;
+ import android.net.NetworkInfo;
+ import android.net.NetworkPolicy;
++import android.net.NetworkPolicyManager;
+ import android.net.NetworkQuotaInfo;
+ import android.net.NetworkState;
+ import android.net.NetworkTemplate;
+@@ -1545,8 +1546,7 @@ public class NetworkPolicyManagerService extends INetworkPolicyManager.Stub {
+     public int jbrGetRestrictBackgroundStatus() {   // jbr [compat API 24]: only the caller's own status
+         final int uid = android.os.Binder.getCallingUid();
+         synchronized (mRulesLock) {
+-            return mRestrictBackground || (mUidPolicy.get(uid) & android.net.NetworkPolicyManager.POLICY_REJECT_METERED_BACKGROUND) != 0
+-                    ? 3 : 1;
++            return NetworkPolicyManager.jbrRestrictStatus(mUidPolicy.get(uid), mRestrictBackground);
+         }
+     }
+ 
+@@ -1820,12 +1820,8 @@ public class NetworkPolicyManagerService extends INetworkPolicyManager.Stub {
+ 
+         // derive active rules based on policy and active state
+         int uidRules = RULE_ALLOW_ALL;
+-        if (!uidForeground && (uidPolicy & POLICY_REJECT_METERED_BACKGROUND) != 0) {
+-            // uid in background, and policy says to block metered data
+-            uidRules = RULE_REJECT_METERED;
+-        }
+-        if (!uidForeground && mRestrictBackground) {
+-            // uid in background, and global background disabled
++        // jbr [compat API 24]: blocked by its own policy, or by Data saver unless the user allowed it
++        if (NetworkPolicyManager.jbrRejectsMetered(uidPolicy, uidForeground, mRestrictBackground)) {
+             uidRules = RULE_REJECT_METERED;
+         }
+ 
+-- 
+2.56.1
+

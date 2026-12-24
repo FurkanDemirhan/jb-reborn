@@ -1,0 +1,297 @@
+From 9765bc3776e012fc3823a57ac07724993103b5c4 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 06:36:41 +0300
+Subject: [PATCH] jbr [round s, AC124-AC138]: blocked number provider
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I2e65033c9a9b27eb9bae60b791fecb8f7aceb3d2
+---
+ AndroidManifest.xml                           |   5 +
+ .../telephony/BlockedNumberProvider.java      | 260 ++++++++++++++++++
+ 2 files changed, 265 insertions(+)
+ create mode 100644 src/com/android/providers/telephony/BlockedNumberProvider.java
+
+diff --git a/AndroidManifest.xml b/AndroidManifest.xml
+index 9906731..31f7586 100644
+--- a/AndroidManifest.xml
++++ b/AndroidManifest.xml
+@@ -55,5 +55,10 @@
+                   android:exported="true"
+                   android:readPermission="android.permission.READ_SMS"
+                   android:writePermission="android.permission.WRITE_SMS" />
++
++        <!-- jbr [compat API 24]: number blocking; access is checked in the provider -->
++        <provider android:name="BlockedNumberProvider"
++                  android:authorities="com.android.blockednumber"
++                  android:exported="true" />
+     </application>
+ </manifest>
+diff --git a/src/com/android/providers/telephony/BlockedNumberProvider.java b/src/com/android/providers/telephony/BlockedNumberProvider.java
+new file mode 100644
+index 0000000..2406be7
+--- /dev/null
++++ b/src/com/android/providers/telephony/BlockedNumberProvider.java
+@@ -0,0 +1,260 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.providers.telephony;
++
++import android.content.ContentProvider;
++import android.content.ContentValues;
++import android.content.Context;
++import android.content.pm.ApplicationInfo;
++import android.content.pm.PackageManager;
++import android.database.Cursor;
++import android.database.sqlite.SQLiteDatabase;
++import android.database.sqlite.SQLiteOpenHelper;
++import android.net.Uri;
++import android.os.Binder;
++import android.os.Bundle;
++import android.os.Process;
++import android.os.UserHandle;
++import android.provider.Settings;
++import android.telecom.TelecomManager;
++import android.telephony.PhoneNumberUtils;
++import android.telephony.TelephonyManager;
++import android.text.TextUtils;
++
++import java.util.Locale;
++
++/**
++ * jbr [compat API 24]: the store behind android.provider.BlockedNumberContract. Writers are system
++ * apps and the default SMS app; the default dialer may also read. Emergency numbers are never
++ * reported as blocked.
++ */
++public class BlockedNumberProvider extends ContentProvider {
++    private static final String AUTHORITY = "com.android.blockednumber";
++    private static final Uri CONTENT_URI = Uri.parse("content://" + AUTHORITY + "/blocked");
++    private static final String TABLE = "blocked";
++    private static final String ID = "_id";
++    private static final String ORIGINAL = "original_number";
++    private static final String E164 = "e164_number";
++
++    private SQLiteOpenHelper mOpenHelper;
++
++    @Override
++    public boolean onCreate() {
++        // the database file is only opened by the first request
++        mOpenHelper = new SQLiteOpenHelper(getContext(), "blockednumbers.db", null, 1) {
++            @Override
++            public void onCreate(SQLiteDatabase db) {
++                db.execSQL("CREATE TABLE " + TABLE + " (" + ID
++                        + " INTEGER PRIMARY KEY AUTOINCREMENT, " + ORIGINAL
++                        + " TEXT NOT NULL UNIQUE, " + E164 + " TEXT)");
++            }
++
++            @Override
++            public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
++            }
++        };
++        return true;
++    }
++
++    private boolean allowed(boolean write) {
++        final int uid = Binder.getCallingUid();
++        if (uid == Process.myUid()) return true;
++        if (UserHandle.getUserId(uid) != UserHandle.USER_OWNER) return false;
++        if (UserHandle.getAppId(uid) < Process.FIRST_APPLICATION_UID) return true;
++        final PackageManager pm = getContext().getPackageManager();
++        final String[] packages = pm.getPackagesForUid(uid);
++        if (packages == null) return false;
++        final long identity = Binder.clearCallingIdentity();
++        try {
++            final String sms = Settings.Secure.getString(getContext().getContentResolver(),
++                    "sms_default_application");
++            final String dialer = write ? null
++                    : new TelecomManager(getContext()).getDefaultDialerPackage();
++            for (String name : packages) {
++                if (name.equals(sms) || name.equals(dialer)) return true;
++                try {
++                    final ApplicationInfo info = pm.getApplicationInfo(name, 0);
++                    if ((info.flags & ApplicationInfo.FLAG_SYSTEM) != 0) return true;
++                } catch (PackageManager.NameNotFoundException e) {
++                    // removed meanwhile
++                }
++            }
++            return false;
++        } finally {
++            Binder.restoreCallingIdentity(identity);
++        }
++    }
++
++    private void enforce(boolean write) {
++        if (!allowed(write)) {
++            throw new SecurityException("Only system apps and the default SMS app may access "
++                    + "blocked numbers");
++        }
++    }
++
++    /** The comparable form: phone numbers without separators, sender names and emails as text. */
++    private static String key(String number) {
++        if (number == null) return "";
++        final String trimmed = number.trim();
++        for (int i = 0; i < trimmed.length(); i++) {
++            final char c = trimmed.charAt(i);
++            if (c == '@' || Character.isLetter(c)) return trimmed.toLowerCase(Locale.US);
++        }
++        return PhoneNumberUtils.stripSeparators(trimmed);
++    }
++
++    private boolean isEmergency(String number) {
++        return PhoneNumberUtils.isEmergencyNumber(number)
++                || PhoneNumberUtils.isLocalEmergencyNumber(number, getContext());
++    }
++
++    private String e164(String number) {
++        final TelephonyManager telephony =
++                (TelephonyManager) getContext().getSystemService(Context.TELEPHONY_SERVICE);
++        String country = telephony.getSimCountryIso();
++        if (TextUtils.isEmpty(country)) country = Locale.getDefault().getCountry();
++        return PhoneNumberUtils.formatNumberToE164(number, country.toUpperCase(Locale.US));
++    }
++
++    /** @return the ids of the rows that block this number, or an empty array */
++    private long[] matches(String number) {
++        final String key = key(number);
++        if (key.length() == 0 || isEmergency(key)) return new long[0];
++        final Cursor c = mOpenHelper.getReadableDatabase().query(TABLE,
++                new String[] { ID, ORIGINAL, E164 }, null, null, null, null, null);
++        try {
++            long[] ids = new long[c.getCount()];
++            int count = 0;
++            String e164 = null;
++            boolean formatted = false;
++            while (c.moveToNext()) {
++                boolean match = key.equals(key(c.getString(1)));
++                if (!match && c.getString(2) != null) {
++                    if (!formatted) {
++                        e164 = e164(key);
++                        formatted = true;
++                    }
++                    match = c.getString(2).equals(e164);
++                }
++                if (match) ids[count++] = c.getLong(0);
++            }
++            final long[] result = new long[count];
++            System.arraycopy(ids, 0, result, 0, count);
++            return result;
++        } finally {
++            c.close();
++        }
++    }
++
++    @Override
++    public Bundle call(String method, String arg, Bundle extras) {
++        final Bundle result = new Bundle();
++        if ("can_current_user_block_numbers".equals(method)) {
++            result.putBoolean("can_block",
++                    UserHandle.getUserId(Binder.getCallingUid()) == UserHandle.USER_OWNER);
++        } else if ("is_blocked".equals(method)) {
++            enforce(false);
++            result.putBoolean("blocked", matches(arg).length > 0);
++        } else if ("unblock".equals(method)) {
++            enforce(true);
++            int deleted = 0;
++            for (long id : matches(arg)) {
++                deleted += mOpenHelper.getWritableDatabase()
++                        .delete(TABLE, ID + "=" + id, null);
++            }
++            if (deleted > 0) notifyChange();
++            result.putInt("num_deleted", deleted);
++        } else {
++            return null;
++        }
++        return result;
++    }
++
++    @Override
++    public Cursor query(Uri uri, String[] projection, String selection, String[] selectionArgs,
++            String sortOrder) {
++        enforce(false);
++        final long id = rowId(uri);
++        if (id >= 0) {
++            selection = ID + "=" + id
++                    + (TextUtils.isEmpty(selection) ? "" : " AND (" + selection + ")");
++        }
++        final Cursor c = mOpenHelper.getReadableDatabase().query(TABLE, projection, selection,
++                selectionArgs, null, null, sortOrder);
++        c.setNotificationUri(getContext().getContentResolver(), CONTENT_URI);
++        return c;
++    }
++
++    @Override
++    public Uri insert(Uri uri, ContentValues values) {
++        enforce(true);
++        final String number = values == null ? null : values.getAsString(ORIGINAL);
++        final String key = key(number);
++        if (rowId(uri) >= 0) {
++            throw new IllegalArgumentException("Insert on the list URI");
++        }
++        // null, not an exception: nothing to block, or an emergency number
++        if (key.length() == 0 || isEmergency(key)) return null;
++        final ContentValues row = new ContentValues();
++        row.put(ORIGINAL, number.trim());
++        final String e164 = values.getAsString(E164);
++        row.put(E164, TextUtils.isEmpty(e164) ? e164(key) : e164);
++        final long id = mOpenHelper.getWritableDatabase().replace(TABLE, null, row);
++        if (id < 0) return null;
++        notifyChange();
++        return Uri.withAppendedPath(CONTENT_URI, Long.toString(id));
++    }
++
++    @Override
++    public int delete(Uri uri, String selection, String[] selectionArgs) {
++        enforce(true);
++        final long id = rowId(uri);
++        if (id >= 0) {
++            selection = ID + "=" + id
++                    + (TextUtils.isEmpty(selection) ? "" : " AND (" + selection + ")");
++        }
++        final int count = mOpenHelper.getWritableDatabase()
++                .delete(TABLE, selection, selectionArgs);
++        if (count > 0) notifyChange();
++        return count;
++    }
++
++    @Override
++    public int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) {
++        throw new UnsupportedOperationException("Blocked numbers cannot be updated");
++    }
++
++    @Override
++    public String getType(Uri uri) {
++        return rowId(uri) >= 0 ? "vnd.android.cursor.item/blocked_number"
++                : "vnd.android.cursor.dir/blocked_number";
++    }
++
++    /** -1 for the list URI; anything else than the list or one row is refused. */
++    private static long rowId(Uri uri) {
++        final java.util.List<String> path = uri.getPathSegments();
++        if (path.size() >= 1 && TABLE.equals(path.get(0))) {
++            if (path.size() == 1) return -1;
++            if (path.size() == 2) return Long.parseLong(path.get(1));
++        }
++        throw new IllegalArgumentException("Unknown URI " + uri);
++    }
++
++    private void notifyChange() {
++        getContext().getContentResolver().notifyChange(CONTENT_URI, null);
++    }
++}
+-- 
+2.56.1
+

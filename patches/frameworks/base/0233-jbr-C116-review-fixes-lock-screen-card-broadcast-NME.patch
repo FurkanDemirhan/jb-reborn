@@ -1,0 +1,76 @@
+From c0f29f0ac5fef198644ecff6c7b28ccc4c943fec Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Tue, 22 Dec 2026 18:05:45 +0300
+Subject: [PATCH] jbr [C116]: review fixes: lock-screen card broadcast, NMEA
+ honours location revoke, ViewGroupOverlay animating child, telecom permission
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Change-Id: I9db9384bb1c717409b53a5b9e47913edf906ef75
+---
+ core/java/android/view/ViewGroupOverlay.java                  | 4 ++++
+ core/res/AndroidManifest.xml                                  | 4 ++++
+ .../src/com/android/systemui/JbrLockNotifications.java        | 2 +-
+ services/java/com/android/server/LocationManagerService.java  | 4 ++++
+ 4 files changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/core/java/android/view/ViewGroupOverlay.java b/core/java/android/view/ViewGroupOverlay.java
+index dcaa2d05..40a759de 100644
+--- a/core/java/android/view/ViewGroupOverlay.java
++++ b/core/java/android/view/ViewGroupOverlay.java
+@@ -32,6 +32,10 @@ public class ViewGroupOverlay extends ViewOverlay {
+                 view.offsetTopAndBottom(a[1] - b[1]);
+             }
+             from.removeView(view);
++            // an animating child keeps its parent until the animation ends: addView would throw
++            if (view.getParent() != null) {
++                view.mParent = null;
++            }
+         }
+         if (mContainer == null) {
+             mContainer = new Container(mJbrHost);
+diff --git a/core/res/AndroidManifest.xml b/core/res/AndroidManifest.xml
+index 99ebb69f..06b53d5a 100644
+--- a/core/res/AndroidManifest.xml
++++ b/core/res/AndroidManifest.xml
+@@ -2004,6 +2004,10 @@
+         android:description="@string/permdesc_confirm_full_backup"
+         android:protectionLevel="signature" />
+ 
++    <!-- @hide jbr: declared so that no app can define it and start another app's ConnectionService -->
++    <permission android:name="android.permission.BIND_TELECOM_CONNECTION_SERVICE"
++        android:protectionLevel="signature" />
++
+     <!-- Must be required by a {@link android.widget.RemoteViewsService},
+          to ensure that only the system can bind to it. -->
+     <permission android:name="android.permission.BIND_REMOTEVIEWS"
+diff --git a/packages/SystemUI/src/com/android/systemui/JbrLockNotifications.java b/packages/SystemUI/src/com/android/systemui/JbrLockNotifications.java
+index c8c7894a..13bc75c6 100644
+--- a/packages/SystemUI/src/com/android/systemui/JbrLockNotifications.java
++++ b/packages/SystemUI/src/com/android/systemui/JbrLockNotifications.java
+@@ -83,7 +83,7 @@ public class JbrLockNotifications extends SystemUI {
+                 }
+                 schedule();
+             }
+-        }, filter);
++        }, filter, "android.permission.STATUS_BAR_SERVICE", null);   // system senders only: apps must not drive the card
+         mContext.getContentResolver().registerContentObserver(Settings.Secure.getUriFor(KEY), false,
+                 new ContentObserver(mHandler) {
+                     @Override
+diff --git a/services/java/com/android/server/LocationManagerService.java b/services/java/com/android/server/LocationManagerService.java
+index f21f826d..6b2eb539 100644
+--- a/services/java/com/android/server/LocationManagerService.java
++++ b/services/java/com/android/server/LocationManagerService.java
+@@ -1389,6 +1389,10 @@ public class LocationManagerService extends ILocationManager.Stub implements Run
+         }
+         checkResolutionLevelIsSufficientForProviderUse(getCallerAllowedResolutionLevel(),
+                 LocationManager.GPS_PROVIDER);
++        if (com.android.internal.app.JbrAppPerms.isRevoked(mContext, Binder.getCallingUid(),
++                com.android.internal.app.JbrAppPerms.LOCATION)) {
++            return false;   // jbr [r12]: NMEA sentences carry the position
++        }
+ 
+         try {
+             mGpsStatusProvider.addGpsStatusListener(listener);
+-- 
+2.56.1
+

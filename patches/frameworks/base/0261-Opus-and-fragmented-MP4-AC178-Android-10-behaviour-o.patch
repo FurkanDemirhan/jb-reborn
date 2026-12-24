@@ -1,0 +1,2042 @@
+From f6c99a6881b46954e0fca6ceafc1ea7ceedbcacb Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 24 Dec 2026 12:09:38 +0300
+Subject: [PATCH] Opus and fragmented MP4 (AC178), Android 10 behaviour of old
+ functions (AC179), split APK info and code (AC180)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I7ab833e63c5b57cc9a0dcb7830e09fb52c2e135f
+---
+ api/current.txt                               |   4 +-
+ .../AccessibilityServiceInfo.java             |   4 +
+ core/java/android/app/ActivityManager.java    |  22 +-
+ core/java/android/app/ActivityThread.java     |   3 +
+ core/java/android/app/DownloadManager.java    |  16 +-
+ core/java/android/app/LoadedApk.java          |  20 +
+ core/java/android/app/Notification.java       |   8 +-
+ core/java/android/content/Intent.java         |  27 +-
+ .../android/content/pm/ApplicationInfo.java   |  15 +
+ core/java/android/content/pm/PackageInfo.java |   2 +
+ .../android/content/pm/PackageParser.java     |   5 +-
+ .../android/content/pm/PermissionInfo.java    |   2 +-
+ .../android/content/res/AssetManager.java     |   3 +
+ .../android/content/res/Configuration.java    |   4 +-
+ core/java/android/os/BaseBundle.java          |  18 +-
+ core/java/android/text/format/DateFormat.java |   5 +-
+ core/java/android/text/format/DateUtils.java  |   3 +-
+ core/java/android/text/format/Formatter.java  |  21 +-
+ core/java/android/text/util/Linkify.java      |   4 +-
+ core/java/android/util/ArrayMap.java          |   8 +-
+ core/java/android/util/LongSparseArray.java   |  24 ++
+ core/java/android/util/Patterns.java          | 364 ++++++++++++++++--
+ core/java/android/util/SparseArray.java       |  24 ++
+ .../java/android/util/SparseBooleanArray.java |  23 +-
+ core/java/android/util/SparseIntArray.java    |  23 +-
+ core/java/android/util/SparseLongArray.java   |  19 +
+ core/java/android/util/UtilConfig.java        |   6 +
+ core/java/android/view/LayoutInflater.java    |  36 +-
+ core/java/android/view/View.java              |  32 +-
+ core/java/android/view/ViewGroup.java         |   6 +-
+ core/java/android/view/WindowManager.java     |   4 +
+ .../accessibility/AccessibilityEvent.java     |  43 ++-
+ core/jni/android/graphics/Movie.cpp           |   4 +-
+ .../java/android/graphics/BitmapFactory.java  |   4 +
+ .../android/graphics/BitmapRegionDecoder.java |   3 +
+ .../graphics/drawable/AnimationDrawable.java  |   3 +-
+ .../graphics/drawable/BitmapDrawable.java     |  12 +
+ .../graphics/drawable/DrawableContainer.java  |  12 +
+ .../graphics/drawable/GradientDrawable.java   |  18 +-
+ .../graphics/drawable/LayerDrawable.java      |  12 +
+ .../graphics/drawable/NinePatchDrawable.java  |  12 +
+ .../graphics/drawable/ShapeDrawable.java      |  12 +
+ location/java/android/location/Location.java  |  32 ++
+ media/java/android/media/AudioRecord.java     |   8 +-
+ media/java/android/media/MediaCodecInfo.java  |   2 +
+ .../server/pm/PackageManagerService.java      |  63 ++-
+ .../android/telephony/PhoneNumberUtils.java   |   3 +
+ .../android/net/wifi/WifiConfiguration.java   |   9 +-
+ 48 files changed, 908 insertions(+), 99 deletions(-)
+
+diff --git a/api/current.txt b/api/current.txt
+index 6b893d52..d35a9ff8 100644
+--- a/api/current.txt
++++ b/api/current.txt
+@@ -2908,7 +2908,7 @@ package android.app {
+     field public static final int IMPORTANCE_BACKGROUND = 400; // 0x190
+     field public static final int IMPORTANCE_EMPTY = 500; // 0x1f4
+     field public static final int IMPORTANCE_FOREGROUND = 100; // 0x64
+-    field public static final int IMPORTANCE_PERCEPTIBLE = 130; // 0x82
++    field public static final int IMPORTANCE_PERCEPTIBLE = 230; // 0xe6
+     field public static final int IMPORTANCE_SERVICE = 300; // 0x12c
+     field public static final int IMPORTANCE_VISIBLE = 200; // 0xc8
+     field public static final int REASON_PROVIDER_IN_USE = 1; // 0x1
+@@ -6750,7 +6750,7 @@ package android.content.pm {
+     field public static final int PROTECTION_FLAG_DEVELOPMENT = 32; // 0x20
+     field public static final int PROTECTION_FLAG_SYSTEM = 16; // 0x10
+     field public static final int PROTECTION_MASK_BASE = 15; // 0xf
+-    field public static final int PROTECTION_MASK_FLAGS = 240; // 0xf0
++    field public static final int PROTECTION_MASK_FLAGS = 65520; // 0xfff0
+     field public static final int PROTECTION_NORMAL = 0; // 0x0
+     field public static final int PROTECTION_SIGNATURE = 2; // 0x2
+     field public static final int PROTECTION_SIGNATURE_OR_SYSTEM = 3; // 0x3
+diff --git a/core/java/android/accessibilityservice/AccessibilityServiceInfo.java b/core/java/android/accessibilityservice/AccessibilityServiceInfo.java
+index 16cc9959..f00d4b71 100644
+--- a/core/java/android/accessibilityservice/AccessibilityServiceInfo.java
++++ b/core/java/android/accessibilityservice/AccessibilityServiceInfo.java
+@@ -496,6 +496,8 @@ public class AccessibilityServiceInfo implements Parcelable {
+         parcel.writeInt(mDescriptionResId);
+         parcel.writeString(mNonLocalizedDescription);
+         parcel.writeInt(mJbrCapabilities);
++        parcel.writeInt(mJbrInteractiveUiTimeout);
++        parcel.writeInt(mJbrNonInteractiveUiTimeout);
+     }
+ 
+     private void initFromParcel(Parcel parcel) {
+@@ -511,6 +513,8 @@ public class AccessibilityServiceInfo implements Parcelable {
+         mDescriptionResId = parcel.readInt();
+         mNonLocalizedDescription = parcel.readString();
+         mJbrCapabilities = parcel.readInt();
++        mJbrInteractiveUiTimeout = parcel.readInt();
++        mJbrNonInteractiveUiTimeout = parcel.readInt();
+     }
+ 
+     @Override
+diff --git a/core/java/android/app/ActivityManager.java b/core/java/android/app/ActivityManager.java
+index aad11b95..123ea986 100644
+--- a/core/java/android/app/ActivityManager.java
++++ b/core/java/android/app/ActivityManager.java
+@@ -1516,7 +1516,10 @@ public class ActivityManager {
+          * that is considered to be actively perceptible to the user.  An
+          * example would be an application performing background music playback.
+          */
+-        public static final int IMPORTANCE_PERCEPTIBLE = 130;
++        public static final int IMPORTANCE_PERCEPTIBLE = 230;
++
++        /** jbr [behaviour]: what apps targeting below O are told instead. @hide */
++        public static final int IMPORTANCE_PERCEPTIBLE_PRE_26 = 130;
+         
+         /**
+          * Constant for {@link #importance}: this process is running an
+@@ -1704,7 +1707,14 @@ public class ActivityManager {
+      */
+     public List<RunningAppProcessInfo> getRunningAppProcesses() {
+         try {
+-            return ActivityManagerNative.getDefault().getRunningAppProcesses();
++            List<RunningAppProcessInfo> list =
++                    ActivityManagerNative.getDefault().getRunningAppProcesses();
++            if (list != null) {
++                for (int i = 0; i < list.size(); i++) {
++                    jbrOldImportance(list.get(i));
++                }
++            }
++            return list;
+         } catch (RemoteException e) {
+             return null;
+         }
+@@ -1724,10 +1734,18 @@ public class ActivityManager {
+     static public void getMyMemoryState(RunningAppProcessInfo outState) {
+         try {
+             ActivityManagerNative.getDefault().getMyMemoryState(outState);
++            jbrOldImportance(outState);
+         } catch (RemoteException e) {
+         }
+     }
+ 
++    private static void jbrOldImportance(RunningAppProcessInfo info) {
++        if (android.util.UtilConfig.sTargetSdk < 26
++                && info.importance == RunningAppProcessInfo.IMPORTANCE_PERCEPTIBLE) {
++            info.importance = RunningAppProcessInfo.IMPORTANCE_PERCEPTIBLE_PRE_26;
++        }
++    }
++
+     /**
+      * Return information about the memory usage of one or more processes.
+      *
+diff --git a/core/java/android/app/ActivityThread.java b/core/java/android/app/ActivityThread.java
+index de35e811..3ea01ac4 100644
+--- a/core/java/android/app/ActivityThread.java
++++ b/core/java/android/app/ActivityThread.java
+@@ -4284,6 +4284,9 @@ public final class ActivityThread {
+         // implementation to use the pool executor.  Normally, we use the
+         // serialized executor as the default. This has to happen in the
+         // main thread so the main looper is set right.
++        // jbr [behaviour]: what Android 10 keys on the app's targetSdkVersion
++        android.util.UtilConfig.sTargetSdk = data.appInfo.targetSdkVersion;
++
+         if (data.appInfo.targetSdkVersion <= android.os.Build.VERSION_CODES.HONEYCOMB_MR1) {
+             AsyncTask.setDefaultExecutor(AsyncTask.THREAD_POOL_EXECUTOR);
+         }
+diff --git a/core/java/android/app/DownloadManager.java b/core/java/android/app/DownloadManager.java
+index 5ac38d72..58d5dfe0 100644
+--- a/core/java/android/app/DownloadManager.java
++++ b/core/java/android/app/DownloadManager.java
+@@ -474,7 +474,19 @@ public class DownloadManager {
+          */
+         public Request setDestinationInExternalFilesDir(Context context, String dirType,
+                 String subPath) {
+-            setDestinationFromBase(context.getExternalFilesDir(dirType), subPath);
++            final File file = context.getExternalFilesDir(dirType);
++            if (file == null) {
++                throw new IllegalStateException("Failed to get external storage files directory");
++            } else if (file.exists()) {
++                if (!file.isDirectory()) {
++                    throw new IllegalStateException(file.getAbsolutePath() +
++                            " already exists and is not a directory");
++                }
++            } else if (!file.mkdirs()) {
++                throw new IllegalStateException("Unable to create directory: "+
++                        file.getAbsolutePath());
++            }
++            setDestinationFromBase(file, subPath);
+             return this;
+         }
+ 
+@@ -499,7 +511,7 @@ public class DownloadManager {
+                             " already exists and is not a directory");
+                 }
+             } else {
+-                if (!file.mkdir()) {
++                if (!file.mkdirs()) {
+                     throw new IllegalStateException("Unable to create directory: "+
+                             file.getAbsolutePath());
+                 }
+diff --git a/core/java/android/app/LoadedApk.java b/core/java/android/app/LoadedApk.java
+index 0a9ed587..dd55c499 100644
+--- a/core/java/android/app/LoadedApk.java
++++ b/core/java/android/app/LoadedApk.java
+@@ -256,6 +256,19 @@ public final class LoadedApk {
+         return result.toString();
+     }
+ 
++    private static boolean jbrHasDex(String apk) {   // jbr [sBEHS]
++        try {
++            final java.util.zip.ZipFile zip = new java.util.zip.ZipFile(apk);
++            try {
++                return zip.getEntry("classes.dex") != null;
++            } finally {
++                zip.close();
++            }
++        } catch (java.io.IOException e) {
++            return false;
++        }
++    }
++
+     public ClassLoader getClassLoader() {
+         synchronized (this) {
+             if (mClassLoader != null) {
+@@ -304,6 +317,13 @@ public final class LoadedApk {
+                         + ':' + zip;
+                 }
+ 
++                // jbr [sBEHS]: code of installed split APKs (feature modules); resource/ABI splits have no dex
++                if (mApplicationInfo.splitSourceDirs != null) {
++                    for (String split : mApplicationInfo.splitSourceDirs) {
++                        if (jbrHasDex(split)) zip = zip + ':' + split;
++                    }
++                }
++
+                 /*
+                  * With all the combination done (if necessary, actually
+                  * create the class loader.
+diff --git a/core/java/android/app/Notification.java b/core/java/android/app/Notification.java
+index ee75ba85..1e93ffc5 100644
+--- a/core/java/android/app/Notification.java
++++ b/core/java/android/app/Notification.java
+@@ -1091,9 +1091,11 @@ public class Notification implements Parcelable
+ 
+         }
+ 
+-        that.actions = new Action[this.actions.length];
+-        for(int i=0; i<this.actions.length; i++) {
+-            that.actions[i] = this.actions[i].clone();
++        if (this.actions != null) {
++            that.actions = new Action[this.actions.length];
++            for(int i=0; i<this.actions.length; i++) {
++                that.actions[i] = this.actions[i].clone();
++            }
+         }
+         if (this.bigContentView != null) {
+             that.bigContentView = this.bigContentView.clone();
+diff --git a/core/java/android/content/Intent.java b/core/java/android/content/Intent.java
+index dfe35d3d..911ea848 100644
+--- a/core/java/android/content/Intent.java
++++ b/core/java/android/content/Intent.java
+@@ -3447,6 +3447,7 @@ public class Intent implements Parcelable, Cloneable {
+         this.mType = o.mType;
+         this.mPackage = o.mPackage;
+         this.mComponent = o.mComponent;
++        this.mIdentifier = o.mIdentifier;
+         if (o.mCategories != null) {
+             this.mCategories = new HashSet<String>(o.mCategories);
+         }
+@@ -3715,6 +3716,11 @@ public class Intent implements Parcelable, Cloneable {
+                     intent.mFlags = Integer.decode(value).intValue();
+                 }
+ 
++                // jbr [behaviour]: API 29 identifier
++                else if (uri.startsWith("identifier=", i)) {
++                    intent.mIdentifier = value;
++                }
++
+                 // package
+                 else if (uri.startsWith("package=", i)) {
+                     intent.mPackage = value;
+@@ -6305,6 +6311,10 @@ public class Intent implements Parcelable, Cloneable {
+                 }
+             }
+         }
++        // jbr [behaviour]: the identifier is part of the identity (API 29)
++        if (mIdentifier == null ? other.mIdentifier != null : !mIdentifier.equals(other.mIdentifier)) {
++            return false;
++        }
+         if (mPackage != other.mPackage) {
+             if (mPackage != null) {
+                 if (!mPackage.equals(other.mPackage)) {
+@@ -6352,6 +6362,9 @@ public class Intent implements Parcelable, Cloneable {
+      */
+     public int filterHashCode() {
+         int code = 0;
++        if (mIdentifier != null) {
++            code += mIdentifier.hashCode();
++        }
+         if (mAction != null) {
+             code += mAction.hashCode();
+         }
+@@ -6566,7 +6579,9 @@ public class Intent implements Parcelable, Cloneable {
+             uri.append("intent:");
+         }
+ 
++        final int fragment = uri.length();
+         uri.append("#Intent;");
++        final int empty = uri.length();
+ 
+         toUriInner(uri, scheme, flags);
+         if (mSelector != null) {
+@@ -6577,7 +6592,12 @@ public class Intent implements Parcelable, Cloneable {
+             mSelector.toUriInner(uri, null, flags);
+         }
+ 
+-        uri.append("end");
++        // jbr [behaviour]: Android 10 adds no fragment to say nothing
++        if (uri.length() == empty) {
++            uri.setLength(fragment);
++        } else {
++            uri.append("end");
++        }
+ 
+         return uri.toString();
+     }
+@@ -6597,6 +6617,9 @@ public class Intent implements Parcelable, Cloneable {
+         if (mType != null) {
+             uri.append("type=").append(Uri.encode(mType, "/")).append(';');
+         }
++        if (mIdentifier != null) {
++            uri.append("identifier=").append(Uri.encode(mIdentifier, "/")).append(';');
++        }
+         if (mFlags != 0) {
+             uri.append("launchFlags=0x").append(Integer.toHexString(mFlags)).append(';');
+         }
+@@ -6647,6 +6670,7 @@ public class Intent implements Parcelable, Cloneable {
+         out.writeString(mAction);
+         Uri.writeToParcel(out, mData);
+         out.writeString(mType);
++        out.writeString(mIdentifier);
+         out.writeInt(mFlags);
+         out.writeString(mPackage);
+         ComponentName.writeToParcel(mComponent, out);
+@@ -6703,6 +6727,7 @@ public class Intent implements Parcelable, Cloneable {
+         setAction(in.readString());
+         mData = Uri.CREATOR.createFromParcel(in);
+         mType = in.readString();
++        mIdentifier = in.readString();
+         mFlags = in.readInt();
+         mPackage = in.readString();
+         mComponent = ComponentName.readFromParcel(in);
+diff --git a/core/java/android/content/pm/ApplicationInfo.java b/core/java/android/content/pm/ApplicationInfo.java
+index 294fbc47..f6d53774 100644
+--- a/core/java/android/content/pm/ApplicationInfo.java
++++ b/core/java/android/content/pm/ApplicationInfo.java
+@@ -567,6 +567,11 @@ public class ApplicationInfo extends PackageItemInfo implements Parcelable {
+         descriptionRes = orig.descriptionRes;
+         uiOptions = orig.uiOptions;
+         backupAgentName = orig.backupAgentName;
++        splitNames = orig.splitNames;   // jbr [sBEHS]
++        splitSourceDirs = orig.splitSourceDirs;
++        splitPublicSourceDirs = orig.splitPublicSourceDirs;
++        deviceProtectedDataDir = orig.deviceProtectedDataDir;
++        minSdkVersion = orig.minSdkVersion;
+     }
+ 
+ 
+@@ -606,6 +611,11 @@ public class ApplicationInfo extends PackageItemInfo implements Parcelable {
+         dest.writeString(backupAgentName);
+         dest.writeInt(descriptionRes);
+         dest.writeInt(uiOptions);
++        dest.writeStringArray(splitNames);   // jbr [sBEHS]
++        dest.writeStringArray(splitSourceDirs);
++        dest.writeStringArray(splitPublicSourceDirs);
++        dest.writeString(deviceProtectedDataDir);
++        dest.writeInt(minSdkVersion);
+     }
+ 
+     public static final Parcelable.Creator<ApplicationInfo> CREATOR
+@@ -644,6 +654,11 @@ public class ApplicationInfo extends PackageItemInfo implements Parcelable {
+         backupAgentName = source.readString();
+         descriptionRes = source.readInt();
+         uiOptions = source.readInt();
++        splitNames = source.readStringArray();   // jbr [sBEHS]
++        splitSourceDirs = source.readStringArray();
++        splitPublicSourceDirs = source.readStringArray();
++        deviceProtectedDataDir = source.readString();
++        minSdkVersion = source.readInt();
+     }
+ 
+     /**
+diff --git a/core/java/android/content/pm/PackageInfo.java b/core/java/android/content/pm/PackageInfo.java
+index 4a71a15d..aa54b813 100644
+--- a/core/java/android/content/pm/PackageInfo.java
++++ b/core/java/android/content/pm/PackageInfo.java
+@@ -258,6 +258,7 @@ public class PackageInfo implements Parcelable {
+         dest.writeTypedArray(configPreferences, parcelableFlags);
+         dest.writeTypedArray(reqFeatures, parcelableFlags);
+         dest.writeInt(installLocation);
++        dest.writeStringArray(splitNames);   // jbr [sBEHS]
+     }
+ 
+     public static final Parcelable.Creator<PackageInfo> CREATOR
+@@ -296,6 +297,7 @@ public class PackageInfo implements Parcelable {
+         configPreferences = source.createTypedArray(ConfigurationInfo.CREATOR);
+         reqFeatures = source.createTypedArray(FeatureInfo.CREATOR);
+         installLocation = source.readInt();
++        splitNames = source.readStringArray();   // jbr [sBEHS]
+     }
+ 
+ 
+diff --git a/core/java/android/content/pm/PackageParser.java b/core/java/android/content/pm/PackageParser.java
+index 5042dfe6..25ce9d69 100644
+--- a/core/java/android/content/pm/PackageParser.java
++++ b/core/java/android/content/pm/PackageParser.java
+@@ -286,6 +286,7 @@ public class PackageParser {
+         pi.packageName = p.packageName;
+         pi.versionCode = p.mVersionCode;
+         pi.versionName = p.mVersionName;
++        pi.splitNames = p.applicationInfo.splitNames;   // jbr [sBEHS]
+         pi.sharedUserId = p.mSharedUserId;
+         pi.sharedUserLabel = p.mSharedUserLabel;
+         pi.applicationInfo = generateApplicationInfo(p, flags, state, userId);
+@@ -1198,6 +1199,7 @@ public class PackageParser {
+                     } else {
+                         pkg.applicationInfo.targetSdkVersion = targetVers;
+                     }
++                    pkg.applicationInfo.minSdkVersion = minVers;   // jbr [sBEHS]
+                 }
+ 
+                 XmlUtils.skipCurrentTag(parser);
+@@ -1600,7 +1602,7 @@ public class PackageParser {
+ 
+         perm.info.protectionLevel = PermissionInfo.fixProtectionLevel(perm.info.protectionLevel);
+ 
+-        if ((perm.info.protectionLevel&PermissionInfo.PROTECTION_MASK_FLAGS) != 0) {
++        if ((perm.info.protectionLevel&0xf0 /* jbr: not the wider PROTECTION_MASK_FLAGS, newer flags are allowed on any base type */) != 0) {
+             if ((perm.info.protectionLevel&PermissionInfo.PROTECTION_MASK_BASE) !=
+                     PermissionInfo.PROTECTION_SIGNATURE) {
+                 outError[0] = "<permission>  protectionLevel specifies a flag but is "
+@@ -3602,6 +3604,7 @@ public class PackageParser {
+         if (userId != 0) {
+             ai.uid = UserHandle.getUid(userId, ai.uid);
+             ai.dataDir = PackageManager.getDataDirForUser(userId, ai.packageName);
++            ai.deviceProtectedDataDir = ai.dataDir;   // jbr [sBEHS]
+         }
+         if ((flags & PackageManager.GET_META_DATA) != 0) {
+             ai.metaData = p.mAppMetaData;
+diff --git a/core/java/android/content/pm/PermissionInfo.java b/core/java/android/content/pm/PermissionInfo.java
+index 4576b79f..8a0b506e 100644
+--- a/core/java/android/content/pm/PermissionInfo.java
++++ b/core/java/android/content/pm/PermissionInfo.java
+@@ -76,7 +76,7 @@ public class PermissionInfo extends PackageItemInfo implements Parcelable {
+     /**
+      * Mask for {@link #protectionLevel}: additional flag bits.
+      */
+-    public static final int PROTECTION_MASK_FLAGS = 0xf0;
++    public static final int PROTECTION_MASK_FLAGS = 0xfff0;
+ 
+     /**
+      * The level of access this permission is protecting, as per
+diff --git a/core/java/android/content/res/AssetManager.java b/core/java/android/content/res/AssetManager.java
+index ffefaa27..95cf6e13 100644
+--- a/core/java/android/content/res/AssetManager.java
++++ b/core/java/android/content/res/AssetManager.java
+@@ -211,6 +211,9 @@ public final class AssetManager {
+      */
+     /*package*/ final CharSequence[] getResourceTextArray(final int id) {
+         int[] rawInfoArray = getArrayStringInfo(id);
++        if (rawInfoArray == null) {
++            return null;   // jbr [behaviour]: NotFoundException in Resources, as Android 10, not an NPE
++        }
+         int rawInfoArrayLen = rawInfoArray.length;
+         final int infoArrayLen = rawInfoArrayLen / 2;
+         int block;
+diff --git a/core/java/android/content/res/Configuration.java b/core/java/android/content/res/Configuration.java
+index 44f2213c..bca8abea 100644
+--- a/core/java/android/content/res/Configuration.java
++++ b/core/java/android/content/res/Configuration.java
+@@ -1243,7 +1243,9 @@ public final class Configuration implements Parcelable, Comparable<Configuration
+     public int getLayoutDirection() {
+         // We need to substract one here as the configuration values are using "0" as undefined thus
+         // having LRT set to "1" and RTL set to "2"
+-        return ((screenLayout&SCREENLAYOUT_LAYOUTDIR_MASK) >> SCREENLAYOUT_LAYOUTDIR_SHIFT) - 1;
++        // jbr [behaviour]: "undefined" reads as LTR, as Android 10
++        return ((screenLayout&SCREENLAYOUT_LAYOUTDIR_MASK) >> SCREENLAYOUT_LAYOUTDIR_SHIFT) == 2
++                ? View.LAYOUT_DIRECTION_RTL : View.LAYOUT_DIRECTION_LTR;
+     }
+ 
+     /**
+diff --git a/core/java/android/os/BaseBundle.java b/core/java/android/os/BaseBundle.java
+index d33a2924..d3b42709 100644
+--- a/core/java/android/os/BaseBundle.java
++++ b/core/java/android/os/BaseBundle.java
+@@ -1664,12 +1664,28 @@ public class BaseBundle implements Parcelable, Cloneable {  // jbr [compat API 2
+         mFdsKnown = true;
+     }
+ 
++    // jbr [behaviour]: arrays print their content, as Android 10's ArrayMap-backed Bundle
++    private String jbrMapToString() {
++        StringBuilder b = new StringBuilder("{");
++        for (Map.Entry<String, Object> e : mMap.entrySet()) {
++            if (b.length() > 1) {
++                b.append(", ");
++            }
++            String v = java.util.Arrays.deepToString(new Object[] { e.getValue() });
++            b.append(e.getKey()).append('=').append(v, 1, v.length() - 1);
++        }
++        return b.append('}').toString();
++    }
++
+     @Override
+     public synchronized String toString() {
+         if (mParcelledData != null) {
++            if (mParcelledData.dataSize() == 0) {
++                return "Bundle[EMPTY_PARCEL]";
++            }
+             return "Bundle[mParcelledData.dataSize=" +
+                     mParcelledData.dataSize() + "]";
+         }
+-        return "Bundle[" + mMap.toString() + "]";
++        return "Bundle[" + jbrMapToString() + "]";
+     }
+ }
+diff --git a/core/java/android/text/format/DateFormat.java b/core/java/android/text/format/DateFormat.java
+index 57f8b489..109bf9bf 100644
+--- a/core/java/android/text/format/DateFormat.java
++++ b/core/java/android/text/format/DateFormat.java
+@@ -548,6 +548,7 @@ public class DateFormat {
+                     replacement = zeroPad(inDate.get(Calendar.DATE), count);
+                     break;
+                     
++                case 'c':   // jbr [behaviour]: stand-alone day, Android 10
+                 case DAY:
+                     temp = inDate.get(Calendar.DAY_OF_WEEK);
+                     replacement = DateUtils.getDayOfWeekString(temp,
+@@ -556,15 +557,17 @@ public class DateFormat {
+                                                                DateUtils.LENGTH_LONG);
+                     break;
+                     
++                case 'K':   // jbr [behaviour]: hour 0-11, Android 10
+                 case HOUR:
+                     temp = inDate.get(Calendar.HOUR);
+ 
+-                    if (0 == temp)
++                    if (0 == temp && c == HOUR)
+                         temp = 12;
+                     
+                     replacement = zeroPad(temp, count);
+                     break;
+                     
++                case 'H':   // jbr [behaviour]: hour 0-23, Android 10
+                 case HOUR_OF_DAY:
+                     replacement = zeroPad(inDate.get(Calendar.HOUR_OF_DAY), count);
+                     break;
+diff --git a/core/java/android/text/format/DateUtils.java b/core/java/android/text/format/DateUtils.java
+index bcce61dc..3453476e 100644
+--- a/core/java/android/text/format/DateUtils.java
++++ b/core/java/android/text/format/DateUtils.java
+@@ -721,7 +721,8 @@ public class DateUtils
+             } else {
+                 sb.setLength(0);
+             }
+-            append(sb, minutes, false, zeroDigit);
++            // jbr [behaviour]: "00:05" as Android 10 (and as the format string says)
++            append(sb, minutes, android.util.UtilConfig.sTargetSdk > 17, zeroDigit);
+             sb.append(TIME_SEPARATOR);
+             append(sb, seconds, true, zeroDigit);
+             return sb.toString();
+diff --git a/core/java/android/text/format/Formatter.java b/core/java/android/text/format/Formatter.java
+index 121c6f2f..9a48f6a7 100644
+--- a/core/java/android/text/format/Formatter.java
++++ b/core/java/android/text/format/Formatter.java
+@@ -49,30 +49,35 @@ public final class Formatter {
+             return "";
+         }
+ 
++        // jbr [behaviour]: Android 10 uses SI units, "0 B", "kB"; apps and system apps targeting <= 17 keep 4.2 text
++        final boolean modern = android.util.UtilConfig.sTargetSdk > 17;
++        final int unit = modern ? 1000 : 1024;
+         float result = number;
+         int suffix = com.android.internal.R.string.byteShort;
+         if (result > 900) {
+             suffix = com.android.internal.R.string.kilobyteShort;
+-            result = result / 1024;
++            result = result / unit;
+         }
+         if (result > 900) {
+             suffix = com.android.internal.R.string.megabyteShort;
+-            result = result / 1024;
++            result = result / unit;
+         }
+         if (result > 900) {
+             suffix = com.android.internal.R.string.gigabyteShort;
+-            result = result / 1024;
++            result = result / unit;
+         }
+         if (result > 900) {
+             suffix = com.android.internal.R.string.terabyteShort;
+-            result = result / 1024;
++            result = result / unit;
+         }
+         if (result > 900) {
+             suffix = com.android.internal.R.string.petabyteShort;
+-            result = result / 1024;
++            result = result / unit;
+         }
+         String value;
+-        if (result < 1) {
++        if (modern && (suffix == com.android.internal.R.string.byteShort || result >= 100)) {
++            value = String.format("%.0f", result);
++        } else if (result < 1) {
+             value = String.format("%.2f", result);
+         } else if (result < 10) {
+             if (shorter) {
+@@ -89,6 +94,10 @@ public final class Formatter {
+         } else {
+             value = String.format("%.0f", result);
+         }
++        if (modern) {
++            final String units = context.getString(suffix);
++            return value + " " + ("KB".equals(units) ? "kB" : units);
++        }
+         return context.getResources().
+             getString(com.android.internal.R.string.fileSizeSuffix,
+                       value, context.getString(suffix));
+diff --git a/core/java/android/text/util/Linkify.java b/core/java/android/text/util/Linkify.java
+index 6b829020..0330e746 100644
+--- a/core/java/android/text/util/Linkify.java
++++ b/core/java/android/text/util/Linkify.java
+@@ -219,13 +219,13 @@ public class Linkify {
+         ArrayList<LinkSpec> links = new ArrayList<LinkSpec>();
+ 
+         if ((mask & WEB_URLS) != 0) {
+-            gatherLinks(links, text, Patterns.WEB_URL,
++            gatherLinks(links, text, Patterns.AUTOLINK_WEB_URL,
+                 new String[] { "http://", "https://", "rtsp://" },
+                 sUrlMatchFilter, null);
+         }
+ 
+         if ((mask & EMAIL_ADDRESSES) != 0) {
+-            gatherLinks(links, text, Patterns.EMAIL_ADDRESS,
++            gatherLinks(links, text, Patterns.AUTOLINK_EMAIL_ADDRESS,
+                 new String[] { "mailto:" },
+                 null, null);
+         }
+diff --git a/core/java/android/util/ArrayMap.java b/core/java/android/util/ArrayMap.java
+index 0aa954b1..f1b92279 100644
+--- a/core/java/android/util/ArrayMap.java
++++ b/core/java/android/util/ArrayMap.java
+@@ -864,7 +864,13 @@ public final class ArrayMap<K, V> implements Map<K, V> {
+             buffer.append('=');
+             Object value = valueAt(i);
+             if (value != this) {
+-                buffer.append(value instanceof Object[] ? java.util.Arrays.deepToString((Object[]) value) : String.valueOf(value));   // jbr: 4.2 ArrayUtils has no deepToString
++                // jbr [behaviour]: arrays of any type print their content, as Android 10
++                if (value != null && value.getClass().isArray()) {
++                    String deep = java.util.Arrays.deepToString(new Object[] { value });
++                    buffer.append(deep, 1, deep.length() - 1);
++                } else {
++                    buffer.append(value);
++                }
+             } else {
+                 buffer.append("(this Map)");
+             }
+diff --git a/core/java/android/util/LongSparseArray.java b/core/java/android/util/LongSparseArray.java
+index 630e5f37..c7972401 100644
+--- a/core/java/android/util/LongSparseArray.java
++++ b/core/java/android/util/LongSparseArray.java
+@@ -352,4 +352,28 @@ public class LongSparseArray<E> implements Cloneable {
+         else
+             return ~high;
+     }
++
++    /** jbr [behaviour]: Android 10 prints the mappings. @hide */
++    @Override
++    public String toString() {
++        if (size() <= 0) {
++            return "{}";
++        }
++        StringBuilder buffer = new StringBuilder(size() * 28);
++        buffer.append('{');
++        for (int i = 0; i < size(); i++) {
++            if (i > 0) {
++                buffer.append(", ");
++            }
++            buffer.append(keyAt(i)).append('=');
++            Object value = valueAt(i);
++            if (value != this) {
++                buffer.append(value);
++            } else {
++                buffer.append("(this Map)");
++            }
++        }
++        buffer.append('}');
++        return buffer.toString();
++    }
+ }
+diff --git a/core/java/android/util/Patterns.java b/core/java/android/util/Patterns.java
+index 152827d2..50cd7b18 100644
+--- a/core/java/android/util/Patterns.java
++++ b/core/java/android/util/Patterns.java
+@@ -28,7 +28,12 @@ public class Patterns {
+      *  List accurate as of 2011/07/18.  List taken from:
+      *  http://data.iana.org/TLD/tlds-alpha-by-domain.txt
+      *  This pattern is auto-generated by frameworks/ex/common/tools/make-iana-tld-pattern.py
++     *
++     *  @deprecated Due to the recent profileration of gTLDs, this API is
++     *  expected to become out-of-date very quickly. Therefore it is now
++     *  deprecated.
+      */
++    @Deprecated
+     public static final String TOP_LEVEL_DOMAIN_STR =
+         "((aero|arpa|asia|a[cdefgilmnoqrstuwxz])"
+         + "|(biz|b[abdefghijmnorstvwyz])"
+@@ -59,7 +64,9 @@ public class Patterns {
+ 
+     /**
+      *  Regular expression pattern to match all IANA top-level domains.
++     *  @deprecated This API is deprecated. See {@link #TOP_LEVEL_DOMAIN_STR}.
+      */
++    @Deprecated
+     public static final Pattern TOP_LEVEL_DOMAIN =
+         Pattern.compile(TOP_LEVEL_DOMAIN_STR);
+ 
+@@ -68,7 +75,10 @@ public class Patterns {
+      *  List accurate as of 2011/07/18.  List taken from:
+      *  http://data.iana.org/TLD/tlds-alpha-by-domain.txt
+      *  This pattern is auto-generated by frameworks/ex/common/tools/make-iana-tld-pattern.py
++     *
++     *  @deprecated This API is deprecated. See {@link #TOP_LEVEL_DOMAIN_STR}.
+      */
++    @Deprecated
+     public static final String TOP_LEVEL_DOMAIN_STR_FOR_WEB_URL =
+         "(?:"
+         + "(?:aero|arpa|asia|a[cdefgilmnoqrstuwxz])"
+@@ -99,49 +109,321 @@ public class Patterns {
+         + "|z[amw]))";
+ 
+     /**
+-     * Good characters for Internationalized Resource Identifiers (IRI).
+-     * This comprises most common used Unicode characters allowed in IRI
+-     * as detailed in RFC 3987.
+-     * Specifically, those two byte Unicode characters are not included.
++     *  Regular expression to match all IANA top-level domains.
++     *
++     *  List accurate as of 2015/11/24.  List taken from:
++     *  http://data.iana.org/TLD/tlds-alpha-by-domain.txt
++     *  This pattern is auto-generated by frameworks/ex/common/tools/make-iana-tld-pattern.py
++     *
++     *  @hide
++     */
++    static final String IANA_TOP_LEVEL_DOMAINS =
++        "(?:"
++        + "(?:aaa|aarp|abb|abbott|abogado|academy|accenture|accountant|accountants|aco|active"
++        + "|actor|ads|adult|aeg|aero|afl|agency|aig|airforce|airtel|allfinanz|alsace|amica|amsterdam"
++        + "|android|apartments|app|apple|aquarelle|aramco|archi|army|arpa|arte|asia|associates"
++        + "|attorney|auction|audio|auto|autos|axa|azure|a[cdefgilmoqrstuwxz])"
++        + "|(?:band|bank|bar|barcelona|barclaycard|barclays|bargains|bauhaus|bayern|bbc|bbva"
++        + "|bcn|beats|beer|bentley|berlin|best|bet|bharti|bible|bid|bike|bing|bingo|bio|biz|black"
++        + "|blackfriday|bloomberg|blue|bms|bmw|bnl|bnpparibas|boats|bom|bond|boo|boots|boutique"
++        + "|bradesco|bridgestone|broadway|broker|brother|brussels|budapest|build|builders|business"
++        + "|buzz|bzh|b[abdefghijmnorstvwyz])"
++        + "|(?:cab|cafe|cal|camera|camp|cancerresearch|canon|capetown|capital|car|caravan|cards"
++        + "|care|career|careers|cars|cartier|casa|cash|casino|cat|catering|cba|cbn|ceb|center|ceo"
++        + "|cern|cfa|cfd|chanel|channel|chat|cheap|chloe|christmas|chrome|church|cipriani|cisco"
++        + "|citic|city|cityeats|claims|cleaning|click|clinic|clothing|cloud|club|clubmed|coach"
++        + "|codes|coffee|college|cologne|com|commbank|community|company|computer|comsec|condos"
++        + "|construction|consulting|contractors|cooking|cool|coop|corsica|country|coupons|courses"
++        + "|credit|creditcard|creditunion|cricket|crown|crs|cruises|csc|cuisinella|cymru|cyou|c[acdfghiklmnoruvwxyz])"
++        + "|(?:dabur|dad|dance|date|dating|datsun|day|dclk|deals|degree|delivery|dell|delta"
++        + "|democrat|dental|dentist|desi|design|dev|diamonds|diet|digital|direct|directory|discount"
++        + "|dnp|docs|dog|doha|domains|doosan|download|drive|durban|dvag|d[ejkmoz])"
++        + "|(?:earth|eat|edu|education|email|emerck|energy|engineer|engineering|enterprises"
++        + "|epson|equipment|erni|esq|estate|eurovision|eus|events|everbank|exchange|expert|exposed"
++        + "|express|e[cegrstu])"
++        + "|(?:fage|fail|fairwinds|faith|family|fan|fans|farm|fashion|feedback|ferrero|film"
++        + "|final|finance|financial|firmdale|fish|fishing|fit|fitness|flights|florist|flowers|flsmidth"
++        + "|fly|foo|football|forex|forsale|forum|foundation|frl|frogans|fund|furniture|futbol|fyi"
++        + "|f[ijkmor])"
++        + "|(?:gal|gallery|game|garden|gbiz|gdn|gea|gent|genting|ggee|gift|gifts|gives|giving"
++        + "|glass|gle|global|globo|gmail|gmo|gmx|gold|goldpoint|golf|goo|goog|google|gop|gov|grainger"
++        + "|graphics|gratis|green|gripe|group|gucci|guge|guide|guitars|guru|g[abdefghilmnpqrstuwy])"
++        + "|(?:hamburg|hangout|haus|healthcare|help|here|hermes|hiphop|hitachi|hiv|hockey|holdings"
++        + "|holiday|homedepot|homes|honda|horse|host|hosting|hoteles|hotmail|house|how|hsbc|hyundai"
++        + "|h[kmnrtu])"
++        + "|(?:ibm|icbc|ice|icu|ifm|iinet|immo|immobilien|industries|infiniti|info|ing|ink|institute"
++        + "|insure|int|international|investments|ipiranga|irish|ist|istanbul|itau|iwc|i[delmnoqrst])"
++        + "|(?:jaguar|java|jcb|jetzt|jewelry|jlc|jll|jobs|joburg|jprs|juegos|j[emop])"
++        + "|(?:kaufen|kddi|kia|kim|kinder|kitchen|kiwi|koeln|komatsu|krd|kred|kyoto|k[eghimnprwyz])"
++        + "|(?:lacaixa|lancaster|land|landrover|lasalle|lat|latrobe|law|lawyer|lds|lease|leclerc"
++        + "|legal|lexus|lgbt|liaison|lidl|life|lifestyle|lighting|limited|limo|linde|link|live"
++        + "|lixil|loan|loans|lol|london|lotte|lotto|love|ltd|ltda|lupin|luxe|luxury|l[abcikrstuvy])"
++        + "|(?:madrid|maif|maison|man|management|mango|market|marketing|markets|marriott|mba"
++        + "|media|meet|melbourne|meme|memorial|men|menu|meo|miami|microsoft|mil|mini|mma|mobi|moda"
++        + "|moe|moi|mom|monash|money|montblanc|mormon|mortgage|moscow|motorcycles|mov|movie|movistar"
++        + "|mtn|mtpc|mtr|museum|mutuelle|m[acdeghklmnopqrstuvwxyz])"
++        + "|(?:nadex|nagoya|name|navy|nec|net|netbank|network|neustar|new|news|nexus|ngo|nhk"
++        + "|nico|ninja|nissan|nokia|nra|nrw|ntt|nyc|n[acefgilopruz])"
++        + "|(?:obi|office|okinawa|omega|one|ong|onl|online|ooo|oracle|orange|org|organic|osaka"
++        + "|otsuka|ovh|om)"
++        + "|(?:page|panerai|paris|partners|parts|party|pet|pharmacy|philips|photo|photography"
++        + "|photos|physio|piaget|pics|pictet|pictures|ping|pink|pizza|place|play|playstation|plumbing"
++        + "|plus|pohl|poker|porn|post|praxi|press|pro|prod|productions|prof|properties|property"
++        + "|protection|pub|p[aefghklmnrstwy])"
++        + "|(?:qpon|quebec|qa)"
++        + "|(?:racing|realtor|realty|recipes|red|redstone|rehab|reise|reisen|reit|ren|rent|rentals"
++        + "|repair|report|republican|rest|restaurant|review|reviews|rich|ricoh|rio|rip|rocher|rocks"
++        + "|rodeo|rsvp|ruhr|run|rwe|ryukyu|r[eosuw])"
++        + "|(?:saarland|sakura|sale|samsung|sandvik|sandvikcoromant|sanofi|sap|sapo|sarl|saxo"
++        + "|sbs|sca|scb|schmidt|scholarships|school|schule|schwarz|science|scor|scot|seat|security"
++        + "|seek|sener|services|seven|sew|sex|sexy|shiksha|shoes|show|shriram|singles|site|ski"
++        + "|sky|skype|sncf|soccer|social|software|sohu|solar|solutions|sony|soy|space|spiegel|spreadbetting"
++        + "|srl|stada|starhub|statoil|stc|stcgroup|stockholm|studio|study|style|sucks|supplies"
++        + "|supply|support|surf|surgery|suzuki|swatch|swiss|sydney|systems|s[abcdeghijklmnortuvxyz])"
++        + "|(?:tab|taipei|tatamotors|tatar|tattoo|tax|taxi|team|tech|technology|tel|telefonica"
++        + "|temasek|tennis|thd|theater|theatre|tickets|tienda|tips|tires|tirol|today|tokyo|tools"
++        + "|top|toray|toshiba|tours|town|toyota|toys|trade|trading|training|travel|trust|tui|t[cdfghjklmnortvwz])"
++        + "|(?:ubs|university|uno|uol|u[agksyz])"
++        + "|(?:vacations|vana|vegas|ventures|versicherung|vet|viajes|video|villas|vin|virgin"
++        + "|vision|vista|vistaprint|viva|vlaanderen|vodka|vote|voting|voto|voyage|v[aceginu])"
++        + "|(?:wales|walter|wang|watch|webcam|website|wed|wedding|weir|whoswho|wien|wiki|williamhill"
++        + "|win|windows|wine|wme|work|works|world|wtc|wtf|w[fs])"
++        + "|(?:\u03b5\u03bb|\u0431\u0435\u043b|\u0434\u0435\u0442\u0438|\u043a\u043e\u043c|\u043c\u043a\u0434"
++        + "|\u043c\u043e\u043d|\u043c\u043e\u0441\u043a\u0432\u0430|\u043e\u043d\u043b\u0430\u0439\u043d"
++        + "|\u043e\u0440\u0433|\u0440\u0443\u0441|\u0440\u0444|\u0441\u0430\u0439\u0442|\u0441\u0440\u0431"
++        + "|\u0443\u043a\u0440|\u049b\u0430\u0437|\u0570\u0561\u0575|\u05e7\u05d5\u05dd|\u0627\u0631\u0627\u0645\u0643\u0648"
++        + "|\u0627\u0644\u0627\u0631\u062f\u0646|\u0627\u0644\u062c\u0632\u0627\u0626\u0631|\u0627\u0644\u0633\u0639\u0648\u062f\u064a\u0629"
++        + "|\u0627\u0644\u0645\u063a\u0631\u0628|\u0627\u0645\u0627\u0631\u0627\u062a|\u0627\u06cc\u0631\u0627\u0646"
++        + "|\u0628\u0627\u0632\u0627\u0631|\u0628\u06be\u0627\u0631\u062a|\u062a\u0648\u0646\u0633"
++        + "|\u0633\u0648\u062f\u0627\u0646|\u0633\u0648\u0631\u064a\u0629|\u0634\u0628\u0643\u0629"
++        + "|\u0639\u0631\u0627\u0642|\u0639\u0645\u0627\u0646|\u0641\u0644\u0633\u0637\u064a\u0646"
++        + "|\u0642\u0637\u0631|\u0643\u0648\u0645|\u0645\u0635\u0631|\u0645\u0644\u064a\u0633\u064a\u0627"
++        + "|\u0645\u0648\u0642\u0639|\u0915\u0949\u092e|\u0928\u0947\u091f|\u092d\u093e\u0930\u0924"
++        + "|\u0938\u0902\u0917\u0920\u0928|\u09ad\u09be\u09b0\u09a4|\u0a2d\u0a3e\u0a30\u0a24|\u0aad\u0abe\u0ab0\u0aa4"
++        + "|\u0b87\u0ba8\u0bcd\u0ba4\u0bbf\u0baf\u0bbe|\u0b87\u0bb2\u0b99\u0bcd\u0b95\u0bc8|\u0b9a\u0bbf\u0b99\u0bcd\u0b95\u0baa\u0bcd\u0baa\u0bc2\u0bb0\u0bcd"
++        + "|\u0c2d\u0c3e\u0c30\u0c24\u0c4d|\u0dbd\u0d82\u0d9a\u0dcf|\u0e04\u0e2d\u0e21|\u0e44\u0e17\u0e22"
++        + "|\u10d2\u10d4|\u307f\u3093\u306a|\u30b0\u30fc\u30b0\u30eb|\u30b3\u30e0|\u4e16\u754c"
++        + "|\u4e2d\u4fe1|\u4e2d\u56fd|\u4e2d\u570b|\u4e2d\u6587\u7f51|\u4f01\u4e1a|\u4f5b\u5c71"
++        + "|\u4fe1\u606f|\u5065\u5eb7|\u516b\u5366|\u516c\u53f8|\u516c\u76ca|\u53f0\u6e7e|\u53f0\u7063"
++        + "|\u5546\u57ce|\u5546\u5e97|\u5546\u6807|\u5728\u7ebf|\u5927\u62ff|\u5a31\u4e50|\u5de5\u884c"
++        + "|\u5e7f\u4e1c|\u6148\u5584|\u6211\u7231\u4f60|\u624b\u673a|\u653f\u52a1|\u653f\u5e9c"
++        + "|\u65b0\u52a0\u5761|\u65b0\u95fb|\u65f6\u5c1a|\u673a\u6784|\u6de1\u9a6c\u9521|\u6e38\u620f"
++        + "|\u70b9\u770b|\u79fb\u52a8|\u7ec4\u7ec7\u673a\u6784|\u7f51\u5740|\u7f51\u5e97|\u7f51\u7edc"
++        + "|\u8c37\u6b4c|\u96c6\u56e2|\u98de\u5229\u6d66|\u9910\u5385|\u9999\u6e2f|\ub2f7\ub137"
++        + "|\ub2f7\ucef4|\uc0bc\uc131|\ud55c\uad6d|xbox"
++        + "|xerox|xin|xn\\-\\-11b4c3d|xn\\-\\-1qqw23a|xn\\-\\-30rr7y|xn\\-\\-3bst00m|xn\\-\\-3ds443g"
++        + "|xn\\-\\-3e0b707e|xn\\-\\-3pxu8k|xn\\-\\-42c2d9a|xn\\-\\-45brj9c|xn\\-\\-45q11c|xn\\-\\-4gbrim"
++        + "|xn\\-\\-55qw42g|xn\\-\\-55qx5d|xn\\-\\-6frz82g|xn\\-\\-6qq986b3xl|xn\\-\\-80adxhks"
++        + "|xn\\-\\-80ao21a|xn\\-\\-80asehdb|xn\\-\\-80aswg|xn\\-\\-90a3ac|xn\\-\\-90ais|xn\\-\\-9dbq2a"
++        + "|xn\\-\\-9et52u|xn\\-\\-b4w605ferd|xn\\-\\-c1avg|xn\\-\\-c2br7g|xn\\-\\-cg4bki|xn\\-\\-clchc0ea0b2g2a9gcd"
++        + "|xn\\-\\-czr694b|xn\\-\\-czrs0t|xn\\-\\-czru2d|xn\\-\\-d1acj3b|xn\\-\\-d1alf|xn\\-\\-efvy88h"
++        + "|xn\\-\\-estv75g|xn\\-\\-fhbei|xn\\-\\-fiq228c5hs|xn\\-\\-fiq64b|xn\\-\\-fiqs8s|xn\\-\\-fiqz9s"
++        + "|xn\\-\\-fjq720a|xn\\-\\-flw351e|xn\\-\\-fpcrj9c3d|xn\\-\\-fzc2c9e2c|xn\\-\\-gecrj9c"
++        + "|xn\\-\\-h2brj9c|xn\\-\\-hxt814e|xn\\-\\-i1b6b1a6a2e|xn\\-\\-imr513n|xn\\-\\-io0a7i"
++        + "|xn\\-\\-j1aef|xn\\-\\-j1amh|xn\\-\\-j6w193g|xn\\-\\-kcrx77d1x4a|xn\\-\\-kprw13d|xn\\-\\-kpry57d"
++        + "|xn\\-\\-kput3i|xn\\-\\-l1acc|xn\\-\\-lgbbat1ad8j|xn\\-\\-mgb9awbf|xn\\-\\-mgba3a3ejt"
++        + "|xn\\-\\-mgba3a4f16a|xn\\-\\-mgbaam7a8h|xn\\-\\-mgbab2bd|xn\\-\\-mgbayh7gpa|xn\\-\\-mgbbh1a71e"
++        + "|xn\\-\\-mgbc0a9azcg|xn\\-\\-mgberp4a5d4ar|xn\\-\\-mgbpl2fh|xn\\-\\-mgbtx2b|xn\\-\\-mgbx4cd0ab"
++        + "|xn\\-\\-mk1bu44c|xn\\-\\-mxtq1m|xn\\-\\-ngbc5azd|xn\\-\\-node|xn\\-\\-nqv7f|xn\\-\\-nqv7fs00ema"
++        + "|xn\\-\\-nyqy26a|xn\\-\\-o3cw4h|xn\\-\\-ogbpf8fl|xn\\-\\-p1acf|xn\\-\\-p1ai|xn\\-\\-pgbs0dh"
++        + "|xn\\-\\-pssy2u|xn\\-\\-q9jyb4c|xn\\-\\-qcka1pmc|xn\\-\\-qxam|xn\\-\\-rhqv96g|xn\\-\\-s9brj9c"
++        + "|xn\\-\\-ses554g|xn\\-\\-t60b56a|xn\\-\\-tckwe|xn\\-\\-unup4y|xn\\-\\-vermgensberater\\-ctb"
++        + "|xn\\-\\-vermgensberatung\\-pwb|xn\\-\\-vhquv|xn\\-\\-vuq861b|xn\\-\\-wgbh1c|xn\\-\\-wgbl6a"
++        + "|xn\\-\\-xhq521b|xn\\-\\-xkc2al3hye2a|xn\\-\\-xkc2dl3a5ee0h|xn\\-\\-y9a3aq|xn\\-\\-yfro4i67o"
++        + "|xn\\-\\-ygbi2ammx|xn\\-\\-zfr164b|xperia|xxx|xyz)"
++        + "|(?:yachts|yamaxun|yandex|yodobashi|yoga|yokohama|youtube|y[et])"
++        + "|(?:zara|zip|zone|zuerich|z[amw]))";
++
++    /**
++     * Kept for backward compatibility reasons.
++     *
++     * @deprecated Deprecated since it does not include all IRI characters defined in RFC 3987
+      */
++    @Deprecated
+     public static final String GOOD_IRI_CHAR =
+         "a-zA-Z0-9\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF";
+ 
+-    /**
+-     *  Regular expression pattern to match most part of RFC 3987
+-     *  Internationalized URLs, aka IRIs.  Commonly used Unicode characters are
+-     *  added.
+-     */
+-    public static final Pattern WEB_URL = Pattern.compile(
+-        "((?:(http|https|Http|Https|rtsp|Rtsp):\\/\\/(?:(?:[a-zA-Z0-9\\$\\-\\_\\.\\+\\!\\*\\'\\(\\)"
+-        + "\\,\\;\\?\\&\\=]|(?:\\%[a-fA-F0-9]{2})){1,64}(?:\\:(?:[a-zA-Z0-9\\$\\-\\_"
+-        + "\\.\\+\\!\\*\\'\\(\\)\\,\\;\\?\\&\\=]|(?:\\%[a-fA-F0-9]{2})){1,25})?\\@)?)?"
+-        + "((?:(?:[" + GOOD_IRI_CHAR + "][" + GOOD_IRI_CHAR + "\\-]{0,64}\\.)+"   // named host
+-        + TOP_LEVEL_DOMAIN_STR_FOR_WEB_URL
+-        + "|(?:(?:25[0-5]|2[0-4]" // or ip address
+-        + "[0-9]|[0-1][0-9]{2}|[1-9][0-9]|[1-9])\\.(?:25[0-5]|2[0-4][0-9]"
+-        + "|[0-1][0-9]{2}|[1-9][0-9]|[1-9]|0)\\.(?:25[0-5]|2[0-4][0-9]|[0-1]"
+-        + "[0-9]{2}|[1-9][0-9]|[1-9]|0)\\.(?:25[0-5]|2[0-4][0-9]|[0-1][0-9]{2}"
+-        + "|[1-9][0-9]|[0-9])))"
+-        + "(?:\\:\\d{1,5})?)" // plus option port number
+-        + "(\\/(?:(?:[" + GOOD_IRI_CHAR + "\\;\\/\\?\\:\\@\\&\\=\\#\\~"  // plus option query params
+-        + "\\-\\.\\+\\!\\*\\'\\(\\)\\,\\_])|(?:\\%[a-fA-F0-9]{2}))*)?"
+-        + "(?:\\b|$)"); // and finally, a word boundary or end of
+-                        // input.  This is to stop foo.sure from
+-                        // matching as foo.su
+-
+-    public static final Pattern IP_ADDRESS
+-        = Pattern.compile(
++    private static final String IP_ADDRESS_STRING =
+             "((25[0-5]|2[0-4][0-9]|[0-1][0-9]{2}|[1-9][0-9]|[1-9])\\.(25[0-5]|2[0-4]"
+             + "[0-9]|[0-1][0-9]{2}|[1-9][0-9]|[1-9]|0)\\.(25[0-5]|2[0-4][0-9]|[0-1]"
+             + "[0-9]{2}|[1-9][0-9]|[1-9]|0)\\.(25[0-5]|2[0-4][0-9]|[0-1][0-9]{2}"
+-            + "|[1-9][0-9]|[0-9]))");
++            + "|[1-9][0-9]|[0-9]))";
++    public static final Pattern IP_ADDRESS = Pattern.compile(IP_ADDRESS_STRING);
+ 
+-    public static final Pattern DOMAIN_NAME
+-        = Pattern.compile(
+-            "(((([" + GOOD_IRI_CHAR + "][" + GOOD_IRI_CHAR + "\\-]*)*[" + GOOD_IRI_CHAR + "]\\.)+"
+-            + TOP_LEVEL_DOMAIN + ")|"
+-            + IP_ADDRESS + ")");
++    /**
++     * Valid UCS characters defined in RFC 3987. Excludes space characters.
++     */
++    private static final String UCS_CHAR = "[" +
++            "\u00A0-\uD7FF" +
++            "\uF900-\uFDCF" +
++            "\uFDF0-\uFFEF" +
++            "\uD800\uDC00-\uD83F\uDFFD" +
++            "\uD840\uDC00-\uD87F\uDFFD" +
++            "\uD880\uDC00-\uD8BF\uDFFD" +
++            "\uD8C0\uDC00-\uD8FF\uDFFD" +
++            "\uD900\uDC00-\uD93F\uDFFD" +
++            "\uD940\uDC00-\uD97F\uDFFD" +
++            "\uD980\uDC00-\uD9BF\uDFFD" +
++            "\uD9C0\uDC00-\uD9FF\uDFFD" +
++            "\uDA00\uDC00-\uDA3F\uDFFD" +
++            "\uDA40\uDC00-\uDA7F\uDFFD" +
++            "\uDA80\uDC00-\uDABF\uDFFD" +
++            "\uDAC0\uDC00-\uDAFF\uDFFD" +
++            "\uDB00\uDC00-\uDB3F\uDFFD" +
++            "\uDB44\uDC00-\uDB7F\uDFFD" +
++            "&&[^\u00A0[\u2000-\u200A]\u2028\u2029\u202F\u3000]]";
++
++    /**
++     * Valid characters for IRI label defined in RFC 3987.
++     */
++    private static final String LABEL_CHAR = "a-zA-Z0-9" + UCS_CHAR;
++
++    /**
++     * Valid characters for IRI TLD defined in RFC 3987.
++     */
++    private static final String TLD_CHAR = "a-zA-Z" + UCS_CHAR;
++
++    /**
++     * RFC 1035 Section 2.3.4 limits the labels to a maximum 63 octets.
++     */
++    private static final String IRI_LABEL =
++            "[" + LABEL_CHAR + "](?:[" + LABEL_CHAR + "_\\-]{0,61}[" + LABEL_CHAR + "]){0,1}";
++
++    /**
++     * RFC 3492 references RFC 1034 and limits Punycode algorithm output to 63 characters.
++     */
++    private static final String PUNYCODE_TLD = "xn\\-\\-[\\w\\-]{0,58}\\w";
++
++    private static final String TLD = "(" + PUNYCODE_TLD + "|" + "[" + TLD_CHAR + "]{2,63}" +")";
++
++    private static final String HOST_NAME = "(" + IRI_LABEL + "\\.)+" + TLD;
++
++    private static final String DOMAIN_NAME_STR = "(" + HOST_NAME + "|" + IP_ADDRESS_STRING + ")";
++    public static final Pattern DOMAIN_NAME = Pattern.compile(DOMAIN_NAME_STR);
++
++    private static final String PROTOCOL = "(?i:http|https|rtsp)://";
++
++    /* A word boundary or end of input.  This is to stop foo.sure from matching as foo.su */
++    private static final String WORD_BOUNDARY = "(?:\\b|$|^)";
++
++    private static final String USER_INFO = "(?:[a-zA-Z0-9\\$\\-\\_\\.\\+\\!\\*\\'\\(\\)"
++            + "\\,\\;\\?\\&\\=]|(?:\\%[a-fA-F0-9]{2})){1,64}(?:\\:(?:[a-zA-Z0-9\\$\\-\\_"
++            + "\\.\\+\\!\\*\\'\\(\\)\\,\\;\\?\\&\\=]|(?:\\%[a-fA-F0-9]{2})){1,25})?\\@";
++
++    private static final String PORT_NUMBER = "\\:\\d{1,5}";
++
++    private static final String PATH_AND_QUERY = "[/\\?](?:(?:[" + LABEL_CHAR
++            + ";/\\?:@&=#~"  // plus optional query params
++            + "\\-\\.\\+!\\*'\\(\\),_\\$])|(?:%[a-fA-F0-9]{2}))*";
++
++    /**
++     *  Regular expression pattern to match most part of RFC 3987
++     *  Internationalized URLs, aka IRIs.
++     */
++    public static final Pattern WEB_URL = Pattern.compile("("
++            + "("
++            + "(?:" + PROTOCOL + "(?:" + USER_INFO + ")?" + ")?"
++            + "(?:" + DOMAIN_NAME_STR + ")"
++            + "(?:" + PORT_NUMBER + ")?"
++            + ")"
++            + "(" + PATH_AND_QUERY + ")?"
++            + WORD_BOUNDARY
++            + ")");
++
++    /**
++     * Regular expression that matches known TLDs and punycode TLDs
++     */
++    private static final String STRICT_TLD = "(?:" +
++            IANA_TOP_LEVEL_DOMAINS + "|" + PUNYCODE_TLD + ")";
++
++    /**
++     * Regular expression that matches host names using {@link #STRICT_TLD}
++     */
++    private static final String STRICT_HOST_NAME = "(?:(?:" + IRI_LABEL + "\\.)+"
++            + STRICT_TLD + ")";
++
++    /**
++     * Regular expression that matches domain names using either {@link #STRICT_HOST_NAME} or
++     * {@link #IP_ADDRESS}
++     */
++    private static final String STRICT_DOMAIN_NAME = "(?:" + STRICT_HOST_NAME + "|"
++            + IP_ADDRESS_STRING + ")";
++
++    /**
++     * Regular expression that matches domain names without a TLD
++     */
++    private static final String RELAXED_DOMAIN_NAME =
++            "(?:" + "(?:" + IRI_LABEL + "(?:\\.(?=\\S))" +"?)+" + "|" + IP_ADDRESS_STRING + ")";
++
++    /**
++     * Regular expression to match strings that do not start with a supported protocol. The TLDs
++     * are expected to be one of the known TLDs.
++     */
++    private static final String WEB_URL_WITHOUT_PROTOCOL = "("
++            + WORD_BOUNDARY
++            + "(?<!:\\/\\/)"
++            + "("
++            + "(?:" + STRICT_DOMAIN_NAME + ")"
++            + "(?:" + PORT_NUMBER + ")?"
++            + ")"
++            + "(?:" + PATH_AND_QUERY + ")?"
++            + WORD_BOUNDARY
++            + ")";
++
++    /**
++     * Regular expression to match strings that start with a supported protocol. Rules for domain
++     * names and TLDs are more relaxed. TLDs are optional.
++     */
++    private static final String WEB_URL_WITH_PROTOCOL = "("
++            + WORD_BOUNDARY
++            + "(?:"
++            + "(?:" + PROTOCOL + "(?:" + USER_INFO + ")?" + ")"
++            + "(?:" + RELAXED_DOMAIN_NAME + ")?"
++            + "(?:" + PORT_NUMBER + ")?"
++            + ")"
++            + "(?:" + PATH_AND_QUERY + ")?"
++            + WORD_BOUNDARY
++            + ")";
++
++    /**
++     * Regular expression pattern to match IRIs. If a string starts with http(s):// the expression
++     * tries to match the URL structure with a relaxed rule for TLDs. If the string does not start
++     * with http(s):// the TLDs are expected to be one of the known TLDs.
++     *
++     * @hide
++     */
++    public static final Pattern AUTOLINK_WEB_URL = Pattern.compile(
++            "(" + WEB_URL_WITH_PROTOCOL + "|" + WEB_URL_WITHOUT_PROTOCOL + ")");
++
++    /**
++     * Regular expression for valid email characters. Does not include some of the valid characters
++     * defined in RFC5321: #&~!^`{}/=$*?|
++     */
++    private static final String EMAIL_CHAR = LABEL_CHAR + "\\+\\-_%'";
++
++    /**
++     * Regular expression for local part of an email address. RFC5321 section 4.5.3.1.1 limits
++     * the local part to be at most 64 octets.
++     */
++    private static final String EMAIL_ADDRESS_LOCAL_PART =
++            "[" + EMAIL_CHAR + "]" + "(?:[" + EMAIL_CHAR + "\\.]{0,62}[" + EMAIL_CHAR + "])?";
++
++    /**
++     * Regular expression for the domain part of an email address. RFC5321 section 4.5.3.1.2 limits
++     * the domain to be at most 255 octets.
++     */
++    private static final String EMAIL_ADDRESS_DOMAIN =
++            "(?=.{1,255}(?:\\s|$|^))" + HOST_NAME;
++
++    /**
++     * Regular expression pattern to match email addresses. It excludes double quoted local parts
++     * and the special characters #&~!^`{}/=$*?| that are included in RFC5321.
++     * @hide
++     */
++    public static final Pattern AUTOLINK_EMAIL_ADDRESS = Pattern.compile("(" + WORD_BOUNDARY +
++            "(?:" + EMAIL_ADDRESS_LOCAL_PART + "@" + EMAIL_ADDRESS_DOMAIN + ")" +
++            WORD_BOUNDARY + ")"
++    );
+ 
+     public static final Pattern EMAIL_ADDRESS
+         = Pattern.compile(
+@@ -159,7 +441,7 @@ public class Patterns {
+      * might be phone numbers in arbitrary text, not for validating whether
+      * something is in fact a phone number.  It will miss many things that
+      * are legitimate phone numbers.
+-     * 
++     *
+      * <p> The pattern matches the following:
+      * <ul>
+      * <li>Optionally, a + sign followed immediately by one or more digits. Spaces, dots, or dashes
+@@ -169,10 +451,10 @@ public class Patterns {
+      * </ul>
+      */
+     public static final Pattern PHONE
+-        = Pattern.compile(                                  // sdd = space, dot, or dash
+-                "(\\+[0-9]+[\\- \\.]*)?"                    // +<digits><sdd>*
+-                + "(\\([0-9]+\\)[\\- \\.]*)?"               // (<digits>)<sdd>*
+-                + "([0-9][0-9\\- \\.][0-9\\- \\.]+[0-9])"); // <digit><digit|sdd>+<digit> 
++        = Pattern.compile(                      // sdd = space, dot, or dash
++                "(\\+[0-9]+[\\- \\.]*)?"        // +<digits><sdd>*
++                + "(\\([0-9]+\\)[\\- \\.]*)?"   // (<digits>)<sdd>*
++                + "([0-9][0-9\\- \\.]+[0-9])"); // <digit><digit|sdd>+<digit>
+ 
+     /**
+      *  Convenience method to take all of the non-null matching groups in a
+@@ -191,8 +473,6 @@ public class Patterns {
+         for (int i = 1; i <= numGroups; i++) {
+             String s = matcher.group(i);
+ 
+-            System.err.println("Group(" + i + ") : " + s);
+-
+             if (s != null) {
+                 b.append(s);
+             }
+diff --git a/core/java/android/util/SparseArray.java b/core/java/android/util/SparseArray.java
+index f5ceb887..3e67d9e8 100644
+--- a/core/java/android/util/SparseArray.java
++++ b/core/java/android/util/SparseArray.java
+@@ -414,4 +414,28 @@ public class SparseArray<E> implements Cloneable {
+         }
+     }
+     // jbr-stubgen end
++
++    /** jbr [behaviour]: Android 10 prints the mappings. @hide */
++    @Override
++    public String toString() {
++        if (size() <= 0) {
++            return "{}";
++        }
++        StringBuilder buffer = new StringBuilder(size() * 28);
++        buffer.append('{');
++        for (int i = 0; i < size(); i++) {
++            if (i > 0) {
++                buffer.append(", ");
++            }
++            buffer.append(keyAt(i)).append('=');
++            Object value = valueAt(i);
++            if (value != this) {
++                buffer.append(value);
++            } else {
++                buffer.append("(this Map)");
++            }
++        }
++        buffer.append('}');
++        return buffer.toString();
++    }
+ }
+diff --git a/core/java/android/util/SparseBooleanArray.java b/core/java/android/util/SparseBooleanArray.java
+index 23777c00..2ca228f2 100644
+--- a/core/java/android/util/SparseBooleanArray.java
++++ b/core/java/android/util/SparseBooleanArray.java
+@@ -307,6 +307,27 @@ public class SparseBooleanArray implements Cloneable {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setValueAt(int p0, boolean p1) { mValues[p0] = p1; }
++    public void setValueAt(int p0, boolean p1) {
++        mValues[p0] = p1;
++    }
+     // jbr-stubgen end
++
++    /** jbr [behaviour]: Android 10 prints the mappings. @hide */
++    @Override
++    public String toString() {
++        if (size() <= 0) {
++            return "{}";
++        }
++        StringBuilder buffer = new StringBuilder(size() * 28);
++        buffer.append('{');
++        for (int i = 0; i < size(); i++) {
++            if (i > 0) {
++                buffer.append(", ");
++            }
++            buffer.append(keyAt(i)).append('=');
++            buffer.append(valueAt(i));
++        }
++        buffer.append('}');
++        return buffer.toString();
++    }
+ }
+diff --git a/core/java/android/util/SparseIntArray.java b/core/java/android/util/SparseIntArray.java
+index b5f5aeae..b17c975e 100644
+--- a/core/java/android/util/SparseIntArray.java
++++ b/core/java/android/util/SparseIntArray.java
+@@ -305,6 +305,27 @@ public class SparseIntArray implements Cloneable {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setValueAt(int p0, int p1) { mValues[p0] = p1; }
++    public void setValueAt(int p0, int p1) {
++        mValues[p0] = p1;
++    }
+     // jbr-stubgen end
++
++    /** jbr [behaviour]: Android 10 prints the mappings. @hide */
++    @Override
++    public String toString() {
++        if (size() <= 0) {
++            return "{}";
++        }
++        StringBuilder buffer = new StringBuilder(size() * 28);
++        buffer.append('{');
++        for (int i = 0; i < size(); i++) {
++            if (i > 0) {
++                buffer.append(", ");
++            }
++            buffer.append(keyAt(i)).append('=');
++            buffer.append(valueAt(i));
++        }
++        buffer.append('}');
++        return buffer.toString();
++    }
+ }
+diff --git a/core/java/android/util/SparseLongArray.java b/core/java/android/util/SparseLongArray.java
+index a08d5cb9..1a522bcc 100644
+--- a/core/java/android/util/SparseLongArray.java
++++ b/core/java/android/util/SparseLongArray.java
+@@ -244,4 +244,23 @@ public class SparseLongArray implements Cloneable {
+         else
+             return ~high;
+     }
++
++    /** jbr [behaviour]: Android 10 prints the mappings. @hide */
++    @Override
++    public String toString() {
++        if (size() <= 0) {
++            return "{}";
++        }
++        StringBuilder buffer = new StringBuilder(size() * 28);
++        buffer.append('{');
++        for (int i = 0; i < size(); i++) {
++            if (i > 0) {
++                buffer.append(", ");
++            }
++            buffer.append(keyAt(i)).append('=');
++            buffer.append(valueAt(i));
++        }
++        buffer.append('}');
++        return buffer.toString();
++    }
+ }
+diff --git a/core/java/android/util/UtilConfig.java b/core/java/android/util/UtilConfig.java
+index 7658c408..ae3f8f1f 100644
+--- a/core/java/android/util/UtilConfig.java
++++ b/core/java/android/util/UtilConfig.java
+@@ -24,6 +24,12 @@ package android.util;
+ public class UtilConfig {
+     static boolean sThrowExceptionForUpperArrayOutOfBounds = true;
+ 
++    /**
++     * jbr [behaviour]: targetSdkVersion of the bound app, for code without a Context.
++     * MAX_VALUE (no app bound: system_server, shell tools) means Android 10 behaviour.
++     */
++    public static int sTargetSdk = Integer.MAX_VALUE;
++
+     public static void setThrowExceptionForUpperArrayOutOfBounds(boolean check) {
+         sThrowExceptionForUpperArrayOutOfBounds = check;
+     }
+diff --git a/core/java/android/view/LayoutInflater.java b/core/java/android/view/LayoutInflater.java
+index 591218c2..afbe5550 100644
+--- a/core/java/android/view/LayoutInflater.java
++++ b/core/java/android/view/LayoutInflater.java
+@@ -469,7 +469,7 @@ public abstract class LayoutInflater {
+                     if (TAG_1995.equals(name)) {
+                         temp = new BlinkLayout(mContext, attrs);
+                     } else {
+-                        temp = createViewFromTag(root, name, attrs);
++                        temp = createViewFromTag(root, name, attrs, mContext);
+                     }
+ 
+                     ViewGroup.LayoutParams params = null;
+@@ -672,6 +672,20 @@ public abstract class LayoutInflater {
+      * default visibility so the BridgeInflater can override it.
+      */
+     View createViewFromTag(View parent, String name, AttributeSet attrs) {
++        return createViewFromTag(parent, name, attrs, parent != null ? parent.getContext() : mContext);
++    }
++
++    // jbr [sBEHS]: android:theme on a view (API 21); views inside it inherit their parent's context
++    private View createViewFromTag(View parent, String name, AttributeSet attrs, Context context) {
++        if (mContext.getApplicationInfo().targetSdkVersion < 21) {
++            context = mContext;
++        } else {
++            final TypedArray a = context.obtainStyledAttributes(attrs, new int[] { android.R.attr.theme });
++            final int theme = a.getResourceId(0, 0);
++            a.recycle();
++            if (theme != 0) context = new ContextThemeWrapper(context, theme);
++        }
++
+         if (name.equals("view")) {
+             name = attrs.getAttributeValue(null, "class");
+         }
+@@ -680,19 +694,25 @@ public abstract class LayoutInflater {
+ 
+         try {
+             View view;
+-            if (mFactory2 != null) view = mFactory2.onCreateView(parent, name, mContext, attrs);
+-            else if (mFactory != null) view = mFactory.onCreateView(name, mContext, attrs);
++            if (mFactory2 != null) view = mFactory2.onCreateView(parent, name, context, attrs);
++            else if (mFactory != null) view = mFactory.onCreateView(name, context, attrs);
+             else view = null;
+ 
+             if (view == null && mPrivateFactory != null) {
+-                view = mPrivateFactory.onCreateView(parent, name, mContext, attrs);
++                view = mPrivateFactory.onCreateView(parent, name, context, attrs);
+             }
+             
+             if (view == null) {
+-                if (-1 == name.indexOf('.')) {
+-                    view = onCreateView(parent, name, attrs);
+-                } else {
+-                    view = createView(name, null, attrs);
++                final Object lastContext = mConstructorArgs[0];
++                mConstructorArgs[0] = context;
++                try {
++                    if (-1 == name.indexOf('.')) {
++                        view = onCreateView(parent, name, attrs);
++                    } else {
++                        view = createView(name, null, attrs);
++                    }
++                } finally {
++                    mConstructorArgs[0] = lastContext;
+                 }
+             }
+ 
+diff --git a/core/java/android/view/View.java b/core/java/android/view/View.java
+index 4ab2db85..e710860a 100644
+--- a/core/java/android/view/View.java
++++ b/core/java/android/view/View.java
+@@ -10598,6 +10598,20 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+         return null;
+     }
+ 
++    private ViewRootImpl.RunQueue mJbrRunQueue;
++
++    // jbr [sBEHS]: Android 7+ keeps the posts of a detached view with the view and runs them when it is attached.
++    // The per-thread queue of 4.2 is never drained on a background thread, so those posts were lost.
++    private ViewRootImpl.RunQueue getRunQueue() {
++        if (mJbrRunQueue == null) {
++            if (mContext == null || mContext.getApplicationInfo().targetSdkVersion < 24) {
++                return ViewRootImpl.getRunQueue();
++            }
++            mJbrRunQueue = new ViewRootImpl.RunQueue();
++        }
++        return mJbrRunQueue;
++    }
++
+     /**
+      * <p>Causes the Runnable to be added to the message queue.
+      * The runnable will be run on the user interface thread.</p>
+@@ -10617,7 +10631,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+             return attachInfo.mHandler.post(action);
+         }
+         // Assume that post will succeed later
+-        ViewRootImpl.getRunQueue().post(action);
++        getRunQueue().post(action);
+         return true;
+     }
+ 
+@@ -10646,7 +10660,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+             return attachInfo.mHandler.postDelayed(action, delayMillis);
+         }
+         // Assume that post will succeed later
+-        ViewRootImpl.getRunQueue().postDelayed(action, delayMillis);
++        getRunQueue().postDelayed(action, delayMillis);
+         return true;
+     }
+ 
+@@ -10666,7 +10680,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+                     Choreographer.CALLBACK_ANIMATION, action, null);
+         } else {
+             // Assume that post will succeed later
+-            ViewRootImpl.getRunQueue().post(action);
++            getRunQueue().post(action);
+         }
+     }
+ 
+@@ -10689,7 +10703,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+                     Choreographer.CALLBACK_ANIMATION, action, null, delayMillis);
+         } else {
+             // Assume that post will succeed later
+-            ViewRootImpl.getRunQueue().postDelayed(action, delayMillis);
++            getRunQueue().postDelayed(action, delayMillis);
+         }
+     }
+ 
+@@ -10717,7 +10731,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+                         Choreographer.CALLBACK_ANIMATION, action, null);
+             } else {
+                 // Assume that post will succeed later
+-                ViewRootImpl.getRunQueue().removeCallbacks(action);
++                getRunQueue().removeCallbacks(action);
+             }
+         }
+         return true;
+@@ -11976,6 +11990,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+     void dispatchAttachedToWindow(AttachInfo info, int visibility) {
+         //System.out.println("Attached! " + this);
+         mAttachInfo = info;
++        if (mJbrRunQueue != null) mJbrRunQueue.executeActions(info.mHandler);   // jbr [sBEHS]
+         mWindowAttachCount++;
+         // We will need to evaluate the drawable state at least once.
+         mPrivateFlags |= PFLAG_DRAWABLE_STATE_DIRTY;
+@@ -17532,7 +17547,12 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+          * @return the measure specification based on size and mode
+          */
+         public static int makeMeasureSpec(int size, int mode) {
+-            return size + mode;
++            // jbr [behaviour]: apps targeting above 17 get the strict form, as Android 10. Negative
++            // sizes keep the 4.2 sum: the 4.2 widgets (RelativeLayout) still pass -1 for "unspecified".
++            if (size < 0 || android.util.UtilConfig.sTargetSdk <= 17) {
++                return size + mode;
++            }
++            return (size & ~MODE_MASK) | (mode & MODE_MASK);
+         }
+ 
+         /**
+diff --git a/core/java/android/view/ViewGroup.java b/core/java/android/view/ViewGroup.java
+index 1fe3de3e..6c2bcb12 100644
+--- a/core/java/android/view/ViewGroup.java
++++ b/core/java/android/view/ViewGroup.java
+@@ -5799,10 +5799,8 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager
+         private int initialLeftMargin;
+         private int initialRightMargin;
+ 
+-        private static int LAYOUT_DIRECTION_UNDEFINED = -1;
+-
+-        // Layout direction undefined by default
+-        private int layoutDirection = LAYOUT_DIRECTION_UNDEFINED;
++        // jbr [behaviour]: LTR by default, as Android 10
++        private int layoutDirection = View.LAYOUT_DIRECTION_LTR;
+ 
+         /**
+          * Creates a new set of layout parameters. The values are extracted from
+diff --git a/core/java/android/view/WindowManager.java b/core/java/android/view/WindowManager.java
+index 6f17c3c6..7efc107d 100644
+--- a/core/java/android/view/WindowManager.java
++++ b/core/java/android/view/WindowManager.java
+@@ -1385,6 +1385,7 @@ public interface WindowManager extends ViewManager {
+             out.writeInt(hasSystemUiListeners ? 1 : 0);
+             out.writeInt(inputFeatures);
+             out.writeLong(userActivityTimeout);
++            out.writeInt(mJbrColorMode);
+         }
+         
+         public static final Parcelable.Creator<LayoutParams> CREATOR
+@@ -1426,6 +1427,7 @@ public interface WindowManager extends ViewManager {
+             hasSystemUiListeners = in.readInt() != 0;
+             inputFeatures = in.readInt();
+             userActivityTimeout = in.readLong();
++            mJbrColorMode = in.readInt();
+         }
+     
+         @SuppressWarnings({"PointlessBitwiseExpression"})
+@@ -1580,6 +1582,8 @@ public interface WindowManager extends ViewManager {
+                 changes |= USER_ACTIVITY_TIMEOUT_CHANGED;
+             }
+ 
++            mJbrColorMode = o.mJbrColorMode;   // jbr [behaviour]
++
+             return changes;
+         }
+     
+diff --git a/core/java/android/view/accessibility/AccessibilityEvent.java b/core/java/android/view/accessibility/AccessibilityEvent.java
+index 3d906ca8..8f55bfd7 100644
+--- a/core/java/android/view/accessibility/AccessibilityEvent.java
++++ b/core/java/android/view/accessibility/AccessibilityEvent.java
+@@ -716,6 +716,9 @@ public final class AccessibilityEvent extends AccessibilityRecord implements Par
+         mEventType = event.mEventType;
+         mMovementGranularity = event.mMovementGranularity;
+         mAction = event.mAction;
++        mContentChangeTypes = event.mContentChangeTypes;
++        setScrollDeltaX(event.getScrollDeltaX());
++        setScrollDeltaY(event.getScrollDeltaY());
+         mEventTime = event.mEventTime;
+         mPackageName = event.mPackageName;
+     }
+@@ -964,6 +967,9 @@ public final class AccessibilityEvent extends AccessibilityRecord implements Par
+         mEventType = 0;
+         mMovementGranularity = 0;
+         mAction = 0;
++        mContentChangeTypes = 0;
++        setScrollDeltaX(-1);
++        setScrollDeltaY(-1);
+         mPackageName = null;
+         mEventTime = 0;
+         while (!mRecords.isEmpty()) {
+@@ -982,6 +988,9 @@ public final class AccessibilityEvent extends AccessibilityRecord implements Par
+         mEventType = parcel.readInt();
+         mMovementGranularity = parcel.readInt();
+         mAction = parcel.readInt();
++        mContentChangeTypes = parcel.readInt();
++        setScrollDeltaX(parcel.readInt());
++        setScrollDeltaY(parcel.readInt());
+         mPackageName = TextUtils.CHAR_SEQUENCE_CREATOR.createFromParcel(parcel);
+         mEventTime = parcel.readLong();
+         mConnectionId = parcel.readInt();
+@@ -1034,6 +1043,9 @@ public final class AccessibilityEvent extends AccessibilityRecord implements Par
+         parcel.writeInt(mEventType);
+         parcel.writeInt(mMovementGranularity);
+         parcel.writeInt(mAction);
++        parcel.writeInt(mContentChangeTypes);
++        parcel.writeInt(getScrollDeltaX());
++        parcel.writeInt(getScrollDeltaY());
+         TextUtils.writeToParcel(mPackageName, parcel, 0);
+         parcel.writeLong(mEventTime);
+         parcel.writeInt(mConnectionId);
+@@ -1137,6 +1149,27 @@ public final class AccessibilityEvent extends AccessibilityRecord implements Par
+      * @return The string representation.
+      */
+     public static String eventTypeToString(int eventType) {
++        // jbr [behaviour]: masks list their bits, unknown bits print as hex, 0 is "" (Android 10)
++        if (eventType == TYPES_ALL_MASK) {
++            return "TYPES_ALL_MASK";
++        }
++        StringBuilder builder = new StringBuilder();
++        int count = 0;
++        while (eventType != 0) {
++            final int flag = Integer.lowestOneBit(eventType);
++            eventType &= ~flag;
++            if (count++ > 0) {
++                builder.append(", ");
++            }
++            builder.append(jbrSingleEventTypeToString(flag));
++        }
++        if (count > 1) {
++            builder.insert(0, '[').append(']');
++        }
++        return builder.toString();
++    }
++
++    private static String jbrSingleEventTypeToString(int eventType) {
+         switch (eventType) {
+             case TYPE_VIEW_CLICKED:
+                 return "TYPE_VIEW_CLICKED";
+@@ -1173,7 +1206,7 @@ public final class AccessibilityEvent extends AccessibilityRecord implements Par
+             case TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED:
+                 return "TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED";
+             case TYPE_VIEW_TEXT_TRAVERSED_AT_MOVEMENT_GRANULARITY:
+-                return "TYPE_CURRENT_AT_GRANULARITY_MOVEMENT_CHANGED";
++                return "TYPE_VIEW_TEXT_TRAVERSED_AT_MOVEMENT_GRANULARITY";
+             case TYPE_GESTURE_DETECTION_START:
+                 return "TYPE_GESTURE_DETECTION_START";
+             case TYPE_GESTURE_DETECTION_END:
+@@ -1182,8 +1215,14 @@ public final class AccessibilityEvent extends AccessibilityRecord implements Par
+                 return "TYPE_TOUCH_INTERACTION_START";
+             case TYPE_TOUCH_INTERACTION_END:
+                 return "TYPE_TOUCH_INTERACTION_END";
++            case 0x400000:
++                return "TYPE_WINDOWS_CHANGED";
++            case 0x800000:
++                return "TYPE_VIEW_CONTEXT_CLICKED";
++            case 0x1000000:
++                return "TYPE_ASSIST_READING_CONTEXT";
+             default:
+-                return null;
++                return Integer.toHexString(eventType);
+         }
+     }
+ 
+diff --git a/core/jni/android/graphics/Movie.cpp b/core/jni/android/graphics/Movie.cpp
+index 4f64ff8f..b3ed675e 100644
+--- a/core/jni/android/graphics/Movie.cpp
++++ b/core/jni/android/graphics/Movie.cpp
+@@ -81,7 +81,9 @@ static void movie_draw(JNIEnv* env, jobject movie, jobject canvas,
+ 
+ static jobject movie_decodeStream(JNIEnv* env, jobject clazz, jobject istream) {
+ 
+-    NPE_CHECK_RETURN_ZERO(env, istream);
++    if (NULL == istream) {
++        return NULL;   // jbr [behaviour]: as Android 10
++    }
+ 
+     // what is the lifetime of the array? Can the skstream hold onto it?
+     jbyteArray byteArray = env->NewByteArray(16*1024);
+diff --git a/graphics/java/android/graphics/BitmapFactory.java b/graphics/java/android/graphics/BitmapFactory.java
+index d0d38154..7ab7d4a1 100644
+--- a/graphics/java/android/graphics/BitmapFactory.java
++++ b/graphics/java/android/graphics/BitmapFactory.java
+@@ -660,6 +660,10 @@ public class BitmapFactory {
+      * @return the decoded bitmap, or null
+      */
+     public static Bitmap decodeFileDescriptor(FileDescriptor fd, Rect outPadding, Options opts) {
++        // jbr [behaviour]: an invalid descriptor crashed the process natively; Android 10 returns null
++        if (!fd.valid()) {
++            return null;
++        }
+         if (nativeIsSeekable(fd)) {
+             Bitmap bm = nativeDecodeFileDescriptor(fd, outPadding, opts);
+             if (bm == null && opts != null && opts.inBitmap != null) {
+diff --git a/graphics/java/android/graphics/BitmapRegionDecoder.java b/graphics/java/android/graphics/BitmapRegionDecoder.java
+index b38d107c..fb97c5dc 100644
+--- a/graphics/java/android/graphics/BitmapRegionDecoder.java
++++ b/graphics/java/android/graphics/BitmapRegionDecoder.java
+@@ -108,6 +108,9 @@ public final class BitmapRegionDecoder {
+      */
+     public static BitmapRegionDecoder newInstance(InputStream is,
+             boolean isShareable) throws IOException {
++        if (is == null) {
++            return null;   // jbr [behaviour]: as Android 10
++        }
+         // we need mark/reset to work properly in JNI
+ 
+         if (!is.markSupported()) {
+diff --git a/graphics/java/android/graphics/drawable/AnimationDrawable.java b/graphics/java/android/graphics/drawable/AnimationDrawable.java
+index 7c7cd01f..0a3fe440 100644
+--- a/graphics/java/android/graphics/drawable/AnimationDrawable.java
++++ b/graphics/java/android/graphics/drawable/AnimationDrawable.java
+@@ -323,7 +323,8 @@ public class AnimationDrawable extends DrawableContainer implements Runnable, An
+                 mOneShot = orig.mOneShot;
+             } else {
+                 mDurations = new int[getChildren().length];
+-                mOneShot = true;
++                // jbr [behaviour]: Android 10 loops by default; 4.2-era apps keep one-shot
++                mOneShot = android.util.UtilConfig.sTargetSdk <= 17;
+             }
+         }
+ 
+diff --git a/graphics/java/android/graphics/drawable/BitmapDrawable.java b/graphics/java/android/graphics/drawable/BitmapDrawable.java
+index b648562f..f9ef2b48 100644
+--- a/graphics/java/android/graphics/drawable/BitmapDrawable.java
++++ b/graphics/java/android/graphics/drawable/BitmapDrawable.java
+@@ -443,6 +443,18 @@ public class BitmapDrawable extends Drawable {
+         invalidateSelf();
+     }
+ 
++    /** jbr [behaviour]: Android 10 reports what was set. @hide */
++    @Override
++    public int getAlpha() {
++        return mBitmapState.mPaint.getAlpha();
++    }
++
++    /** jbr [behaviour]: Android 10 reports what was set. @hide */
++    @Override
++    public ColorFilter getColorFilter() {
++        return mBitmapState.mPaint.getColorFilter();
++    }
++
+     /**
+      * A mutable BitmapDrawable still shares its Bitmap with any other Drawable
+      * that comes from the same resource.
+diff --git a/graphics/java/android/graphics/drawable/DrawableContainer.java b/graphics/java/android/graphics/drawable/DrawableContainer.java
+index 743087ce..19fae88c 100644
+--- a/graphics/java/android/graphics/drawable/DrawableContainer.java
++++ b/graphics/java/android/graphics/drawable/DrawableContainer.java
+@@ -139,6 +139,18 @@ public class DrawableContainer extends Drawable implements Drawable.Callback {
+             }
+         }
+     }
++
++    /** jbr [behaviour]: Android 10 reports what was set. @hide */
++    @Override
++    public int getAlpha() {
++        return mAlpha;
++    }
++
++    /** jbr [behaviour]: Android 10 reports what was set. @hide */
++    @Override
++    public ColorFilter getColorFilter() {
++        return mColorFilter;
++    }
+     
+     /**
+      * Change the global fade duration when a new drawable is entering
+diff --git a/graphics/java/android/graphics/drawable/GradientDrawable.java b/graphics/java/android/graphics/drawable/GradientDrawable.java
+index 26feb8d5..488f8e98 100644
+--- a/graphics/java/android/graphics/drawable/GradientDrawable.java
++++ b/graphics/java/android/graphics/drawable/GradientDrawable.java
+@@ -677,9 +677,25 @@ public class GradientDrawable extends Drawable {
+         }
+     }
+ 
++    /** jbr [behaviour]: Android 10 reports what was set. @hide */
++    @Override
++    public int getAlpha() {
++        return mAlpha;
++    }
++
++    /** jbr [behaviour]: Android 10 reports what was set. @hide */
++    @Override
++    public ColorFilter getColorFilter() {
++        return mColorFilter;
++    }
++
+     @Override
+     public int getOpacity() {
+-        return mGradientState.mOpaque ? PixelFormat.OPAQUE : PixelFormat.TRANSLUCENT;
++        // jbr [behaviour]: as Android 10, only a filled, square-cornered rectangle covers its bounds
++        final GradientState st = mGradientState;
++        return mAlpha == 255 && st.mOpaque && (st.mHasSolidColor || st.mColors != null)
++                && st.mShape == RECTANGLE && st.mRadius <= 0 && st.mRadiusArray == null
++                ? PixelFormat.OPAQUE : PixelFormat.TRANSLUCENT;
+     }
+ 
+     @Override
+diff --git a/graphics/java/android/graphics/drawable/LayerDrawable.java b/graphics/java/android/graphics/drawable/LayerDrawable.java
+index a2309c72..31a84bca 100644
+--- a/graphics/java/android/graphics/drawable/LayerDrawable.java
++++ b/graphics/java/android/graphics/drawable/LayerDrawable.java
+@@ -417,6 +417,18 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+         }
+     }
+ 
++    /** jbr [behaviour]: Android 10 reports what was set. @hide */
++    @Override
++    public int getAlpha() {
++        return mLayerState.mNum > 0 ? mLayerState.mChildren[0].mDrawable.getAlpha() : super.getAlpha();
++    }
++
++    /** jbr [behaviour]: Android 10 reports what was set. @hide */
++    @Override
++    public ColorFilter getColorFilter() {
++        return mLayerState.mNum > 0 ? mLayerState.mChildren[0].mDrawable.getColorFilter() : null;
++    }
++
+     /**
+      * Sets the opacity of this drawable directly, instead of collecting the states from
+      * the layers
+diff --git a/graphics/java/android/graphics/drawable/NinePatchDrawable.java b/graphics/java/android/graphics/drawable/NinePatchDrawable.java
+index ae50fa3c..e3fc9943 100644
+--- a/graphics/java/android/graphics/drawable/NinePatchDrawable.java
++++ b/graphics/java/android/graphics/drawable/NinePatchDrawable.java
+@@ -283,6 +283,18 @@ public class NinePatchDrawable extends Drawable {
+         invalidateSelf();
+     }
+ 
++    /** jbr [behaviour]: Android 10 reports what was set. @hide */
++    @Override
++    public int getAlpha() {
++        return mPaint == null ? 0xFF : getPaint().getAlpha();
++    }
++
++    /** jbr [behaviour]: Android 10 reports what was set. @hide */
++    @Override
++    public ColorFilter getColorFilter() {
++        return mPaint == null ? null : getPaint().getColorFilter();
++    }
++
+     @Override
+     public void setDither(boolean dither) {
+         if (mPaint == null && dither == DEFAULT_DITHER) {
+diff --git a/graphics/java/android/graphics/drawable/ShapeDrawable.java b/graphics/java/android/graphics/drawable/ShapeDrawable.java
+index 2ec12939..60ebe8f5 100644
+--- a/graphics/java/android/graphics/drawable/ShapeDrawable.java
++++ b/graphics/java/android/graphics/drawable/ShapeDrawable.java
+@@ -255,6 +255,18 @@ public class ShapeDrawable extends Drawable {
+         mShapeState.mPaint.setColorFilter(cf);
+         invalidateSelf();
+     }
++
++    /** jbr [behaviour]: Android 10 reports what was set. @hide */
++    @Override
++    public int getAlpha() {
++        return mShapeState.mAlpha;
++    }
++
++    /** jbr [behaviour]: Android 10 reports what was set. @hide */
++    @Override
++    public ColorFilter getColorFilter() {
++        return mShapeState.mPaint.getColorFilter();
++    }
+     
+     @Override
+     public int getOpacity() {
+diff --git a/location/java/android/location/Location.java b/location/java/android/location/Location.java
+index bf2d1df7..2de0d5f5 100644
+--- a/location/java/android/location/Location.java
++++ b/location/java/android/location/Location.java
+@@ -139,6 +139,14 @@ public class Location implements Parcelable {
+         mBearing = l.mBearing;
+         mHasAccuracy = l.mHasAccuracy;
+         mAccuracy = l.mAccuracy;
++        mBearingAccuracyDegrees = l.mBearingAccuracyDegrees;
++        mElapsedRealtimeUncertaintyNanos = l.mElapsedRealtimeUncertaintyNanos;
++        mSpeedAccuracyMetersPerSecond = l.mSpeedAccuracyMetersPerSecond;
++        mVerticalAccuracyMeters = l.mVerticalAccuracyMeters;
++        mHasBearingAccuracy = l.mHasBearingAccuracy;
++        mHasElapsedUncertainty = l.mHasElapsedUncertainty;
++        mHasSpeedAccuracy = l.mHasSpeedAccuracy;
++        mHasVerticalAccuracy = l.mHasVerticalAccuracy;
+         mExtras = (l.mExtras == null) ? null : new Bundle(l.mExtras);
+     }
+ 
+@@ -159,6 +167,14 @@ public class Location implements Parcelable {
+         mBearing = 0;
+         mHasAccuracy = false;
+         mAccuracy = 0;
++        mBearingAccuracyDegrees = 0;
++        mElapsedRealtimeUncertaintyNanos = 0;
++        mSpeedAccuracyMetersPerSecond = 0;
++        mVerticalAccuracyMeters = 0;
++        mHasBearingAccuracy = false;
++        mHasElapsedUncertainty = false;
++        mHasSpeedAccuracy = false;
++        mHasVerticalAccuracy = false;
+         mExtras = null;
+     }
+ 
+@@ -871,6 +887,14 @@ public class Location implements Parcelable {
+             l.mHasAccuracy = in.readInt() != 0;
+             l.mAccuracy = in.readFloat();
+             l.mExtras = in.readBundle();
++            l.mBearingAccuracyDegrees = in.readFloat();
++            l.mElapsedRealtimeUncertaintyNanos = in.readDouble();
++            l.mSpeedAccuracyMetersPerSecond = in.readFloat();
++            l.mVerticalAccuracyMeters = in.readFloat();
++            l.mHasBearingAccuracy = in.readInt() != 0;
++            l.mHasElapsedUncertainty = in.readInt() != 0;
++            l.mHasSpeedAccuracy = in.readInt() != 0;
++            l.mHasVerticalAccuracy = in.readInt() != 0;
+             return l;
+         }
+ 
+@@ -901,6 +925,14 @@ public class Location implements Parcelable {
+         parcel.writeInt(mHasAccuracy ? 1 : 0);
+         parcel.writeFloat(mAccuracy);
+         parcel.writeBundle(mExtras);
++        parcel.writeFloat(mBearingAccuracyDegrees);
++        parcel.writeDouble(mElapsedRealtimeUncertaintyNanos);
++        parcel.writeFloat(mSpeedAccuracyMetersPerSecond);
++        parcel.writeFloat(mVerticalAccuracyMeters);
++        parcel.writeInt(mHasBearingAccuracy ? 1 : 0);
++        parcel.writeInt(mHasElapsedUncertainty ? 1 : 0);
++        parcel.writeInt(mHasSpeedAccuracy ? 1 : 0);
++        parcel.writeInt(mHasVerticalAccuracy ? 1 : 0);
+     }
+ 
+     /**
+diff --git a/media/java/android/media/AudioRecord.java b/media/java/android/media/AudioRecord.java
+index 6fe07768..c67c4b46 100644
+--- a/media/java/android/media/AudioRecord.java
++++ b/media/java/android/media/AudioRecord.java
+@@ -989,7 +989,13 @@ public class AudioRecord implements AudioRouting   // jbr [compat API 24]
+             int minBuf = AudioRecord.getMinBufferSize(rate, chMask, enc);
+             int bufSize = mBufferSizeInBytes > 0 ? mBufferSizeInBytes : (minBuf > 0 ? minBuf : 4096);
+             try {
+-                return new AudioRecord(mAudioSource, rate, chMask, enc, bufSize);
++                AudioRecord record = new AudioRecord(mAudioSource, rate, chMask, enc, bufSize);
++                // jbr [behaviour]: apps catch this to fall back, as on Android 10
++                if (record.getState() != STATE_INITIALIZED) {
++                    record.release();
++                    throw new UnsupportedOperationException("Cannot create AudioRecord");
++                }
++                return record;
+             } catch (IllegalArgumentException e) {
+                 throw new UnsupportedOperationException(e.getMessage());
+             }
+diff --git a/media/java/android/media/MediaCodecInfo.java b/media/java/android/media/MediaCodecInfo.java
+index 9901b6f0..b173110f 100644
+--- a/media/java/android/media/MediaCodecInfo.java
++++ b/media/java/android/media/MediaCodecInfo.java
+@@ -452,6 +452,8 @@ public final class MediaCodecInfo {
+             } else if (m.equals("audio/mp4a-latm")) {
+                 channels = encoder ? 2 : 8;
+                 rates = RATES_MPEG;
++            } else if (m.equals("audio/opus")) {
++                rates = new int[] { 48000 };
+             } else if (m.startsWith("audio/g711")) {
+                 channels = 6;
+                 max = 48000;
+diff --git a/services/java/com/android/server/pm/PackageManagerService.java b/services/java/com/android/server/pm/PackageManagerService.java
+index 68003bd2..042a832c 100644
+--- a/services/java/com/android/server/pm/PackageManagerService.java
++++ b/services/java/com/android/server/pm/PackageManagerService.java
+@@ -89,6 +89,8 @@ import android.content.pm.ManifestDigest;
+ import android.content.pm.VerificationParams;
+ import android.content.pm.VerifierDeviceIdentity;
+ import android.content.pm.VerifierInfo;
++import android.content.res.AssetManager;
++import android.content.res.XmlResourceParser;
+ import android.net.Uri;
+ import android.os.Binder;
+ import android.os.Build;
+@@ -150,6 +152,7 @@ import java.util.List;
+ import java.util.Map;
+ import java.util.Map.Entry;
+ import java.util.Set;
++import java.util.TreeMap;
+ 
+ import libcore.io.ErrnoException;
+ import libcore.io.IoUtils;
+@@ -1019,6 +1022,14 @@ public class PackageManagerService extends IPackageManager.Stub {
+                     mInstallLock, mPackages);
+ 
+             readPermissions();
++            for (String name : new String[] { "android.software.webview", "android.software.app_widgets",
++                    "android.software.input_methods", "android.hardware.audio.output" }) {   // jbr [sBEHS]
++                if (!mAvailableFeatures.containsKey(name)) {
++                    final FeatureInfo feature = new FeatureInfo();
++                    feature.name = name;
++                    mAvailableFeatures.put(name, feature);
++                }
++            }
+ 
+             mRestoredSettings = mSettings.readLPw(sUserManager.getUsers(false),
+                     mSdkVersion, mOnlyCore);
+@@ -4517,6 +4528,7 @@ public class PackageManagerService extends IPackageManager.Stub {
+             pkgSetting.setTimeStamp(scanFileTime);
+         }
+ 
++        jbrFillAppInfo(pkg);   // jbr [sBEHS]
+         return pkg;
+     }
+ 
+@@ -8041,8 +8053,11 @@ public class PackageManagerService extends IPackageManager.Stub {
+             }
+         }
+         final String list = uri != null && "file".equals(uri.getScheme()) ? uri.getQueryParameter("jbr_splits") : null;
+-        if (list == null || list.length() == 0) return;
+-        jbrDeleteTree(dir);
++        jbrDeleteTree(dir);   // jbr [sBEHS]: also without new splits, a reused base name must not keep old ones
++        if (list == null || list.length() == 0) {
++            jbrFillAppInfo(pkg);
++            return;
++        }
+         if (!dir.mkdirs()) {
+             Slog.w(TAG, "jbr: cannot create " + dir);
+             return;
+@@ -8069,6 +8084,50 @@ public class PackageManagerService extends IPackageManager.Stub {
+             }
+             Slog.i(TAG, "jbr: installed split " + dst.getName() + " for " + pkg.packageName);
+         }
++        jbrFillAppInfo(pkg);
++    }
++
++    /** jbr [sBEHS]: the ApplicationInfo fields of installed splits (ordered by split name, as Android does). */
++    private static void jbrFillAppInfo(PackageParser.Package pkg) {
++        final ApplicationInfo ai = pkg.applicationInfo;
++        ai.deviceProtectedDataDir = ai.dataDir;   // one storage area, see createDeviceProtectedStorageContext
++        ai.splitNames = ai.splitSourceDirs = ai.splitPublicSourceDirs = null;
++        if (ai.sourceDir == null || !ai.sourceDir.endsWith(".apk")) return;
++        final File[] files = new File(ai.sourceDir.substring(0, ai.sourceDir.length() - 4) + ".splits").listFiles();
++        if (files == null) return;
++        final TreeMap<String, String> splits = new TreeMap<String, String>();
++        for (File f : files) {
++            if (f.getName().endsWith(".apk")) splits.put(jbrSplitName(f), f.getPath());
++        }
++        if (splits.isEmpty()) return;
++        ai.splitNames = splits.keySet().toArray(new String[splits.size()]);
++        ai.splitSourceDirs = splits.values().toArray(new String[splits.size()]);
++        ai.splitPublicSourceDirs = ai.splitSourceDirs;
++    }
++
++    /** The manifest's split attribute; the file name if it cannot be read. */
++    private static String jbrSplitName(File apk) {
++        final AssetManager assets = new AssetManager();
++        try {
++            final XmlResourceParser parser = assets.openXmlResourceParser(assets.addAssetPath(apk.getPath()), "AndroidManifest.xml");
++            try {
++                int type;
++                do {
++                    type = parser.next();
++                } while (type != XmlPullParser.START_TAG && type != XmlPullParser.END_DOCUMENT);
++                final String name = parser.getAttributeValue(null, "split");
++                if (name != null) return name;
++            } finally {
++                parser.close();
++            }
++        } catch (IOException e) {
++            Slog.w(TAG, "jbr: cannot read " + apk, e);
++        } catch (XmlPullParserException e) {
++            Slog.w(TAG, "jbr: cannot read " + apk, e);
++        } finally {
++            assets.close();
++        }
++        return apk.getName();
+     }
+ 
+     private boolean jbrSplitSignedLikeBase(File f, PackageParser.Package pkg) {
+diff --git a/telephony/java/android/telephony/PhoneNumberUtils.java b/telephony/java/android/telephony/PhoneNumberUtils.java
+index c286d3b5..ba908196 100644
+--- a/telephony/java/android/telephony/PhoneNumberUtils.java
++++ b/telephony/java/android/telephony/PhoneNumberUtils.java
+@@ -152,6 +152,9 @@ public class PhoneNumberUtils
+         String number = null;
+ 
+         Uri uri = intent.getData();
++        if (uri == null) {
++            return null;   // jbr [behaviour]: as Android 10
++        }
+         String scheme = uri.getScheme();
+ 
+         if (scheme.equals("tel") || scheme.equals("sip")) {
+diff --git a/wifi/java/android/net/wifi/WifiConfiguration.java b/wifi/java/android/net/wifi/WifiConfiguration.java
+index 7e298287..7db65701 100644
+--- a/wifi/java/android/net/wifi/WifiConfiguration.java
++++ b/wifi/java/android/net/wifi/WifiConfiguration.java
+@@ -153,7 +153,8 @@ public class WifiConfiguration implements Parcelable {
+         public static final String varName = "key_mgmt";
+ 
+         public static final String[] strings = { "NONE", "WPA_PSK", "WPA_EAP", "IEEE8021X",
+-                "WPA2_PSK" };
++                "WPA2_PSK", "OSEN", "FT_PSK", "FT_EAP", "SAE", "OWE", "SUITE_B_192",
++                "WPA_PSK_SHA256", "WPA_EAP_SHA256" };
+     }
+ 
+     /**
+@@ -169,7 +170,7 @@ public class WifiConfiguration implements Parcelable {
+ 
+         public static final String varName = "proto";
+ 
+-        public static final String[] strings = { "WPA", "RSN" };
++        public static final String[] strings = { "WPA", "RSN", "OSEN" };
+     }
+ 
+     /**
+@@ -205,7 +206,7 @@ public class WifiConfiguration implements Parcelable {
+ 
+         public static final String varName = "pairwise";
+ 
+-        public static final String[] strings = { "NONE", "TKIP", "CCMP" };
++        public static final String[] strings = { "NONE", "TKIP", "CCMP", "GCMP_256" };
+     }
+ 
+     /**
+@@ -231,7 +232,7 @@ public class WifiConfiguration implements Parcelable {
+ 
+         public static final String varName = "group";
+ 
+-        public static final String[] strings = { "WEP40", "WEP104", "TKIP", "CCMP" };
++        public static final String[] strings = { "WEP40", "WEP104", "TKIP", "CCMP", "GTK_NOT_USED", "GCMP_256" };
+     }
+ 
+     /** Possible status of a network configuration. */
+-- 
+2.56.1
+

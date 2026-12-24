@@ -6,9 +6,9 @@
 - `./fetch-apks.sh` downloads + verifies them into `apk/` (git-ignored, ≈132 MB). Then `scripts/apply-overlay` copies them to
   `aosp-4.2.2/vendor/jbr/apps`.
 - Products opt in with `$(call inherit-product, vendor/jbr/apps/jbr-apps.mk)` (the device product; not the QEMU corpus product).
-- Why not /system/app: on 4.2 system apps get no native-library extraction, and these APKs each ship their own `libc++_shared.so`
-  → they are installed once as normal apps after the first boot (`jbr-apps-install.sh`, init service `jbr-apps`), so they keep their
-  own libs and can update themselves.
+- System apps since 2026-12-24 (user request, D-035): `/system/app/X.apk` keeps the original signature and its native libraries are in
+  `/system/app-lib/X` (PackageManagerService.jbrBundledLibDir), so no copies in /data. Updates from F-Droid go to /data/app;
+  "Uninstall updates" brings the built-in version back. `additional_repos.json` adds microG's repository to F-Droid on its first start.
 - microG needs signature spoofing (framework change C44: permission `android.permission.FAKE_PACKAGE_SIGNATURE`, dangerous):
   after first boot open microG Settings → Self-Check and grant what it asks.
 

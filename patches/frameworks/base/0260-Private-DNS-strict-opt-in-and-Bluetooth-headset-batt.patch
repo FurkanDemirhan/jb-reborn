@@ -1,0 +1,373 @@
+From 5d62393146d7aafa98243eb2608ecfa1221a4e38 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 24 Dec 2026 11:15:05 +0300
+Subject: [PATCH] Private DNS (strict, opt-in) and Bluetooth headset battery
+ (AC176, AC177)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I28333b9ea1fd6b1e2ca94d5fa0d07c05134ce1e6
+---
+ .../android/bluetooth/BluetoothDevice.java    |  40 +++
+ core/java/android/bluetooth/IBluetooth.aidl   |   3 +
+ .../android/internal/net/JbrPrivateDns.java   | 269 ++++++++++++++++++
+ .../java/com/android/server/SystemServer.java |   5 +
+ 4 files changed, 317 insertions(+)
+ create mode 100644 core/java/com/android/internal/net/JbrPrivateDns.java
+
+diff --git a/core/java/android/bluetooth/BluetoothDevice.java b/core/java/android/bluetooth/BluetoothDevice.java
+index eec75f84..aa5760c3 100755
+--- a/core/java/android/bluetooth/BluetoothDevice.java
++++ b/core/java/android/bluetooth/BluetoothDevice.java
+@@ -618,6 +618,46 @@ public final class BluetoothDevice implements Parcelable {
+         return null;
+     }
+ 
++    /** @hide jbr [compat API 28] */
++    public static final String ACTION_BATTERY_LEVEL_CHANGED = "android.bluetooth.device.action.BATTERY_LEVEL_CHANGED";
++    /** @hide jbr [compat API 28]: percent, or -1 for unknown */
++    public static final String EXTRA_BATTERY_LEVEL = "android.bluetooth.device.extra.BATTERY_LEVEL";
++
++    /** @hide jbr [compat API 28]: percent the connected headset last reported, or -1 */
++    public int getBatteryLevel() {
++        if (sService == null) return -1;
++        try {
++            return sService.getBatteryLevel(this);
++        } catch (RemoteException e) {Log.e(TAG, "", e);}
++        return -1;
++    }
++
++    /**
++     * @hide jbr: battery percent in a headset's AT command (no spaces, upper case), as Android 10 reads it:
++     * AT+IPHONEACCEV=pairs,key,value,... (key 1: level 0..9) and AT+BIEV=2,percent. Anything else or out of range: -1.
++     */
++    public static int jbrBatteryFromAt(String at) {
++        if (at == null || at.length() > 64) return -1;
++        final int eq = at.indexOf('=');
++        if (eq < 0) return -1;
++        final String[] parts = at.substring(eq + 1).split(",", -1);
++        final int[] v = new int[parts.length];
++        try {
++            for (int i = 0; i < parts.length; i++) v[i] = Integer.parseInt(parts[i]);
++        } catch (NumberFormatException e) {
++            return -1;
++        }
++        final String name = at.substring(0, eq);
++        if ("+BIEV".equals(name)) {
++            return v.length == 2 && v[0] == 2 && v[1] >= 0 && v[1] <= 100 ? v[1] : -1;
++        }
++        if (!"+IPHONEACCEV".equals(name) || v[0] < 1 || v.length != v[0] * 2L + 1) return -1;
++        for (int i = 1; i < v.length; i += 2) {
++            if (v[i] == 1) return v[i + 1] >= 0 && v[i + 1] <= 9 ? (v[i + 1] + 1) * 10 : -1;
++        }
++        return -1;
++    }
++
+     /**
+      * Set the Bluetooth alias of the remote device.
+      * <p>Alias is the locally modified name of a remote device.
+diff --git a/core/java/android/bluetooth/IBluetooth.aidl b/core/java/android/bluetooth/IBluetooth.aidl
+index d016c262..02064213 100644
+--- a/core/java/android/bluetooth/IBluetooth.aidl
++++ b/core/java/android/bluetooth/IBluetooth.aidl
+@@ -79,4 +79,7 @@ interface IBluetooth
+     // For Socket
+     ParcelFileDescriptor connectSocket(in BluetoothDevice device, int type, in ParcelUuid uuid, int port, int flag);
+     ParcelFileDescriptor createSocketChannel(int type, in String serviceName, in ParcelUuid uuid, int port, int flag);
++
++    // jbr [compat API 28]: last, so the other transaction codes stay
++    int getBatteryLevel(in BluetoothDevice device);
+ }
+diff --git a/core/java/com/android/internal/net/JbrPrivateDns.java b/core/java/com/android/internal/net/JbrPrivateDns.java
+new file mode 100644
+index 00000000..1da2a96c
+--- /dev/null
++++ b/core/java/com/android/internal/net/JbrPrivateDns.java
+@@ -0,0 +1,269 @@
++package com.android.internal.net;
++
++import android.content.ContentResolver;
++import android.content.Context;
++import android.database.ContentObserver;
++import android.net.SSLCertificateSocketFactory;
++import android.os.Handler;
++import android.os.INetworkManagementService;
++import android.os.ServiceManager;
++import android.os.SystemProperties;
++import android.provider.Settings;
++import android.util.Slog;
++
++import java.io.DataInputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.net.DatagramPacket;
++import java.net.DatagramSocket;
++import java.net.InetAddress;
++import java.net.InetSocketAddress;
++import java.net.Socket;
++import java.net.SocketAddress;
++import java.util.concurrent.ArrayBlockingQueue;
++import java.util.concurrent.BlockingQueue;
++
++import javax.net.ssl.HostnameVerifier;
++import javax.net.ssl.HttpsURLConnection;
++import javax.net.ssl.SSLPeerUnverifiedException;
++import javax.net.ssl.SSLSocket;
++import javax.net.ssl.SSLSocketFactory;
++
++/**
++ * jbr [compat API 28]: Private DNS (DNS over TLS, RFC 7858), strict mode only, off unless a server name is set. Runs in
++ * system_server. The resolver in libc (jbr_private_dns.h) sends its queries here by UDP on loopback while the property names
++ * a server; this passes them on over TLS with certificate and host name checked, and answers SERVFAIL when it cannot.
++ * There is no plain DNS fallback. Only the server's own name is looked up the ordinary way.
++ * @hide
++ */
++public final class JbrPrivateDns {
++    public static final String MODE = "private_dns_mode";           // Settings.Global, the names of Android 9
++    public static final String SPECIFIER = "private_dns_specifier";
++    public static final String PROPERTY = "persist.sys.jbr.private_dns";
++    private static final int PORT = 853;                            // the same number in jbr_private_dns.h
++    private static final String TAG = "JbrPrivateDns";
++
++    private static Server sServer;                                  // main thread of system_server only
++
++    private JbrPrivateDns() {
++    }
++
++    /** A host name, not an address. shortcut: 91 characters, the size of a system property. */
++    public static boolean isValidHost(String host) {
++        if (host == null || host.length() > 91) return false;
++        final String[] labels = host.split("\\.", -1);
++        if (labels.length < 2) return false;
++        for (String label : labels) {
++            if (!label.matches("[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?")) return false;
++        }
++        return labels[labels.length - 1].matches(".*[A-Za-z].*");
++    }
++
++    /** The server the settings ask for, "" for off. A bad name (only adb can write one) fails lookups, not the rule. */
++    public static String hostToUse(String mode, String specifier) {
++        if (!"hostname".equals(mode) || specifier == null || specifier.length() == 0) return "";
++        return isValidHost(specifier) ? specifier : "invalid.invalid";
++    }
++
++    /** The query turned into its own "server failure" reply. */
++    public static byte[] servfail(byte[] query) {
++        final byte[] reply = query.clone();
++        reply[2] |= (byte) 0x80;    // response
++        reply[3] = (byte) 0x82;     // recursion available, SERVFAIL
++        return reply;
++    }
++
++    /** system_server, once. */
++    public static void watch(final Context context) {
++        final ContentResolver cr = context.getContentResolver();
++        final ContentObserver observer = new ContentObserver(new Handler()) {
++            @Override
++            public void onChange(boolean selfChange) {
++                apply(hostToUse(Settings.Global.getString(cr, MODE), Settings.Global.getString(cr, SPECIFIER)));
++            }
++        };
++        cr.registerContentObserver(Settings.Global.getUriFor(MODE), false, observer);
++        cr.registerContentObserver(Settings.Global.getUriFor(SPECIFIER), false, observer);
++        observer.onChange(false);
++    }
++
++    private static void apply(String host) {
++        if (sServer != null && sServer.mHost.equals(host)) return;
++        final boolean wasOn = SystemProperties.get(PROPERTY).length() > 0;
++        if (host.length() == 0 && sServer == null && !wasOn) return;
++        if (sServer != null) sServer.close();
++        sServer = null;
++        if (host.length() > 0) {
++            try {
++                sServer = new Server(host, PORT, PORT, (SSLSocketFactory) SSLSocketFactory.getDefault(),
++                        HttpsURLConnection.getDefaultHostnameVerifier());
++            } catch (Exception e) {
++                Slog.e(TAG, "cannot start, lookups will fail", e);   // the property is still set: strict
++            }
++        }
++        SystemProperties.set(PROPERTY, host);
++        if (host.length() > 0) {
++            try {   // answers that came in plain DNS
++                INetworkManagementService.Stub.asInterface(ServiceManager.getService("network_management"))
++                        .flushDefaultDnsCache();
++            } catch (Exception e) {
++                Slog.w(TAG, "cannot flush the DNS cache", e);
++            }
++        }
++    }
++
++    /** The forwarder. Its threads block while idle; nothing polls. */
++    public static final class Server {
++        private static final int TIMEOUT_MS = 5000;
++        private static final int WORKERS = 4;   // one TLS connection each, so a slow lookup does not hold up the rest
++
++        private static final class Query {
++            SocketAddress from;
++            byte[] data;
++            long at;
++        }
++
++        final String mHost;
++        private final int mServerPort;
++        private final SSLSocketFactory mFactory;
++        private final HostnameVerifier mVerifier;
++        private final DatagramSocket mSocket;
++        private final BlockingQueue<Query> mQueue = new ArrayBlockingQueue<Query>(64);
++        private final Thread[] mThreads = new Thread[WORKERS];
++        private volatile boolean mClosed;
++
++        public Server(String host, int listenPort, int serverPort, SSLSocketFactory factory, HostnameVerifier verifier)
++                throws IOException {
++            mHost = host;
++            mServerPort = serverPort;
++            mFactory = factory;
++            mVerifier = verifier;
++            mSocket = new DatagramSocket((SocketAddress) null);
++            mSocket.setReuseAddress(true);   // a change of server rebinds while the old socket is still closing
++            mSocket.bind(new InetSocketAddress(InetAddress.getByAddress(new byte[] { 127, 0, 0, 1 }), listenPort));
++            new Thread("jbr-dns-receive") {
++                @Override
++                public void run() { receive(); }
++            }.start();
++            for (int i = 0; i < WORKERS; i++) {
++                mThreads[i] = new Thread("jbr-dns-" + i) {
++                    @Override
++                    public void run() { work(); }
++                };
++                mThreads[i].start();
++            }
++        }
++
++        public void close() {
++            mClosed = true;
++            mSocket.close();
++            for (Thread t : mThreads) t.interrupt();   // each closes its own connection
++        }
++
++        private void receive() {
++            final DatagramPacket packet = new DatagramPacket(new byte[4096], 4096);
++            while (!mClosed) {
++                try {
++                    packet.setLength(4096);
++                    mSocket.receive(packet);
++                    if (packet.getLength() < 12) continue;
++                    final Query q = new Query();
++                    q.from = packet.getSocketAddress();
++                    q.data = java.util.Arrays.copyOf(packet.getData(), packet.getLength());
++                    q.at = System.nanoTime();
++                    mQueue.offer(q);    // full: dropped, the resolver times out
++                } catch (Exception e) {
++                    if (!mClosed) Slog.w(TAG, "receive", e);
++                }
++            }
++        }
++
++        private void work() {
++            SSLSocket tls = null;
++            while (!mClosed) {
++                final Query q;
++                try {
++                    q = mQueue.take();
++                } catch (InterruptedException e) {
++                    break;
++                }
++                if (System.nanoTime() - q.at > 10000000000L) continue;   // the resolver has given up
++                byte[] answer = null;
++                while (answer == null) {
++                    final boolean reused = tls != null;
++                    try {
++                        if (tls == null) tls = connect();
++                        answer = exchange(tls.getInputStream(), tls.getOutputStream(), q.data);
++                    } catch (Exception e) {
++                        close(tls);
++                        tls = null;
++                        if (!reused) {      // a reused connection may just have been idle too long: once more
++                            Slog.w(TAG, "lookup through " + mHost + " failed: " + e);
++                            answer = servfail(q.data);
++                        }
++                    }
++                }
++                try {
++                    mSocket.send(new DatagramPacket(answer, answer.length, q.from));
++                } catch (Exception e) {
++                    if (!mClosed) Slog.w(TAG, "send", e);
++                }
++            }
++            close(tls);
++        }
++
++        private SSLSocket connect() throws IOException {
++            IOException failure = new IOException("no address for " + mHost);
++            // the final dot keeps search domains off: this lookup must ask for exactly the name the resolver lets through
++            for (InetAddress address : InetAddress.getAllByName(mHost + ".")) {
++                final Socket plain = new Socket();
++                try {
++                    plain.connect(new InetSocketAddress(address, mServerPort), TIMEOUT_MS);
++                    plain.setSoTimeout(TIMEOUT_MS);
++                    final SSLSocket tls = (SSLSocket) mFactory.createSocket(plain, mHost, mServerPort, true);
++                    ((SSLCertificateSocketFactory) SSLCertificateSocketFactory.getDefault(0, null)).setHostname(tls, mHost);
++                    tls.startHandshake();   // checks the certificate chain against the trusted roots
++                    if (!mVerifier.verify(mHost, tls.getSession())) {
++                        throw new SSLPeerUnverifiedException("certificate is not for " + mHost);
++                    }
++                    return tls;
++                } catch (IOException e) {
++                    failure = e;
++                    close(plain);
++                } catch (RuntimeException e) {
++                    close(plain);
++                    throw e;
++                }
++            }
++            throw failure;
++        }
++
++        /** One query and its reply in the TCP framing: two bytes of length, then the message. */
++        private static byte[] exchange(InputStream in, OutputStream out, byte[] query) throws IOException {
++            final byte[] framed = new byte[query.length + 2];
++            framed[0] = (byte) (query.length >> 8);
++            framed[1] = (byte) query.length;
++            System.arraycopy(query, 0, framed, 2, query.length);
++            out.write(framed);
++            out.flush();
++            final DataInputStream data = new DataInputStream(in);
++            final int length = data.readUnsignedShort();
++            if (length < 12 || length > 65507) throw new IOException("bad reply length " + length);
++            final byte[] answer = new byte[length];
++            data.readFully(answer);
++            if (answer[0] != query[0] || answer[1] != query[1] || (answer[2] & 0x80) == 0) {
++                throw new IOException("reply to another query");
++            }
++            return answer;
++        }
++
++        private static void close(Socket s) {
++            if (s == null) return;
++            try {
++                s.close();
++            } catch (IOException ignored) {
++            }
++        }
++    }
++}
+diff --git a/services/java/com/android/server/SystemServer.java b/services/java/com/android/server/SystemServer.java
+index 316df6dc..47adddf4 100644
+--- a/services/java/com/android/server/SystemServer.java
++++ b/services/java/com/android/server/SystemServer.java
+@@ -977,6 +977,11 @@ class ServerThread extends Thread {
+                 } catch (Throwable e) {
+                     reportWtf("starting app permission revoke", e);
+                 }
++                try {
++                    com.android.internal.net.JbrPrivateDns.watch(contextF);
++                } catch (Throwable e) {
++                    reportWtf("starting private DNS", e);
++                }
+                 try {
+                     if (alarmF != null && powerF != null) JbrDoze.start(contextF, alarmF, powerF);
+                 } catch (Throwable e) {
+-- 
+2.56.1
+

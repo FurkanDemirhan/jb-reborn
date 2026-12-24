@@ -1,0 +1,72 @@
+From 5b3eb3f985cf9f2526526cafd94e28cec2110924 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 12:14:53 +0300
+Subject: [PATCH] jbr [AC145]: use the load bias for R_ARM_RELATIVE, dlsym,
+ dladdr and l_addr
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I3f2de2e5ddd2a74573c30644742c3d17461fb563
+---
+ linker/dlfcn.c    | 4 ++--
+ linker/linker.cpp | 9 +++++----
+ 2 files changed, 7 insertions(+), 6 deletions(-)
+
+diff --git a/linker/dlfcn.c b/linker/dlfcn.c
+index a9bf417..00f06c0 100644
+--- a/linker/dlfcn.c
++++ b/linker/dlfcn.c
+@@ -139,7 +139,7 @@ void *dlsym(void *handle, const char *symbol)
+         bind = ELF32_ST_BIND(sym->st_info);
+ 
+         if(likely((bind == STB_GLOBAL) && (sym->st_shndx != 0))) {
+-            unsigned ret = sym->st_value + found->base;
++            unsigned ret = sym->st_value + found->load_bias;   // jbr [j7]
+             pthread_mutex_unlock(&dl_lock);
+             return (void*)ret;
+         }
+@@ -174,7 +174,7 @@ int dladdr(const void *addr, Dl_info *info)
+ 
+         if(sym != NULL) {
+             info->dli_sname = si->strtab + sym->st_name;
+-            info->dli_saddr = (void*)(si->base + sym->st_value);
++            info->dli_saddr = (void*)(si->load_bias + sym->st_value);   // jbr [j7]
+         }
+ 
+         ret = 1;
+diff --git a/linker/linker.cpp b/linker/linker.cpp
+index a2dd5f2..6a9938b 100644
+--- a/linker/linker.cpp
++++ b/linker/linker.cpp
+@@ -192,7 +192,7 @@ static pthread_mutex_t _r_debug_lock = PTHREAD_MUTEX_INITIALIZER;
+ static void insert_soinfo_into_debug_map(soinfo * info) {
+     // Copy the necessary fields into the debug structure.
+     link_map* map = &(info->linkmap);
+-    map->l_addr = info->base;
++    map->l_addr = info->load_bias;   // jbr [j7]: ELF l_addr is the load bias, not the map start
+     map->l_name = (char*) info->name;
+     map->l_ld = (uintptr_t)info->dynamic;
+ 
+@@ -588,7 +588,7 @@ soinfo *find_containing_library(const void *addr)
+ Elf32_Sym *soinfo_find_symbol(soinfo* si, const void *addr)
+ {
+     unsigned int i;
+-    unsigned soaddr = (unsigned)addr - si->base;
++    unsigned soaddr = (unsigned)addr - si->load_bias;
+ 
+     /* Search the library's symbol table for any defined symbol which
+      * contains this address */
+@@ -1277,8 +1277,9 @@ static int soinfo_relocate(soinfo *si, RelIteratorT rels, soinfo *needed[])
+                 return -1;
+             }
+             TRACE_TYPE(RELO, "%5d RELO RELATIVE %08x <- +%08x\n", pid,
+-                       reloc, si->base);
+-            *((unsigned*)reloc) += si->base;
++                       reloc, si->load_bias);
++            // jbr [j7]: load bias (AOSP 4.3 fix); base is wrong when the first PT_LOAD has vaddr != 0 (Mali drivers)
++            *((unsigned*)reloc) += si->load_bias;
+             break;
+ 
+ #if defined(ANDROID_X86_LINKER)
+-- 
+2.56.1
+

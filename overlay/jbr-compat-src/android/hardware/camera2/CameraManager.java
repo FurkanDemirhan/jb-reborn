@@ -9,6 +9,11 @@
 package android.hardware.camera2;
 
 import android.content.Context;
+import android.content.pm.PackageManager;
+import android.database.ContentObserver;
+import android.net.Uri;
+import android.os.Bundle;
+import android.provider.Settings;
 import android.hardware.Camera;
 import android.hardware.CameraInfo;
 import android.hardware.camera2.impl.CameraDeviceImpl;
@@ -80,11 +85,63 @@ public final class CameraManager {
     }
 
     public void unregisterAvailabilityCallback(AvailabilityCallback callback) { }
-    public void registerTorchCallback(TorchCallback callback, Handler handler) { }
-    public void unregisterTorchCallback(TorchCallback callback) { }
+    // jbr: torch for apps without the CAMERA permission is held by SystemUI (HAL1 has no torch call); state is in Settings.Global.
+    // Works whether or not the camera2 layer is on (persist.jbr.camera2), since it only needs the legacy flash mode.
+    private static final Uri TORCH_URI = Uri.parse("content://com.android.systemui.jbrtorch");
+    private static final String TORCH_STATE = "jbr_torch_on";
+    private final HashMap<TorchCallback, ContentObserver> mTorchObservers = new HashMap<TorchCallback, ContentObserver>();
+
+    public void registerTorchCallback(final TorchCallback callback, Handler handler) {
+        if (callback == null) throw new IllegalArgumentException("callback was null");
+        if (handler == null) {
+            Looper looper = Looper.myLooper();
+            if (looper == null) throw new IllegalArgumentException("No handler given, and current thread has no looper!");
+            handler = new Handler(looper);
+        }
+        if (!mContext.getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_FLASH)) return;
+        ContentObserver observer = new ContentObserver(handler) {
+            @Override public void onChange(boolean selfChange) {
+                callback.onTorchModeChanged("0", Settings.Global.getInt(mContext.getContentResolver(), TORCH_STATE, 0) == 1);
+            }
+        };
+        synchronized (mTorchObservers) {
+            unregisterTorchCallback(callback);
+            mTorchObservers.put(callback, observer);
+            mContext.getContentResolver().registerContentObserver(Settings.Global.getUriFor(TORCH_STATE), false, observer);
+        }
+        observer.dispatchChange(false);   // current state, as the real API does
+    }
+
+    public void unregisterTorchCallback(TorchCallback callback) {
+        synchronized (mTorchObservers) {
+            ContentObserver observer = mTorchObservers.remove(callback);
+            if (observer != null) mContext.getContentResolver().unregisterContentObserver(observer);
+        }
+    }
 
     public void setTorchMode(String cameraId, boolean enabled) throws CameraAccessException {
-        throw new IllegalArgumentException("Camera ID '" + cameraId + "' not found");
+        if (cameraId == null) throw new IllegalArgumentException("cameraId was null");
+        CameraInfo info = new CameraInfo();
+        int id;
+        try {
+            id = Integer.parseInt(cameraId);
+        } catch (NumberFormatException e) {
+            id = -1;
+        }
+        if (id < 0 || id >= Camera.getNumberOfCameras()) {
+            throw new IllegalArgumentException("Camera ID '" + cameraId + "' not found");
+        }
+        Camera.getCameraInfo(id, info.info);
+        Bundle result = null;
+        if (info.info.facing == Camera.CameraInfo.CAMERA_FACING_BACK) {
+            result = mContext.getContentResolver().call(TORCH_URI, enabled ? "on" : "off", null, null);
+        }
+        if (result == null || !result.getBoolean("flash", true)) {
+            throw new IllegalArgumentException("No flash unit for camera " + cameraId);
+        }
+        if (!result.getBoolean("ok")) {
+            throw new CameraAccessException(CameraAccessException.CAMERA_IN_USE, "Camera " + cameraId + " is in use");
+        }
     }
 
     private static int parseId(String cameraId) {
@@ -168,6 +225,8 @@ public final class CameraManager {
     }
 
     public static abstract class AvailabilityCallback {
+        public void onCameraAccessPrioritiesChanged() { }
+
         public void onCameraAvailable(String cameraId) { }
         public void onCameraUnavailable(String cameraId) { }
     }

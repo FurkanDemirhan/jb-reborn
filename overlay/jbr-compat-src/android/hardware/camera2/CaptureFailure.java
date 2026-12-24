@@ -141,4 +141,9 @@ public class CaptureFailure {
     public int getSequenceId() {
         return mSequenceId;
     }
+
+    /** jbr [API 29]: no physical sub-cameras */
+    public String getPhysicalCameraId() {
+        return null;
+    }
 }

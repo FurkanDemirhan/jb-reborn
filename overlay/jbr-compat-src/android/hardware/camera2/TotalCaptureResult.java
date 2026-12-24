@@ -96,4 +96,9 @@ public final class TotalCaptureResult extends CaptureResult {
     public List<CaptureResult> getPartialResults() {
         return Collections.unmodifiableList(mPartialResults);
     }
+
+    /** jbr [API 28]: no physical sub-cameras */
+    public java.util.Map<String, CaptureResult> getPhysicalCameraResults() {
+        return java.util.Collections.emptyMap();
+    }
 }

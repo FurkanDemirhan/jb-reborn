@@ -31,3 +31,11 @@ PRODUCT_PROPERTY_OVERRIDES += \
 
 # jbr [A79]: app compilation inside QEMU (TCG) is far too slow: keep /data apps interpret-only on the emulator (the corpus baseline run-art36 was interpret-only too)
 PRODUCT_PROPERTY_OVERRIDES += persist.jbr.aot.maxkb=0
+
+# jbr [BLE test]: virtual Bluetooth over the second UART (tests/ble-virtual). Off by default, so corpus images stay as they are.
+ifeq ($(JBR_QEMU_BLE),true)
+PRODUCT_COPY_FILES += \
+    frameworks/native/data/etc/android.hardware.bluetooth.xml:system/etc/permissions/android.hardware.bluetooth.xml \
+    frameworks/native/data/etc/android.hardware.bluetooth_le.xml:system/etc/permissions/android.hardware.bluetooth_le.xml
+PRODUCT_PACKAGES += libbt-vendor JbrBleTest
+endif

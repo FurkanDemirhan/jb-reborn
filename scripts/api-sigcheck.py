@@ -65,7 +65,9 @@ def ours():
         p = ln.rstrip("\n").split("\t")
         if p[0] == "S":
             name, _, rest = p[2].partition("(")
-            d[(p[1].replace("$", "."), name)].append([norm_refl(x) for x in rest.partition(")")[0].split(",") if x])
+            cls, ps = p[1].replace("$", "."), [norm_refl(x) for x in rest.partition(")")[0].split(",") if x]
+            d[(cls, name)].append(ps)
+            if name == "<init>" and ps and ps[0] == cls.rpartition(".")[0]: d[(cls, name)].append(ps[1:])   # inner class: the outer instance is not in the API
     return d
 
 def same(a, b): return len(a) == len(b) and all(x == y or (x.startswith("*") and y.endswith(x[1:]) and (x[1:] or "." in y or y.isalpha())) for x, y in zip(a, b))

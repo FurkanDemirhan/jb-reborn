@@ -1,0 +1,980 @@
+From 87b9543eb177f97192fb36636ad5b9a7ade4ffe5 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 23:52:58 +0300
+Subject: [PATCH] Six Android 4.3-6.0 features: contact deltas, captions, DND
+ on volume keys, USB charging only, wake for notifications, lock screen seek
+ bar (AC159-AC164)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Iecf621d27ad7186c62c9e281ce411a50dcb3f0a7
+---
+ core/java/android/app/ContextImpl.java        |   2 +-
+ .../android/media/session/MediaSession.java   |  14 +-
+ .../android/provider/ContactsContract.java    |  25 ++--
+ core/java/android/view/VolumePanel.java       |  62 +++++++++
+ .../view/accessibility/CaptioningManager.java | 109 +++++++++++++--
+ .../android/media/IRemoteControlClient.aidl   |   3 +
+ .../android/media/RemoteControlClient.java    | 101 +++++++++++---
+ .../KeyguardTransportControlView.java         | 126 ++++++++++++++++++
+ .../java/com/android/server/JbrAmbient.java   |  99 ++++++++++++++
+ .../server/NotificationManagerService.java    |   4 +
+ .../android/server/usb/UsbDeviceManager.java  |  59 +++++++-
+ 11 files changed, 549 insertions(+), 55 deletions(-)
+ create mode 100644 services/java/com/android/server/JbrAmbient.java
+
+diff --git a/core/java/android/app/ContextImpl.java b/core/java/android/app/ContextImpl.java
+index 0dd45cd3..7cfe25e1 100644
+--- a/core/java/android/app/ContextImpl.java
++++ b/core/java/android/app/ContextImpl.java
+@@ -565,7 +565,7 @@ class ContextImpl extends Context {
+ 
+         // jbr [compat API 21-29]: managers that exist on every Android 10 device; defaults answer "nothing there" (see docs/STUB-AUDIT.md)
+         registerService("captioning", new ServiceFetcher() {
+-                public Object createService(ContextImpl ctx) { return new android.view.accessibility.CaptioningManager(); }});
++                public Object createService(ContextImpl ctx) { return new android.view.accessibility.CaptioningManager(ctx.getOuterContext()); }});   // jbr: reads Settings.Secure
+         registerService("textclassification", new ServiceFetcher() {
+                 public Object createService(ContextImpl ctx) { return new android.view.textclassifier.TextClassificationManager(); }});
+         registerService(USAGE_STATS_SERVICE, new ServiceFetcher() {
+diff --git a/core/java/android/media/session/MediaSession.java b/core/java/android/media/session/MediaSession.java
+index bedb1fe9..b60eacd0 100644
+--- a/core/java/android/media/session/MediaSession.java
++++ b/core/java/android/media/session/MediaSession.java
+@@ -242,7 +242,19 @@ public final class MediaSession {
+                 am.registerRemoteControlClient(mRcc);
+             }
+             if (st != null) {
+-                mRcc.setPlaybackState(rccState(st.getState()));
++                // jbr: the position is extrapolated to now, this also runs for metadata changes
++                long position = st.getPosition();
++                if (position >= 0 && st.getState() == PlaybackState.STATE_PLAYING && st.getLastPositionUpdateTime() > 0) {
++                    position += (long) ((android.os.SystemClock.elapsedRealtime() - st.getLastPositionUpdateTime())
++                            * st.getPlaybackSpeed());
++                }
++                mRcc.setPlaybackState(rccState(st.getState()), position, st.getPlaybackSpeed());
++                mRcc.setPlaybackPositionUpdateListener((st.getActions() & PlaybackState.ACTION_SEEK_TO) == 0 ? null
++                        : new android.media.RemoteControlClient.OnPlaybackPositionUpdateListener() {
++                    public void onPlaybackPositionUpdate(final long newPosition) {
++                        dispatch(new CallbackCall() { public void run(Callback cb) { cb.onSeekTo(newPosition); } });
++                    }
++                });
+                 mRcc.setTransportControlFlags(rccFlags(st.getActions()));
+             }
+             if (md != null) {
+diff --git a/core/java/android/provider/ContactsContract.java b/core/java/android/provider/ContactsContract.java
+index 70300b85..eace5369 100755
+--- a/core/java/android/provider/ContactsContract.java
++++ b/core/java/android/provider/ContactsContract.java
+@@ -1003,6 +1003,9 @@ public final class ContactsContract {
+          */
+         public static final String HAS_PHONE_NUMBER = "has_phone_number";
+ 
++        /** jbr [compat API 18]: milliseconds since the epoch of the last change. Read only. @hide */
++        public static final String CONTACT_LAST_UPDATED_TIMESTAMP = "contact_last_updated_timestamp";
++
+         /**
+          * An opaque value that contains hints on how to find the contact if
+          * its row id changed as a result of a sync or aggregation.
+@@ -8902,28 +8905,28 @@ public final class ContactsContract {
+ 
+ 
+ 
+-    // jbr-stubgen-classes begin
+-    /**
+-     * jbr [compat stub]. @hide
+-     */
+-    protected interface DataUsageStatColumns {
+-         String LAST_TIME_USED = "last_time_used";
+-         String TIMES_USED = "times_used";
+-    }
+     /**
+-     * jbr [compat stub]. @hide
++     * jbr [compat API 18]: hand-written, served by ContactsProvider2 (deleted in the last 30 days). @hide
+      */
+     public static final class DeletedContacts implements android.provider.ContactsContract.DeletedContactsColumns {
+-        public static final android.net.Uri CONTENT_URI = null;
++        public static final android.net.Uri CONTENT_URI = android.net.Uri.withAppendedPath(AUTHORITY_URI, "deleted_contacts");
+         public static final long DAYS_KEPT_MILLISECONDS = 2592000000L;
+     }
+     /**
+-     * jbr [compat stub]. @hide
++     * jbr [compat API 18]. @hide
+      */
+     protected interface DeletedContactsColumns {
+          String CONTACT_DELETED_TIMESTAMP = "contact_deleted_timestamp";
+          String CONTACT_ID = "contact_id";
+     }
++    // jbr-stubgen-classes begin
++    /**
++     * jbr [compat stub]. @hide
++     */
++    protected interface DataUsageStatColumns {
++         String LAST_TIME_USED = "last_time_used";
++         String TIMES_USED = "times_used";
++    }
+     /**
+      * jbr [compat stub]. @hide
+      */
+diff --git a/core/java/android/view/VolumePanel.java b/core/java/android/view/VolumePanel.java
+index 0e64676c..25e57103 100644
+--- a/core/java/android/view/VolumePanel.java
++++ b/core/java/android/view/VolumePanel.java
+@@ -27,6 +27,7 @@ import android.content.DialogInterface;
+ import android.content.Intent;
+ import android.content.IntentFilter;
+ import android.content.res.Resources;
++import android.graphics.Typeface;
+ import android.media.AudioManager;
+ import android.media.AudioService;
+ import android.media.AudioSystem;
+@@ -40,6 +41,8 @@ import android.os.Vibrator;
+ import android.util.Log;
+ import android.view.WindowManager.LayoutParams;
+ import android.widget.ImageView;
++import android.widget.LinearLayout;
++import android.widget.TextView;
+ import android.widget.SeekBar;
+ import android.widget.SeekBar.OnSeekBarChangeListener;
+ 
+@@ -439,6 +442,63 @@ public class VolumePanel extends Handler implements OnSeekBarChangeListener, Vie
+         addOtherVolumes();
+     }
+ 
++    // jbr [Android 5.1]: opt-in All / Priority / None under the ringer and notification slider (Settings.Global zen_mode)
++    private LinearLayout mJbrModes;
++
++    private void jbrUpdateModes(int streamType) {
++        boolean show = (streamType == AudioManager.STREAM_RING || streamType == AudioManager.STREAM_NOTIFICATION)
++                && Settings.System.getInt(mContext.getContentResolver(), "jbr_volume_modes", 0) == 1;
++        if (mJbrModes == null) {
++            if (!show) return;
++            jbrCreateModes();
++        }
++        mJbrModes.setVisibility(show ? View.VISIBLE : View.GONE);
++        if (show) jbrMarkMode();
++    }
++
++    // the row goes under the sliders: they get a vertical wrapper, so the expand button keeps its place
++    private void jbrCreateModes() {
++        mJbrModes = new LinearLayout(mContext);
++        String[] labels = { "All", "Priority", "None" };   // the index is the zen_mode value
++        float density = mContext.getResources().getDisplayMetrics().density;
++        for (int i = 0; i < labels.length; i++) {
++            final int mode = i;
++            TextView t = new TextView(mContext);
++            t.setText(labels[i]);
++            t.setContentDescription("Do not disturb: " + (i == 0 ? "off" : labels[i]));
++            t.setGravity(Gravity.CENTER);
++            t.setMinHeight((int) (48 * density));
++            t.setOnClickListener(new View.OnClickListener() {
++                public void onClick(View v) {
++                    Settings.Global.putInt(mContext.getContentResolver(), "zen_mode", mode);
++                    jbrMarkMode();
++                    resetTimeout();
++                }
++            });
++            mJbrModes.addView(t, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
++        }
++        int index = mPanel.indexOfChild(mSliderGroup);
++        ViewGroup.LayoutParams params = mSliderGroup.getLayoutParams();
++        mPanel.removeView(mSliderGroup);
++        LinearLayout column = new LinearLayout(mContext);
++        column.setOrientation(LinearLayout.VERTICAL);
++        column.addView(mSliderGroup, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
++                ViewGroup.LayoutParams.WRAP_CONTENT));
++        column.addView(mJbrModes);
++        mPanel.addView(column, index, params);
++    }
++
++    private void jbrMarkMode() {
++        int zen = Settings.Global.getInt(mContext.getContentResolver(), "zen_mode", 0);
++        for (int i = 0; i < mJbrModes.getChildCount(); i++) {
++            TextView t = (TextView) mJbrModes.getChildAt(i);
++            boolean on = i == zen;
++            t.setSelected(on);
++            t.setTextColor(on ? 0xFF33B5E5 : 0xFFBBBBBB);
++            t.setTypeface(null, on ? Typeface.BOLD : Typeface.NORMAL);
++        }
++    }
++
+     private boolean jbrWantsExpand() {
+         return Settings.System.getInt(mContext.getContentResolver(), "jbr_volume_expand", 0) == 1;
+     }
+@@ -721,6 +781,8 @@ public class VolumePanel extends Handler implements OnSeekBarChangeListener, Vie
+             }
+         }
+ 
++        jbrUpdateModes(streamType);   // jbr
++
+         StreamControl sc = mStreamControls.get(streamType);
+         if (sc != null) {
+             if (sc.seekbarView.getMax() != max) {
+diff --git a/core/java/android/view/accessibility/CaptioningManager.java b/core/java/android/view/accessibility/CaptioningManager.java
+index 8160af05..2e736777 100644
+--- a/core/java/android/view/accessibility/CaptioningManager.java
++++ b/core/java/android/view/accessibility/CaptioningManager.java
+@@ -2,26 +2,108 @@
+ 
+ package android.view.accessibility;
+ 
++import android.content.ContentResolver;
++import android.content.Context;
++import android.database.ContentObserver;
++import android.os.Handler;
++import android.os.Looper;
++import android.provider.Settings;
++
++import java.util.ArrayList;
++import java.util.Locale;
++
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [compat API 19]: the caption preferences of the user, read from the Android 10 Settings.Secure keys. Apps draw the
++ * captions; Settings &gt; JB-Reborn &gt; Captions writes the keys.
++ * shortcut: preset styles only, no custom colours or typeface; add them when an app or a user asks.
+  * @hide
+  */
+ public class CaptioningManager {
+-    public void addCaptioningChangeListener(android.view.accessibility.CaptioningManager.CaptioningChangeListener p0) {  }
+-    // jbr: the Android 10 default font scale (no caption settings on this platform)
+-    public float getFontScale() { return 1.0f; }
+-    public java.util.Locale getLocale() { return null; }
+-    public android.view.accessibility.CaptioningManager.CaptionStyle getUserStyle() {
+-        // jbr: the platform default preset (white on black), as on a device with no caption settings
++    public static final String KEY_ENABLED = "accessibility_captioning_enabled";
++    public static final String KEY_LOCALE = "accessibility_captioning_locale";
++    public static final String KEY_PRESET = "accessibility_captioning_preset";
++    public static final String KEY_FONT_SCALE = "accessibility_captioning_font_scale";
++
++    private final ContentResolver mResolver;
++    private final ArrayList<CaptioningChangeListener> mListeners = new ArrayList<CaptioningChangeListener>();
++    private ContentObserver mObserver;
++
++    public CaptioningManager(Context context) {
++        mResolver = context.getContentResolver();
++    }
++
++    public boolean isEnabled() { return Settings.Secure.getInt(mResolver, KEY_ENABLED, 0) == 1; }
++
++    public float getFontScale() { return Settings.Secure.getFloat(mResolver, KEY_FONT_SCALE, 1.0f); }
++
++    public Locale getLocale() { return jbrLocale(Settings.Secure.getString(mResolver, KEY_LOCALE)); }
++
++    public CaptionStyle getUserStyle() { return jbrStyle(Settings.Secure.getInt(mResolver, KEY_PRESET, 0)); }
++
++    /** "tr", "en_US" or "en-US" as Settings stores it; null for none. @hide */
++    public static Locale jbrLocale(String stored) {
++        if (stored == null || stored.length() == 0) return null;
++        String[] p = stored.split("[_-]", 3);
++        return new Locale(p[0], p.length > 1 ? p[1] : "", p.length > 2 ? p[2] : "");
++    }
++
++    /** The Android 10 presets: 0 white on black, 1 black on white, 2 yellow on black, 3 yellow on blue, 4 app default. @hide */
++    public static CaptionStyle jbrStyle(int preset) {
++        if (preset == 4) {
++            CaptionStyle s = style(0x00FFFFFF, 0x00FFFFFF);   // Android 10 COLOR_UNSPECIFIED: has*Color() is false
++            s.edgeType = CaptionStyle.EDGE_TYPE_UNSPECIFIED;
++            s.edgeColor = s.windowColor = 0x00FFFFFF;
++            return s;
++        }
++        if (preset == 1) return style(0xFF000000, 0xFFFFFFFF);
++        if (preset == 2) return style(0xFFFFFF00, 0xFF000000);
++        if (preset == 3) return style(0xFFFFFF00, 0xFF0000FF);
++        return style(0xFFFFFFFF, 0xFF000000);
++    }
++
++    private static CaptionStyle style(int foreground, int background) {
+         CaptionStyle s = new CaptionStyle();
+-        s.foregroundColor = 0xFFFFFFFF; s.backgroundColor = 0xFF000000; s.edgeType = CaptionStyle.EDGE_TYPE_NONE;
+-        s.edgeColor = 0xFF000000; s.windowColor = 0x000000FF;
++        s.foregroundColor = foreground;
++        s.backgroundColor = background;
++        s.edgeType = CaptionStyle.EDGE_TYPE_NONE;
++        s.edgeColor = 0xFF000000;
++        s.windowColor = 0x000000FF;
+         return s;
+     }
+-    public boolean isEnabled() { return false; }
+-    public void removeCaptioningChangeListener(android.view.accessibility.CaptioningManager.CaptioningChangeListener p0) {  }
++
++    public synchronized void addCaptioningChangeListener(CaptioningChangeListener listener) {
++        if (listener == null) throw new IllegalArgumentException("listener must not be null");
++        if (mListeners.isEmpty()) {
++            mObserver = new ContentObserver(new Handler(Looper.getMainLooper())) {
++                @Override
++                public void onChange(boolean selfChange, android.net.Uri uri) {
++                    changed(uri.getLastPathSegment());
++                }
++            };
++            for (String key : new String[] { KEY_ENABLED, KEY_LOCALE, KEY_PRESET, KEY_FONT_SCALE }) {
++                mResolver.registerContentObserver(Settings.Secure.getUriFor(key), false, mObserver);
++            }
++        }
++        mListeners.add(listener);
++    }
++
++    public synchronized void removeCaptioningChangeListener(CaptioningChangeListener listener) {
++        if (mListeners.remove(listener) && mListeners.isEmpty()) mResolver.unregisterContentObserver(mObserver);
++    }
++
++    private void changed(String key) {
++        ArrayList<CaptioningChangeListener> listeners;
++        synchronized (this) { listeners = new ArrayList<CaptioningChangeListener>(mListeners); }
++        for (CaptioningChangeListener l : listeners) {
++            if (KEY_ENABLED.equals(key)) l.onEnabledChanged(isEnabled());
++            else if (KEY_LOCALE.equals(key)) l.onLocaleChanged(getLocale());
++            else if (KEY_FONT_SCALE.equals(key)) l.onFontScaleChanged(getFontScale());
++            else if (KEY_PRESET.equals(key)) l.onUserStyleChanged(getUserStyle());
++        }
++    }
++
+     /**
+-     * jbr [compat stub]. @hide
++     * jbr [compat]. @hide
+      */
+     public static final class CaptionStyle {
+         public static final int EDGE_TYPE_DEPRESSED = 4;
+@@ -49,8 +131,9 @@ public class CaptioningManager {
+         public boolean hasWindowColor() { return hasColor(windowColor); }
+         private static boolean hasColor(int packedColor) { return (packedColor >>> 24) != 0 || (packedColor & 0xFFFF00) == 0; }
+     }
++
+     /**
+-     * jbr [compat stub]. @hide
++     * jbr [compat]. @hide
+      */
+     public static abstract class CaptioningChangeListener {
+         public CaptioningChangeListener() { }
+diff --git a/media/java/android/media/IRemoteControlClient.aidl b/media/java/android/media/IRemoteControlClient.aidl
+index 0fbba202..a70887d6 100644
+--- a/media/java/android/media/IRemoteControlClient.aidl
++++ b/media/java/android/media/IRemoteControlClient.aidl
+@@ -46,6 +46,9 @@ oneway interface IRemoteControlClient
+      */
+     void setCurrentClientGenerationId(int clientGeneration);
+ 
++    /** jbr: the user moved the seek bar of a display */
++    void seekTo(int generationId, long timeMs);
++
+     void   plugRemoteControlDisplay(IRemoteControlDisplay rcd);
+     void unplugRemoteControlDisplay(IRemoteControlDisplay rcd);
+ }
+\ No newline at end of file
+diff --git a/media/java/android/media/RemoteControlClient.java b/media/java/android/media/RemoteControlClient.java
+index feaae47f..292c7fcb 100644
+--- a/media/java/android/media/RemoteControlClient.java
++++ b/media/java/android/media/RemoteControlClient.java
+@@ -686,17 +686,68 @@ public class RemoteControlClient
+      */
+     public void setPlaybackState(int state) {
+         synchronized(mCacheLock) {
+-            if (mPlaybackState != state) {
+-                // store locally
+-                mPlaybackState = state;
+-                // keep track of when the state change occurred
+-                mPlaybackStateChangeTimeMs = SystemClock.elapsedRealtime();
+-
+-                // send to remote control display if conditions are met
+-                sendPlaybackState_syncCacheLock();
+-                // update AudioService
+-                sendAudioServiceNewPlaybackInfo_syncCacheLock(PLAYBACKINFO_PLAYSTATE, state);
++            if (mJbrPosition >= 0) {   // jbr: this form says the position is unknown
++                mJbrPosition = -1;
++                sendMetadata_syncCacheLock();
+             }
++            jbrSetState_syncCacheLock(state);
++        }
++    }
++
++    private void jbrSetState_syncCacheLock(int state) {
++        if (mPlaybackState != state) {
++            // store locally
++            mPlaybackState = state;
++            // keep track of when the state change occurred
++            mPlaybackStateChangeTimeMs = SystemClock.elapsedRealtime();
++
++            // send to remote control display if conditions are met
++            sendPlaybackState_syncCacheLock();
++            // update AudioService
++            sendAudioServiceNewPlaybackInfo_syncCacheLock(PLAYBACKINFO_PLAYSTATE, state);
++        }
++    }
++
++    // jbr [compat API 18]: position and seeking travel as extra metadata, so IRemoteControlDisplay is unchanged
++    private long mJbrPosition = -1;   // ms at mJbrPositionTime; -1 unknown
++    private long mJbrPositionTime;
++    private float mJbrSpeed;
++    private OnPlaybackPositionUpdateListener mJbrSeekListener;
++
++    /** jbr: where a display should draw the position now; speed counts only while the player moves. @hide */
++    public static long jbrPosition(long position, long sinceUpdate, float speed, boolean moving, long duration) {
++        long now = moving ? position + (long) (sinceUpdate * speed) : position;
++        return now < 0 ? 0 : (duration > 0 && now > duration ? duration : now);
++    }
++
++    private Bundle jbrDisplayMetadata_syncCacheLock() {
++        if (mJbrPosition < 0) return mMetadata;
++        Bundle b = new Bundle(mMetadata);
++        b.putLong("jbr.position", mJbrPosition);
++        b.putLong("jbr.position_time", mJbrPositionTime);
++        b.putFloat("jbr.speed", mJbrSpeed);
++        if (mJbrSeekListener != null) b.putBinder("jbr.seek", mIRCC.asBinder());
++        return b;
++    }
++
++    /** jbr [compat API 18]: the state with the position in milliseconds (negative: unknown) and the speed. @hide */
++    public void setPlaybackState(int state, long timeInMs, float playbackSpeed) {
++        synchronized(mCacheLock) {
++            boolean hadPosition = mJbrPosition >= 0;
++            mJbrPosition = timeInMs < 0 ? -1 : timeInMs;
++            mJbrPositionTime = SystemClock.elapsedRealtime();
++            mJbrSpeed = playbackSpeed;
++            jbrSetState_syncCacheLock(state);
++            if (hadPosition || mJbrPosition >= 0) sendMetadata_syncCacheLock();
++        }
++    }
++
++    /** jbr [compat API 18]: called on the client's looper when the user seeks on a remote control. @hide */
++    public void setPlaybackPositionUpdateListener(OnPlaybackPositionUpdateListener listener) {
++        synchronized(mCacheLock) {
++            boolean changed = (listener == null) != (mJbrSeekListener == null);
++            mJbrSeekListener = listener;
++            if (changed && mJbrPosition >= 0) sendMetadata_syncCacheLock();
+         }
+     }
+ 
+@@ -945,6 +996,16 @@ public class RemoteControlClient
+             }
+         }
+ 
++        public void seekTo(int generationId, long timeMs) {   // jbr
++            OnPlaybackPositionUpdateListener listener;
++            synchronized(mCacheLock) {
++                listener = generationId == mInternalClientGenId ? mJbrSeekListener : null;
++            }
++            if (listener != null && mEventHandler != null && timeMs >= 0) {
++                mEventHandler.sendMessage(mEventHandler.obtainMessage(MSG_JBR_SEEK, new Object[] { listener, timeMs }));
++            }
++        }
++
+         public void setCurrentClientGenerationId(int clientGeneration) {
+             // only post messages, we can't block here
+             if (mEventHandler != null) {
+@@ -1008,6 +1069,7 @@ public class RemoteControlClient
+     private final static int MSG_NEW_CURRENT_CLIENT_GEN = 6;
+     private final static int MSG_PLUG_DISPLAY = 7;
+     private final static int MSG_UNPLUG_DISPLAY = 8;
++    private final static int MSG_JBR_SEEK = 9;
+ 
+     private class EventHandler extends Handler {
+         public EventHandler(RemoteControlClient rcc, Looper looper) {
+@@ -1049,6 +1111,11 @@ public class RemoteControlClient
+                 case MSG_UNPLUG_DISPLAY:
+                     onUnplugDisplay((IRemoteControlDisplay)msg.obj);
+                     break;
++                case MSG_JBR_SEEK: {
++                    Object[] seek = (Object[]) msg.obj;
++                    ((OnPlaybackPositionUpdateListener) seek[0]).onPlaybackPositionUpdate((Long) seek[1]);
++                    break;
++                }
+                 default:
+                     Log.e(TAG, "Unknown event " + msg.what + " in RemoteControlClient handler");
+             }
+@@ -1079,7 +1146,7 @@ public class RemoteControlClient
+     private void sendMetadata_syncCacheLock() {
+         if ((mCurrentClientGenId == mInternalClientGenId) && (mRcDisplay != null)) {
+             try {
+-                mRcDisplay.setMetadata(mInternalClientGenId, mMetadata);
++                mRcDisplay.setMetadata(mInternalClientGenId, jbrDisplayMetadata_syncCacheLock());
+             } catch (RemoteException e) {
+                 Log.e(TAG, "Error in sendPlaybackState(), dead display "+e);
+                 detachFromDisplay_syncCacheLock();
+@@ -1121,7 +1188,7 @@ public class RemoteControlClient
+             // to check again.
+             mArtwork = scaleBitmapIfTooBig(mArtwork, mArtworkExpectedWidth, mArtworkExpectedHeight);
+             try {
+-                mRcDisplay.setAllMetadata(mInternalClientGenId, mMetadata, mArtwork);
++                mRcDisplay.setAllMetadata(mInternalClientGenId, jbrDisplayMetadata_syncCacheLock(), mArtwork);
+             } catch (RemoteException e) {
+                 Log.e(TAG, "Error in setAllMetadata(), dead display "+e);
+                 detachFromDisplay_syncCacheLock();
+@@ -1363,15 +1430,5 @@ public class RemoteControlClient
+      * @hide
+      */
+     public void setOnGetPlaybackPositionListener(android.media.RemoteControlClient.OnGetPlaybackPositionListener p0) {  }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public void setPlaybackPositionUpdateListener(android.media.RemoteControlClient.OnPlaybackPositionUpdateListener p0) {  }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public void setPlaybackState(int p0, long p1, float p2) { setPlaybackState(p0); /* shortcut: 4.2.2 IRemoteControlDisplay carries no position or speed */ }
+     // jbr-stubgen end
+ }
+diff --git a/policy/src/com/android/internal/policy/impl/keyguard/KeyguardTransportControlView.java b/policy/src/com/android/internal/policy/impl/keyguard/KeyguardTransportControlView.java
+index ffa88d55..8647d523 100644
+--- a/policy/src/com/android/internal/policy/impl/keyguard/KeyguardTransportControlView.java
++++ b/policy/src/com/android/internal/policy/impl/keyguard/KeyguardTransportControlView.java
+@@ -22,26 +22,36 @@ import android.content.Context;
+ import android.content.Intent;
+ import android.graphics.Bitmap;
+ import android.media.AudioManager;
++import android.media.IRemoteControlClient;
+ import android.media.IRemoteControlDisplay;
+ import android.media.MediaMetadataRetriever;
+ import android.media.RemoteControlClient;
+ import android.os.Bundle;
+ import android.os.Handler;
++import android.os.IBinder;
+ import android.os.Message;
+ import android.os.Parcel;
+ import android.os.Parcelable;
+ import android.os.RemoteException;
+ import android.os.SystemClock;
++import android.os.UserHandle;
++import android.provider.Settings;
+ import android.text.Spannable;
+ import android.text.TextUtils;
++import android.text.format.DateUtils;
+ import android.text.style.ForegroundColorSpan;
+ import android.util.AttributeSet;
+ import android.util.Log;
++import android.view.Gravity;
+ import android.view.KeyEvent;
++import android.view.MotionEvent;
+ import android.view.View;
+ import android.view.View.OnClickListener;
++import android.view.ViewGroup;
+ import android.widget.FrameLayout;
+ import android.widget.ImageView;
++import android.widget.LinearLayout;
++import android.widget.SeekBar;
+ import android.widget.TextView;
+ 
+ import com.android.internal.R;
+@@ -119,6 +129,7 @@ public class KeyguardTransportControlView extends FrameLayout implements OnClick
+                 if (DEBUG) Log.v(TAG, "New genId = " + msg.arg1 + ", clearing = " + msg.arg2);
+                 mClientGeneration = msg.arg1;
+                 mClientIntent = (PendingIntent) msg.obj;
++                jbrShowPosition(null);   // jbr: the new client has not said where it is
+                 break;
+ 
+             }
+@@ -258,6 +269,7 @@ public class KeyguardTransportControlView extends FrameLayout implements OnClick
+             mAudioManager.unregisterRemoteControlDisplay(mIRCD);
+         }
+         mAttached = false;
++        removeCallbacks(jbrTick);   // jbr
+     }
+ 
+     class Metadata {
+@@ -281,6 +293,7 @@ public class KeyguardTransportControlView extends FrameLayout implements OnClick
+             mMetadata.trackTitle = getMdString(data, MediaMetadataRetriever.METADATA_KEY_TITLE);
+             mMetadata.albumTitle = getMdString(data, MediaMetadataRetriever.METADATA_KEY_ALBUM);
+             populateMetadata();
++            jbrShowPosition(data);   // jbr
+         } else {
+             mPopulateMetadataWhenAttached = data;
+         }
+@@ -382,6 +395,119 @@ public class KeyguardTransportControlView extends FrameLayout implements OnClick
+         mBtnPlay.setContentDescription(getResources().getString(imageDescId));
+         mCurrentPlayState = state;
+         mTransportCallback.onPlayStateChanged();
++        jbrTick.run();   // jbr
++    }
++
++    // ---- jbr [compat API 18]: opt-in position and seek bar (Settings.System jbr_lockscreen_seekbar) ----------------------
++    private View mJbrRow;
++    private SeekBar mJbrBar;
++    private TextView mJbrTime;
++    private long mJbrPosition = -1;
++    private long mJbrPositionTime;
++    private long mJbrDuration;
++    private float mJbrSpeed;
++    private IBinder mJbrSeek;
++    private boolean mJbrDragging;
++    private boolean mJbrScreenOn = true;
++
++    private void jbrShowPosition(Bundle data) {
++        boolean known = data != null && data.containsKey("jbr.position")
++                && Settings.System.getIntForUser(mContext.getContentResolver(), "jbr_lockscreen_seekbar", 0,
++                        UserHandle.USER_CURRENT) == 1;
++        if (known) {
++            mJbrDuration = data.getLong(Integer.toString(MediaMetadataRetriever.METADATA_KEY_DURATION), 0);
++            mJbrPosition = data.getLong("jbr.position");
++            mJbrPositionTime = data.getLong("jbr.position_time");
++            mJbrSpeed = data.getFloat("jbr.speed", 1f);
++            mJbrSeek = data.getBinder("jbr.seek");
++        }
++        if (!known || mJbrDuration <= 0) {
++            mJbrPosition = -1;
++            if (mJbrRow != null) mJbrRow.setVisibility(View.GONE);
++            removeCallbacks(jbrTick);
++            return;
++        }
++        if (mJbrRow == null) jbrCreateRow();
++        mJbrRow.setVisibility(View.VISIBLE);
++        mJbrBar.setEnabled(mJbrSeek != null);
++        jbrTick.run();
++    }
++
++    // under the title, above the buttons
++    private void jbrCreateRow() {
++        LinearLayout row = new LinearLayout(mContext);
++        row.setOrientation(LinearLayout.VERTICAL);
++        mJbrBar = new SeekBar(mContext);
++        mJbrBar.setContentDescription("Playback position");
++        mJbrBar.setOnTouchListener(new View.OnTouchListener() {
++            public boolean onTouch(View v, MotionEvent event) {
++                v.getParent().requestDisallowInterceptTouchEvent(true);   // or the lock screen pages sideways
++                return false;
++            }
++        });
++        mJbrBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
++            public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
++                if (fromUser) jbrShowTime(progress);
++            }
++            public void onStartTrackingTouch(SeekBar bar) {
++                mJbrDragging = true;
++            }
++            public void onStopTrackingTouch(SeekBar bar) {
++                mJbrDragging = false;
++                if (mJbrSeek == null) return;
++                mJbrPosition = bar.getProgress();
++                mJbrPositionTime = SystemClock.elapsedRealtime();
++                try {
++                    IRemoteControlClient.Stub.asInterface(mJbrSeek).seekTo(mClientGeneration, mJbrPosition);
++                } catch (RemoteException e) {
++                    Log.w(TAG, "seekTo: the player is gone", e);
++                }
++            }
++        });
++        mJbrTime = new TextView(mContext);
++        mJbrTime.setGravity(Gravity.CENTER_HORIZONTAL);
++        row.addView(mJbrBar, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
++        row.addView(mJbrTime, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
++        ViewGroup column = (ViewGroup) mTrackTitle.getParent();
++        column.addView(row, column.indexOfChild(mTrackTitle) + 1);
++        mJbrRow = row;
++    }
++
++    private void jbrShowTime(long position) {
++        mJbrTime.setText(DateUtils.formatElapsedTime(position / 1000) + " / "
++                + DateUtils.formatElapsedTime(mJbrDuration / 1000));
++    }
++
++    // once a second, only while the bar is on a lit screen and the player moves
++    private final Runnable jbrTick = new Runnable() {
++        public void run() {
++            removeCallbacks(this);
++            if (mJbrPosition < 0 || mJbrRow == null) return;
++            boolean moving = mCurrentPlayState == RemoteControlClient.PLAYSTATE_PLAYING
++                    || mCurrentPlayState == RemoteControlClient.PLAYSTATE_FAST_FORWARDING
++                    || mCurrentPlayState == RemoteControlClient.PLAYSTATE_REWINDING;
++            if (!mJbrDragging) {
++                long now = RemoteControlClient.jbrPosition(mJbrPosition, SystemClock.elapsedRealtime() - mJbrPositionTime,
++                        mJbrSpeed, moving, mJbrDuration);
++                mJbrBar.setMax((int) mJbrDuration);
++                mJbrBar.setProgress((int) now);
++                jbrShowTime(now);
++            }
++            if (moving && mAttached && mJbrScreenOn && getWindowVisibility() == View.VISIBLE) postDelayed(this, 1000);
++        }
++    };
++
++    @Override
++    public void onScreenStateChanged(int screenState) {
++        super.onScreenStateChanged(screenState);
++        mJbrScreenOn = screenState == View.SCREEN_STATE_ON;
++        if (mJbrScreenOn) jbrTick.run(); else removeCallbacks(jbrTick);
++    }
++
++    @Override
++    protected void onWindowVisibilityChanged(int visibility) {
++        super.onWindowVisibilityChanged(visibility);
++        if (visibility == View.VISIBLE) jbrTick.run(); else removeCallbacks(jbrTick);
+     }
+ 
+     static class SavedState extends BaseSavedState {
+diff --git a/services/java/com/android/server/JbrAmbient.java b/services/java/com/android/server/JbrAmbient.java
+new file mode 100644
+index 00000000..57db64a3
+--- /dev/null
++++ b/services/java/com/android/server/JbrAmbient.java
+@@ -0,0 +1,99 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package com.android.server;
++
++import android.app.Notification;
++import android.content.Context;
++import android.hardware.Sensor;
++import android.hardware.SensorEvent;
++import android.hardware.SensorEventListener;
++import android.hardware.SensorManager;
++import android.os.Handler;
++import android.os.PowerManager;
++import android.os.SystemClock;
++import android.provider.Settings;
++
++/**
++ * jbr [Android 5.0]: wake the screen briefly for a new notification. Off unless Settings.System
++ * "jbr_ambient_notification" is 1. Event driven: the proximity sensor is read once per wake-up and released.
++ * The lock screen's own timeout turns the screen off again.
++ */
++final class JbrAmbient implements SensorEventListener {
++    private static final long MIN_GAP = 30 * 1000;
++    private static final long SENSOR_WAIT = 1000;
++    private static final long HOLD = 5 * 1000;
++
++    private final Context mContext;
++    private final Handler mHandler;
++    private long mLastWake = -MIN_GAP;
++    private boolean mListening;
++
++    // no answer from the sensor: stay dark rather than light up in a pocket
++    private final Runnable mGiveUp = new Runnable() {
++        public void run() {
++            stopListening();
++        }
++    };
++
++    JbrAmbient(Context context, Handler handler) {
++        mContext = context;
++        mHandler = handler;
++    }
++
++    /** A notification that was allowed to make noise. Any thread; does not block. */
++    void alert(Notification notification) {
++        if ((notification.flags & (Notification.FLAG_ONGOING_EVENT | Notification.FLAG_FOREGROUND_SERVICE)) != 0) return;
++        mHandler.post(new Runnable() {
++            public void run() {
++                check();
++            }
++        });
++    }
++
++    private void check() {
++        if (mListening || Settings.System.getInt(mContext.getContentResolver(), "jbr_ambient_notification", 0) != 1) return;
++        if (SystemClock.elapsedRealtime() - mLastWake < MIN_GAP) return;
++        PowerManager power = (PowerManager) mContext.getSystemService(Context.POWER_SERVICE);
++        if (power.isScreenOn()) return;
++        SensorManager sensors = (SensorManager) mContext.getSystemService(Context.SENSOR_SERVICE);
++        Sensor proximity = sensors.getDefaultSensor(Sensor.TYPE_PROXIMITY);
++        if (proximity == null) {
++            wake();
++            return;
++        }
++        power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "JbrAmbient").acquire(SENSOR_WAIT);
++        mListening = sensors.registerListener(this, proximity, SensorManager.SENSOR_DELAY_NORMAL, mHandler);
++        if (mListening) mHandler.postDelayed(mGiveUp, SENSOR_WAIT);
++    }
++
++    @Override
++    public void onSensorChanged(SensorEvent event) {
++        if (!mListening) return;
++        stopListening();
++        float distance = event.values[0];
++        // the same "near" as DisplayPowerController uses during calls
++        if (distance >= 0 && distance < Math.min(event.sensor.getMaximumRange(), 5.0f)) return;
++        wake();
++    }
++
++    @Override
++    public void onAccuracyChanged(Sensor sensor, int accuracy) {
++    }
++
++    private void stopListening() {
++        mHandler.removeCallbacks(mGiveUp);
++        ((SensorManager) mContext.getSystemService(Context.SENSOR_SERVICE)).unregisterListener(this);
++        mListening = false;
++    }
++
++    private void wake() {
++        mLastWake = SystemClock.elapsedRealtime();
++        PowerManager power = (PowerManager) mContext.getSystemService(Context.POWER_SERVICE);
++        power.newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP, "JbrAmbient").acquire(HOLD);
++    }
++}
+diff --git a/services/java/com/android/server/NotificationManagerService.java b/services/java/com/android/server/NotificationManagerService.java
+index 83921750..38aa352b 100755
+--- a/services/java/com/android/server/NotificationManagerService.java
++++ b/services/java/com/android/server/NotificationManagerService.java
+@@ -150,6 +150,7 @@ public class NotificationManagerService extends INotificationManager.Stub
+     // for enabling and disabling notification pulse behavior
+     private boolean mScreenOn = true;
+     private boolean mInCall = false;
++    private JbrAmbient mJbrAmbient;   // jbr: opt-in wake for a new notification
+     private boolean mNotificationPulseEnabled;
+ 
+     private final ArrayList<NotificationRecord> mNotificationList =
+@@ -841,6 +842,7 @@ public class NotificationManagerService extends INotificationManager.Stub
+         observer.observe();
+ 
+         mJbrListeners = new JbrNotificationListeners(context, mJbrHost);   // jbr
++        mJbrAmbient = new JbrAmbient(context, mHandler);
+         context.registerReceiver(mJbrSnoozeReceiver, new IntentFilter("com.android.server.JBR_SNOOZE"),
+                 android.Manifest.permission.STATUS_BAR_SERVICE, null);   // jbr [compat API 26]
+     }
+@@ -1258,6 +1260,8 @@ public class NotificationManagerService extends INotificationManager.Stub
+                     && mSystemReady
+                     && !jbrAlertTooSoon(pkg)) {   // jbr
+ 
++                if (!mScreenOn && !mInCall) mJbrAmbient.alert(notification);   // jbr
++
+                 final AudioManager audioManager = (AudioManager) mContext
+                 .getSystemService(Context.AUDIO_SERVICE);
+ 
+diff --git a/services/java/com/android/server/usb/UsbDeviceManager.java b/services/java/com/android/server/usb/UsbDeviceManager.java
+index b303728f..771cacfd 100644
+--- a/services/java/com/android/server/usb/UsbDeviceManager.java
++++ b/services/java/com/android/server/usb/UsbDeviceManager.java
+@@ -30,6 +30,7 @@ import android.content.res.Resources;
+ import android.database.ContentObserver;
+ import android.hardware.usb.UsbAccessory;
+ import android.hardware.usb.UsbManager;
++import android.os.BatteryManager;
+ import android.os.FileUtils;
+ import android.os.Handler;
+ import android.os.HandlerThread;
+@@ -89,6 +90,11 @@ public class UsbDeviceManager {
+     private static final int MSG_SYSTEM_READY = 3;
+     private static final int MSG_BOOT_COMPLETED = 4;
+     private static final int MSG_USER_SWITCHED = 5;
++    private static final int MSG_JBR_USB_MODE = 6;
++    private static final int MSG_JBR_USB_POWER = 7;
++
++    // jbr [Android 6.0]: Settings.Global, off by default. On: the phone rests in charge only, MTP/PTP is per connection
++    private static final String JBR_CHARGING_ONLY = "jbr_usb_charging_only";
+ 
+     private static final int AUDIO_MODE_NONE = 0;
+     private static final int AUDIO_MODE_SOURCE = 1;
+@@ -308,6 +314,11 @@ public class UsbDeviceManager {
+         private int mUsbNotificationId;
+         private boolean mAdbNotificationShown;
+         private int mCurrentUser = UserHandle.USER_NULL;
++        private boolean mJbrUsbPower;   // powered over USB; with no USB function the gadget never reports a connection
++
++        private boolean jbrChargingOnly() {
++            return Settings.Global.getInt(mContentResolver, JBR_CHARGING_ONLY, 0) == 1;
++        }
+ 
+         private final BroadcastReceiver mBootCompletedReceiver = new BroadcastReceiver() {
+             @Override
+@@ -365,6 +376,21 @@ public class UsbDeviceManager {
+                         Settings.Global.getUriFor(Settings.Global.ADB_ENABLED),
+                                 false, new AdbSettingsObserver());
+ 
++                mContentResolver.registerContentObserver(Settings.Global.getUriFor(JBR_CHARGING_ONLY), false,
++                        new ContentObserver(null) {
++                            @Override
++                            public void onChange(boolean selfChange) {
++                                UsbHandler.this.sendEmptyMessage(MSG_JBR_USB_MODE);
++                            }
++                        });
++                mContext.registerReceiver(new BroadcastReceiver() {
++                    @Override
++                    public void onReceive(Context context, Intent intent) {
++                        boolean usb = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) == BatteryManager.BATTERY_PLUGGED_USB;
++                        UsbHandler.this.sendMessage(MSG_JBR_USB_POWER, usb);
++                    }
++                }, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
++
+                 // Watch for USB configuration changes
+                 mUEventObserver.startObserving(USB_STATE_MATCH);
+                 mUEventObserver.startObserving(ACCESSORY_START_MATCH);
+@@ -450,6 +476,7 @@ public class UsbDeviceManager {
+                 // Due to the persist.sys.usb.config property trigger, changing adb state requires
+                 // switching to default function
+                 setEnabledFunctions(mDefaultFunctions, true);
++                if (jbrChargingOnly()) setEnabledFunctions(null, false);   // jbr
+                 updateAdbNotification();
+             }
+             if (mDebuggingManager != null) {
+@@ -489,7 +516,7 @@ public class UsbDeviceManager {
+                 }
+             } else {
+                 if (functions == null) {
+-                    functions = mDefaultFunctions;
++                    functions = jbrChargingOnly() ? "none" : mDefaultFunctions;   // jbr
+                 }
+ 
+                 // Override with bootmode specific usb mode if needed
+@@ -536,7 +563,7 @@ public class UsbDeviceManager {
+                 // make sure accessory mode is off
+                 // and restore default functions
+                 Slog.d(TAG, "exited USB accessory mode");
+-                setEnabledFunctions(mDefaultFunctions, false);
++                setEnabledFunctions(null, false);
+ 
+                 if (mCurrentAccessory != null) {
+                     if (mBootCompleted) {
+@@ -605,7 +632,7 @@ public class UsbDeviceManager {
+ 
+                     if (!mConnected) {
+                         // restore defaults when USB is disconnected
+-                        setEnabledFunctions(mDefaultFunctions, false);
++                        setEnabledFunctions(null, false);
+                     }
+                     if (mBootCompleted) {
+                         updateUsbState();
+@@ -617,10 +644,22 @@ public class UsbDeviceManager {
+                     break;
+                 case MSG_SET_CURRENT_FUNCTIONS:
+                     String functions = (String)msg.obj;
+-                    boolean makeDefault = (msg.arg1 == 1);
++                    boolean makeDefault = (msg.arg1 == 1) && !jbrChargingOnly();   // jbr: a choice lasts one connection
+                     setEnabledFunctions(functions, makeDefault);
++                    if (jbrChargingOnly()) updateUsbNotification();
++                    break;
++                case MSG_JBR_USB_MODE:
++                    setEnabledFunctions(null, false);
++                    updateUsbNotification();
++                    break;
++                case MSG_JBR_USB_POWER:
++                    if (mJbrUsbPower != (msg.arg1 == 1)) {
++                        mJbrUsbPower = (msg.arg1 == 1);
++                        updateUsbNotification();
++                    }
+                     break;
+                 case MSG_SYSTEM_READY:
++                    if (jbrChargingOnly()) setEnabledFunctions(null, false);   // jbr
+                     updateUsbNotification();
+                     updateAdbNotification();
+                     updateUsbState();
+@@ -675,6 +714,12 @@ public class UsbDeviceManager {
+                     //}
+                 }
+             }
++            // jbr: how to reach the files while "charging only" is on
++            boolean jbrCharging = id == 0 && (mConnected || mJbrUsbPower) && jbrChargingOnly()
++                    && !containsFunction(mCurrentFunctions, UsbManager.USB_FUNCTION_RNDIS)
++                    && !containsFunction(mCurrentFunctions, UsbManager.USB_FUNCTION_MTP)
++                    && !containsFunction(mCurrentFunctions, UsbManager.USB_FUNCTION_PTP);
++            if (jbrCharging) id = com.android.internal.R.string.usb_notification_message;
+             if (id != mUsbNotificationId) {
+                 // clear notification if title needs changing
+                 if (mUsbNotificationId != 0) {
+@@ -683,9 +728,9 @@ public class UsbDeviceManager {
+                     mUsbNotificationId = 0;
+                 }
+                 if (id != 0) {
+-                    CharSequence message = r.getText(
+-                            com.android.internal.R.string.usb_notification_message);
+-                    CharSequence title = r.getText(id);
++                    CharSequence message = jbrCharging ? "Touch to share files"
++                            : r.getText(com.android.internal.R.string.usb_notification_message);
++                    CharSequence title = jbrCharging ? "Charging only over USB" : r.getText(id);
+ 
+                     Notification notification = new Notification();
+                     notification.icon = com.android.internal.R.drawable.stat_sys_data_usb;
+-- 
+2.56.1
+

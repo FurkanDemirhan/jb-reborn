@@ -70,5 +70,19 @@
 - **Vibrator (No physical vibration on JB-Reborn; works on stock):**
   - Stock `zImage` (`3.4.5-2848715`) disassembly confirms `android-vibrator` drives `gpio-96 (MOT_EN)` (`gpio_direction_output(96, 1/0)`); `88pm822-vibrator` is unbound and `88PM822` regulators are unrelated; live sysfs/debugfs confirm `gpio-96` switches `out lo -> out hi -> out lo` during `VibratorService` calls and `5000 ms` writes, yet zero vibration is felt.
   - Next diagnostic if revisited: inspect `MOT_EN` pad voltage / motor continuity or capture `pm822_dbg/{base,power}` + `secgpio_check_all/check_init_detail` while booted on stock ROM to diff every PMIC/GPIO bit.
+  - **2026-12-24, measured on r128 (accelerometer spread, 200-300 samples each):** rest 28, `MOT_EN` high 27: the motor does not move at all. Same with each unused supply switched on at its normal voltage (LDO4, LDO5, LDO6 = "v_usim1", LDO12, LDO14) and with the 88PM822's own PWM output on. For LDO6 and the PWM the registers and power-good bit were read back. Everything was restored. GPIO 96 reads high at the pad.
+  - The whole stock `system.raw.img` was searched: only `libhardware_legacy.so` and `dumpstate` name the vibrator, and both use the same `timed_output` file as ours. So no software difference is left to explain "works on stock". Deciding test: a buzz from the bootloader at power-on (independent of our ROM), or a boot of the stock firmware.
 - **FM Radio (`/dev/radio0`):** Kernel driver (`mrvl8xxx_fm.0`) and audio path HAL (`audio_path.fm.mrvl.so`) exist, but no open AOSP FM app/JNI exists (stock `HybridRadio.apk` relies on TouchWiz `com.marvell.fmmanager` / `libfmhal.so` / `libfmradio_jni.so`).
 - **WebKit WebView Color Emoji (`EM1` E4):** WebKit's C++ `FontAndroid.cpp` draws via `SkCanvas::drawPosText` + `HarfbuzzSkia`, bypassing Java `Canvas`/`EmojiSprites` (`requires Chromium WebView`).
+
+## USB host (OTG) kernel work, 2026-12-23: compiled, never run
+
+Kernel branch `jbr-k-usb` (9 commits; to be rebased onto the 3.4.113 tree). Off at boot: parameter `golden_otg.host` = 0. The controller can very likely act as host; it is **not proven that the RT9455
+charger can put 5 V on the connector** (no schematic; Samsung lists no OTG for this phone; the stock kernel had no USB host). Register meanings come from the mainline `rt9455_charger.c`, not a datasheet.
+Safety: 5 V only after a 500 ms debounced OTG plug, never with outside power or below 15 % battery; off at detach, fault, suspend, reboot. Faults are polled every 500 ms.
+**Order of tests (OTG adapter + inline USB meter + adb over Wi-Fi needed; never start with a drive):** boot with nothing plugged; PC and charger as before; adapter + meter with `host=0` must show 0 V;
+with `host=1` 4.75-5.25 V for 60 s (stop at 0 V or above 5.25 V); 0 V again after `host=0`, suspend and reboot; then a load of 47 ohm and 10 ohm; a spare drive last. With `host=1` never use a powered cable.
+
+## Kernel 3.4.113-jbr1 on the phone, 2026-12-23
+
+Suspend: 16 min 4 s of sleep in about 20 min without cable, clean wake-up, Wi-Fi back, no kernel errors. With a cable the USB driver refuses to sleep (as in the Samsung kernel). Photos, camera video, screen recording, Bluetooth off/on 3 times, selftest 10,520 pass / 0 fail. Not tested: calls, SMS, mobile data (no SIM).

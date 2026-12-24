@@ -1,0 +1,509 @@
+From b59bead32d5da0a084e804fd5ecd4124ee1c4d85 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 24 Dec 2026 00:47:59 +0300
+Subject: [PATCH] RTL auto-mirroring, game rotation vector, keyboard shortcuts
+ helper, old downloads (AC166-AC169)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Id0854e5fb11bfadaff23a83da1b2a789e176d3ca
+---
+ core/java/android/app/Activity.java           | 60 +++++++++++---
+ .../android/app/JbrKeyboardShortcuts.java     | 79 +++++++++++++++++++
+ .../android/hardware/SystemSensorManager.java | 12 +--
+ core/java/android/widget/ImageView.java       |  8 ++
+ core/jni/android_hardware_SensorManager.cpp   |  3 +-
+ core/res/res/values/attrs.xml                 |  2 +
+ .../graphics/drawable/BitmapDrawable.java     | 30 +++++++
+ .../graphics/drawable/DrawableContainer.java  |  1 +
+ .../graphics/drawable/InsetDrawable.java      |  8 ++
+ .../graphics/drawable/NinePatchDrawable.java  | 28 ++++++-
+ .../graphics/drawable/VectorDrawable.java     |  2 +-
+ 11 files changed, 212 insertions(+), 21 deletions(-)
+ create mode 100644 core/java/android/app/JbrKeyboardShortcuts.java
+
+diff --git a/core/java/android/app/Activity.java b/core/java/android/app/Activity.java
+index 4b676a5a..e35b7876 100644
+--- a/core/java/android/app/Activity.java
++++ b/core/java/android/app/Activity.java
+@@ -2413,6 +2413,12 @@ public class Activity extends ContextThemeWrapper
+         if (win.superDispatchKeyEvent(event)) {
+             return true;
+         }
++        // jbr [compat API 24]: Meta+/ lists the shortcuts, unless the app used the key itself
++        if (event.getKeyCode() == KeyEvent.KEYCODE_SLASH && event.getAction() == KeyEvent.ACTION_DOWN
++                && event.getRepeatCount() == 0 && event.isMetaPressed()) {
++            jbrShowKeyboardShortcuts(event.getDeviceId());
++            return true;
++        }
+         View decor = mDecor;
+         if (decor == null) decor = win.getDecorView();
+         return event.dispatch(this, decor != null
+@@ -2530,6 +2536,7 @@ public class Activity extends ContextThemeWrapper
+      */
+     public boolean onCreatePanelMenu(int featureId, Menu menu) {
+         if (featureId == Window.FEATURE_OPTIONS_PANEL) {
++            mJbrOptionsMenu = menu;   // for the keyboard shortcuts helper
+             boolean show = onCreateOptionsMenu(menu);
+             show |= mFragments.dispatchCreateOptionsMenu(menu, getMenuInflater());
+             return show;
+@@ -3208,11 +3215,49 @@ public class Activity extends ContextThemeWrapper
+      * 
+      * @see android.app.SearchManager
+      */
++    private Menu mJbrOptionsMenu;
++    private AlertDialog mJbrShortcutsDialog;
++
+     /**
+-     * jbr [compat API 24]: keyboard shortcut help does not exist on this platform.
++     * jbr [compat API 24]: apps add their shortcuts to the helper here; the default lists the menu items with a letter.
+      * @hide
+      */
+-    public void onProvideKeyboardShortcuts(java.util.List<android.view.KeyboardShortcutGroup> data, Menu menu, int deviceId) { }
++    public void onProvideKeyboardShortcuts(java.util.List<android.view.KeyboardShortcutGroup> data, Menu menu, int deviceId) {
++        JbrKeyboardShortcuts.addMenu(data, getTitle(), menu);
++    }
++
++    /**
++     * jbr [compat API 24]: shows the keyboard shortcuts of this activity (also Meta+/).
++     * @hide
++     */
++    public void requestShowKeyboardShortcuts() {
++        jbrShowKeyboardShortcuts(0);
++    }
++
++    private void jbrShowKeyboardShortcuts(int deviceId) {
++        dismissKeyboardShortcutsHelper();
++        final java.util.ArrayList<android.view.KeyboardShortcutGroup> groups =
++                new java.util.ArrayList<android.view.KeyboardShortcutGroup>();
++        onProvideKeyboardShortcuts(groups, mJbrOptionsMenu, deviceId);
++        final String text = JbrKeyboardShortcuts.describe(groups);
++        if (isFinishing() || mDestroyed) return;
++        mJbrShortcutsDialog = new AlertDialog.Builder(this)
++                .setTitle("Keyboard shortcuts")
++                .setMessage(text.length() == 0 ? "This screen lists no keyboard shortcuts." : text)
++                .setPositiveButton(android.R.string.ok, null)
++                .show();
++    }
++
++    /**
++     * jbr [compat API 24]
++     * @hide
++     */
++    public void dismissKeyboardShortcutsHelper() {
++        if (mJbrShortcutsDialog != null) {
++            mJbrShortcutsDialog.dismiss();
++            mJbrShortcutsDialog = null;
++        }
++    }
+ 
+     /**
+      * jbr [compat API 26]: pointer capture does not exist on this platform.
+@@ -5264,6 +5309,7 @@ public class Activity extends ContextThemeWrapper
+         mWindow.destroy();
+         mFragments.dispatchDestroy();
+         onDestroy();
++        dismissKeyboardShortcutsHelper();
+         if (mLoaderManager != null) {
+             mLoaderManager.doDestroy();
+         }
+@@ -5391,11 +5437,6 @@ public class Activity extends ContextThemeWrapper
+     }
+ 
+     // jbr-stubgen begin
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public void dismissKeyboardShortcutsHelper() {  }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -5607,11 +5648,6 @@ public class Activity extends ContextThemeWrapper
+      * @hide
+      */
+     public void reportFullyDrawn() {  }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public void requestShowKeyboardShortcuts() {  }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/app/JbrKeyboardShortcuts.java b/core/java/android/app/JbrKeyboardShortcuts.java
+new file mode 100644
+index 00000000..3e79c6a7
+--- /dev/null
++++ b/core/java/android/app/JbrKeyboardShortcuts.java
+@@ -0,0 +1,79 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package android.app;
++
++import android.view.KeyEvent;
++import android.view.KeyboardShortcutGroup;
++import android.view.KeyboardShortcutInfo;
++import android.view.Menu;
++import android.view.MenuItem;
++
++import java.util.List;
++
++/**
++ * jbr [compat API 24]: the list behind the keyboard shortcuts helper (Meta+/). Android shows it from SystemUI; here the
++ * activity shows it itself, so it has no system shortcuts.
++ * shortcut: English-only key names and title.
++ * @hide
++ */
++public final class JbrKeyboardShortcuts {
++    /** Android's default list: the options menu items that have a letter shortcut. */
++    public static void addMenu(List<KeyboardShortcutGroup> data, CharSequence label, Menu menu) {
++        if (menu == null) return;
++        KeyboardShortcutGroup group = null;
++        for (int i = 0; i < menu.size(); i++) {
++            final MenuItem item = menu.getItem(i);
++            final CharSequence title = item.getTitle();
++            final char key = item.getAlphabeticShortcut();
++            if (title == null || key == 0 || !item.isVisible()) continue;
++            if (group == null) group = new KeyboardShortcutGroup(label);
++            group.addItem(new KeyboardShortcutInfo(title, key, KeyEvent.META_CTRL_ON));
++        }
++        if (group != null) data.add(group);
++    }
++
++    /** One line per shortcut, keys first; empty groups are left out. */
++    public static String describe(List<KeyboardShortcutGroup> groups) {
++        final StringBuilder out = new StringBuilder();
++        for (KeyboardShortcutGroup group : groups) {
++            if (group == null || group.getItems().isEmpty()) continue;
++            if (out.length() > 0) out.append('\n');
++            if (group.getLabel() != null) out.append(group.getLabel()).append('\n');
++            for (KeyboardShortcutInfo item : group.getItems()) {
++                out.append(keys(item)).append("    ").append(item.getLabel() == null ? "" : item.getLabel()).append('\n');
++            }
++        }
++        return out.toString().trim();
++    }
++
++    private static String keys(KeyboardShortcutInfo item) {
++        final int meta = item.getModifiers();
++        final StringBuilder out = new StringBuilder();
++        if ((meta & KeyEvent.META_META_ON) != 0) out.append("Meta+");
++        if ((meta & KeyEvent.META_CTRL_ON) != 0) out.append("Ctrl+");
++        if ((meta & KeyEvent.META_ALT_ON) != 0) out.append("Alt+");
++        if ((meta & KeyEvent.META_SHIFT_ON) != 0) out.append("Shift+");
++        if ((meta & KeyEvent.META_SYM_ON) != 0) out.append("Sym+");
++        if ((meta & KeyEvent.META_FUNCTION_ON) != 0) out.append("Fn+");
++        final char c = item.getBaseCharacter();
++        if (c == ' ') {
++            out.append("Space");
++        } else if (c == '\n') {
++            out.append("Enter");
++        } else if (c == '\t') {
++            out.append("Tab");
++        } else if (c == '\b') {
++            out.append("Delete");
++        } else if (c != 0) {
++            out.append(Character.toUpperCase(c));
++        } else {
++            out.append(KeyEvent.keyCodeToString(item.getKeycode()).replace("KEYCODE_", ""));
++        }
++        return out.toString();
++    }
++}
+diff --git a/core/java/android/hardware/SystemSensorManager.java b/core/java/android/hardware/SystemSensorManager.java
+index fed95ef8..b45564d2 100644
+--- a/core/java/android/hardware/SystemSensorManager.java
++++ b/core/java/android/hardware/SystemSensorManager.java
+@@ -102,7 +102,7 @@ public class SystemSensorManager extends SensorManager {
+ 
+             public void run() {
+                 //Log.d(TAG, "entering main sensor thread");
+-                final float[] values = new float[3];
++                final float[] values = new float[4];   // jbr: the JNI side copies four
+                 final int[] status = new int[1];
+                 final long timestamp[] = new long[1];
+                 Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY);
+@@ -202,7 +202,7 @@ public class SystemSensorManager extends SensorManager {
+                     }
+ 
+                     mSensorEventListener.onSensorChanged(t);
+-                    sPool.returnToPool(t);
++                    if (t.values.length == 3) sPool.returnToPool(t);
+                 }
+             };
+             addSensor(sensor);
+@@ -229,11 +229,11 @@ public class SystemSensorManager extends SensorManager {
+         }
+ 
+         void onSensorChangedLocked(Sensor sensor, float[] values, long[] timestamp, int accuracy) {
+-            SensorEvent t = sPool.getFromPool();
++            // jbr [compat API 18]: the game rotation vector (15) has four values. Its events stay out of the pool: apps
++            // copy accelerometer events with values.length, so the other sensors must keep three.
++            SensorEvent t = sensor.getType() == 15 ? new SensorEvent(4) : sPool.getFromPool();
+             final float[] v = t.values;
+-            v[0] = values[0];
+-            v[1] = values[1];
+-            v[2] = values[2];
++            System.arraycopy(values, 0, v, 0, v.length);
+             t.timestamp = timestamp[0];
+             t.accuracy = accuracy;
+             t.sensor = sensor;
+diff --git a/core/java/android/widget/ImageView.java b/core/java/android/widget/ImageView.java
+index 2988b864..ef88a563 100644
+--- a/core/java/android/widget/ImageView.java
++++ b/core/java/android/widget/ImageView.java
+@@ -695,6 +695,14 @@ public class ImageView extends View {
+         }
+     }
+ 
++    // jbr [compat API 19]: a drawable set from XML gets the direction only once the view has resolved it
++    @Override
++    public void onResolveDrawables(int layoutDirection) {
++        if (mDrawable != null) {
++            mDrawable.setLayoutDirection(layoutDirection);
++        }
++    }
++
+     private void resizeFromDrawable() {
+         Drawable d = mDrawable;
+         if (d != null) {
+diff --git a/core/jni/android_hardware_SensorManager.cpp b/core/jni/android_hardware_SensorManager.cpp
+index 3c1b9c84..0a493e66 100644
+--- a/core/jni/android_hardware_SensorManager.cpp
++++ b/core/jni/android_hardware_SensorManager.cpp
+@@ -139,7 +139,8 @@ sensors_data_poll(JNIEnv *env, jclass clazz, jint nativeQueue,
+     }
+ 
+     jint accuracy = event.vector.status;
+-    env->SetFloatArrayRegion(values, 0, 3, event.vector.v);
++    // jbr [compat API 18]: the game rotation vector has a fourth value (cos)
++    env->SetFloatArrayRegion(values, 0, 4, event.data);
+     env->SetIntArrayRegion(status, 0, 1, &accuracy);
+     env->SetLongArrayRegion(timestamp, 0, 1, &event.timestamp);
+ 
+diff --git a/core/res/res/values/attrs.xml b/core/res/res/values/attrs.xml
+index a2dbe0bb..c621f479 100755
+--- a/core/res/res/values/attrs.xml
++++ b/core/res/res/values/attrs.xml
+@@ -4059,6 +4059,7 @@
+                  mirror images so that adjacent images always seam. -->
+             <enum name="mirror" value="2" />
+         </attr>
++        <attr name="autoMirrored" />
+     </declare-styleable>
+ 
+     <!-- Drawable used to draw 9-patches. -->
+@@ -4069,6 +4070,7 @@
+              same pixel configuration as the screen (for instance: a ARGB 8888 bitmap with
+              an RGB 565 screen). -->
+         <attr name="dither" />
++        <attr name="autoMirrored" />
+     </declare-styleable>
+ 
+     <!-- Drawable used to draw a single color. -->
+diff --git a/graphics/java/android/graphics/drawable/BitmapDrawable.java b/graphics/java/android/graphics/drawable/BitmapDrawable.java
+index 17458a32..b648562f 100644
+--- a/graphics/java/android/graphics/drawable/BitmapDrawable.java
++++ b/graphics/java/android/graphics/drawable/BitmapDrawable.java
+@@ -29,6 +29,7 @@ import android.graphics.Rect;
+ import android.graphics.Shader;
+ import android.util.AttributeSet;
+ import android.util.DisplayMetrics;
++import android.util.LayoutDirection;
+ import android.view.Gravity;
+ import org.xmlpull.v1.XmlPullParser;
+ import org.xmlpull.v1.XmlPullParserException;
+@@ -390,17 +391,43 @@ public class BitmapDrawable extends Drawable {
+                             getBounds(), mDstRect, layoutDirection);
+                     mApplyGravity = false;
+                 }
++                final boolean mirror = jbrMirror(canvas);
+                 canvas.drawBitmap(bitmap, null, mDstRect, state.mPaint);
++                if (mirror) canvas.restore();
+             } else {
+                 if (mApplyGravity) {
+                     copyBounds(mDstRect);
+                     mApplyGravity = false;
+                 }
++                final boolean mirror = jbrMirror(canvas);
+                 canvas.drawRect(mDstRect, state.mPaint);
++                if (mirror) canvas.restore();
+             }
+         }
+     }
+ 
++    // jbr [compat API 19]: android:autoMirrored flips the image in a right-to-left layout
++    private boolean jbrMirror(Canvas canvas) {
++        if (!mBitmapState.mAutoMirrored || getLayoutDirection() != LayoutDirection.RTL) return false;
++        canvas.save();
++        canvas.translate(mDstRect.left + mDstRect.right, 0);
++        canvas.scale(-1.0f, 1.0f);
++        return true;
++    }
++
++    @Override
++    public void setAutoMirrored(boolean mirrored) {
++        if (mBitmapState.mAutoMirrored != mirrored) {
++            mBitmapState.mAutoMirrored = mirrored;
++            invalidateSelf();
++        }
++    }
++
++    @Override
++    public boolean isAutoMirrored() {
++        return mBitmapState.mAutoMirrored;
++    }
++
+     @Override
+     public void setAlpha(int alpha) {
+         int oldAlpha = mBitmapState.mPaint.getAlpha();
+@@ -460,6 +487,7 @@ public class BitmapDrawable extends Drawable {
+         paint.setDither(a.getBoolean(com.android.internal.R.styleable.BitmapDrawable_dither,
+                 paint.isDither()));
+         setGravity(a.getInt(com.android.internal.R.styleable.BitmapDrawable_gravity, Gravity.FILL));
++        setAutoMirrored(a.getBoolean(com.android.internal.R.styleable.BitmapDrawable_autoMirrored, false));
+         int tileMode = a.getInt(com.android.internal.R.styleable.BitmapDrawable_tileMode, -1);
+         if (tileMode != -1) {
+             switch (tileMode) {
+@@ -513,6 +541,7 @@ public class BitmapDrawable extends Drawable {
+         Shader.TileMode mTileModeY = null;
+         int mTargetDensity = DisplayMetrics.DENSITY_DEFAULT;
+         boolean mRebuildShader;
++        boolean mAutoMirrored;
+ 
+         BitmapState(Bitmap bitmap) {
+             mBitmap = bitmap;
+@@ -527,6 +556,7 @@ public class BitmapDrawable extends Drawable {
+             mTargetDensity = bitmapState.mTargetDensity;
+             mPaint = new Paint(bitmapState.mPaint);
+             mRebuildShader = bitmapState.mRebuildShader;
++            mAutoMirrored = bitmapState.mAutoMirrored;
+         }
+ 
+         @Override
+diff --git a/graphics/java/android/graphics/drawable/DrawableContainer.java b/graphics/java/android/graphics/drawable/DrawableContainer.java
+index 35f80b3f..fe7f7574 100644
+--- a/graphics/java/android/graphics/drawable/DrawableContainer.java
++++ b/graphics/java/android/graphics/drawable/DrawableContainer.java
+@@ -324,6 +324,7 @@ public class DrawableContainer extends Drawable implements Drawable.Callback {
+                 d.setState(getState());
+                 d.setLevel(getLevel());
+                 d.setBounds(getBounds());
++                d.setLayoutDirection(getLayoutDirection());   // jbr [compat API 19]: for autoMirrored children
+             }
+         } else {
+             mCurrDrawable = null;
+diff --git a/graphics/java/android/graphics/drawable/InsetDrawable.java b/graphics/java/android/graphics/drawable/InsetDrawable.java
+index 08334b07..c9d7a1d2 100644
+--- a/graphics/java/android/graphics/drawable/InsetDrawable.java
++++ b/graphics/java/android/graphics/drawable/InsetDrawable.java
+@@ -181,6 +181,14 @@ public class InsetDrawable extends DrawableWrapper implements Drawable.Callback
+ 
+     // overrides from Drawable
+ 
++    // jbr [compat API 19]: an autoMirrored child needs the direction
++    @Override
++    public boolean setLayoutDirection(int layoutDirection) {
++        final Drawable child = mInsetState.mDrawable;
++        if (child != null) child.setLayoutDirection(layoutDirection);
++        return super.setLayoutDirection(layoutDirection);
++    }
++
+     @Override
+     public void draw(Canvas canvas) {
+         mInsetState.mDrawable.draw(canvas);
+diff --git a/graphics/java/android/graphics/drawable/NinePatchDrawable.java b/graphics/java/android/graphics/drawable/NinePatchDrawable.java
+index 2ee62331..ae50fa3c 100644
+--- a/graphics/java/android/graphics/drawable/NinePatchDrawable.java
++++ b/graphics/java/android/graphics/drawable/NinePatchDrawable.java
+@@ -30,6 +30,7 @@ import android.graphics.Rect;
+ import android.graphics.Region;
+ import android.util.AttributeSet;
+ import android.util.DisplayMetrics;
++import android.util.LayoutDirection;
+ import android.util.TypedValue;
+ import org.xmlpull.v1.XmlPullParser;
+ import org.xmlpull.v1.XmlPullParserException;
+@@ -218,7 +219,16 @@ public class NinePatchDrawable extends Drawable {
+ 
+     @Override
+     public void draw(Canvas canvas) {
+-        mNinePatch.draw(canvas, getBounds(), mPaint);
++        final Rect bounds = getBounds();
++        // jbr [compat API 19]: android:autoMirrored. Padding is not swapped here: View already does that for RTL.
++        final boolean mirror = mNinePatchState.mAutoMirrored && getLayoutDirection() == LayoutDirection.RTL;
++        if (mirror) {
++            canvas.save();
++            canvas.translate(bounds.left + bounds.right, 0);
++            canvas.scale(-1.0f, 1.0f);
++        }
++        mNinePatch.draw(canvas, bounds, mPaint);
++        if (mirror) canvas.restore();
+     }
+ 
+     @Override
+@@ -240,6 +250,19 @@ public class NinePatchDrawable extends Drawable {
+         return mLayoutInsets;
+     }
+ 
++    @Override
++    public void setAutoMirrored(boolean mirrored) {
++        if (mNinePatchState.mAutoMirrored != mirrored) {
++            mNinePatchState.mAutoMirrored = mirrored;
++            invalidateSelf();
++        }
++    }
++
++    @Override
++    public boolean isAutoMirrored() {
++        return mNinePatchState.mAutoMirrored;
++    }
++
+     @Override
+     public void setAlpha(int alpha) {
+         if (mPaint == null && alpha == 0xFF) {
+@@ -326,6 +349,7 @@ public class NinePatchDrawable extends Drawable {
+                 padding, layoutInsets, dither), r);
+         mNinePatchState.mTargetDensity = mTargetDensity;
+ 
++        setAutoMirrored(a.getBoolean(com.android.internal.R.styleable.NinePatchDrawable_autoMirrored, false));
+         a.recycle();
+     }
+ 
+@@ -401,6 +425,7 @@ public class NinePatchDrawable extends Drawable {
+         final boolean mDither;
+         int mChangingConfigurations;
+         int mTargetDensity = DisplayMetrics.DENSITY_DEFAULT;
++        boolean mAutoMirrored;
+ 
+         NinePatchState(NinePatch ninePatch, Rect padding) {
+             this(ninePatch, padding, new Rect(), DEFAULT_DITHER);
+@@ -427,6 +452,7 @@ public class NinePatchDrawable extends Drawable {
+             mDither = state.mDither;
+             mChangingConfigurations = state.mChangingConfigurations;
+             mTargetDensity = state.mTargetDensity;
++            mAutoMirrored = state.mAutoMirrored;
+         }
+ 
+         @Override
+diff --git a/graphics/java/android/graphics/drawable/VectorDrawable.java b/graphics/java/android/graphics/drawable/VectorDrawable.java
+index 76a13b24..9916659a 100644
+--- a/graphics/java/android/graphics/drawable/VectorDrawable.java
++++ b/graphics/java/android/graphics/drawable/VectorDrawable.java
+@@ -631,7 +631,7 @@ public class VectorDrawable extends Drawable {
+     }
+ 
+     private boolean needMirroring() {
+-        return false /* jbr: no RTL mirroring on this platform */;
++        return isAutoMirrored() && getLayoutDirection() == android.util.LayoutDirection.RTL;
+     }
+ 
+     @Override
+-- 
+2.56.1
+

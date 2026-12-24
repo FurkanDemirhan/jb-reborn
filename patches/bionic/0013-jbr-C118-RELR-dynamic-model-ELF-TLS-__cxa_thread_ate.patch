@@ -1,0 +1,788 @@
+From 20fca14fc3dd68b545dcec4f1e3fce7894a56ed1 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Tue, 22 Dec 2026 18:27:04 +0300
+Subject: [PATCH] jbr [C118]: RELR, dynamic-model ELF TLS,
+ __cxa_thread_atexit_impl (for Cromite); not yet booted
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Change-Id: I0fe959237cb803e047916739786efd3b1915d7e0
+---
+ libc/Android.mk                |   1 +
+ libc/bionic/jbr_tls.c          |  97 +++++++++++++++++++++++
+ libc/bionic/pthread.c          |  33 ++++++++
+ libc/bionic/pthread_internal.h |   3 +
+ libc/private/jbr_tls.h         |  38 +++++++++
+ libdl/libdl.c                  |   2 +
+ linker/dlfcn.c                 |  37 ++++++++-
+ linker/linker.cpp              | 124 ++++++++++++++++++++++++++++-
+ linker/linker.h                |  26 ++++++
+ linker/linker_relr.h           |  30 +++++++
+ tests/jbr_relr_tls_test.c      | 140 +++++++++++++++++++++++++++++++++
+ 11 files changed, 527 insertions(+), 4 deletions(-)
+ create mode 100644 libc/bionic/jbr_tls.c
+ create mode 100644 libc/private/jbr_tls.h
+ create mode 100644 linker/linker_relr.h
+ create mode 100644 tests/jbr_relr_tls_test.c
+
+diff --git a/libc/Android.mk b/libc/Android.mk
+index bb9db96..1992256 100644
+--- a/libc/Android.mk
++++ b/libc/Android.mk
+@@ -863,6 +863,7 @@ LOCAL_SRC_FILES := \
+ 	bionic/dlmalloc.c \
+ 	bionic/malloc_debug_common.cpp \
+ 	bionic/pthread_debug.c \
++	bionic/jbr_tls.c \
+ 	bionic/libc_init_dynamic.c
+ 
+ ifeq ($(TARGET_ARCH),arm)
+diff --git a/libc/bionic/jbr_tls.c b/libc/bionic/jbr_tls.c
+new file mode 100644
+index 0000000..390909c
+--- /dev/null
++++ b/libc/bionic/jbr_tls.c
+@@ -0,0 +1,97 @@
++/*
++ * jbr [compat API 23-29]: ELF TLS (__tls_get_addr, dynamic model) and __cxa_thread_atexit_impl. libc.so only.
++ * The linker records each library's PT_TLS and hands out module ids; a thread gets its copy of a module on first use,
++ * from mmap (page aligned, zeroed, usable in a signal handler). pthread_exit() frees the blocks.
++ * shortcut: exit() does not run the calling thread's thread_local destructors (Android does); add that to exit() if a
++ * program needs it. Blocks of a dlclose()d library stay until the thread exits or its slot is used again.
++ */
++#include <errno.h>
++#include <signal.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++
++#include <private/logd.h>
++
++#include "jbr_tls.h"
++#include "pthread_internal.h"
++
++#define JBR_PAGE 4096u
++
++/* in the linker, reached through libdl */
++extern int __jbr_dl_tls_module(unsigned id, struct jbr_tls_module* out);
++extern void* __jbr_dl_ref(const void* addr);
++extern int dlclose(void* handle);
++
++static void* jbr_tls_map(size_t size)
++{
++    void* p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (p == MAP_FAILED) {
++        /* the caller is compiled code that cannot take a failure */
++        __libc_android_log_print(ANDROID_LOG_FATAL, "libc", "cannot allocate %u bytes of TLS", (unsigned) size);
++        abort();
++    }
++    return p;
++}
++
++static char* jbr_tls_allocate(pthread_internal_t* thread, unsigned id)
++{
++    int saved_errno = errno;
++    sigset_t all, old;
++    struct jbr_dtv_entry* e;
++
++    sigfillset(&all);   /* shortcut: 32-bit sigset_t leaves real-time signals open; use rt_sigprocmask if one ever uses TLS */
++    sigprocmask(SIG_SETMASK, &all, &old);
++    if (thread->jbr_dtv == NULL) {
++        thread->jbr_dtv = jbr_tls_map(JBR_PAGE);   /* JBR_TLS_SLOTS entries fit in one page */
++    }
++    e = &thread->jbr_dtv[id % JBR_TLS_SLOTS];
++    if (e->id != id) {   /* a signal handler may have done it before the signals were blocked */
++        struct jbr_tls_module m;
++        size_t skew, len;
++        char* map;
++        if (!__jbr_dl_tls_module(id, &m)) {
++            __libc_android_log_print(ANDROID_LOG_FATAL, "libc", "no TLS module %#x", id);
++            abort();
++        }
++        if (e->block != NULL) {   /* left over from an unloaded library */
++            munmap((void*) ((uintptr_t) e->block & ~(uintptr_t) (JBR_PAGE - 1)), e->map_len);
++        }
++        /* the block is aligned like the image, which the linker mapped at a page-aligned bias */
++        skew = (uintptr_t) m.image & (m.align - 1);
++        len = (skew + m.memsz + JBR_PAGE - 1) & ~(size_t) (JBR_PAGE - 1);
++        map = jbr_tls_map(len);
++        memcpy(map + skew, m.image, m.filesz);
++        e->block = map + skew;
++        e->map_len = len;
++        e->id = id;
++    }
++    sigprocmask(SIG_SETMASK, &old, NULL);
++    errno = saved_errno;
++    return e->block;
++}
++
++void* __tls_get_addr(const struct jbr_tls_index* ti)
++{
++    pthread_internal_t* thread = __get_thread();
++    if (thread->jbr_dtv != NULL) {
++        const struct jbr_dtv_entry* e = &thread->jbr_dtv[ti->module % JBR_TLS_SLOTS];
++        if (e->id == ti->module) return e->block + ti->offset;
++    }
++    return jbr_tls_allocate(thread, ti->module) + ti->offset;
++}
++
++int __cxa_thread_atexit_impl(void (*func)(void*), void* arg, void* dso_handle)
++{
++    pthread_internal_t* thread = __get_thread();
++    struct jbr_thread_dtor* d = malloc(sizeof(*d));
++    if (d == NULL) return -1;
++    d->func = func;
++    d->arg = arg;
++    d->dso = dso_handle != NULL ? __jbr_dl_ref(dso_handle) : NULL;
++    d->release = dlclose;
++    d->next = thread->jbr_dtors;
++    thread->jbr_dtors = d;
++    return 0;
++}
+diff --git a/libc/bionic/pthread.c b/libc/bionic/pthread.c
+index 3941491..98fa362 100644
+--- a/libc/bionic/pthread.c
++++ b/libc/bionic/pthread.c
+@@ -49,6 +49,7 @@
+ #include "bionic_futex.h"
+ #include "bionic_pthread.h"
+ #include "bionic_tls.h"
++#include "jbr_tls.h"
+ #include "pthread_internal.h"
+ #include "thread_private.h"
+ 
+@@ -560,6 +561,36 @@ void __pthread_cleanup_pop( __pthread_cleanup_t*  c, int  execute )
+ /* used by pthread_exit() to clean all TLS keys of the current thread */
+ static void pthread_key_clean_all(void);
+ 
++/* jbr [compat API 29]: C++ thread_local destructors run first, newest first, including any they register */
++static void jbr_run_thread_dtors(pthread_internal_t* thread)
++{
++    while (thread->jbr_dtors != NULL) {
++        struct jbr_thread_dtor* d = thread->jbr_dtors;
++        thread->jbr_dtors = d->next;
++        d->func(d->arg);
++        if (d->dso != NULL) d->release(d->dso);
++        free(d);
++    }
++}
++
++/* jbr [compat API 29]: release the ELF TLS blocks; signals stay blocked, the thread is exiting */
++static void jbr_free_thread_tls(pthread_internal_t* thread)
++{
++    sigset_t all;
++    struct jbr_dtv_entry* dtv = thread->jbr_dtv;
++    int i;
++
++    sigfillset(&all);
++    sigprocmask(SIG_SETMASK, &all, NULL);
++    thread->jbr_dtv = NULL;
++    for (i = 0; i < JBR_TLS_SLOTS; i++) {
++        if (dtv[i].block != NULL) {
++            munmap((void*)((uintptr_t)dtv[i].block & ~(PAGE_SIZE - 1)), dtv[i].map_len);
++        }
++    }
++    munmap(dtv, PAGE_SIZE);
++}
++
+ void pthread_exit(void * retval)
+ {
+     pthread_internal_t*  thread     = __get_thread();
+@@ -579,7 +610,9 @@ void pthread_exit(void * retval)
+     // thread from the global list. this will ensure that if someone else deletes
+     // a TLS key, the corresponding value will be set to NULL in this thread's TLS
+     // space (see pthread_key_delete)
++    if (thread->jbr_dtors != NULL) jbr_run_thread_dtors(thread);
+     pthread_key_clean_all();
++    if (thread->jbr_dtv != NULL) jbr_free_thread_tls(thread);   // after the key destructors: they may use __thread data
+ 
+     // if the thread is detached, destroy the pthread_internal_t
+     // otherwise, keep it in memory and signal any joiners
+diff --git a/libc/bionic/pthread_internal.h b/libc/bionic/pthread_internal.h
+index 58a809a..19196bc 100644
+--- a/libc/bionic/pthread_internal.h
++++ b/libc/bionic/pthread_internal.h
+@@ -45,6 +45,9 @@ typedef struct pthread_internal_t
+     int                         internal_flags;
+     __pthread_cleanup_t*        cleanup_stack;
+     void**                      tls;         /* thread-local storage area */
++    /* jbr [compat API 29]: ELF TLS blocks and thread_local destructors (jbr_tls.c); NULL unless used */
++    struct jbr_dtv_entry*       jbr_dtv;
++    struct jbr_thread_dtor*     jbr_dtors;
+ } pthread_internal_t;
+ 
+ int _init_thread(pthread_internal_t* thread, pid_t kernel_id, pthread_attr_t* attr,
+diff --git a/libc/private/jbr_tls.h b/libc/private/jbr_tls.h
+new file mode 100644
+index 0000000..3074830
+--- /dev/null
++++ b/libc/private/jbr_tls.h
+@@ -0,0 +1,38 @@
++/* jbr [compat API 29]: ELF TLS (dynamic model only), shared by the linker and libc. */
++#ifndef _JBR_TLS_H_
++#define _JBR_TLS_H_
++
++#include <stdint.h>
++
++/* A module id (the value of R_ARM_TLS_DTPMOD32) is (generation << 8) | slot; never 0. A reloaded library gets a new
++ * generation, so a thread sees that its old block for that slot is stale. */
++#define JBR_TLS_SLOTS 256
++
++/* The initialisation image of one module, as the linker reports it (__jbr_dl_tls_module). */
++struct jbr_tls_module {
++    const void* image;
++    uint32_t filesz, memsz, align;   /* align: a power of two, at most 4096 */
++};
++
++/* One per slot and thread; the array is one mmap'd page. */
++struct jbr_dtv_entry {
++    uint32_t id;
++    char* block;
++    uint32_t map_len;   /* the mapping starts at the page of |block| */
++};
++
++/* The argument of __tls_get_addr: two consecutive GOT words. */
++struct jbr_tls_index {
++    uint32_t module, offset;
++};
++
++/* A thread_local destructor registered with __cxa_thread_atexit_impl. */
++struct jbr_thread_dtor {
++    struct jbr_thread_dtor* next;
++    void (*func)(void*);
++    void* arg;
++    void* dso;                /* reference that keeps the library of |func| loaded, or NULL */
++    int (*release)(void*);    /* dlclose; a pointer so that static libc needs no libdl */
++};
++
++#endif
+diff --git a/libdl/libdl.c b/libdl/libdl.c
+index 68824ec..0836843 100644
+--- a/libdl/libdl.c
++++ b/libdl/libdl.c
+@@ -23,6 +23,8 @@ const char *dlerror(void) { return 0; }
+ void *dlsym(void *handle, const char *symbol) { return 0; }
+ int dladdr(const void *addr, Dl_info *info) { return 0; }
+ int dlclose(void *handle) { return 0; }
++int __jbr_dl_tls_module(unsigned id, void *out) { return 0; }   /* jbr [compat API 29]: ELF TLS */
++void *__jbr_dl_ref(const void *addr) { return 0; }
+ 
+ #ifdef __arm__
+ void *dl_unwind_find_exidx(void *pc, int *pcount) { return 0; }
+diff --git a/linker/dlfcn.c b/linker/dlfcn.c
+index 284c20a..a9bf417 100644
+--- a/linker/dlfcn.c
++++ b/linker/dlfcn.c
+@@ -18,6 +18,7 @@
+ #include <stdio.h>
+ #include "linker.h"
+ #include "linker_format.h"
++#include <private/jbr_tls.h>
+ 
+ /* This file hijacks the symbols stubbed out in libdl.so. */
+ 
+@@ -130,6 +131,10 @@ void *dlsym(void *handle, const char *symbol)
+         }
+     }
+ 
++    if (sym != 0 && ELF32_ST_TYPE(sym->st_info) == STT_TLS) {
++        sym = 0;   /* jbr: st_value of a TLS symbol is an offset in the TLS block, not an address */
++    }
++
+     if(likely(sym != 0)) {
+         bind = ELF32_ST_BIND(sym->st_info);
+ 
+@@ -180,6 +185,22 @@ int dladdr(const void *addr, Dl_info *info)
+     return ret;
+ }
+ 
++/* jbr [compat API 29]: for libc (jbr_tls.c). No lock: a module is registered before any of its code can run, and
++ * dlopen() holds the lock while constructors (which may wait for threads that use TLS) run. */
++int __jbr_dl_tls_module(unsigned id, struct jbr_tls_module* out) {
++    return soinfo_tls_module(id, out);
++}
++
++/* jbr [compat API 29]: one more reference on the library that contains |addr| (NULL for the executable); dlclose() drops it. */
++void* __jbr_dl_ref(const void* addr) {
++    pthread_mutex_lock(&dl_lock);
++    soinfo* si = find_containing_library(addr);
++    if (si != NULL && (si->flags & FLAG_EXE) != 0) si = NULL;
++    if (si != NULL) si->refcount++;
++    pthread_mutex_unlock(&dl_lock);
++    return si;
++}
++
+ int dlclose(void* handle) {
+     pthread_mutex_lock(&dl_lock);
+     int result = soinfo_unload((soinfo*)handle);
+@@ -191,7 +212,7 @@ int dlclose(void* handle) {
+ //                     0000000 00011111 111112 22222222 2333333 333344444444445555555
+ //                     0123456 78901234 567890 12345678 9012345 678901234567890123456
+ #define ANDROID_LIBDL_STRTAB \
+-                      "dlopen\0dlclose\0dlsym\0dlerror\0dladdr\0dl_unwind_find_exidx\0dl_iterate_phdr\0android_update_LD_LIBRARY_PATH\0"  /* jbr: +dl_iterate_phdr @57, +android_update_LD_LIBRARY_PATH @73 */
++                      "dlopen\0dlclose\0dlsym\0dlerror\0dladdr\0dl_unwind_find_exidx\0dl_iterate_phdr\0android_update_LD_LIBRARY_PATH\0__jbr_dl_tls_module\0__jbr_dl_ref\0"  /* jbr: +dl_iterate_phdr @57, +android_update_LD_LIBRARY_PATH @73, +__jbr_dl_tls_module @104, +__jbr_dl_ref @124 */
+ 
+ #elif defined(ANDROID_X86_LINKER) || defined(ANDROID_MIPS_LINKER)
+ //                     0000000 00011111 111112 22222222 2333333 3333444444444455
+@@ -251,6 +272,16 @@ static Elf32_Sym libdl_symtab[] = {
+       st_info: STB_GLOBAL << 4,
+       st_shndx: 1,
+     },
++    { st_name: 104,
++      st_value: (Elf32_Addr) &__jbr_dl_tls_module,
++      st_info: STB_GLOBAL << 4,
++      st_shndx: 1,
++    },
++    { st_name: 124,
++      st_value: (Elf32_Addr) &__jbr_dl_ref,
++      st_info: STB_GLOBAL << 4,
++      st_shndx: 1,
++    },
+ #elif defined(ANDROID_X86_LINKER) || defined(ANDROID_MIPS_LINKER)
+     { st_name: 36,
+       st_value: (Elf32_Addr) &dl_iterate_phdr,
+@@ -281,8 +312,8 @@ static Elf32_Sym libdl_symtab[] = {
+  */
+ static unsigned libdl_buckets[1] = { 1 };
+ #ifdef ANDROID_ARM_LINKER
+-static unsigned libdl_chains[9] = { 0, 2, 3, 4, 5, 6, 7, 8, 0 };
+-#define JBR_LIBDL_NCHAIN 9
++static unsigned libdl_chains[11] = { 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0 };
++#define JBR_LIBDL_NCHAIN 11
+ #else
+ static unsigned libdl_chains[7] = { 0, 2, 3, 4, 5, 6, 0 };
+ #define JBR_LIBDL_NCHAIN 7
+diff --git a/linker/linker.cpp b/linker/linker.cpp
+index 77ca88b..a2dd5f2 100644
+--- a/linker/linker.cpp
++++ b/linker/linker.cpp
+@@ -42,6 +42,7 @@
+ 
+ // Private C library headers.
+ #include <private/bionic_tls.h>
++#include <private/jbr_tls.h>
+ #include <private/logd.h>
+ 
+ #include "linker.h"
+@@ -49,6 +50,7 @@
+ #include "linker_environ.h"
+ #include "linker_format.h"
+ #include "linker_phdr.h"
++#include "linker_relr.h"
+ 
+ #define ALLOW_SYMBOLS_FROM_MAIN 1
+ #define SO_MAX 128
+@@ -332,6 +334,7 @@ static void soinfo_free(soinfo* si)
+     */
+     prev->next = si->next;
+     if (si == sonext) sonext = prev;
++    si->tls_id = 0;   /* jbr: ELF TLS */
+     si->next = freelist;
+     freelist = si;
+ }
+@@ -461,7 +464,7 @@ static unsigned elfhash(const char *_name)
+ 
+ static Elf32_Sym *
+ soinfo_do_lookup(soinfo *si, const char *name, Elf32_Addr *offset,
+-                 soinfo *needed[], bool ignore_local)
++                 soinfo *needed[], bool ignore_local, soinfo **found = NULL)
+ {
+     unsigned elf_hash = elfhash(name);
+     Elf32_Sym *s = NULL;
+@@ -521,6 +524,7 @@ done:
+                    pid, si->name, name, s->st_value,
+                    lsi->name, lsi->base, lsi->load_bias);
+         *offset = lsi->load_bias;
++        if (found != NULL) *found = lsi;
+         return s;
+     }
+ 
+@@ -994,6 +998,86 @@ static bool address_range_is_in_load_segments(const soinfo *si, Elf32_Addr offse
+  * ideal. They should probably be either uint32_t, Elf32_Addr, or unsigned
+  * long.
+  */
++/* jbr [compat API 29]: ELF TLS. The slot of a module id is the soinfo's index in the pool. */
++int soinfo_tls_module(unsigned id, struct jbr_tls_module* out)
++{
++    unsigned slot = id % JBR_TLS_SLOTS;
++    if (id == 0 || slot >= SO_MAX || sopool[slot].tls_id != id) return 0;
++    const soinfo* si = &sopool[slot];
++    const Elf32_Phdr* ph = si->tls_phdr;
++    out->image = (const void*) (si->load_bias + ph->p_vaddr);
++    out->filesz = ph->p_filesz;
++    out->memsz = ph->p_memsz;
++    out->align = ph->p_align > 1 ? ph->p_align : 1;
++    return 1;
++}
++
++/* Gives a shared library with a non-empty PT_TLS its module id. Returns false (after DL_ERR) if it cannot be supported. */
++static bool soinfo_register_tls(soinfo* si)
++{
++    static unsigned generation;
++    for (int p = 0; p < si->phnum; ++p) {
++        const Elf32_Phdr* ph = &si->phdr[p];
++        if (ph->p_type != PT_TLS || ph->p_memsz == 0) continue;
++        if (ph->p_align > PAGE_SIZE || (ph->p_align & (ph->p_align - 1)) != 0 ||
++            ph->p_filesz > ph->p_memsz || ph->p_memsz > (16u << 20) ||
++            (ph->p_filesz != 0 && !address_range_is_in_load_segments(si, ph->p_vaddr, ph->p_filesz))) {
++            DL_ERR("unsupported TLS segment in \"%s\"", si->name);
++            return false;
++        }
++        si->tls_phdr = ph;
++        si->tls_id = (++generation << 8) | (unsigned) (si - sopool);
++        break;
++    }
++    return true;
++}
++
++/* R_ARM_TLS_DTPMOD32 / DTPOFF32: the pair of GOT words that __tls_get_addr() takes. */
++static bool soinfo_relocate_tls(soinfo* si, unsigned type, unsigned sym, unsigned* where, soinfo* needed[])
++{
++    soinfo* def = si;
++    unsigned value = 0;
++    if (sym != 0) {
++        Elf32_Sym* s = &si->symtab[sym];
++        const char* name = si->strtab + s->st_name;
++        if (ELF32_ST_BIND(s->st_info) != STB_LOCAL) {
++            Elf32_Addr unused;
++            s = soinfo_do_lookup(si, name, &unused, needed, false, &def);
++        }
++        if (s == NULL || ELF32_ST_TYPE(s->st_info) != STT_TLS) {
++            DL_ERR("cannot locate TLS symbol \"%s\" referenced by \"%s\"", name, si->name);
++            return false;
++        }
++        value = s->st_value;   /* an offset in the TLS block, not an address */
++    }
++    if (def->tls_id == 0) {
++        DL_ERR("TLS relocation in \"%s\" refers to \"%s\", which has no TLS segment", si->name, def->name);
++        return false;
++    }
++    if (type == R_ARM_TLS_DTPMOD32) {
++        *where = def->tls_id;
++    } else {
++        *where += value;
++    }
++    return true;
++}
++
++/* jbr [compat API 28]: DT_RELR. Every target must be a word inside a writable PT_LOAD segment (or text relocations). */
++static int soinfo_apply_relr(uint32_t offset, void* ctx)
++{
++    const soinfo* si = (const soinfo*) ctx;
++    for (int p = 0; p < si->phnum; ++p) {
++        const Elf32_Phdr* ph = &si->phdr[p];
++        if (ph->p_type == PT_LOAD && ph->p_memsz >= sizeof(Elf32_Addr) && offset >= ph->p_vaddr &&
++            offset - ph->p_vaddr <= ph->p_memsz - sizeof(Elf32_Addr) && ((ph->p_flags & PF_W) || si->has_text_relocations)) {
++            *(Elf32_Addr*) (si->load_bias + offset) += si->load_bias;
++            return 0;
++        }
++    }
++    DL_ERR("RELR relocation at 0x%08x is outside the writable segments of \"%s\"", offset, si->name);
++    return -1;
++}
++
+ /* The relocation source is either a plain Elf32_Rel array (DT_REL, DT_JMPREL)
+  * or a packed stream (DT_ANDROID_REL): both expose has_next()/next(). The
+  * iterator is taken by value: it is a couple of words of state and the caller
+@@ -1026,6 +1110,13 @@ static int soinfo_relocate(soinfo *si, RelIteratorT rels, soinfo *needed[])
+             ++idx;
+             continue;
+         }
++#if defined(ANDROID_ARM_LINKER)
++        if (type == R_ARM_TLS_DTPMOD32 || type == R_ARM_TLS_DTPOFF32) {   /* jbr: ELF TLS */
++            if (!soinfo_relocate_tls(si, type, sym, (unsigned*) reloc, needed)) return -1;
++            ++idx;
++            continue;
++        }
++#endif
+         if(sym != 0) {
+             sym_name = (char *)(strtab + symtab[sym].st_name);
+             bool ignore_local = false;
+@@ -1775,6 +1866,22 @@ static int soinfo_link_image(soinfo *si)
+         case DT_ANDROID_RELASZ:
+             DL_ERR("DT_ANDROID_RELA not supported");
+             goto fail;
++        /* jbr [compat API 28]: relative relocations as a bitmap */
++        case DT_RELR:
++        case DT_ANDROID_RELR:
++            si->relr = (const Elf32_Addr *) (base + *d);
++            break;
++        case DT_RELRSZ:
++        case DT_ANDROID_RELRSZ:
++            si->relr_count = *d / sizeof(Elf32_Addr);
++            break;
++        case DT_RELRENT:
++        case DT_ANDROID_RELRENT:
++            if (*d != sizeof(Elf32_Addr)) {
++                DL_ERR("unsupported DT_RELRENT %d", *d);   /* linker_format has no %u */
++                goto fail;
++            }
++            break;
+         case DT_PLTGOT:
+             /* Save this in case we decide to do lazy binding. We don't yet. */
+             si->plt_got = (unsigned *)(base + *d);
+@@ -1939,6 +2046,20 @@ static int soinfo_link_image(soinfo *si)
+         }
+     }
+ 
++    /* jbr [compat API 29]: the module id must exist before the TLS relocations, the library's own included */
++    if (!(si->flags & (FLAG_EXE | FLAG_LINKER)) && !soinfo_register_tls(si)) {
++        goto fail;
++    }
++
++    if (si->relr) {   /* jbr [compat API 28]: before the others, like Android */
++        if (!address_range_is_in_load_segments(si, (Elf32_Addr) ((const unsigned char *) si->relr - (const unsigned char *) base),
++                                               si->relr_count * sizeof(Elf32_Addr)) ||
++            jbr_relr_decode((const uint32_t*) si->relr, si->relr_count, soinfo_apply_relr, si) != 0) {
++            DL_ERR("bad RELR relocations in \"%s\"", si->name);
++            goto fail;
++        }
++    }
++
+     if(si->android_rel_data) {
+         /* jbr [compat]: the packed stream stays mapped with the library, so it
+          * is decoded on the fly, into the same relocation loop as DT_REL. It is
+@@ -2007,6 +2128,7 @@ static int soinfo_link_image(soinfo *si)
+ fail:
+     ERROR("failed to link %s\n", si->name);
+     si->flags |= FLAG_ERROR;
++    si->tls_id = 0;
+     return -1;
+ }
+ 
+diff --git a/linker/linker.h b/linker/linker.h
+index 9aa4ab8..2f285e4 100644
+--- a/linker/linker.h
++++ b/linker/linker.h
+@@ -179,6 +179,12 @@ struct soinfo
+      * value to get the corresponding address in the process' address space */
+     Elf32_Addr load_bias;
+     int has_text_relocations;
++
++    /* jbr [compat API 28/29]: DT_RELR and ELF TLS. Appended: apps that peek into soinfo keep their offsets. */
++    const Elf32_Addr *relr;
++    unsigned relr_count;
++    const Elf32_Phdr *tls_phdr;
++    unsigned tls_id;   /* TLS module id, 0 without TLS */
+ };
+ 
+ 
+@@ -234,6 +240,24 @@ extern soinfo libdl_info;
+ #define DT_PREINIT_ARRAYSZ 33
+ #endif
+ 
++/* jbr [compat]: relative relocations as a bitmap (generic tags and Android's older ones) and ELF TLS */
++#ifndef DT_RELRSZ
++#define DT_RELRSZ 35
++#define DT_RELR 36
++#define DT_RELRENT 37
++#endif
++#define DT_ANDROID_RELR    0x6fffe000
++#define DT_ANDROID_RELRSZ  0x6fffe001
++#define DT_ANDROID_RELRENT 0x6fffe003
++#ifndef PT_TLS
++#define PT_TLS 7
++#endif
++#ifndef STT_TLS
++#define STT_TLS 6
++#endif
++#define R_ARM_TLS_DTPMOD32 17
++#define R_ARM_TLS_DTPOFF32 18
++
+ /* jbr [compat]: Android packed relocations (DT_LOOS + 2 .. DT_LOOS + 5), as
+  * emitted by all modern linkers. The payload is "APS2" + SLEB128 deltas.
+  * DT_LOOS is 0x6000000d on ARM. */
+@@ -261,6 +285,8 @@ int soinfo_unload(soinfo* si);
+ Elf32_Sym *soinfo_find_symbol(soinfo* si, const void *addr);
+ Elf32_Sym *soinfo_lookup(soinfo *si, const char *name);
+ void soinfo_call_constructors(soinfo *si);
++struct jbr_tls_module;
++int soinfo_tls_module(unsigned id, struct jbr_tls_module* out);
+ 
+ #ifdef __cplusplus
+ };
+diff --git a/linker/linker_relr.h b/linker/linker_relr.h
+new file mode 100644
+index 0000000..6f2ccee
+--- /dev/null
++++ b/linker/linker_relr.h
+@@ -0,0 +1,30 @@
++/* jbr [compat API 28]: decoder for DT_RELR / DT_ANDROID_RELR (32-bit). An even entry is the offset of one word to
++ * relocate; an odd entry is a bitmap of the 31 words that follow the last one covered. */
++#ifndef _LINKER_RELR_H_
++#define _LINKER_RELR_H_
++
++#include <stddef.h>
++#include <stdint.h>
++
++/* Calls |apply| for every offset, in order. Returns 0, or -1 as soon as |apply| refuses one. */
++static inline int jbr_relr_decode(const uint32_t* relr, size_t count,
++                                  int (*apply)(uint32_t offset, void* ctx), void* ctx) {
++    uint32_t next = 0;
++    size_t i;
++    for (i = 0; i < count; i++) {
++        uint32_t entry = relr[i];
++        if ((entry & 1) == 0) {
++            if (apply(entry, ctx) != 0) return -1;
++            next = entry + 4;
++        } else {
++            uint32_t offset = next;
++            for (entry >>= 1; entry != 0; entry >>= 1, offset += 4) {
++                if ((entry & 1) != 0 && apply(offset, ctx) != 0) return -1;
++            }
++            next += 31 * 4;
++        }
++    }
++    return 0;
++}
++
++#endif
+diff --git a/tests/jbr_relr_tls_test.c b/tests/jbr_relr_tls_test.c
+new file mode 100644
+index 0000000..659bb17
+--- /dev/null
++++ b/tests/jbr_relr_tls_test.c
+@@ -0,0 +1,140 @@
++/* Host test for the linker's RELR decoder and libc's ELF TLS allocator (the real sources, bionic internals mocked).
++ * From aosp-art/bionic:  cc -g -pthread -Ilibc -Ilibc/private -o /tmp/t tests/jbr_relr_tls_test.c && /tmp/t */
++#include <assert.h>
++#include <pthread.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "../linker/linker_relr.h"
++
++/* stand-ins for bionic's pthread_internal.h */
++#define _PTHREAD_INTERNAL_H_
++struct jbr_dtv_entry;
++struct jbr_thread_dtor;
++typedef struct { struct jbr_dtv_entry* jbr_dtv; struct jbr_thread_dtor* jbr_dtors; } pthread_internal_t;
++static __thread pthread_internal_t self;
++static pthread_internal_t* __get_thread(void) { return &self; }
++
++#include "../libc/bionic/jbr_tls.c"
++
++int __libc_android_log_print(int prio, const char* tag, const char* fmt, ...) { fprintf(stderr, "%s\n", fmt); return 0; }
++void* __jbr_dl_ref(const void* addr) { return (void*) addr; }
++int dlclose(void* handle) { return 0; }
++
++/* ---- RELR ---- */
++static uint32_t got[4096];
++static size_t ngot;
++static int collect(uint32_t off, void* ctx) {
++    if (off >= *(uint32_t*) ctx) return -1;
++    got[ngot++] = off;
++    return 0;
++}
++
++/* encoder as lld does it: an address, then bitmaps while the next offsets fit */
++static size_t encode(const uint32_t* off, size_t n, uint32_t* out) {
++    size_t i = 0, m = 0;
++    while (i < n) {
++        uint32_t base = off[i] + 4;
++        out[m++] = off[i++];
++        for (;;) {
++            uint32_t bits = 0;
++            while (i < n && off[i] - base < 31 * 4) bits |= 1u << ((off[i++] - base) / 4);
++            if (!bits) break;
++            out[m++] = (bits << 1) | 1;
++            base += 31 * 4;
++        }
++    }
++    return m;
++}
++
++static void test_relr(void) {
++    uint32_t limit = 1u << 20;
++    const uint32_t vec[] = { 0x1000, 0x7, 0x80000001u };   /* words 1, 2 after 0x1000; then bit 31 of the next window */
++    const uint32_t want[] = { 0x1000, 0x1004, 0x1008, 0x1004 + 31 * 4 + 30 * 4 };
++    ngot = 0;
++    assert(jbr_relr_decode(vec, 3, collect, &limit) == 0);
++    assert(ngot == 4 && memcmp(got, want, sizeof(want)) == 0);
++
++    srand(1);
++    for (int round = 0; round < 500; round++) {
++        uint32_t off[600], enc[1200], at = 0x2000;
++        size_t n = rand() % 600;
++        for (size_t i = 0; i < n; i++) off[i] = at += 4 * (1 + rand() % (round % 2 ? 3 : 90));
++        ngot = 0;
++        assert(jbr_relr_decode(enc, encode(off, n, enc), collect, &limit) == 0);
++        assert(ngot == n && memcmp(got, off, n * 4) == 0);
++    }
++
++    limit = 0x1006;   /* a refused offset stops the decoding and is reported */
++    ngot = 0;
++    assert(jbr_relr_decode(vec, 3, collect, &limit) == -1 && ngot == 2);
++}
++
++/* ---- TLS ---- */
++static struct jbr_tls_module mods[JBR_TLS_SLOTS];
++static unsigned ids[JBR_TLS_SLOTS];
++int __jbr_dl_tls_module(unsigned id, struct jbr_tls_module* out) {
++    if (ids[id % JBR_TLS_SLOTS] != id) return 0;
++    *out = mods[id % JBR_TLS_SLOTS];
++    return 1;
++}
++
++static void* at(unsigned id, unsigned offset) {
++    struct jbr_tls_index ti = { id, offset };
++    return __tls_get_addr(&ti);
++}
++
++static char image_a[8192] __attribute__((aligned(4096)));
++static int order[4], norder;
++static void dtor(void* p) { order[norder++] = (int) (intptr_t) p; }
++
++static void check_module(unsigned id) {
++    const struct jbr_tls_module* m = &mods[id % JBR_TLS_SLOTS];
++    char* base = at(id, 0);
++    assert(((uintptr_t) base & (m->align - 1)) == ((uintptr_t) m->image & (m->align - 1)));
++    assert(memcmp(base, m->image, m->filesz) == 0);                              /* .tdata */
++    for (uint32_t i = m->filesz; i < m->memsz; i++) assert(base[i] == 0);         /* .tbss */
++    assert(at(id, m->memsz - 1) == base + m->memsz - 1 && at(id, 0) == base);     /* stable */
++}
++
++static void* thread(void* main_block) {
++    check_module(0x103);
++    assert(at(0x103, 0) != main_block);
++    assert(*(char*) at(0x103, 1) == image_a[33]);   /* the other thread's write is not visible */
++    return NULL;
++}
++
++static void test_tls(void) {
++    for (size_t i = 0; i < sizeof(image_a); i++) image_a[i] = (char) (i * 7 + 1);
++    /* libchrome's shape (align 32, 140 of 1780 bytes), then an image that starts off its alignment */
++    mods[3] = (struct jbr_tls_module) { image_a + 32, 140, 1780, 32 };
++    mods[4] = (struct jbr_tls_module) { image_a + 40, 5000, 9000, 64 };
++    ids[3] = 0x103;
++    ids[4] = 0x204;
++    check_module(0x103);
++    check_module(0x204);
++    *(char*) at(0x103, 1) = 99;
++
++    pthread_t t;
++    pthread_create(&t, NULL, thread, at(0x103, 0));
++    pthread_join(t, NULL);
++    assert(*(char*) at(0x103, 1) == 99);
++
++    /* slot reused after dlclose + dlopen: the old block must not be handed out again */
++    mods[3] = (struct jbr_tls_module) { image_a + 1024, 16, 64, 16 };
++    ids[3] = 0x303;
++    check_module(0x303);
++
++    assert(__cxa_thread_atexit_impl(dtor, (void*) 1, NULL) == 0);
++    assert(__cxa_thread_atexit_impl(dtor, (void*) 2, image_a) == 0);
++    assert(self.jbr_dtors->dso == image_a && self.jbr_dtors->arg == (void*) 2);   /* newest first, library held */
++}
++
++int main(void) {
++    test_relr();
++    test_tls();
++    puts("jbr_relr_tls_test: OK");
++    return 0;
++}
+-- 
+2.56.1
+

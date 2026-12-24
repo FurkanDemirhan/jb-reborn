@@ -1,0 +1,504 @@
+diff -urN a/bootable/recovery/adb_install.cpp b/bootable/recovery/adb_install.cpp
+--- a/bootable/recovery/adb_install.cpp	2026-12-24 09:56:19
++++ b/bootable/recovery/adb_install.cpp	2026-12-24 10:01:45
+@@ -23,6 +23,7 @@
+ #include <sys/wait.h>
+ #include <sys/stat.h>
+ #include <signal.h>
++#include <linux/input.h>
+ #include <fcntl.h>
+ 
+ #include "ui.h"
+@@ -77,7 +78,9 @@
+     set_usb_driver(true);
+ 
+     ui->Print("\n\nNow send the package you want to apply\n"
+-              "to the device with \"adb sideload <filename>\"...\n");
++              "to the device with \"adb sideload <filename>\"...\n"
++              "Home or Power: cancel\n");
++    unlink(ADB_SIDELOAD_FILENAME);   // an earlier package must not be installed when this one fails
+ 
+     pid_t child;
+     if ((child = fork()) == 0) {
+@@ -85,17 +88,21 @@
+         _exit(-1);
+     }
+     int status;
+-    // TODO(dougz): there should be a way to cancel waiting for a
+-    // package (by pushing some button combo on the device).  For now
+-    // you just have to 'adb sideload' a file that's not a valid
+-    // package, like "/dev/null".
+-    waitpid(child, &status, 0);
+-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+-        ui->Print("status %d\n", WEXITSTATUS(status));
++    while (waitpid(child, &status, WNOHANG) == 0) {
++        if (ui->IsKeyPressed(KEY_HOME) || ui->IsKeyPressed(KEY_POWER)) kill(child, SIGKILL);
++        usleep(100000);
+     }
++    bool received = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+ 
+     set_usb_driver(false);
+     maybe_restart_adbd();
++    while (ui->IsKeyPressed(KEY_HOME) || ui->IsKeyPressed(KEY_POWER)) usleep(50000);
++    ui->FlushKeys();   // the cancel key must not select a menu item
++    if (!received) {
++        unlink(ADB_SIDELOAD_FILENAME);
++        ui->Print("No complete package received.\n");
++        return INSTALL_ERROR;
++    }
+ 
+     struct stat st;
+     if (stat(ADB_SIDELOAD_FILENAME, &st) != 0) {
+diff -urN a/bootable/recovery/common.h b/bootable/recovery/common.h
+--- a/bootable/recovery/common.h	2026-12-24 09:56:19
++++ b/bootable/recovery/common.h	2026-12-24 09:56:19
+@@ -65,4 +65,7 @@
+ }
+ #endif
+ 
++// Yes/no question on the screen; true only if the user picks "yes".
++bool ui_confirm(const char* question, const char* yes);
++
+ #endif  // RECOVERY_COMMON_H
+diff -urN a/bootable/recovery/default_device.cpp b/bootable/recovery/default_device.cpp
+--- a/bootable/recovery/default_device.cpp	2026-12-24 09:56:19
++++ b/bootable/recovery/default_device.cpp	2026-12-24 09:56:19
+@@ -15,28 +15,60 @@
+  */
+ 
+ #include <linux/input.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <sys/wait.h>
++#include <unistd.h>
+ 
+ #include "common.h"
++#include "cutils/android_reboot.h"
+ #include "device.h"
+ #include "screen_ui.h"
+ 
+-static const char* HEADERS[] = { "Volume up/down to move highlight;",
+-                                 "enter button to select.",
++static const char* HEADERS[] = { "Volume up/down: move highlight",
++                                 "Power or Home: select",
+                                  "",
+                                  NULL };
+ 
+ static const char* ITEMS[] =  {"reboot system now",
+-                               "apply update from ADB",
+-                               "wipe data/factory reset",
++                               "install zip from SD card",
++                               "install zip from internal storage",
++                               "apply update from ADB (sideload)",
++                               "wipe data (keeps internal storage)",
+                                "wipe cache partition",
++                               "format data (ERASES internal storage)",
++                               "backup kernel, recovery, EFS to SD card",
++                               "reboot recovery",
++                               "reboot to download mode",
++                               "power off",
+                                NULL };
+ 
++// Runs a helper script from /sbin and shows its output on the screen.
++static void run_script(RecoveryUI* ui, const char* script) {
++    int fd[2];
++    if (pipe(fd) != 0) return;
++    pid_t pid = fork();
++    if (pid == 0) {
++        dup2(fd[1], 1);
++        dup2(fd[1], 2);
++        close(fd[0]);
++        close(fd[1]);
++        execl("/sbin/sh", "sh", script, NULL);
++        _exit(127);
++    }
++    close(fd[1]);
++    FILE* out = fdopen(fd[0], "r");
++    char line[256];
++    while (out != NULL && fgets(line, sizeof(line), out) != NULL) ui->Print("%s", line);
++    if (out != NULL) fclose(out);
++    int status = 0;
++    waitpid(pid, &status, 0);
++    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) ui->Print("FAILED\n");
++}
++
+ class DefaultUI : public ScreenRecoveryUI {
+   public:
+     virtual KeyAction CheckKey(int key) {
+-        if (key == KEY_HOME) {
+-            return TOGGLE;
+-        }
+         return ENQUEUE;
+     }
+ };
+@@ -61,6 +93,8 @@
+                 return kHighlightUp;
+ 
+               case KEY_ENTER:
++              case KEY_POWER:
++              case KEY_HOME:
+                 return kInvokeItem;
+             }
+         }
+@@ -71,11 +105,22 @@
+     BuiltinAction InvokeMenuItem(int menu_position) {
+         switch (menu_position) {
+           case 0: return REBOOT;
+-          case 1: return APPLY_ADB_SIDELOAD;
+-          case 2: return WIPE_DATA;
+-          case 3: return WIPE_CACHE;
+-          default: return NO_ACTION;
++          case 1: return APPLY_EXT;
++          case 2: return APPLY_CACHE;   // reused: internal storage
++          case 3: return APPLY_ADB_SIDELOAD;
++          case 4:
++            if (ui_confirm("Wipe apps and settings?", " Yes -- wipe data")) {
++                run_script(ui, "/sbin/jbr-wipe-data");
++            }
++            return NO_ACTION;
++          case 5: return WIPE_CACHE;
++          case 6: return WIPE_DATA;
++          case 7: run_script(ui, "/sbin/jbr-backup"); return NO_ACTION;
++          case 8: android_reboot(ANDROID_RB_RESTART2, 0, (char*) "recovery"); break;
++          case 9: android_reboot(ANDROID_RB_RESTART2, 0, (char*) "download"); break;
++          case 10: android_reboot(ANDROID_RB_POWEROFF, 0, 0); break;
+         }
++        return NO_ACTION;
+     }
+ 
+     const char* const* GetMenuHeaders() { return HEADERS; }
+diff -urN a/bootable/recovery/install.cpp b/bootable/recovery/install.cpp
+--- a/bootable/recovery/install.cpp	2026-12-24 09:56:19
++++ b/bootable/recovery/install.cpp	2026-12-24 09:56:19
+@@ -308,7 +308,10 @@
+     LOGI("verify_file returned %d\n", err);
+     if (err != VERIFY_SUCCESS) {
+         LOGE("signature verification failed\n");
+-        return INSTALL_CORRUPT;
++        if (!ui_confirm("Zip is NOT signed. Install anyway?", " Yes -- I trust this zip")) {
++            return INSTALL_CORRUPT;
++        }
++        ui->SetBackground(RecoveryUI::INSTALLING_UPDATE);
+     }
+ 
+     /* Try to open the package.
+diff -urN a/bootable/recovery/minadbd/services.c b/bootable/recovery/minadbd/services.c
+--- a/bootable/recovery/minadbd/services.c	2026-12-24 09:56:19
++++ b/bootable/recovery/minadbd/services.c	2026-12-24 10:01:45
+@@ -17,7 +17,10 @@
+ #include <stdlib.h>
+ #include <stdio.h>
+ #include <unistd.h>
++#include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
++#include <unistd.h>
+ #include <errno.h>
+ 
+ #include "sysdeps.h"
+@@ -81,6 +84,40 @@
+ }
+ 
+ 
++/* "sideload-host:<size>:<blocksize>": we ask for block N as 8 ascii digits, the host sends it; "DONEDONE" ends.
++ * shortcut: the package is kept in RAM (/tmp), so zips of several hundred MB belong on the SD card. */
++static void sideload_host_service(int s, void *cookie)
++{
++    static unsigned char buf[65536];
++    char *args = cookie;
++    unsigned long long size = 0;
++    unsigned block = 0, blocksize = 0;
++    int fd = -1, ok = 0;
++
++    if (sscanf(args, "%llu:%u", &size, &blocksize) == 2 && blocksize > 0 && blocksize <= sizeof(buf)) {
++        fd = adb_creat(ADB_SIDELOAD_FILENAME, 0644);
++    }
++    free(args);
++    if (fd >= 0) {
++        unsigned long long done = 0;
++        while (done < size) {
++            char req[16];
++            unsigned n = (size - done > blocksize) ? blocksize : (unsigned)(size - done);
++            snprintf(req, sizeof(req), "%08u", block++);
++            if (writex(s, req, 8) || readx(s, buf, n) || writex(fd, buf, n)) break;
++            done += n;
++        }
++        ok = (done == size);
++        adb_close(fd);
++    }
++    writex(s, ok ? "DONEDONE" : "FAILFAIL", 8);
++    adb_close(s);
++
++    fprintf(stderr, "adbd exiting after %s sideload\n", ok ? "successful" : "failed");
++    sleep(1);
++    exit(ok ? 0 : 1);
++}
++
+ #if 0
+ static void echo_service(int fd, void *cookie)
+ {
+@@ -148,7 +185,9 @@
+ {
+     int ret = -1;
+ 
+-    if (!strncmp(name, "sideload:", 9)) {
++    if (!strncmp(name, "sideload-host:", 14)) {
++        ret = create_service_thread(sideload_host_service, strdup(name + 14));
++    } else if (!strncmp(name, "sideload:", 9)) {
+         ret = create_service_thread(sideload_service, (void*) atoi(name + 9));
+ #if 0
+     } else if(!strncmp(name, "echo:", 5)){
+diff -urN a/bootable/recovery/recovery.cpp b/bootable/recovery/recovery.cpp
+--- a/bootable/recovery/recovery.cpp	2026-12-24 09:56:19
++++ b/bootable/recovery/recovery.cpp	2026-12-24 09:56:19
+@@ -68,7 +68,6 @@
+ static const char *SDCARD_ROOT = "/sdcard";
+ static const char *TEMPORARY_LOG_FILE = "/tmp/recovery.log";
+ static const char *TEMPORARY_INSTALL_FILE = "/tmp/last_install";
+-static const char *SIDELOAD_TEMP_DIR = "/tmp/sideload";
+ 
+ RecoveryUI* ui = NULL;
+ char* locale = NULL;
+@@ -313,8 +312,22 @@
+     sync();  // For good measure.
+ }
+ 
++// Formats only a partition that this phone's own partition table calls by the expected name (/sbin/jbr-part).
++static bool is_expected_partition(const char* volume) {
++    const char* name = strcmp(volume, "/cache") == 0 ? "CACHE" : strcmp(volume, "/data") == 0 ? "USER" : NULL;
++    Volume* v = volume_for_path(volume);
++    if (name == NULL || v == NULL) return false;
++    char command[256];
++    snprintf(command, sizeof(command), "/sbin/jbr-part %s %s", v->device, name);
++    return system(command) == 0;
++}
++
+ static int
+ erase_volume(const char *volume) {
++    if (!is_expected_partition(volume)) {
++        ui->Print("STOPPED: unexpected partition for %s, nothing erased.\n", volume);
++        return -1;
++    }
+     ui->SetBackground(RecoveryUI::ERASING);
+     ui->SetProgressType(RecoveryUI::INDETERMINATE);
+     ui->Print("Formatting %s...\n", volume);
+@@ -331,100 +344,9 @@
+     return format_volume(volume);
+ }
+ 
+-static char*
+-copy_sideloaded_package(const char* original_path) {
+-  if (ensure_path_mounted(original_path) != 0) {
+-    LOGE("Can't mount %s\n", original_path);
+-    return NULL;
+-  }
+-
+-  if (ensure_path_mounted(SIDELOAD_TEMP_DIR) != 0) {
+-    LOGE("Can't mount %s\n", SIDELOAD_TEMP_DIR);
+-    return NULL;
+-  }
+-
+-  if (mkdir(SIDELOAD_TEMP_DIR, 0700) != 0) {
+-    if (errno != EEXIST) {
+-      LOGE("Can't mkdir %s (%s)\n", SIDELOAD_TEMP_DIR, strerror(errno));
+-      return NULL;
+-    }
+-  }
+-
+-  // verify that SIDELOAD_TEMP_DIR is exactly what we expect: a
+-  // directory, owned by root, readable and writable only by root.
+-  struct stat st;
+-  if (stat(SIDELOAD_TEMP_DIR, &st) != 0) {
+-    LOGE("failed to stat %s (%s)\n", SIDELOAD_TEMP_DIR, strerror(errno));
+-    return NULL;
+-  }
+-  if (!S_ISDIR(st.st_mode)) {
+-    LOGE("%s isn't a directory\n", SIDELOAD_TEMP_DIR);
+-    return NULL;
+-  }
+-  if ((st.st_mode & 0777) != 0700) {
+-    LOGE("%s has perms %o\n", SIDELOAD_TEMP_DIR, st.st_mode);
+-    return NULL;
+-  }
+-  if (st.st_uid != 0) {
+-    LOGE("%s owned by %lu; not root\n", SIDELOAD_TEMP_DIR, st.st_uid);
+-    return NULL;
+-  }
+-
+-  char copy_path[PATH_MAX];
+-  strcpy(copy_path, SIDELOAD_TEMP_DIR);
+-  strcat(copy_path, "/package.zip");
+-
+-  char* buffer = (char*)malloc(BUFSIZ);
+-  if (buffer == NULL) {
+-    LOGE("Failed to allocate buffer\n");
+-    return NULL;
+-  }
+-
+-  size_t read;
+-  FILE* fin = fopen(original_path, "rb");
+-  if (fin == NULL) {
+-    LOGE("Failed to open %s (%s)\n", original_path, strerror(errno));
+-    return NULL;
+-  }
+-  FILE* fout = fopen(copy_path, "wb");
+-  if (fout == NULL) {
+-    LOGE("Failed to open %s (%s)\n", copy_path, strerror(errno));
+-    return NULL;
+-  }
+-
+-  while ((read = fread(buffer, 1, BUFSIZ, fin)) > 0) {
+-    if (fwrite(buffer, 1, read, fout) != read) {
+-      LOGE("Short write of %s (%s)\n", copy_path, strerror(errno));
+-      return NULL;
+-    }
+-  }
+-
+-  free(buffer);
+-
+-  if (fclose(fout) != 0) {
+-    LOGE("Failed to close %s (%s)\n", copy_path, strerror(errno));
+-    return NULL;
+-  }
+-
+-  if (fclose(fin) != 0) {
+-    LOGE("Failed to close %s (%s)\n", original_path, strerror(errno));
+-    return NULL;
+-  }
+-
+-  // "adb push" is happy to overwrite read-only files when it's
+-  // running as root, but we'll try anyway.
+-  if (chmod(copy_path, 0400) != 0) {
+-    LOGE("Failed to chmod %s (%s)\n", copy_path, strerror(errno));
+-    return NULL;
+-  }
+-
+-  return strdup(copy_path);
+-}
+-
+ static const char**
+ prepend_title(const char* const* headers) {
+-    const char* title[] = { "Android system recovery <"
+-                            EXPAND(RECOVERY_API_VERSION) "e>",
++    const char* title[] = { "JB-Reborn recovery v3",
+                             "",
+                             NULL };
+ 
+@@ -503,7 +425,7 @@
+ static int
+ update_directory(const char* path, const char* unmount_when_done,
+                  int* wipe_cache, Device* device) {
+-    ensure_path_mounted(path);
++    if (ensure_path_mounted(path) != 0) ui->Print("Cannot mount %s (no card?)\n", path);
+ 
+     const char* MENU_HEADERS[] = { "Choose a package to install:",
+                                    path,
+@@ -603,16 +525,7 @@
+ 
+             ui->Print("\n-- Install %s ...\n", path);
+             set_sdcard_update_bootloader_message();
+-            char* copy = copy_sideloaded_package(new_path);
+-            if (unmount_when_done != NULL) {
+-                ensure_path_unmounted(unmount_when_done);
+-            }
+-            if (copy) {
+-                result = install_package(copy, wipe_cache, TEMPORARY_INSTALL_FILE);
+-                free(copy);
+-            } else {
+-                result = INSTALL_ERROR;
+-            }
++            result = install_package(new_path, wipe_cache, TEMPORARY_INSTALL_FILE);
+             break;
+         }
+     } while (true);
+@@ -648,7 +561,7 @@
+                                 " No",
+                                 " No",
+                                 " No",
+-                                " Yes -- delete all user data",   // [7]
++                                " Yes -- ERASE ALL data and storage",   // [7]
+                                 " No",
+                                 " No",
+                                 " No",
+@@ -662,11 +575,23 @@
+ 
+     ui->Print("\n-- Wiping data...\n");
+     device->WipeData();
+-    erase_volume("/data");
+-    erase_volume("/cache");
+-    ui->Print("Data wipe complete.\n");
++    bool failed = erase_volume("/data") != 0;
++    failed |= erase_volume("/cache") != 0;
++    ui->Print(failed ? "Data wipe FAILED.\n" : "Data wipe complete.\n");
+ }
+ 
++static Device* current_device = NULL;
++
++bool ui_confirm(const char* question, const char* yes) {
++    const char* headers[] = { question, "", NULL };
++    const char* items[] = { " No", yes, NULL };
++    const char** title = prepend_title(headers);
++    ui->ShowText(true);
++    int chosen = get_menu_selection(title, items, 1, 0, current_device);
++    free(title);
++    return chosen == 1;
++}
++
+ static void
+ prompt_and_wait(Device* device, int status) {
+     const char* const* headers = prepend_title(device->GetMenuHeaders());
+@@ -704,10 +629,8 @@
+                 break;
+ 
+             case Device::WIPE_CACHE:
+-                ui->ShowText(false);
+                 ui->Print("\n-- Wiping cache...\n");
+-                erase_volume("/cache");
+-                ui->Print("Cache wipe complete.\n");
++                ui->Print(erase_volume("/cache") ? "Cache wipe FAILED.\n" : "Cache wipe complete.\n");
+                 if (!ui->IsTextVisible()) return;
+                 break;
+ 
+@@ -739,7 +662,7 @@
+ 
+             case Device::APPLY_CACHE:
+                 // Don't unmount cache at the end of this.
+-                status = update_directory(CACHE_ROOT, NULL, &wipe_cache, device);
++                status = update_directory("/data/media", NULL, &wipe_cache, device);
+                 if (status == INSTALL_SUCCESS && wipe_cache) {
+                     ui->Print("\n-- Wiping cache (at package request)...\n");
+                     if (erase_volume("/cache")) {
+@@ -755,7 +678,7 @@
+                     } else if (!ui->IsTextVisible()) {
+                         return;  // reboot if logs aren't visible
+                     } else {
+-                        ui->Print("\nInstall from cache complete.\n");
++                        ui->Print("\nInstall complete.\n");
+                     }
+                 }
+                 break;
+@@ -856,6 +779,7 @@
+     printf("locale is [%s]\n", locale);
+ 
+     Device* device = make_device();
++    current_device = device;
+     ui = device->GetUI();
+ 
+     ui->Init();
+@@ -924,6 +848,7 @@
+     } else if (!just_exit) {
+         status = INSTALL_NONE;  // No command specified
+         ui->SetBackground(RecoveryUI::NO_COMMAND);
++        ui->ShowText(true);
+     }
+ 
+     if (status == INSTALL_ERROR || status == INSTALL_CORRUPT) {
+@@ -936,6 +861,7 @@
+     // Otherwise, get ready to boot the main system...
+     finish_recovery(send_intent);
+     ui->Print("Rebooting...\n");
+-    android_reboot(ANDROID_RB_RESTART, 0, 0);
++    // Samsung bootloader: a plain restart does not leave recovery mode.
++    android_reboot(ANDROID_RB_RESTART2, 0, (char*) "recovery_done");
+     return EXIT_SUCCESS;
+ }

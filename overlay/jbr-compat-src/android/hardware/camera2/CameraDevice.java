@@ -16,6 +16,11 @@
 
 package android.hardware.camera2;
 
+import android.hardware.camera2.params.InputConfiguration;
+import android.hardware.camera2.params.OutputConfiguration;
+import android.hardware.camera2.params.SessionConfiguration;
+import android.os.Looper;
+import java.util.ArrayList;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.graphics.ImageFormat;
 import android.os.Handler;
@@ -609,4 +614,65 @@ public abstract class CameraDevice implements AutoCloseable {
      * @hide
      */
     public CameraDevice() {}
+
+    // jbr [API 24-29]: Android 10 legacy (HAL1) behaviour on top of the Surface list session
+    private static final String NO_REPROCESS = "Reprocessing is not supported on legacy devices";
+
+    public void createCaptureSessionByOutputConfigurations(
+            List<OutputConfiguration> outputConfigurations,
+            CameraCaptureSession.StateCallback callback, Handler handler)
+            throws CameraAccessException {
+        List<Surface> surfaces = new ArrayList<Surface>();
+        for (OutputConfiguration config : outputConfigurations) {
+            if (config.getSurfaces().isEmpty()) {
+                throw new UnsupportedOperationException(
+                        "Deferred surfaces are not supported on legacy devices");
+            }
+            surfaces.addAll(config.getSurfaces());
+        }
+        createCaptureSession(surfaces, callback, handler);
+    }
+
+    public void createCaptureSession(SessionConfiguration config) throws CameraAccessException {
+        if (config == null) {
+            throw new IllegalArgumentException("Invalid session configuration");
+        }
+        if (config.getInputConfiguration() != null) {
+            throw new UnsupportedOperationException(NO_REPROCESS);
+        }
+        if (config.getSessionType() == SessionConfiguration.SESSION_HIGH_SPEED) {
+            throw new IllegalArgumentException("High speed video is not supported");
+        }
+        createCaptureSessionByOutputConfigurations(config.getOutputConfigurations(),
+                CameraCaptureSession.onExecutor(config.getExecutor(), config.getStateCallback()),
+                new Handler(Looper.getMainLooper()));
+    }
+
+    public void createConstrainedHighSpeedCaptureSession(List<Surface> outputs,
+            CameraCaptureSession.StateCallback callback, Handler handler)
+            throws CameraAccessException {
+        throw new IllegalArgumentException("High speed video is not supported");
+    }
+
+    public void createReprocessableCaptureSession(InputConfiguration inputConfig,
+            List<Surface> outputs, CameraCaptureSession.StateCallback callback, Handler handler)
+            throws CameraAccessException {
+        throw new UnsupportedOperationException(NO_REPROCESS);
+    }
+
+    public void createReprocessableCaptureSessionByConfigurations(InputConfiguration inputConfig,
+            List<OutputConfiguration> outputs, CameraCaptureSession.StateCallback callback,
+            Handler handler) throws CameraAccessException {
+        throw new UnsupportedOperationException(NO_REPROCESS);
+    }
+
+    public CaptureRequest.Builder createReprocessCaptureRequest(TotalCaptureResult inputResult)
+            throws CameraAccessException {
+        throw new UnsupportedOperationException(NO_REPROCESS);
+    }
+
+    public boolean isSessionConfigurationSupported(SessionConfiguration sessionConfig)
+            throws CameraAccessException {
+        throw new UnsupportedOperationException("Session configuration query is not supported");
+    }
 }

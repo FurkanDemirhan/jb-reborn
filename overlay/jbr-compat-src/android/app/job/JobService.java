@@ -10,9 +10,12 @@ package android.app.job;
 
 import android.app.Service;
 import android.content.Intent;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.util.Log;
 
+import java.util.HashMap;
 import java.util.HashSet;
 
 /**
@@ -25,6 +28,9 @@ public abstract class JobService extends Service {
     private static final String TAG = "JobService";
 
     private final HashSet<Integer> mRunning = new HashSet<Integer>();
+    // jbr [compat API 21]: the pending time limit of each running job, guarded by mRunning
+    private final HashMap<Integer, Runnable> mLimits = new HashMap<Integer, Runnable>();
+    private Handler mJbrMain;
 
     public abstract boolean onStartJob(JobParameters params);
 
@@ -39,6 +45,8 @@ public abstract class JobService extends Service {
         boolean empty;
         synchronized (mRunning) {
             mRunning.remove(jobId);
+            final Runnable limit = mLimits.remove(jobId);
+            if (limit != null) mJbrMain.removeCallbacks(limit);
             empty = mRunning.isEmpty();
         }
         if (empty) stopSelf();
@@ -56,7 +64,22 @@ public abstract class JobService extends Service {
             return START_NOT_STICKY;
         }
         final int jobId = intent.getIntExtra(JbrJobScheduler.EXTRA_JOB_ID, -1);
-        final JobParameters params = JbrJobScheduler.paramsFor(jobId);
+        if (!JbrJobScheduler.readyOrRetry(this, jobId)) {
+            finish(jobId);
+            return START_NOT_STICKY;
+        }
+        // jbr [compat API 26]: a running job takes newly queued work through dequeueWork(), not a second start
+        final boolean running;
+        synchronized (mRunning) {
+            running = mRunning.contains(jobId);
+        }
+        if (running && JbrJobScheduler.hasWork(jobId)) return START_NOT_STICKY;
+        final JobParameters params = JbrJobScheduler.paramsFor(this, jobId);
+        params.setFinisher(new Runnable() {
+            public void run() {
+                jobFinished(params, false);
+            }
+        });
         synchronized (mRunning) {
             mRunning.add(jobId);
         }
@@ -70,7 +93,35 @@ public abstract class JobService extends Service {
         if (!stillRunning) {
             JbrJobScheduler.jobFinished(this, jobId, false);
             finish(jobId);
+        } else {
+            limit(jobId, params);
         }
         return START_NOT_STICKY;
+    }
+
+    /** jbr [compat API 21]: a job that never calls jobFinished() is stopped after 10 minutes, as on Android. */
+    private void limit(final int jobId, final JobParameters params) {
+        synchronized (mRunning) {
+            if (!mRunning.contains(jobId)) return;   // already finished inside onStartJob()
+            if (mJbrMain == null) mJbrMain = new Handler(Looper.getMainLooper());
+            final Runnable stop = new Runnable() {
+                public void run() {
+                    synchronized (mRunning) {
+                        if (mLimits.get(jobId) != this) return;
+                    }
+                    boolean again = false;
+                    try {
+                        again = onStopJob(params);
+                    } catch (RuntimeException e) {
+                        Log.e(TAG, "onStopJob failed for job " + jobId, e);
+                    }
+                    JbrJobScheduler.jobFinished(JobService.this, jobId, again);
+                    finish(jobId);
+                }
+            };
+            final Runnable old = mLimits.put(jobId, stop);
+            if (old != null) mJbrMain.removeCallbacks(old);
+            mJbrMain.postDelayed(stop, JbrJobScheduler.MAX_RUN_MILLIS);
+        }
     }
 }

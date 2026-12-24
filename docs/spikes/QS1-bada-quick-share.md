@@ -9,3 +9,9 @@ Android app that speaks the Quick Share protocol **without Play Services** (send
 - GPLv3: fine as a separately distributed app; if it ever becomes a ROM component the ROM image mixes it as an independent APK only (no linking into the framework).
 
 **Plan:** (1) keep as reference + optional bundled app candidate (docs/04 backlog, not yet an AC row); (2) after ART R5: try the F-Droid/GitHub release APK on the phone (API spoof on) and see what works over LAN; (3) if useful, add to `vendor/jbr/apps` (opt-in package) with its licence and checksum in `apps.lock`.
+
+## 2026-12-23: tried on the phone (r112)
+- Release `v20261123.01` (`dev.bluehouse.bada-20261123.01.apk`, 11 MB, sha256 `3a924fb21a6aada4b1e9af2806e51380723902f090fe8e811a02ba1578617ac3`) installs, opens, shows its main screen and starts its receiver (64 MB RAM while open).
+- "Always visible" could not publish the phone on Wi-Fi: `NsdServiceInfo.setAttribute(String, byte[])` was missing, and our service discovery dropped TXT records. Fixed in AC144 (r114), **not yet retested**.
+- "Visible on scan" waits for a Bluetooth LE signal, which this chip cannot receive. Use "Always visible" and the same Wi-Fi.
+- Still to test with a second device: receive, send, and whether a stock Quick Share sender finds the phone without BLE.

@@ -1,0 +1,768 @@
+From 80dfd6b141bdd6023dfdfa6f9dfa48e49768f43a Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 24 Dec 2026 02:15:51 +0300
+Subject: [PATCH] Ripple highlight, floating toolbar layout, translucent bar
+ with action bar, WebView printing (AC171)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ie935e1db2fa7325130f9182abad71a7e1ba9b2c6
+---
+ .../android/graphics/pdf/PdfDocument.java     |  43 ++-
+ core/java/android/view/ViewRootImpl.java      |  15 ++
+ .../webkit/JbrWebViewPrintAdapter.java        | 202 ++++++++++++++
+ core/java/android/webkit/WebView.java         |  20 +-
+ core/java/android/webkit/WebViewClassic.java  |   5 +
+ core/java/android/webkit/WebViewProvider.java |   2 +
+ core/java/android/widget/Editor.java          |   3 +
+ .../android/widget/JbrFloatingToolbar.java    |   6 +-
+ .../graphics/drawable/RippleDrawable.java     | 253 +++++++++++++++++-
+ 9 files changed, 515 insertions(+), 34 deletions(-)
+ create mode 100644 core/java/android/webkit/JbrWebViewPrintAdapter.java
+
+diff --git a/core/java/android/graphics/pdf/PdfDocument.java b/core/java/android/graphics/pdf/PdfDocument.java
+index ee7026f4..b7dd7321 100644
+--- a/core/java/android/graphics/pdf/PdfDocument.java
++++ b/core/java/android/graphics/pdf/PdfDocument.java
+@@ -27,6 +27,7 @@ public class PdfDocument {
+     private static final int PIXELS_PER_POINT = 2;
+     private final List<PageInfo> mPages = new ArrayList<PageInfo>();
+     private final List<Picture> mPictures = new ArrayList<Picture>();
++    private final List<byte[]> mImages = new ArrayList<byte[]>();   // null until rasterised
+     private Page mCurrentPage;
+     private boolean mClosed;
+ 
+@@ -44,9 +45,38 @@ public class PdfDocument {
+         page.finish();
+         mPages.add(page.getInfo());
+         mPictures.add(page.mPicture);
++        mImages.add(null);
+         mCurrentPage = null;
+     }
+ 
++    /**
++     * jbr: finishPage() that rasterises at once, so that a long document can be produced page by page: only the
++     * JPEG is kept until writeTo().
++     * @hide
++     */
++    public void jbrFinishPageNow(Page page) {
++        finishPage(page);
++        final int last = mPages.size() - 1;
++        mImages.set(last, rasterise(last));
++        mPictures.set(last, null);
++    }
++
++    private byte[] rasterise(int i) {
++        final PageInfo info = mPages.get(i);
++        Bitmap bitmap = Bitmap.createBitmap(info.getPageWidth() * PIXELS_PER_POINT,
++                info.getPageHeight() * PIXELS_PER_POINT, Bitmap.Config.ARGB_8888);
++        bitmap.eraseColor(Color.WHITE);
++        Canvas canvas = new Canvas(bitmap);
++        canvas.scale(PIXELS_PER_POINT, PIXELS_PER_POINT);
++        canvas.clipRect(info.getContentRect());
++        canvas.translate(info.getContentRect().left, info.getContentRect().top);
++        canvas.drawPicture(mPictures.get(i));
++        ByteArrayOutputStream jpeg = new ByteArrayOutputStream();
++        bitmap.compress(Bitmap.CompressFormat.JPEG, 90, jpeg);
++        bitmap.recycle();
++        return jpeg.toByteArray();
++    }
++
+     public List<PageInfo> getPages() {
+         return Collections.unmodifiableList(new ArrayList<PageInfo>(mPages));
+     }
+@@ -70,20 +100,9 @@ public class PdfDocument {
+             PageInfo info = mPages.get(i);
+             int width = info.getPageWidth();
+             int height = info.getPageHeight();
+-            Bitmap bitmap = Bitmap.createBitmap(width * PIXELS_PER_POINT,
+-                    height * PIXELS_PER_POINT, Bitmap.Config.ARGB_8888);
+-            bitmap.eraseColor(Color.WHITE);
+-            Canvas canvas = new Canvas(bitmap);
+-            canvas.scale(PIXELS_PER_POINT, PIXELS_PER_POINT);
+-            canvas.clipRect(info.getContentRect());
+-            canvas.translate(info.getContentRect().left, info.getContentRect().top);
+-            canvas.drawPicture(mPictures.get(i));
+-            ByteArrayOutputStream jpeg = new ByteArrayOutputStream();
+-            bitmap.compress(Bitmap.CompressFormat.JPEG, 90, jpeg);
+-            bitmap.recycle();
+             sizes.add(new int[] { width, height, width * PIXELS_PER_POINT,
+                     height * PIXELS_PER_POINT });
+-            images.add(jpeg.toByteArray());
++            images.add(mImages.get(i) != null ? mImages.get(i) : rasterise(i));
+         }
+         writePdf(out, sizes, images);
+     }
+diff --git a/core/java/android/view/ViewRootImpl.java b/core/java/android/view/ViewRootImpl.java
+index c958e86e..0987394f 100644
+--- a/core/java/android/view/ViewRootImpl.java
++++ b/core/java/android/view/ViewRootImpl.java
+@@ -1024,6 +1024,7 @@ public final class ViewRootImpl implements ViewParent,
+ 
+     // jbr [compat API 19]
+     private int mJbrBarFlags;
++    private boolean mJbrBarsUsed;   // stays set once the flags were applied
+ 
+     // jbr [compat API 19]: FLAG_TRANSLUCENT_STATUS lays the window out behind the status bar. The
+     // 0x8000 bit reaches SystemUI, which then draws its background translucent.
+@@ -1033,6 +1034,7 @@ public final class ViewRootImpl implements ViewParent,
+                 && attrs.type < WindowManager.LayoutParams.FIRST_SYSTEM_WINDOW
+                 && mTargetSdkVersion >= 19
+                 && mView != null
++                && !jbrHasPlainActionBar(mView)
+                 && android.provider.Settings.System.getInt(mView.getContext().getContentResolver(),
+                         "jbr_translucent_bars", 0) != 0) {
+             flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+@@ -1040,10 +1042,18 @@ public final class ViewRootImpl implements ViewParent,
+         }
+         if (flags != mJbrBarFlags) {
+             mJbrBarFlags = flags;
++            mJbrBarsUsed = true;
+             mAttachInfo.mRecomputeGlobalAttributes = true;
+         }
+     }
+ 
++    // jbr: the window decor's non-overlay action bar layout cannot be inset on its own in 4.2 (its title would end up
++    // under the status bar), so such windows stay opaque. The overlay layout handles the insets itself.
++    private static boolean jbrHasPlainActionBar(View decor) {
++        return decor.findViewById(com.android.internal.R.id.action_bar_container) != null
++                && decor.findViewById(com.android.internal.R.id.action_bar_overlay_layout) == null;
++    }
++
+     private boolean collectViewAttributes() {
+         final View.AttachInfo attachInfo = mAttachInfo;
+         if (attachInfo.mRecomputeGlobalAttributes) {
+@@ -1556,6 +1566,11 @@ public final class ViewRootImpl implements ViewParent,
+                     mFitSystemWindowsRequested = false;
+                     mFitSystemWindowsInsets.set(mAttachInfo.mContentInsets);
+                     host.fitSystemWindows(mFitSystemWindowsInsets);
++                    // jbr: the decor dropped or restored its status bar padding after the measure pass above;
++                    // measure again below, or a strip of that height stays empty
++                    if (mJbrBarsUsed && mLayoutRequested) {
++                        contentInsetsChanged = true;
++                    }
+                 }
+                 if (visibleInsetsChanged) {
+                     mAttachInfo.mVisibleInsets.set(mPendingVisibleInsets);
+diff --git a/core/java/android/webkit/JbrWebViewPrintAdapter.java b/core/java/android/webkit/JbrWebViewPrintAdapter.java
+new file mode 100644
+index 00000000..9951ddeb
+--- /dev/null
++++ b/core/java/android/webkit/JbrWebViewPrintAdapter.java
+@@ -0,0 +1,202 @@
++/*
++ * Copyright (C) 2026 JB-Reborn. Licensed under the Apache License, Version 2.0.
++ */
++
++package android.webkit;
++
++import android.graphics.Canvas;
++import android.graphics.Picture;
++import android.graphics.Rect;
++import android.graphics.pdf.PdfDocument;
++import android.os.Bundle;
++import android.os.CancellationSignal;
++import android.os.Handler;
++import android.os.Looper;
++import android.os.ParcelFileDescriptor;
++import android.print.PageRange;
++import android.print.PrintAttributes;
++import android.print.PrintDocumentAdapter;
++import android.print.PrintDocumentInfo;
++import android.util.Log;
++import android.view.View;
++
++import java.io.BufferedOutputStream;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.OutputStream;
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * jbr [compat API 19]: prints the built-in WebKit view: the page as it is laid out now, its width scaled to the paper
++ * and cut into pages. Everything runs on the main thread (WebKit's pictures are shared with its drawing), one page per
++ * message, so that the UI stays alive and a cancel is seen between pages.
++ */
++class JbrWebViewPrintAdapter extends PrintDocumentAdapter {
++    private static final String TAG = "WebViewPrint";
++    private static final int WAIT_MS = 200;
++    private static final int MAX_WAITS = 25;    // 5 s for a view that has not produced content yet
++
++    private final WebView mWebView;
++    private final String mName;
++    private final Handler mMain = new Handler(Looper.getMainLooper());
++    private Picture mPicture;
++    private int mPageWidth;     // points
++    private int mPageHeight;
++    private Rect mArea;         // page minus margins
++    private float mScale;       // content pixels to points
++    private int mSliceHeight;   // content pixels per page
++    private int mPageCount;
++
++    JbrWebViewPrintAdapter(WebView webView, String documentName) {
++        mWebView = webView;
++        mName = documentName == null || documentName.length() == 0 ? "default" : documentName;
++    }
++
++    @Override
++    public void onLayout(PrintAttributes oldAttributes, PrintAttributes newAttributes,
++            CancellationSignal cancellationSignal, LayoutResultCallback callback, Bundle extras) {
++        PrintAttributes.MediaSize size = newAttributes == null ? null : newAttributes.getMediaSize();
++        if (size == null) size = PrintAttributes.MediaSize.ISO_A4;
++        mPageWidth = points(size.getWidthMils());
++        mPageHeight = points(size.getHeightMils());
++        mArea = new Rect(0, 0, mPageWidth, mPageHeight);
++        final PrintAttributes.Margins margins = newAttributes == null ? null : newAttributes.getMinMargins();
++        if (margins != null) {
++            final Rect inner = new Rect(points(margins.getLeftMils()), points(margins.getTopMils()),
++                    mPageWidth - points(margins.getRightMils()), mPageHeight - points(margins.getBottomMils()));
++            if (!inner.isEmpty()) mArea = inner;
++        }
++
++        // a WebView made only for printing has no size, so WebKit would lay out nothing: give it the paper's
++        if (mWebView.getWindowToken() == null && (mWebView.getWidth() == 0 || mWebView.getHeight() == 0)) {
++            final float density = mWebView.getResources().getDisplayMetrics().density;
++            final int width = Math.round(mArea.width() * 96 / 72f * density);    // CSS pixels are 1/96 inch
++            final int height = width * mArea.height() / mArea.width();
++            mWebView.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
++                    View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY));
++            mWebView.layout(0, 0, width, height);
++        }
++        awaitContent(cancellationSignal, callback, 0);
++    }
++
++    private void awaitContent(final CancellationSignal signal, final LayoutResultCallback callback,
++            final int waited) {
++        if (signal != null && signal.isCanceled()) {
++            callback.onLayoutCancelled();
++            return;
++        }
++        final Picture picture = mWebView.capturePicture();
++        if (picture == null || picture.getWidth() <= 0 || picture.getHeight() <= 0) {
++            if (waited >= MAX_WAITS) {
++                Log.w(TAG, "the WebView has no content to print");
++                callback.onLayoutFailed(null);
++                return;
++            }
++            mMain.postDelayed(new Runnable() {
++                public void run() {
++                    awaitContent(signal, callback, waited + 1);
++                }
++            }, WAIT_MS);
++            return;
++        }
++        mPicture = picture;
++        mScale = mArea.width() / (float) picture.getWidth();
++        mSliceHeight = Math.max(1, (int) (mArea.height() / mScale));
++        mPageCount = pageCount(picture.getHeight(), mSliceHeight);
++        callback.onLayoutFinished(new PrintDocumentInfo.Builder(mName)
++                .setContentType(PrintDocumentInfo.CONTENT_TYPE_DOCUMENT)
++                .setPageCount(mPageCount)
++                .build(), true);
++    }
++
++    @Override
++    public void onWrite(PageRange[] pages, final ParcelFileDescriptor destination,
++            final CancellationSignal cancellationSignal, final WriteResultCallback callback) {
++        final Picture picture = mPicture;
++        final PageRange[] written = clip(pages, mPageCount);
++        if (picture == null || written.length == 0) {
++            callback.onWriteFailed(null);
++            return;
++        }
++        final List<Integer> numbers = new ArrayList<Integer>();
++        for (PageRange range : written) {
++            for (int i = range.getStart(); i <= range.getEnd(); i++) numbers.add(i);
++        }
++        final PdfDocument document = new PdfDocument();
++        mMain.post(new Runnable() {
++            private int mNext;
++
++            public void run() {
++                if (cancellationSignal != null && cancellationSignal.isCanceled()) {
++                    document.close();
++                    callback.onWriteCancelled();
++                    return;
++                }
++                try {
++                    if (mNext < numbers.size()) {
++                        drawPage(document, picture, numbers.get(mNext++));
++                        mMain.post(this);
++                        return;
++                    }
++                    final OutputStream out = new BufferedOutputStream(
++                            new FileOutputStream(destination.getFileDescriptor()));
++                    document.writeTo(out);
++                    document.close();
++                    destination.close();
++                } catch (IOException e) {
++                    fail(e);
++                    return;
++                } catch (OutOfMemoryError e) {
++                    fail(e);
++                    return;
++                }
++                callback.onWriteFinished(written);
++            }
++
++            private void fail(Throwable e) {
++                Log.w(TAG, "cannot write the PDF", e);
++                document.close();
++                callback.onWriteFailed(null);
++            }
++        });
++    }
++
++    private void drawPage(PdfDocument document, Picture picture, int number) {
++        final PdfDocument.Page page = document.startPage(
++                new PdfDocument.PageInfo.Builder(mPageWidth, mPageHeight, number).setContentRect(mArea).create());
++        final Canvas canvas = page.getCanvas();
++        final int top = number * mSliceHeight;
++        canvas.scale(mScale, mScale);
++        canvas.translate(0, -top);
++        canvas.clipRect(0, top, picture.getWidth(), top + mSliceHeight);
++        canvas.drawPicture(picture);
++        document.jbrFinishPageNow(page);
++    }
++
++    @Override
++    public void onFinish() {
++        mPicture = null;
++    }
++
++    private static int points(int mils) {
++        return mils * 72 / 1000;
++    }
++
++    static int pageCount(int contentHeight, int sliceHeight) {
++        return Math.max(1, (contentHeight + sliceHeight - 1) / sliceHeight);
++    }
++
++    /** The requested ranges, cut to the pages that exist. */
++    static PageRange[] clip(PageRange[] asked, int count) {
++        final List<PageRange> ranges = new ArrayList<PageRange>();
++        if (asked != null) {
++            for (PageRange range : asked) {
++                if (range.getStart() < count) {
++                    ranges.add(new PageRange(range.getStart(), Math.min(range.getEnd(), count - 1)));
++                }
++            }
++        }
++        return ranges.toArray(new PageRange[ranges.size()]);
++    }
++}
+diff --git a/core/java/android/webkit/WebView.java b/core/java/android/webkit/WebView.java
+index a043ac74..8285aadc 100644
+--- a/core/java/android/webkit/WebView.java
++++ b/core/java/android/webkit/WebView.java
+@@ -2286,22 +2286,22 @@ public class WebView extends AbsoluteLayout
+         return pi;
+     }
+ 
++    /** jbr [compat API 19]. @hide */
++    public android.print.PrintDocumentAdapter createPrintDocumentAdapter() {
++        return mProvider.createPrintDocumentAdapter("default");
++    }
++
++    /** jbr [compat API 21]. @hide */
++    public android.print.PrintDocumentAdapter createPrintDocumentAdapter(String documentName) {
++        return mProvider.createPrintDocumentAdapter(documentName);
++    }
++
+     // jbr-stubgen begin
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+     public static void clearClientCertPreferences(Runnable p0) { if (p0 != null) p0.run(); }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public android.print.PrintDocumentAdapter createPrintDocumentAdapter() { return null; }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public android.print.PrintDocumentAdapter createPrintDocumentAdapter(String p0) { return null; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/webkit/WebViewClassic.java b/core/java/android/webkit/WebViewClassic.java
+index 080411a9..c17fc492 100644
+--- a/core/java/android/webkit/WebViewClassic.java
++++ b/core/java/android/webkit/WebViewClassic.java
+@@ -2817,6 +2817,11 @@ public final class WebViewClassic implements WebViewProvider, WebViewProvider.Sc
+         mWebViewCore.sendMessage(EventHub.CLEAR_CONTENT);
+     }
+ 
++    @Override
++    public android.print.PrintDocumentAdapter createPrintDocumentAdapter(String documentName) {
++        return new JbrWebViewPrintAdapter(getWebView(), documentName);
++    }
++
+     /**
+      * See {@link WebView#capturePicture()}
+      */
+diff --git a/core/java/android/webkit/WebViewProvider.java b/core/java/android/webkit/WebViewProvider.java
+index a6a0906d..a7762043 100644
+--- a/core/java/android/webkit/WebViewProvider.java
++++ b/core/java/android/webkit/WebViewProvider.java
+@@ -111,6 +111,8 @@ public interface WebViewProvider {
+ 
+     public WebMessagePort[] createWebMessageChannel();
+ 
++    public android.print.PrintDocumentAdapter createPrintDocumentAdapter(String documentName);
++
+     public void postMessageToMainFrame(WebMessage message, android.net.Uri targetOrigin);
+ 
+     public void insertVisualStateCallback(long requestId, WebView.VisualStateCallback callback);
+diff --git a/core/java/android/widget/Editor.java b/core/java/android/widget/Editor.java
+index a7f06428..1bb8c463 100644
+--- a/core/java/android/widget/Editor.java
++++ b/core/java/android/widget/Editor.java
+@@ -2850,6 +2850,9 @@ public class Editor {
+ 
+         @Override
+         public void show() {
++            // jbr: the floating toolbar has Paste itself, and this popup would cover it
++            if (mSelectionActionMode instanceof JbrFloatingToolbar) return;
++
+             boolean canPaste = mTextView.canPaste();
+             boolean canSuggest = mTextView.isSuggestionsEnabled() && isCursorInsideSuggestionSpan();
+             mPasteTextView.setVisibility(canPaste ? View.VISIBLE : View.GONE);
+diff --git a/core/java/android/widget/JbrFloatingToolbar.java b/core/java/android/widget/JbrFloatingToolbar.java
+index acbe01a3..90f5557c 100644
+--- a/core/java/android/widget/JbrFloatingToolbar.java
++++ b/core/java/android/widget/JbrFloatingToolbar.java
+@@ -85,9 +85,11 @@ class JbrFloatingToolbar extends ActionMode implements MenuBuilder.Callback, Vie
+             button.setAllCaps(true);
+             button.setSingleLine(true);
+             button.setGravity(Gravity.CENTER);
+-            button.setMinHeight((int) (44 * density));
+-            button.setPadding((int) (12 * density), 0, (int) (12 * density), 0);
++            button.setMinHeight((int) (48 * density));
++            button.setMinWidth((int) (48 * density));
++            // the background first: its own padding replaces the view's (the labels ran together)
+             button.setBackgroundResource(android.R.drawable.list_selector_background);
++            button.setPadding((int) (12 * density), 0, (int) (12 * density), 0);
+             button.setTag(item);
+             button.setOnClickListener(this);
+             mItems.addView(button);
+diff --git a/graphics/java/android/graphics/drawable/RippleDrawable.java b/graphics/java/android/graphics/drawable/RippleDrawable.java
+index 06ead2cb..42a204b3 100644
+--- a/graphics/java/android/graphics/drawable/RippleDrawable.java
++++ b/graphics/java/android/graphics/drawable/RippleDrawable.java
+@@ -5,21 +5,45 @@ package android.graphics.drawable;
+ 
+ import android.content.res.ColorStateList;
+ import android.content.res.Resources;
++import android.content.res.TypedArray;
++import android.graphics.Canvas;
+ import android.graphics.Color;
++import android.graphics.Paint;
++import android.graphics.PorterDuff;
++import android.graphics.PorterDuffColorFilter;
++import android.graphics.Rect;
++import android.graphics.RectF;
++import android.graphics.drawable.shapes.Shape;
++import android.os.SystemClock;
+ import android.util.AttributeSet;
++import android.util.Log;
++import android.util.TypedValue;
+ import java.io.IOException;
+ import org.xmlpull.v1.XmlPullParser;
+ import org.xmlpull.v1.XmlPullParserException;
+ 
+ /**
+- * Ripple drawable (API 21). Like upstream it is a {@link LayerDrawable}; the touch ripple itself is not animated on
+- * this platform. The mask layer (it only shapes the ripple) is replaced by a transparent drawable, so the content
+- * layers render unchanged.
++ * Ripple drawable (API 21). Like upstream it is a {@link LayerDrawable}; there is no travelling wave on this
++ * platform: while pressed or focused a highlight in the ripple colour is drawn over the content, shaped by the mask,
++ * and fades out on release. The mask layer (it only shapes the highlight) is replaced by a transparent drawable, so
++ * the content layers render unchanged.
+  */
+ public class RippleDrawable extends LayerDrawable {
+     private static final int MASK_ID = 0x0102002e;      // android.R.id.mask
+-    private ColorStateList mColor;
+-    private int mRadius = -1;
++    private static final int DEFAULT_COLOR = 0x40808080;    // for a theme attribute, which drawables cannot resolve here
++    private static final int FADE_MS = 150;
++
++    private int mAlpha = 255;
++    private boolean mActive;
++    private long mFadeStart;    // 0: not fading
++    private boolean mHasHotspot;
++    private float mHotspotX;
++    private float mHotspotY;
++    private Paint mPaint;
++    private RectF mRect;
++    private PorterDuffColorFilter mMaskFilter;
++    private int mMaskColor;
++    private Runnable mFadeTick;
+ 
+     public RippleDrawable() {
+         super(new Drawable[0]);
+@@ -27,7 +51,8 @@ public class RippleDrawable extends LayerDrawable {
+ 
+     public RippleDrawable(ColorStateList color, Drawable content, Drawable mask) {
+         super(content != null ? new Drawable[] { content } : new Drawable[0]);
+-        mColor = color;
++        state().mColor = color;
++        setMask(mask);
+     }
+ 
+     RippleDrawable(LayerState state, Resources res) {
+@@ -42,8 +67,22 @@ public class RippleDrawable extends LayerDrawable {
+     }
+ 
+     private static final class RippleState extends LayerState {
++        ColorStateList mColor;
++        int mRadius = -1;
++        Drawable mMask;
++
+         RippleState(LayerState orig, LayerDrawable owner, Resources res) {
+             super(orig, owner, res);
++            if (orig instanceof RippleState) {
++                final RippleState o = (RippleState) orig;
++                mColor = o.mColor;
++                mRadius = o.mRadius;
++                mMask = o.mMask;
++                final ConstantState mask = mMask != null ? mMask.getConstantState() : null;
++                if (mask != null) {
++                    mMask = (res != null ? mask.newDrawable(res) : mask.newDrawable()).mutate();
++                }
++            }
+         }
+ 
+         @Override
+@@ -57,27 +96,221 @@ public class RippleDrawable extends LayerDrawable {
+         }
+     }
+ 
++    private RippleState state() {
++        return (RippleState) mLayerState;
++    }
++
++    private void setMask(Drawable mask) {
++        if (mask == null) return;
++        state().mMask = mask.mutate();      // draw() may put a colour filter on it
++        state().mChildrenChangingConfigurations |= mask.getChangingConfigurations();
++    }
++
+     @Override
+     public void inflate(Resources r, XmlPullParser parser, AttributeSet attrs)
+             throws XmlPullParserException, IOException {
++        // before super.inflate(), which moves the parser past this element
++        final TypedArray a = r.obtainAttributes(attrs,
++                new int[] { android.R.attr.color, android.R.attr.radius });
++        final TypedValue color = a.peekValue(0);
++        if (color != null) {
++            ColorStateList list = null;
++            if (color.type != TypedValue.TYPE_ATTRIBUTE) {
++                try {
++                    list = a.getColorStateList(0);
++                } catch (RuntimeException e) {
++                    Log.w("RippleDrawable", "ripple colour not resolved", e);
++                }
++            }
++            state().mColor = list != null ? list : ColorStateList.valueOf(DEFAULT_COLOR);
++        }
++        final TypedValue radius = a.peekValue(1);
++        if (radius != null && radius.type == TypedValue.TYPE_DIMENSION) {
++            state().mRadius = a.getDimensionPixelSize(1, -1);
++        }
++        a.recycle();
++
+         super.inflate(r, parser, attrs);
+-        setDrawableByLayerId(MASK_ID, new ColorDrawable(Color.TRANSPARENT));
++
++        final Drawable mask = findDrawableByLayerId(MASK_ID);
++        if (mask != null) {
++            setDrawableByLayerId(MASK_ID, new ColorDrawable(Color.TRANSPARENT));
++            setMask(mask);
++        }
+     }
+ 
+     public void setColor(ColorStateList color) {
+-        mColor = color;
++        state().mColor = color;
++        invalidateSelf();
+     }
+ 
+     public void setRadius(int radius) {
+-        mRadius = radius;
++        state().mRadius = radius;
++        invalidateSelf();
+     }
+ 
+     public int getRadius() {
+-        return mRadius;
++        return state().mRadius;
+     }
+ 
+     @Override
+     public boolean isStateful() {
+         return true;
+     }
++
++    @Override
++    protected boolean onStateChange(int[] stateSet) {
++        final boolean changed = super.onStateChange(stateSet);
++        final Drawable mask = state().mMask;
++        if (mask != null) mask.setState(stateSet);
++
++        boolean enabled = false;
++        boolean touched = false;
++        for (int s : stateSet) {
++            if (s == android.R.attr.state_enabled) enabled = true;
++            if (s == android.R.attr.state_pressed || s == android.R.attr.state_focused) touched = true;
++        }
++        final boolean active = enabled && touched;
++        if (active == mActive) {
++            if (active) invalidateSelf();    // the ripple colour may depend on the state
++            return changed;
++        }
++        mActive = active;
++        mFadeStart = active ? 0 : SystemClock.uptimeMillis();
++        invalidateSelf();
++        return true;
++    }
++
++    @Override
++    public void jumpToCurrentState() {
++        super.jumpToCurrentState();
++        if (mFadeStart != 0) {
++            mFadeStart = 0;
++            invalidateSelf();
++        }
++    }
++
++    @Override
++    public boolean setVisible(boolean visible, boolean restart) {
++        if (!visible) mFadeStart = 0;
++        return super.setVisible(visible, restart);
++    }
++
++    @Override
++    public void setAlpha(int alpha) {
++        mAlpha = alpha;
++        super.setAlpha(alpha);
++        if (mActive) invalidateSelf();
++    }
++
++    /** Only the unbounded circle follows the touch point. */
++    @Override
++    public void setHotspot(float x, float y) {
++        mHasHotspot = true;
++        mHotspotX = x;
++        mHotspotY = y;
++        if (mActive && state().mMask == null && getNumberOfLayers() == 0) invalidateSelf();
++    }
++
++    @Override
++    public void draw(Canvas canvas) {
++        super.draw(canvas);
++        final ColorStateList list = state().mColor;
++        if (list == null || (!mActive && mFadeStart == 0)) return;     // idle
++
++        float level = 1;
++        if (!mActive) {
++            final long now = SystemClock.uptimeMillis();
++            level = 1 - (now - mFadeStart) / (float) FADE_MS;
++            if (level <= 0) {
++                mFadeStart = 0;
++                return;
++            }
++            if (mFadeTick == null) {
++                mFadeTick = new Runnable() {
++                    public void run() {
++                        invalidateSelf();
++                    }
++                };
++            }
++            scheduleSelf(mFadeTick, now + 16);
++        }
++
++        final int color = list.getColorForState(getState(), list.getDefaultColor());
++        // half the alpha, as on Android 10: an opaque ripple colour must not hide the label
++        final int alpha = (int) ((color >>> 25) * level * mAlpha / 255);
++        if (alpha <= 0) return;
++        if (mPaint == null) {
++            mPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
++            mRect = new RectF();
++        }
++        mPaint.setColor((color & 0x00ffffff) | (alpha << 24));
++
++        final Rect bounds = getBounds();
++        final Drawable mask = state().mMask;
++        if (mask != null) {
++            final Drawable layer = findDrawableByLayerId(MASK_ID);
++            mask.setBounds(layer != null ? layer.getBounds() : bounds);
++            final Drawable leaf = unwrap(mask);
++            if (leaf instanceof ColorDrawable) {    // takes no colour filter in 4.2
++                canvas.drawRect(leaf.getBounds(), mPaint);
++                return;
++            }
++            if (mMaskFilter == null || mMaskColor != (color | 0xff000000)) {
++                mMaskColor = color | 0xff000000;
++                mMaskFilter = new PorterDuffColorFilter(mMaskColor, PorterDuff.Mode.SRC_IN);
++            }
++            mask.setColorFilter(mMaskFilter);
++            mask.setAlpha(alpha);
++            mask.draw(canvas);
++        } else if (getNumberOfLayers() > 0) {
++            drawShapeOf(canvas, unwrap(getDrawable(0)));
++        } else {
++            final int radius = state().mRadius;
++            canvas.drawCircle(mHasHotspot ? mHotspotX : bounds.exactCenterX(),
++                    mHasHotspot ? mHotspotY : bounds.exactCenterY(),
++                    radius >= 0 ? radius : Math.max(bounds.width(), bounds.height()) / 2f, mPaint);
++        }
++    }
++
++    /** The content is not tinted (that would disturb its own colour filter): only its outline is drawn. */
++    private void drawShapeOf(Canvas canvas, Drawable content) {
++        final Rect r = content.getBounds();
++        mRect.set(r);
++        if (content instanceof GradientDrawable) {
++            final GradientDrawable g = (GradientDrawable) content;
++            if (g.getShape() == GradientDrawable.OVAL) {
++                canvas.drawOval(mRect, mPaint);
++                return;
++            }
++            // shortcut: per-corner radii of an unmasked content give a square highlight
++            final float radius = Math.min(g.getCornerRadius(), Math.min(mRect.width(), mRect.height()) / 2);
++            canvas.drawRoundRect(mRect, radius, radius, mPaint);
++            return;
++        }
++        final Shape shape = content instanceof ShapeDrawable ? ((ShapeDrawable) content).getShape() : null;
++        if (shape != null) {
++            canvas.save();
++            canvas.translate(r.left, r.top);
++            shape.draw(canvas, mPaint);
++            canvas.restore();
++        } else {
++            canvas.drawRect(mRect, mPaint);
++        }
++    }
++
++    private static Drawable unwrap(Drawable d) {
++        while (true) {
++            Drawable inner = null;
++            if (d instanceof InsetDrawable) {
++                inner = ((InsetDrawable) d).getDrawable();
++            } else if (d instanceof DrawableContainer) {
++                inner = d.getCurrent();
++            } else if (d instanceof LayerDrawable && ((LayerDrawable) d).getNumberOfLayers() > 0) {
++                inner = ((LayerDrawable) d).getDrawable(0);
++            }
++            if (inner == null || inner == d) return d;
++            d = inner;
++        }
++    }
+ }
+-- 
+2.56.1
+

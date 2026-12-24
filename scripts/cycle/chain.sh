@@ -7,6 +7,9 @@ docker run --rm --platform linux/amd64 -v $PWD:/w -w /w jbr-builder /w/scripts/a
 grep -q "^exit 0" /tmp/art-host-build.log || { echo "host art build failed" > /tmp/r$N.bad; exit 1; }
 docker run --rm --platform linux/amd64 -v jbr-out-art:/out -v $PWD:/w -w /w jbr-builder /w/scripts/art/run-target-build.sh > /tmp/art-target-build.log 2>&1
 grep -q "^exit 0" /tmp/art-target-build.log || { echo "target art build failed" > /tmp/r$N.bad; exit 1; }
+docker run --rm --platform linux/amd64 -v jbr-out-art:/out:ro -v $PWD:/w -w /w jbr-builder /w/scripts/art/run-libcore-build.sh > /tmp/art-libcore-build.log 2>&1
+grep -q "^exit 0" /tmp/art-libcore-build.log || { echo "libcore native build failed" > /tmp/r$N.bad; exit 1; }
+cmp -s artifacts/art/arm/libjavacore.so aosp-art/libcore/art-prebuilt/libjavacore.so || cp artifacts/art/arm/libjavacore.so aosp-art/libcore/art-prebuilt/
 JBR_JOBS=4 ART_OUT=device-art-r$N scripts/art/build-device-image.sh > /tmp/dev-r$N.log 2>&1
 if [ ! -s artifacts/device-art-r$N/system.img ]; then echo "device build failed" > /tmp/r$N.bad; exit 1; fi
 if grep -q "error:" /Volumes/Android-Source/artifacts/logs/art-device-build.log; then echo "java compile errors in art-device-build.log" > /tmp/r$N.bad; exit 1; fi

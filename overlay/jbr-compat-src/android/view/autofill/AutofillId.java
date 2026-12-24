@@ -27,6 +27,8 @@ public final class AutofillId implements Parcelable {
     public int getViewId() { return mViewId; }
     /** @hide */
     public boolean isVirtual() { return mVirtualId != -1; }
+    /** @hide */
+    public int getVirtualChildIntId() { return mVirtualId; }
 
     @Override public int hashCode() { return 31 * (31 + mViewId) + mVirtualId; }
     @Override public boolean equals(Object o) {

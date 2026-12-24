@@ -1,0 +1,1218 @@
+From e1f2870602cdccacb6ee14886f53c32e82ac830c Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 09:09:09 +0300
+Subject: [PATCH] jbr: real app/network usage, silent per app, channel
+ importance (AC140, AC141)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ibdbd0d67bfc8603518053eb70708191da6d2ff31
+---
+ .../java/android/app/NotificationManager.java |  51 ++++++-
+ core/java/android/app/Service.java            |   3 +
+ core/java/android/app/usage/NetworkStats.java | 130 +++++++++++++++---
+ .../app/usage/NetworkStatsManager.java        | 130 ++++++++++++++++--
+ .../android/app/usage/UsageStatsManager.java  |  44 ++++--
+ .../res/menu/notification_popup_menu.xml      |   4 +
+ packages/SystemUI/res/values/strings.xml      |   2 +
+ .../src/com/android/systemui/JbrHeadsUp.java  |   3 +
+ .../systemui/statusbar/BaseStatusBar.java     |  35 ++++-
+ .../systemui/statusbar/phone/JbrSnooze.java   |  11 +-
+ .../statusbar/phone/PhoneStatusBar.java       |   1 +
+ .../statusbar/tablet/TabletStatusBar.java     |   1 +
+ .../server/NotificationManagerService.java    |  76 +++++++++-
+ .../com/android/server/am/JbrUsageDays.java   | 122 ++++++++++++++++
+ .../android/server/am/UsageStatsService.java  |  86 ++++++++++++
+ .../server/net/NetworkStatsService.java       |  82 ++++++++++-
+ 16 files changed, 734 insertions(+), 47 deletions(-)
+ create mode 100644 services/java/com/android/server/am/JbrUsageDays.java
+
+diff --git a/core/java/android/app/NotificationManager.java b/core/java/android/app/NotificationManager.java
+index ff3f84f3..2e9c8247 100644
+--- a/core/java/android/app/NotificationManager.java
++++ b/core/java/android/app/NotificationManager.java
+@@ -138,6 +138,7 @@ public class NotificationManager
+      */
+     public void notify(String tag, int id, Notification notification)
+     {
++        if (!jbrApplyChannel(notification, false)) return;   // jbr [compat API 26]
+         int[] idOut = new int[1];
+         INotificationManager service = getService();
+         String pkg = mContext.getPackageName();
+@@ -162,6 +163,7 @@ public class NotificationManager
+      */
+     public void notifyAsUser(String tag, int id, Notification notification, UserHandle user)
+     {
++        if (!jbrApplyChannel(notification, false)) return;   // jbr [compat API 26]
+         int[] idOut = new int[1];
+         INotificationManager service = getService();
+         String pkg = mContext.getPackageName();
+@@ -242,6 +244,40 @@ public class NotificationManager
+         }
+     }
+ 
++    /**
++     * jbr [compat API 26]: Notification.flags bit for "no ticker, no heads-up", read by SystemUI.
++     *
++     * @hide
++     */
++    public static final int JBR_FLAG_SILENT = 0x40000000;
++
++    /**
++     * jbr [compat API 26]: the channels live in the app's process, so a quiet channel is applied to the
++     * notification here, before it is sent. Returns false if it must not be shown at all.
++     *
++     * @hide
++     */
++    public boolean jbrApplyChannel(Notification n, boolean foreground) {
++        final String channelId = n.getChannelId();
++        if (channelId == null) return true;
++        final NotificationChannel channel = getNotificationChannel(channelId);
++        if (channel == null) return true;
++        final int importance = channel.getImportance();
++        if (importance < IMPORTANCE_NONE || importance > IMPORTANCE_LOW) return true;   // includes UNSPECIFIED
++        // as on Android 10, a foreground service stays visible
++        if (importance == IMPORTANCE_NONE && !foreground
++                && (n.flags & Notification.FLAG_FOREGROUND_SERVICE) == 0) return false;
++        n.sound = null;
++        n.vibrate = null;
++        n.defaults = 0;
++        n.fullScreenIntent = null;
++        n.flags &= ~(Notification.FLAG_SHOW_LIGHTS | Notification.FLAG_INSISTENT | Notification.FLAG_HIGH_PRIORITY);
++        n.flags |= JBR_FLAG_SILENT;
++        n.priority = Math.min(n.priority,
++                importance == IMPORTANCE_MIN ? Notification.PRIORITY_MIN : Notification.PRIORITY_LOW);
++        return true;
++    }
++
+     private Context mContext;
+ 
+ 
+@@ -558,7 +594,20 @@ public class NotificationManager
+                 map = new LinkedHashMap<String, NotificationChannel>();
+                 sJbrChannels.put(pkg, map);
+             }
+-            map.put(channel.getId(), channel);
++            // jbr [compat API 26]: as on Android, creating an existing channel again only takes the name,
++            // the description, a first group and a lower importance
++            final NotificationChannel old = map.get(channel.getId());
++            if (old == null) {
++                map.put(channel.getId(), channel);
++                return;
++            }
++            old.setName(channel.getName());
++            old.setDescription(channel.getDescription());
++            if (old.getGroup() == null) old.setGroup(channel.getGroup());
++            if (channel.getImportance() >= IMPORTANCE_NONE && channel.getImportance() < old.getImportance()
++                    && old.getUserLockedFields() == 0) {
++                old.setImportance(channel.getImportance());
++            }
+         }
+     }
+     /**
+diff --git a/core/java/android/app/Service.java b/core/java/android/app/Service.java
+index 87763756..882465b4 100644
+--- a/core/java/android/app/Service.java
++++ b/core/java/android/app/Service.java
+@@ -639,6 +639,9 @@ public abstract class Service extends ContextWrapper implements ComponentCallbac
+      * @see #stopForeground(boolean)
+      */
+     public final void startForeground(int id, Notification notification) {
++        if (notification != null) {   // jbr [compat API 26]: a quiet channel is quiet here too
++            ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).jbrApplyChannel(notification, true);
++        }
+         try {
+             mActivityManager.setServiceForeground(
+                     new ComponentName(this, mClassName), mToken, id,
+diff --git a/core/java/android/app/usage/NetworkStats.java b/core/java/android/app/usage/NetworkStats.java
+index 2086af13..ea4bf2a5 100644
+--- a/core/java/android/app/usage/NetworkStats.java
++++ b/core/java/android/app/usage/NetworkStats.java
+@@ -1,17 +1,85 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/* jbr hand-written override of a generated class. Licensed under the Apache License, Version 2.0. */
+ 
+ package android.app.usage;
+ 
++import android.net.NetworkStatsHistory;
++
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [compat API 23]: the buckets of one {@link NetworkStatsManager} query. Everything is fetched by the query (the
++ * service session is already closed); close() only drops it.
+  * @hide
+  */
+ public final class NetworkStats implements java.lang.AutoCloseable {
+-    public void close() {  }
+-    public boolean getNextBucket(android.app.usage.NetworkStats.Bucket p0) { return false; }
+-    public boolean hasNextBucket() { return false; }
++    private android.net.NetworkStats mSummary;
++    private int[] mUids;
++    private NetworkStatsHistory[] mHistories;
++    private final long mStart;
++    private final long mEnd;
++    private int mTag;
++    private int mState;
++    private int mUidIndex;
++    private int mIndex;
++
++    NetworkStats(android.net.NetworkStats summary, long start, long end) {
++        mSummary = summary;
++        mStart = start;
++        mEnd = end;
++    }
++
++    NetworkStats(int[] uids, NetworkStatsHistory[] histories, int tag, int state, long start, long end) {
++        mUids = uids;
++        mHistories = histories;
++        mTag = tag;
++        mState = state;
++        mStart = start;
++        mEnd = end;
++    }
++
++    public void close() {
++        mSummary = null;
++        mHistories = null;
++    }
++
++    public boolean getNextBucket(android.app.usage.NetworkStats.Bucket out) {
++        if (out == null || !hasNextBucket()) return false;
++        if (mSummary != null) {
++            final android.net.NetworkStats.Entry e = mSummary.getValues(mIndex++, null);
++            out.set(e.uid, e.tag, e.set == android.net.NetworkStats.SET_FOREGROUND ? Bucket.STATE_FOREGROUND
++                    : Bucket.STATE_DEFAULT, mStart, mEnd);
++            out.counters(e.rxBytes, e.rxPackets, e.txBytes, e.txPackets);
++        } else {
++            final NetworkStatsHistory history = mHistories[mUidIndex];
++            final NetworkStatsHistory.Entry e = history.getValues(mIndex++, null);
++            out.set(mUids[mUidIndex], mTag, mState, e.bucketStart, e.bucketStart + e.bucketDuration);
++            out.counters(e.rxBytes, e.rxPackets, e.txBytes, e.txPackets);
++        }
++        return true;
++    }
++
++    public boolean hasNextBucket() {
++        if (mSummary != null) return mIndex < mSummary.size();
++        if (mHistories == null) return false;
++        // as Android 10: only history buckets that lie completely inside the asked range
++        for (; mUidIndex < mHistories.length; mUidIndex++, mIndex = 0) {
++            final NetworkStatsHistory history = mHistories[mUidIndex];
++            for (; mIndex < history.size(); mIndex++) {
++                final long start = history.getValues(mIndex, null).bucketStart;
++                if (start >= mStart && start + history.getBucketDuration() <= mEnd) return true;
++            }
++        }
++        return false;
++    }
++
++    static Bucket total(android.net.NetworkStats stats, long start, long end) {
++        final android.net.NetworkStats.Entry e = stats.getTotal((android.net.NetworkStats.Entry) null);
++        final Bucket bucket = new Bucket();
++        bucket.set(Bucket.UID_ALL, Bucket.TAG_NONE, Bucket.STATE_ALL, start, end);
++        bucket.counters(e.rxBytes, e.rxPackets, e.txBytes, e.txPackets);
++        return bucket;
++    }
++
+     /**
+-     * jbr [compat stub]. @hide
++     * jbr [compat API 23]: one row of a query. @hide
+      */
+     public static class Bucket {
+         public static final int DEFAULT_NETWORK_ALL = -1;
+@@ -30,18 +98,44 @@ public final class NetworkStats implements java.lang.AutoCloseable {
+         public static final int UID_ALL = -1;
+         public static final int UID_REMOVED = -4;
+         public static final int UID_TETHERING = -5;
++        private int mUid;
++        private int mTag;
++        private int mState;
++        private long mStart;
++        private long mEnd;
++        private long mRxBytes;
++        private long mRxPackets;
++        private long mTxBytes;
++        private long mTxPackets;
++
+         public Bucket() { }
+-        public int getDefaultNetworkStatus() { return 0; }
+-        public long getEndTimeStamp() { return 0; }
+-        public int getMetered() { return 0; }
+-        public int getRoaming() { return 0; }
+-        public long getRxBytes() { return 0; }
+-        public long getRxPackets() { return 0; }
+-        public long getStartTimeStamp() { return 0; }
+-        public int getState() { return 0; }
+-        public int getTag() { return 0; }
+-        public long getTxBytes() { return 0; }
+-        public long getTxPackets() { return 0; }
+-        public int getUid() { return 0; }
++
++        private void set(int uid, int tag, int state, long start, long end) {
++            mUid = uid;
++            mTag = tag;
++            mState = state;
++            mStart = start;
++            mEnd = end;
++        }
++
++        private void counters(long rxBytes, long rxPackets, long txBytes, long txPackets) {
++            mRxBytes = rxBytes;
++            mRxPackets = rxPackets;
++            mTxBytes = txBytes;
++            mTxPackets = txPackets;
++        }
++
++        public int getDefaultNetworkStatus() { return DEFAULT_NETWORK_ALL; }
++        public long getEndTimeStamp() { return mEnd; }
++        public int getMetered() { return METERED_ALL; }
++        public int getRoaming() { return ROAMING_ALL; }
++        public long getRxBytes() { return mRxBytes; }
++        public long getRxPackets() { return mRxPackets; }
++        public long getStartTimeStamp() { return mStart; }
++        public int getState() { return mState; }
++        public int getTag() { return mTag; }
++        public long getTxBytes() { return mTxBytes; }
++        public long getTxPackets() { return mTxPackets; }
++        public int getUid() { return mUid; }
+     }
+ }
+diff --git a/core/java/android/app/usage/NetworkStatsManager.java b/core/java/android/app/usage/NetworkStatsManager.java
+index 68e458a2..8da6b441 100644
+--- a/core/java/android/app/usage/NetworkStatsManager.java
++++ b/core/java/android/app/usage/NetworkStatsManager.java
+@@ -1,19 +1,131 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/* jbr hand-written override of a generated class. Licensed under the Apache License, Version 2.0. */
+ 
+ package android.app.usage;
+ 
++import android.net.ConnectivityManager;
++import android.net.INetworkStatsService;
++import android.net.INetworkStatsSession;
++import android.net.NetworkStatsHistory;
++import android.net.NetworkTemplate;
++import android.os.RemoteException;
++import android.os.ServiceManager;
++
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [compat API 23]: network usage from the 4.2 statistics service. What a caller may see is decided by the service:
++ * only its own uid, unless it has usage access (then every app and the device totals).
++ * shortcut: no usage callbacks; metered/roaming are not recorded by 4.2 and always read as ALL.
+  * @hide
+  */
+ public class NetworkStatsManager {
+-    public android.app.usage.NetworkStats queryDetails(int p0, String p1, long p2, long p3) throws android.os.RemoteException, java.lang.SecurityException { return new android.app.usage.NetworkStats(); }
+-    public android.app.usage.NetworkStats queryDetailsForUid(int p0, String p1, long p2, long p3, int p4) throws java.lang.SecurityException { return new android.app.usage.NetworkStats(); }
+-    public android.app.usage.NetworkStats queryDetailsForUidTag(int p0, String p1, long p2, long p3, int p4, int p5) throws java.lang.SecurityException { return new android.app.usage.NetworkStats(); }
+-    public android.app.usage.NetworkStats queryDetailsForUidTagState(int p0, String p1, long p2, long p3, int p4, int p5, int p6) throws java.lang.SecurityException { return new android.app.usage.NetworkStats(); }
+-    public android.app.usage.NetworkStats querySummary(int p0, String p1, long p2, long p3) throws android.os.RemoteException, java.lang.SecurityException { return new android.app.usage.NetworkStats(); }
+-    public android.app.usage.NetworkStats.Bucket querySummaryForDevice(int p0, String p1, long p2, long p3) throws android.os.RemoteException, java.lang.SecurityException { return new android.app.usage.NetworkStats.Bucket(); }
+-    public android.app.usage.NetworkStats.Bucket querySummaryForUser(int p0, String p1, long p2, long p3) throws android.os.RemoteException, java.lang.SecurityException { return new android.app.usage.NetworkStats.Bucket(); }
++    public android.app.usage.NetworkStats queryDetails(int networkType, String subscriberId, long startTime, long endTime)
++            throws android.os.RemoteException, java.lang.SecurityException {
++        final NetworkTemplate template = templateOrNull(networkType, subscriberId);
++        if (template == null) return null;
++        final INetworkStatsSession session = open();
++        try {
++            // the service only lists the uids this caller may see
++            final int[] uids = session.getSummaryForAllUid(template, startTime, endTime, false).getUniqueUids();
++            final NetworkStatsHistory[] histories = new NetworkStatsHistory[uids.length];
++            for (int i = 0; i < uids.length; i++) {
++                histories[i] = session.getHistoryForUid(template, uids[i], android.net.NetworkStats.SET_ALL,
++                        android.net.NetworkStats.TAG_NONE, NetworkStatsHistory.FIELD_ALL);
++            }
++            return new android.app.usage.NetworkStats(uids, histories, NetworkStats.Bucket.TAG_NONE,
++                    NetworkStats.Bucket.STATE_ALL, startTime, endTime);
++        } finally {
++            session.close();
++        }
++    }
++
++    public android.app.usage.NetworkStats queryDetailsForUid(int networkType, String subscriberId, long startTime,
++            long endTime, int uid) throws java.lang.SecurityException {
++        return queryDetailsForUidTagState(networkType, subscriberId, startTime, endTime, uid,
++                NetworkStats.Bucket.TAG_NONE, NetworkStats.Bucket.STATE_ALL);
++    }
++
++    public android.app.usage.NetworkStats queryDetailsForUidTag(int networkType, String subscriberId, long startTime,
++            long endTime, int uid, int tag) throws java.lang.SecurityException {
++        return queryDetailsForUidTagState(networkType, subscriberId, startTime, endTime, uid, tag,
++                NetworkStats.Bucket.STATE_ALL);
++    }
++
++    public android.app.usage.NetworkStats queryDetailsForUidTagState(int networkType, String subscriberId,
++            long startTime, long endTime, int uid, int tag, int state) throws java.lang.SecurityException {
++        final NetworkTemplate template = createTemplate(networkType, subscriberId);
++        final int set = state == NetworkStats.Bucket.STATE_DEFAULT ? android.net.NetworkStats.SET_DEFAULT
++                : state == NetworkStats.Bucket.STATE_FOREGROUND ? android.net.NetworkStats.SET_FOREGROUND
++                : android.net.NetworkStats.SET_ALL;
++        try {
++            final INetworkStatsSession session = open();
++            try {
++                return new android.app.usage.NetworkStats(new int[] { uid }, new NetworkStatsHistory[] {
++                        session.getHistoryForUid(template, uid, set, tag, NetworkStatsHistory.FIELD_ALL) },
++                        tag, state, startTime, endTime);
++            } finally {
++                session.close();
++            }
++        } catch (RemoteException e) {
++            return null;
++        }
++    }
++
++    public android.app.usage.NetworkStats querySummary(int networkType, String subscriberId, long startTime, long endTime)
++            throws android.os.RemoteException, java.lang.SecurityException {
++        final NetworkTemplate template = templateOrNull(networkType, subscriberId);
++        if (template == null) return null;
++        return new android.app.usage.NetworkStats(summary(template, startTime, endTime), startTime, endTime);
++    }
++
++    public android.app.usage.NetworkStats.Bucket querySummaryForDevice(int networkType, String subscriberId,
++            long startTime, long endTime) throws android.os.RemoteException, java.lang.SecurityException {
++        final NetworkTemplate template = templateOrNull(networkType, subscriberId);
++        if (template == null) return null;
++        final INetworkStatsSession session = open();
++        try {
++            return NetworkStats.total(session.getSummaryForNetwork(template, startTime, endTime), startTime, endTime);
++        } finally {
++            session.close();
++        }
++    }
++
++    public android.app.usage.NetworkStats.Bucket querySummaryForUser(int networkType, String subscriberId,
++            long startTime, long endTime) throws android.os.RemoteException, java.lang.SecurityException {
++        final NetworkTemplate template = templateOrNull(networkType, subscriberId);
++        if (template == null) return null;
++        return NetworkStats.total(summary(template, startTime, endTime), startTime, endTime);
++    }
++
++    private static INetworkStatsSession open() throws RemoteException {
++        return INetworkStatsService.Stub.asInterface(ServiceManager.getService("netstats")).openSession();
++    }
++
++    private static android.net.NetworkStats summary(NetworkTemplate template, long start, long end)
++            throws RemoteException {
++        final INetworkStatsSession session = open();
++        try {
++            return session.getSummaryForAllUid(template, start, end, false);
++        } finally {
++            session.close();
++        }
++    }
++
++    private static NetworkTemplate templateOrNull(int networkType, String subscriberId) {
++        try {
++            return createTemplate(networkType, subscriberId);
++        } catch (IllegalArgumentException e) {
++            return null;   // as Android 10
++        }
++    }
++
++    private static NetworkTemplate createTemplate(int networkType, String subscriberId) {
++        if (networkType == ConnectivityManager.TYPE_MOBILE) {
++            return subscriberId == null ? NetworkTemplate.buildTemplateMobileWildcard()
++                    : NetworkTemplate.buildTemplateMobileAll(subscriberId);
++        }
++        if (networkType == ConnectivityManager.TYPE_WIFI) return NetworkTemplate.buildTemplateWifiWildcard();
++        throw new IllegalArgumentException("Cannot create template for network type " + networkType);
++    }
++
+     public void registerUsageCallback(int p0, String p1, long p2, android.app.usage.NetworkStatsManager.UsageCallback p3) {  }
+     public void registerUsageCallback(int p0, String p1, long p2, android.app.usage.NetworkStatsManager.UsageCallback p3, android.os.Handler p4) {  }
+     public void unregisterUsageCallback(android.app.usage.NetworkStatsManager.UsageCallback p0) {  }
+diff --git a/core/java/android/app/usage/UsageStatsManager.java b/core/java/android/app/usage/UsageStatsManager.java
+index da786318..21999ff3 100644
+--- a/core/java/android/app/usage/UsageStatsManager.java
++++ b/core/java/android/app/usage/UsageStatsManager.java
+@@ -15,9 +15,9 @@ import java.util.List;
+ import java.util.Map;
+ 
+ /**
+- * jbr [r12]: usage of apps, from the accounting 4.2.2 already does (UsageStatsService). Empty unless the user gave the caller
+- * "usage access". Time in the foreground covers the current (UTC) day; last use is kept across days; events are the last 500
+- * since boot. shortcut: no weekly/monthly history, the interval argument does not change the result.
++ * jbr [r12]: usage of apps, from UsageStatsService. Empty unless the user gave the caller "usage access". Time in the
++ * foreground is kept per local day for 8 days, last use for all time; events are the last 500 since boot.
++ * shortcut: no months of history; add weekly/monthly rollups if an app needs them.
+  * @hide
+  */
+ public final class UsageStatsManager {
+@@ -51,20 +51,36 @@ public final class UsageStatsManager {
+     public List<UsageStats> queryUsageStats(int intervalType, long beginTime, long endTime) {
+         final List<UsageStats> result = new ArrayList<UsageStats>();
+         final long now = System.currentTimeMillis();
+-        final long today = now - now % DAY;
+         if (beginTime >= endTime) return result;
+         try {
++            // jbr [compat API 21]: one entry per app and local day; weekly and longer: one per app over the days kept (8)
++            final Bundle b = service().jbrQueryEvents(beginTime, endTime);
++            if (b == null) return result;   // no usage access
++            final boolean daily = intervalType == INTERVAL_DAILY || intervalType == INTERVAL_BEST;
++            final long[] starts = b.getLongArray("dayStarts");
++            final String[] packages = b.getStringArray("dayPackages");
++            final long[] times = b.getLongArray("dayTimes");
++            final long[] lastUsed = b.getLongArray("dayLastUsed");
++            final Map<String, UsageStats> byPackage = new HashMap<String, UsageStats>();
++            for (int i = 0; i < packages.length; i++) {
++                final UsageStats s = UsageStats.jbrOf(packages[i], starts[i], Math.min(starts[i] + DAY, now),
++                        lastUsed[i], times[i]);
++                final UsageStats sum = byPackage.get(packages[i]);
++                if (sum == null) byPackage.put(packages[i], s);
++                else if (!daily) sum.add(s);
++                if (daily) result.add(s);
++            }
++            if (!daily) result.addAll(byPackage.values());
++            // apps used in the range but longer ago than the days kept: last use only
+             final PkgUsageStats[] all = service().getAllPkgUsageStats();
+             if (all == null) return result;
+             for (PkgUsageStats p : all) {
+-                long lastUsed = 0;
+-                if (p.componentResumeTimes != null) {
+-                    for (Long t : p.componentResumeTimes.values()) lastUsed = Math.max(lastUsed, t);
++                if (byPackage.containsKey(p.packageName) || p.componentResumeTimes == null) continue;
++                long last = 0;
++                for (Long t : p.componentResumeTimes.values()) last = Math.max(last, t);
++                if (last >= beginTime && last < endTime) {
++                    result.add(UsageStats.jbrOf(p.packageName, last, now, last, 0));
+                 }
+-                if (lastUsed < beginTime) continue;
+-                final boolean usedToday = lastUsed >= today && endTime > today;
+-                result.add(UsageStats.jbrOf(p.packageName, usedToday ? today : lastUsed, now, lastUsed,
+-                        usedToday ? p.usageTime : 0));
+             }
+         } catch (SecurityException e) {
+             // no usage access
+@@ -76,7 +92,11 @@ public final class UsageStatsManager {
+ 
+     public Map<String, UsageStats> queryAndAggregateUsageStats(long beginTime, long endTime) {
+         final Map<String, UsageStats> result = new HashMap<String, UsageStats>();
+-        for (UsageStats s : queryUsageStats(INTERVAL_BEST, beginTime, endTime)) result.put(s.getPackageName(), s);
++        for (UsageStats s : queryUsageStats(INTERVAL_BEST, beginTime, endTime)) {
++            final UsageStats sum = result.get(s.getPackageName());
++            if (sum == null) result.put(s.getPackageName(), s);
++            else sum.add(s);
++        }
+         return result;
+     }
+ 
+diff --git a/packages/SystemUI/res/menu/notification_popup_menu.xml b/packages/SystemUI/res/menu/notification_popup_menu.xml
+index 42ea1a0f..1aae1b81 100644
+--- a/packages/SystemUI/res/menu/notification_popup_menu.xml
++++ b/packages/SystemUI/res/menu/notification_popup_menu.xml
+@@ -20,6 +20,10 @@
+ <menu xmlns:android="http://schemas.android.com/apk/res/android">
+     <item android:id="@+id/notification_inspect_item" android:title="@string/status_bar_notification_inspect_item_title" />
+     <!-- jbr [compat API 26]: shown only with jbr_notification_menu on -->
++    <group android:id="@+id/jbr_importance_group" android:checkableBehavior="single">
++        <item android:id="@+id/jbr_alerting_item" android:title="@string/jbr_notification_alerting" android:visible="false" />
++        <item android:id="@+id/jbr_silent_item" android:title="@string/jbr_notification_silent" android:visible="false" />
++    </group>
+     <item android:id="@+id/jbr_notification_block_item" android:title="@string/jbr_notification_block" android:visible="false" />
+     <item android:id="@+id/jbr_snooze_15_item" android:title="@string/jbr_notification_snooze_15" android:visible="false" />
+     <item android:id="@+id/jbr_snooze_60_item" android:title="@string/jbr_notification_snooze_60" android:visible="false" />
+diff --git a/packages/SystemUI/res/values/strings.xml b/packages/SystemUI/res/values/strings.xml
+index c34dba0e..9ac616ae 100644
+--- a/packages/SystemUI/res/values/strings.xml
++++ b/packages/SystemUI/res/values/strings.xml
+@@ -543,6 +543,8 @@
+     <string name="jbr_screenshot_delete_confirm">Delete this screenshot?</string>
+ 
+     <!-- jbr [compat API 26]: notification long press menu (jbr_notification_menu) -->
++    <string name="jbr_notification_alerting">Alerting</string>
++    <string name="jbr_notification_silent">Silent</string>
+     <string name="jbr_notification_block">Block notifications</string>
+     <string name="jbr_notification_block_confirm">Block all notifications from %s? You can allow them again in its App info.</string>
+     <string name="jbr_notification_block_manual">Turn off \"Show notifications\" here</string>
+diff --git a/packages/SystemUI/src/com/android/systemui/JbrHeadsUp.java b/packages/SystemUI/src/com/android/systemui/JbrHeadsUp.java
+index a20d70c2..951262ad 100644
+--- a/packages/SystemUI/src/com/android/systemui/JbrHeadsUp.java
++++ b/packages/SystemUI/src/com/android/systemui/JbrHeadsUp.java
+@@ -143,6 +143,9 @@ public class JbrHeadsUp extends SystemUI {
+         if (n == null) {
+             return;
+         }
++        if ((n.flags & android.app.NotificationManager.JBR_FLAG_SILENT) != 0) {
++            return;   // jbr [compat API 26]: silenced app or quiet channel
++        }
+         if (isUpdate && key != mActiveKey && (n.flags & Notification.FLAG_ONLY_ALERT_ONCE) != 0) {
+             return;
+         }
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/BaseStatusBar.java b/packages/SystemUI/src/com/android/systemui/statusbar/BaseStatusBar.java
+index 4dfcc11a..1c46eb22 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/BaseStatusBar.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/BaseStatusBar.java
+@@ -86,6 +86,8 @@ import android.view.Menu;  // jbr
+ import android.content.DialogInterface;  // jbr
+ import android.app.INotificationManager;  // jbr
+ import android.app.AlertDialog;  // jbr
++import java.util.Arrays;  // jbr
++import java.util.HashSet;  // jbr
+ import android.widget.RemoteViews;
+ import android.widget.TextView;
+ 
+@@ -372,6 +374,10 @@ public abstract class BaseStatusBar extends SystemUI implements
+                         if (item.getItemId() == R.id.notification_inspect_item) {
+                             startApplicationDetailsActivity(packageNameF);
+                             animateCollapsePanels(CommandQueue.FLAG_EXCLUDE_NONE);
++                        } else if (item.getItemId() == R.id.jbr_alerting_item) {
++                            jbrSetSilent(packageNameF, false);
++                        } else if (item.getItemId() == R.id.jbr_silent_item) {
++                            jbrSetSilent(packageNameF, true);
+                         } else if (item.getItemId() == R.id.jbr_notification_block_item) {
+                             jbrConfirmBlock(packageNameF);
+                         } else if (item.getItemId() == R.id.jbr_snooze_15_item) {
+@@ -394,9 +400,34 @@ public abstract class BaseStatusBar extends SystemUI implements
+         };
+     }
+ 
+-    // jbr [compat API 26]: block and snooze in the long press menu; off (default) leaves the stock menu
++    // jbr [compat API 26]: apps silenced here, applied by NotificationManagerService
++    private HashSet<String> jbrSilentPackages() {
++        final String list = Settings.Secure.getString(mContext.getContentResolver(), "jbr_silent_packages");
++        return TextUtils.isEmpty(list) ? new HashSet<String>()
++                : new HashSet<String>(Arrays.asList(list.split(",")));
++    }
++
++    private void jbrSetSilent(String pkg, boolean silent) {
++        final HashSet<String> set = jbrSilentPackages();
++        if (silent ? set.add(pkg) : set.remove(pkg)) {
++            Settings.Secure.putString(mContext.getContentResolver(), "jbr_silent_packages",
++                    TextUtils.join(",", set));
++        }
++    }
++
++    // jbr [compat API 26]: silent, block and snooze in the long press menu; off (default) leaves the stock menu
+     private void jbrFillMenu(Menu menu, String pkg, IBinder key) {
+-        if (Settings.System.getInt(mContext.getContentResolver(), "jbr_notification_menu", 0) != 1) {
++        final boolean on =
++                Settings.System.getInt(mContext.getContentResolver(), "jbr_notification_menu", 0) == 1;
++        final boolean silent = jbrSilentPackages().contains(pkg);
++        // phone and clock cannot be silenced, as on Android 10; a silenced app keeps the way back with the switch off
++        if ((on || silent) && !"android".equals(pkg) && !mContext.getPackageName().equals(pkg)
++                && !"com.android.phone".equals(pkg) && !"com.android.deskclock".equals(pkg)) {
++            menu.findItem(R.id.jbr_alerting_item).setVisible(true);
++            menu.findItem(R.id.jbr_silent_item).setVisible(true);
++            menu.findItem(silent ? R.id.jbr_silent_item : R.id.jbr_alerting_item).setChecked(true);
++        }
++        if (!on) {
+             return;
+         }
+         // the system's own notifications cannot be blocked
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/JbrSnooze.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/JbrSnooze.java
+index cc87046a..177e9477 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/JbrSnooze.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/JbrSnooze.java
+@@ -25,8 +25,8 @@ import java.util.Map;
+ 
+ /**
+  * jbr [compat API 26]: notifications hidden until a time. In memory only: after a SystemUI restart the status bar
+- * service sends them all again, so none is lost. Main thread only.
+- * shortcut: the system server does not know, so the LED and the sound of an app's update still happen.
++ * service sends them all again, so none is lost. Main thread only. The notification service is told, so that it
++ * stops the LED and keeps the app's updates quiet until then.
+  */
+ class JbrSnooze extends BroadcastReceiver {
+     private static final String ACTION = "com.android.systemui.JBR_UNSNOOZE";
+@@ -37,11 +37,13 @@ class JbrSnooze extends BroadcastReceiver {
+     }
+ 
+     private final HashMap<IBinder, Item> mItems = new HashMap<IBinder, Item>();
++    private final Context mContext;
+     private final PhoneStatusBar mBar;
+     private final AlarmManager mAlarms;
+     private final PendingIntent mAlarm;
+ 
+     JbrSnooze(Context context, PhoneStatusBar bar) {
++        mContext = context;
+         mBar = bar;
+         mAlarms = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
+         mAlarm = PendingIntent.getBroadcast(context, 0,
+@@ -56,6 +58,11 @@ class JbrSnooze extends BroadcastReceiver {
+         item.due = SystemClock.elapsedRealtime() + millis;
+         mItems.put(key, item);
+         arm();
++        // only SystemUI holds the permission the receiver asks of its sender
++        mContext.sendBroadcast(new Intent("com.android.server.JBR_SNOOZE").setPackage("android")
++                .putExtra("pkg", notification.pkg).putExtra("tag", notification.tag)
++                .putExtra("id", notification.id).putExtra("user", notification.getUserId())
++                .putExtra("until", item.due));
+     }
+ 
+     boolean updated(IBinder key, StatusBarNotification notification) {
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java
+index f97b4cf7..5221f704 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java
+@@ -2041,6 +2041,7 @@ public class PhoneStatusBar extends BaseStatusBar {
+     @Override
+     protected void tick(IBinder key, StatusBarNotification n, boolean firstTime) {
+         if (mJbrDemo != null && mJbrDemo.hidesNotifications()) return;   // jbr [compat API 23]
++        if ((n.notification.flags & android.app.NotificationManager.JBR_FLAG_SILENT) != 0) return;   // jbr [compat API 26]
+         // no ticking in lights-out mode
+         if (!areLightsOn()) return;
+ 
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/tablet/TabletStatusBar.java b/packages/SystemUI/src/com/android/systemui/statusbar/tablet/TabletStatusBar.java
+index 86c247ab..d63440c9 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/tablet/TabletStatusBar.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/tablet/TabletStatusBar.java
+@@ -959,6 +959,7 @@ public class TabletStatusBar extends BaseStatusBar implements
+ 
+     @Override
+     protected void tick(IBinder key, StatusBarNotification n, boolean firstTime) {
++        if ((n.notification.flags & android.app.NotificationManager.JBR_FLAG_SILENT) != 0) return;   // jbr [compat API 26]
+         // Don't show the ticker when the windowshade is open.
+         if (mNotificationPanel.isShowing()) {
+             return;
+diff --git a/services/java/com/android/server/NotificationManagerService.java b/services/java/com/android/server/NotificationManagerService.java
+index d66d36f4..72dcaff7 100755
+--- a/services/java/com/android/server/NotificationManagerService.java
++++ b/services/java/com/android/server/NotificationManagerService.java
+@@ -27,6 +27,7 @@ import android.app.IActivityManager;
+ import android.app.INotificationManager;
+ import android.app.ITransientNotification;
+ import android.app.Notification;
++import android.app.NotificationManager;
+ import android.app.PendingIntent;
+ import android.app.StatusBarManager;
+ import android.content.BroadcastReceiver;
+@@ -50,6 +51,7 @@ import android.os.Message;
+ import android.os.Process;
+ import android.os.RemoteException;
+ import android.os.ServiceManager;
++import android.os.SystemClock;
+ import android.os.UserHandle;
+ import android.os.Vibrator;
+ import android.provider.Settings;
+@@ -369,6 +371,57 @@ public class NotificationManagerService extends INotificationManager.Stub
+         return false;
+     }
+ 
++    // jbr [compat API 26]: apps silenced from the long press menu. Settings.Secure, so only the system can change it.
++    // Replaced as a whole, never modified, so it is read without a lock.
++    private volatile HashSet<String> mJbrSilent = new HashSet<String>();
++
++    // jbr: calls and alarms keep alerting although their app is silenced
++    private static boolean jbrUrgent(Notification n) {
++        if (n.fullScreenIntent != null || (n.flags & Notification.FLAG_INSISTENT) != 0) return true;
++        if ((n.flags & Notification.FLAG_FOREGROUND_SERVICE) == 0) return false;
++        try {
++            String cat = n.category;
++            if (cat == null && n.extras != null) cat = n.extras.getString("jbr.category");
++            return "call".equals(cat) || "alarm".equals(cat);
++        } catch (RuntimeException e) {
++            return true;   // extras with the app's own classes cannot be read here: better loud than a missed call
++        }
++    }
++
++    // jbr [compat API 26]: snoozed in SystemUI; key to the elapsedRealtime it comes back. Guarded by mNotificationList.
++    private final HashMap<String, Long> mJbrSnoozed = new HashMap<String, Long>();
++
++    private static String jbrSnoozeKey(String pkg, String tag, int id, int userId) {
++        return userId + "|" + pkg + "|" + id + "|" + tag;
++    }
++
++    private boolean jbrSnoozedLocked(String pkg, String tag, int id, int userId) {
++        if (mJbrSnoozed.isEmpty()) return false;
++        final String key = jbrSnoozeKey(pkg, tag, id, userId);
++        final Long until = mJbrSnoozed.get(key);
++        if (until == null) return false;
++        if (until > SystemClock.elapsedRealtime()) return true;
++        mJbrSnoozed.remove(key);
++        return false;
++    }
++
++    // jbr [compat API 26]: registered with STATUS_BAR_SERVICE as the sender's permission
++    private final BroadcastReceiver mJbrSnoozeReceiver = new BroadcastReceiver() {
++        @Override
++        public void onReceive(Context context, Intent intent) {
++            final String pkg = intent.getStringExtra("pkg");
++            synchronized (mNotificationList) {
++                final int index = indexOfNotificationLocked(pkg, intent.getStringExtra("tag"),
++                        intent.getIntExtra("id", 0), intent.getIntExtra("user", 0));
++                if (index < 0) return;
++                final NotificationRecord r = mNotificationList.get(index);
++                mJbrSnoozed.put(jbrSnoozeKey(r.pkg, r.tag, r.id, r.userId), intent.getLongExtra("until", 0));
++                jbrStopAlertsLocked(r);
++                updateLightsLocked();
++            }
++        }
++    };
++
+     private static final class NotificationRecord
+     {
+         final String pkg;
+@@ -645,6 +698,7 @@ public class NotificationManagerService extends INotificationManager.Stub
+             resolver.registerContentObserver(Settings.System.getUriFor(
+                     Settings.System.NOTIFICATION_LIGHT_PULSE), false, this);
+             resolver.registerContentObserver(Settings.Global.getUriFor("zen_mode"), false, this);   // jbr [C91]
++            resolver.registerContentObserver(Settings.Secure.getUriFor("jbr_silent_packages"), false, this);   // jbr
+             update();
+         }
+ 
+@@ -661,6 +715,10 @@ public class NotificationManagerService extends INotificationManager.Stub
+                 updateNotificationPulse();
+             }
+             jbrZenChanged();   // jbr [C91]
++            // jbr [compat API 26]: comma separated package names
++            final String silent = Settings.Secure.getString(resolver, "jbr_silent_packages");
++            mJbrSilent = TextUtils.isEmpty(silent) ? new HashSet<String>()
++                    : new HashSet<String>(Arrays.asList(silent.split(",")));
+         }
+     }
+ 
+@@ -779,6 +837,8 @@ public class NotificationManagerService extends INotificationManager.Stub
+         observer.observe();
+ 
+         mJbrListeners = new JbrNotificationListeners(context, mJbrHost);   // jbr
++        context.registerReceiver(mJbrSnoozeReceiver, new IntentFilter("com.android.server.JBR_SNOOZE"),
++                android.Manifest.permission.STATUS_BAR_SERVICE, null);   // jbr [compat API 26]
+     }
+ 
+     void systemReady() {
+@@ -1093,7 +1153,7 @@ public class NotificationManagerService extends INotificationManager.Stub
+         }
+ 
+         // Should this notification make noise, vibe, or use the LED?
+-        final boolean canInterrupt = (score >= SCORE_INTERRUPTION_THRESHOLD) && !jbrZenSuppresses(pkg, notification);   // jbr [C91]
++        boolean canInterrupt = (score >= SCORE_INTERRUPTION_THRESHOLD) && !jbrZenSuppresses(pkg, notification);   // jbr [C91]
+ 
+         synchronized (mNotificationList) {
+             NotificationRecord r = new NotificationRecord(pkg, tag, id, 
+@@ -1122,6 +1182,14 @@ public class NotificationManagerService extends INotificationManager.Stub
+                         | Notification.FLAG_NO_CLEAR;
+             }
+ 
++            // jbr [compat API 26]: no sound, vibration or light; the flag tells SystemUI to skip ticker and heads-up
++            if (mJbrSilent.contains(pkg) && !jbrUrgent(notification)) {
++                notification.flags |= NotificationManager.JBR_FLAG_SILENT;
++                canInterrupt = false;
++            } else if (jbrSnoozedLocked(pkg, tag, id, userId)) {
++                canInterrupt = false;
++            }
++
+             final int currentUser;
+             final long token = Binder.clearCallingIdentity();
+             try {
+@@ -1341,6 +1409,12 @@ public class NotificationManagerService extends INotificationManager.Stub
+             if (mJbrListeners.any() && jbrVisibleToListeners(r)) mJbrListeners.removed(jbrSbn(r));   // jbr
+         }
+ 
++        jbrStopAlertsLocked(r);
++        if (!mJbrSnoozed.isEmpty()) mJbrSnoozed.remove(jbrSnoozeKey(r.pkg, r.tag, r.id, r.userId));   // jbr
++    }
++
++    // jbr: split out of cancelNotificationLocked, snoozing stops the same alerts
++    private void jbrStopAlertsLocked(NotificationRecord r) {
+         // sound
+         if (mSoundNotification == r) {
+             mSoundNotification = null;
+diff --git a/services/java/com/android/server/am/JbrUsageDays.java b/services/java/com/android/server/am/JbrUsageDays.java
+new file mode 100644
+index 00000000..b125ac1e
+--- /dev/null
++++ b/services/java/com/android/server/am/JbrUsageDays.java
+@@ -0,0 +1,122 @@
++/* jbr: part of the usage statistics service. Licensed under the Apache License, Version 2.0. */
++
++package com.android.server.am;
++
++import java.io.DataInputStream;
++import java.io.DataOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.util.ArrayList;
++import java.util.Calendar;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.TreeMap;
++
++/**
++ * jbr [compat API 21]: time in the foreground per app and local day, the last {@link #DAYS} days only. Plain Java (no
++ * Android classes) so that it can be checked on the host. Not thread safe: the service holds mStatsLock.
++ */
++final class JbrUsageDays {
++    static final int DAYS = 8;   // today and the 7 before it
++    private static final long DAY = 24 * 60 * 60 * 1000L;
++    private static final int MAGIC = 0x4a425231;
++
++    /** One app on one day. */
++    static final class Row {
++        long dayStart;
++        String pkg;
++        long time;
++        long lastUsed;
++    }
++
++    private final TreeMap<Long, HashMap<String, Row>> mDays = new TreeMap<Long, HashMap<String, Row>>();
++
++    /** Accounts wall clock time start..end to pkg, split at local midnight; start == end only marks it used. */
++    void add(String pkg, long start, long end) {
++        start = Math.max(start, end - DAYS * DAY);
++        final Calendar cal = Calendar.getInstance();
++        do {
++            cal.setTimeInMillis(start);
++            cal.set(Calendar.HOUR_OF_DAY, 0);
++            cal.set(Calendar.MINUTE, 0);
++            cal.set(Calendar.SECOND, 0);
++            cal.set(Calendar.MILLISECOND, 0);
++            final long day = cal.getTimeInMillis();
++            final long next = nextDay(day);
++            final long to = next > start ? Math.min(end, next) : end;   // never loop on a strange DST rule
++            final Row row = row(day, pkg);
++            row.time += Math.max(0, to - start);
++            row.lastUsed = Math.max(row.lastUsed, to);
++            start = to;
++        } while (start < end);
++        // old days go, counted from the newest time seen
++        mDays.headMap(end - DAYS * DAY - DAY / 2).clear();
++        while (mDays.size() > DAYS) mDays.pollFirstEntry();
++    }
++
++    /** The local midnight after the one given; a day may be 23 or 25 hours long. */
++    private static long nextDay(long day) {
++        final Calendar cal = Calendar.getInstance();
++        cal.setTimeInMillis(day);
++        cal.add(Calendar.DAY_OF_MONTH, 1);
++        return cal.getTimeInMillis();
++    }
++
++    private Row row(long day, String pkg) {
++        HashMap<String, Row> apps = mDays.get(day);
++        if (apps == null) {
++            apps = new HashMap<String, Row>();
++            mDays.put(day, apps);
++        }
++        Row row = apps.get(pkg);
++        if (row == null) {
++            row = new Row();
++            row.dayStart = day;
++            row.pkg = pkg;
++            apps.put(pkg, row);
++        }
++        return row;
++    }
++
++    void remove(String pkg) {
++        for (Map<String, Row> apps : mDays.values()) apps.remove(pkg);
++    }
++
++    /** Rows of the days that overlap [begin, end), oldest day first. */
++    List<Row> query(long begin, long end) {
++        final List<Row> result = new ArrayList<Row>();
++        for (Map.Entry<Long, HashMap<String, Row>> day : mDays.entrySet()) {
++            if (day.getKey() < end && nextDay(day.getKey()) > begin) result.addAll(day.getValue().values());
++        }
++        return result;
++    }
++
++    void write(OutputStream stream) throws IOException {
++        final DataOutputStream out = new DataOutputStream(stream);
++        out.writeInt(MAGIC);
++        for (Map<String, Row> apps : mDays.values()) {
++            for (Row row : apps.values()) {
++                out.writeBoolean(true);
++                out.writeLong(row.dayStart);
++                out.writeUTF(row.pkg);
++                out.writeLong(row.time);
++                out.writeLong(row.lastUsed);
++            }
++        }
++        out.writeBoolean(false);
++        out.flush();
++    }
++
++    void read(InputStream stream) throws IOException {
++        final DataInputStream in = new DataInputStream(stream);
++        if (in.readInt() != MAGIC) return;
++        while (in.readBoolean()) {
++            final long day = in.readLong();
++            final Row row = row(day, in.readUTF());
++            row.time = in.readLong();
++            row.lastUsed = in.readLong();
++        }
++    }
++}
+diff --git a/services/java/com/android/server/am/UsageStatsService.java b/services/java/com/android/server/am/UsageStatsService.java
+index 49b4dd75..3228f3e5 100644
+--- a/services/java/com/android/server/am/UsageStatsService.java
++++ b/services/java/com/android/server/am/UsageStatsService.java
+@@ -42,6 +42,8 @@ import org.xmlpull.v1.XmlPullParser;
+ import org.xmlpull.v1.XmlPullParserException;
+ import org.xmlpull.v1.XmlSerializer;
+ 
++import java.io.BufferedInputStream;
++import java.io.ByteArrayOutputStream;
+ import java.io.File;
+ import java.io.FileDescriptor;
+ import java.io.FileInputStream;
+@@ -275,6 +277,8 @@ public final class UsageStatsService extends IUsageStats.Stub {
+         mHistoryFile = new AtomicFile(new File(mDir, FILE_HISTORY));
+         readStatsFromFile();
+         readHistoryStatsFromFile();
++        mJbrDaysFile = new AtomicFile(new File(mDir, "jbr-daily.bin"));   // jbr [compat API 21]
++        jbrReadDays();
+         mLastWriteElapsedTime.set(SystemClock.elapsedRealtime());
+         // mCal was set by getCurrentDateStr(), want to use that same time.
+         mLastWriteDay.set(mCal.get(Calendar.DAY_OF_YEAR));
+@@ -514,6 +518,7 @@ public final class UsageStatsService extends IUsageStats.Stub {
+         }
+ 
+         synchronized (mFileLock) {
++            jbrWriteDaysFLOCK();   // jbr [compat API 21]: batched with the stock write, no timer of its own
+             // Get the most recent file
+             mFileLeaf = getCurrentDateStr(FILE_PREFIX);
+             // Copy current file to back up
+@@ -656,6 +661,7 @@ public final class UsageStatsService extends IUsageStats.Stub {
+             public void onPackageRemovedAllUsers(String packageName, int uid) {
+                 synchronized (mStatsLock) {
+                     mLastResumeTimes.remove(packageName);
++                    mJbrDays.remove(packageName);   // jbr [compat API 21]
+                 }
+             }
+         };
+@@ -728,6 +734,10 @@ public final class UsageStatsService extends IUsageStats.Stub {
+             }
+             componentResumeTimes.put(mLastResumedComp, System.currentTimeMillis());
+             jbrAddEvent(1 /* MOVE_TO_FOREGROUND */, pkgName, mLastResumedComp);   // jbr [r12]
++            jbrFold();   // jbr [compat API 21]: the previous app's time, if its pause was missed
++            mJbrPkg = pkgName;
++            mJbrSince = SystemClock.elapsedRealtime();
++            jbrFold();   // marks it used today
+             com.android.server.JbrDoze.appUsed(pkgName);   // jbr: leaves app standby
+         }
+     }
+@@ -747,6 +757,8 @@ public final class UsageStatsService extends IUsageStats.Stub {
+                 return;
+             }
+             mIsResumed = false;
++            jbrFold();        // jbr [compat API 21]
++            mJbrPkg = null;
+             jbrAddEvent(2 /* MOVE_TO_BACKGROUND */, pkgName, componentName.getClassName());   // jbr [r12]
+             
+             if (localLOGV) Slog.i(TAG, "paused component:"+pkgName);
+@@ -832,6 +844,59 @@ public final class UsageStatsService extends IUsageStats.Stub {
+         mJbrEvents.addLast(e);
+     }
+ 
++    // ---- jbr [compat API 21]: foreground time per app and local day ----
++    private final JbrUsageDays mJbrDays = new JbrUsageDays();   // mStatsLock
++    private final AtomicFile mJbrDaysFile;                      // mFileLock
++    private String mJbrPkg;     // resumed now, or null; mStatsLock
++    private long mJbrSince;     // elapsedRealtime up to which mJbrPkg is accounted; mStatsLock
++
++    /** Adds the time since the last call to the resumed app. Caller holds mStatsLock. */
++    private void jbrFold() {
++        if (mJbrPkg == null) return;
++        final long elapsed = SystemClock.elapsedRealtime();
++        final long now = System.currentTimeMillis();
++        mJbrDays.add(mJbrPkg, now - (elapsed - mJbrSince), now);
++        mJbrSince = elapsed;
++    }
++
++    private void jbrReadDays() {
++        FileInputStream in = null;
++        try {
++            in = mJbrDaysFile.openRead();
++            synchronized (mStatsLock) {
++                mJbrDays.read(new BufferedInputStream(in));
++            }
++        } catch (FileNotFoundException e) {
++            // first boot with daily statistics
++        } catch (IOException e) {
++            Slog.w(TAG, "Error reading daily usage: " + e);
++        } finally {
++            if (in != null) {
++                try {
++                    in.close();
++                } catch (IOException e) {
++                }
++            }
++        }
++    }
++
++    private void jbrWriteDaysFLOCK() {
++        final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
++        FileOutputStream out = null;
++        try {
++            synchronized (mStatsLock) {
++                jbrFold();
++                mJbrDays.write(bytes);
++            }
++            out = mJbrDaysFile.startWrite();
++            out.write(bytes.toByteArray());
++            mJbrDaysFile.finishWrite(out);
++        } catch (IOException e) {
++            Slog.w(TAG, "Error writing daily usage: " + e);
++            if (out != null) mJbrDaysFile.failWrite(out);
++        }
++    }
++
+     /** The signature permission, or "usage access" switched on by the user (Settings.Secure jbr_usage_access). */
+     private boolean jbrHasUsageAccess() {
+         if (mContext.checkCallingOrSelfPermission(android.Manifest.permission.PACKAGE_USAGE_STATS)
+@@ -839,6 +904,8 @@ public final class UsageStatsService extends IUsageStats.Stub {
+             return true;
+         }
+         final int uid = Binder.getCallingUid();
++        // jbr: the usage access list is the owner's, never grant it to another user's apps
++        if (android.os.UserHandle.getUserId(uid) != 0) return false;
+         final long ident = Binder.clearCallingIdentity();
+         try {
+             final String list = Settings.Secure.getString(mContext.getContentResolver(), "jbr_usage_access");
+@@ -889,6 +956,25 @@ public final class UsageStatsService extends IUsageStats.Stub {
+             b.putIntArray("types", types);
+             b.putStringArray("packages", packages);
+             b.putStringArray("classes", classes);
++            // jbr [compat API 21]: the days of the range travel in the same answer (same access check)
++            jbrFold();
++            final List<JbrUsageDays.Row> rows = mJbrDays.query(begin, end);
++            final int count = rows.size();
++            final long[] dayStarts = new long[count];
++            final String[] dayPackages = new String[count];
++            final long[] dayTimes = new long[count];
++            final long[] dayLastUsed = new long[count];
++            for (int i = 0; i < count; i++) {
++                final JbrUsageDays.Row row = rows.get(i);
++                dayStarts[i] = row.dayStart;
++                dayPackages[i] = row.pkg;
++                dayTimes[i] = row.time;
++                dayLastUsed[i] = row.lastUsed;
++            }
++            b.putLongArray("dayStarts", dayStarts);
++            b.putStringArray("dayPackages", dayPackages);
++            b.putLongArray("dayTimes", dayTimes);
++            b.putLongArray("dayLastUsed", dayLastUsed);
+             return b;
+         }
+     }
+diff --git a/services/java/com/android/server/net/NetworkStatsService.java b/services/java/com/android/server/net/NetworkStatsService.java
+index 546f2be0..505a1572 100644
+--- a/services/java/com/android/server/net/NetworkStatsService.java
++++ b/services/java/com/android/server/net/NetworkStatsService.java
+@@ -456,8 +456,13 @@ public class NetworkStatsService extends INetworkStatsService.Stub {
+ 
+     @Override
+     public INetworkStatsSession openSession() {
+-        mContext.enforceCallingOrSelfPermission(READ_NETWORK_USAGE_HISTORY, TAG);
++        // jbr [compat API 23]: apps may open a session too; what it shows depends on who asks, as Android 10
++        final int callingUid = Binder.getCallingUid();
++        final int access = jbrAccessLevel(callingUid);
+         assertBandwidthControlEnabled();
++        if (access != JBR_ACCESS_ALL) {
++            jbrPollIfStale();
++        }
+ 
+         // return an IBinder which holds strong references to any loaded stats
+         // for its lifetime; when caller closes only weak references remain.
+@@ -487,11 +492,13 @@ public class NetworkStatsService extends INetworkStatsService.Stub {
+             @Override
+             public NetworkStats getSummaryForNetwork(
+                     NetworkTemplate template, long start, long end) {
++                jbrCheckUid(UID_ALL, callingUid, access);
+                 return internalGetSummaryForNetwork(template, start, end);
+             }
+ 
+             @Override
+             public NetworkStatsHistory getHistoryForNetwork(NetworkTemplate template, int fields) {
++                jbrCheckUid(UID_ALL, callingUid, access);
+                 return internalGetHistoryForNetwork(template, fields);
+             }
+ 
+@@ -504,12 +511,20 @@ public class NetworkStatsService extends INetworkStatsService.Stub {
+                             .getSummary(template, start, end);
+                     stats.combineAllValues(tagStats);
+                 }
+-                return stats;
++                if (access == JBR_ACCESS_ALL) return stats;
++                final NetworkStats visible = new NetworkStats(stats.getElapsedRealtime(), stats.size());
++                NetworkStats.Entry entry = null;
++                for (int i = 0; i < stats.size(); i++) {
++                    entry = stats.getValues(i, entry);
++                    if (jbrMaySee(entry.uid, callingUid, access)) visible.addValues(entry);
++                }
++                return visible;
+             }
+ 
+             @Override
+             public NetworkStatsHistory getHistoryForUid(
+                     NetworkTemplate template, int uid, int set, int tag, int fields) {
++                jbrCheckUid(uid, callingUid, access);
+                 if (tag == TAG_NONE) {
+                     return getUidComplete().getHistory(template, uid, set, tag, fields);
+                 } else {
+@@ -525,6 +540,69 @@ public class NetworkStatsService extends INetworkStatsService.Stub {
+         };
+     }
+ 
++    // ---- jbr [compat API 23]: who may see which statistics (Android 10 NetworkStatsAccess, without carrier/owner cases) ----
++    private static final int JBR_ACCESS_OWN = 0;       // the caller's uid only
++    private static final int JBR_ACCESS_USAGE = 1;     // "usage access": the caller's user, and device totals
++    private static final int JBR_ACCESS_ALL = 2;       // the signature permission: as stock 4.2
++    private static final long JBR_POLL_MIN_INTERVAL = 15 * SECOND_IN_MILLIS;
++    private long mJbrLastPoll = -JBR_POLL_MIN_INTERVAL;   // mStatsLock
++
++    private int jbrAccessLevel(int uid) {
++        if (mContext.checkCallingOrSelfPermission(READ_NETWORK_USAGE_HISTORY) == PackageManager.PERMISSION_GRANTED) {
++            return JBR_ACCESS_ALL;
++        }
++        if (mContext.checkCallingOrSelfPermission(android.Manifest.permission.PACKAGE_USAGE_STATS)
++                == PackageManager.PERMISSION_GRANTED) {
++            return JBR_ACCESS_USAGE;
++        }
++        // the usage access list is the owner's: never grant it to another user's apps
++        if (android.os.UserHandle.getUserId(uid) != 0) return JBR_ACCESS_OWN;
++        final long token = Binder.clearCallingIdentity();
++        try {
++            final String list = android.provider.Settings.Secure.getString(
++                    mContext.getContentResolver(), "jbr_usage_access");
++            final String[] packages = list == null ? null : mContext.getPackageManager().getPackagesForUid(uid);
++            if (packages != null) {
++                for (String p : packages) {
++                    if (("," + list + ",").contains("," + p + ",")) return JBR_ACCESS_USAGE;
++                }
++            }
++            return JBR_ACCESS_OWN;
++        } finally {
++            Binder.restoreCallingIdentity(token);
++        }
++    }
++
++    private static boolean jbrMaySee(int uid, int callingUid, int access) {
++        if (access == JBR_ACCESS_ALL || uid == callingUid) return true;
++        if (access != JBR_ACCESS_USAGE) return false;
++        return uid == android.os.Process.SYSTEM_UID || uid == TrafficStats.UID_REMOVED
++                || uid == TrafficStats.UID_TETHERING || uid == UID_ALL
++                || android.os.UserHandle.getUserId(uid) == android.os.UserHandle.getUserId(callingUid);
++    }
++
++    private static void jbrCheckUid(int uid, int callingUid, int access) {
++        if (!jbrMaySee(uid, callingUid, access)) {
++            throw new SecurityException("Network stats history of uid " + uid + " is forbidden for caller " + callingUid);
++        }
++    }
++
++    /** Apps cannot call forceUpdate(): give them current counters, at most one poll per 15 s. */
++    private void jbrPollIfStale() {
++        final long token = Binder.clearCallingIdentity();
++        try {
++            synchronized (mStatsLock) {
++                final long now = SystemClock.elapsedRealtime();
++                if (now - mJbrLastPoll < JBR_POLL_MIN_INTERVAL) return;
++                mJbrLastPoll = now;
++                // not performPoll(): no NTP refresh or forced disk write on an app's binder call
++                performPollLocked(0);
++            }
++        } finally {
++            Binder.restoreCallingIdentity(token);
++        }
++    }
++
+     /**
+      * Return network summary, splicing between {@link #mDevStatsCached}
+      * and {@link #mXtStatsCached} when appropriate.
+-- 
+2.56.1
+

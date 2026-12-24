@@ -1,0 +1,162 @@
+From 3c85c8a9f23601f0439c9d6648b7dc6f410775b6 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 06:36:40 +0300
+Subject: [PATCH] jbr [round s, AC124-AC138]: blocked SMS, respond via message
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: If345e5c18499688e19ef13c684172ba50e144c2f
+---
+ AndroidManifest.xml                           | 19 +++++++++
+ .../mms/transaction/SmsReceiverService.java   | 41 +++++++++++++++++++
+ .../mms/ui/RespondViaMessageService.java      | 36 ++++++++++++++++
+ 3 files changed, 96 insertions(+)
+ create mode 100644 src/com/android/mms/ui/RespondViaMessageService.java
+
+diff --git a/AndroidManifest.xml b/AndroidManifest.xml
+index cd48a26..9194842 100644
+--- a/AndroidManifest.xml
++++ b/AndroidManifest.xml
+@@ -42,6 +42,11 @@
+     <uses-permission android:name="android.permission.INSTALL_DRM" />
+     <uses-permission android:name="android.permission.WRITE_APN_SETTINGS" />
+ 
++    <!-- jbr [compat API 18]: declared here too so that the service above is never protected by
++         a name that no system package declares (any app could then define and take it) -->
++    <permission android:name="android.permission.SEND_RESPOND_VIA_MESSAGE"
++        android:protectionLevel="signature|system" />
++
+     <application android:name="MmsApp"
+             android:label="@string/app_label"
+             android:icon="@mipmap/ic_launcher_smsmms"
+@@ -290,6 +295,20 @@
+                     android:readPermission="android.permission.GLOBAL_SEARCH" />
+         </provider>
+ 
++        <!-- jbr [compat API 18]: quick responses sent by the Phone app -->
++        <service android:name=".ui.RespondViaMessageService"
++                 android:permission="android.permission.SEND_RESPOND_VIA_MESSAGE"
++                 android:exported="true" >
++            <intent-filter>
++                <action android:name="android.intent.action.RESPOND_VIA_MESSAGE" />
++                <category android:name="android.intent.category.DEFAULT" />
++                <data android:scheme="sms" />
++                <data android:scheme="smsto" />
++                <data android:scheme="mms" />
++                <data android:scheme="mmsto" />
++            </intent-filter>
++        </service>
++
+         <service android:name=".ui.NoConfirmationSendService"
+                  android:permission="android.permission.SEND_SMS_NO_CONFIRMATION"
+                  android:exported="true" >
+diff --git a/src/com/android/mms/transaction/SmsReceiverService.java b/src/com/android/mms/transaction/SmsReceiverService.java
+index 724e863..8f9aaab 100755
+--- a/src/com/android/mms/transaction/SmsReceiverService.java
++++ b/src/com/android/mms/transaction/SmsReceiverService.java
+@@ -44,6 +44,7 @@ import android.provider.Telephony.Sms;
+ import android.provider.Telephony.Sms.Inbox;
+ import android.provider.Telephony.Sms.Intents;
+ import android.provider.Telephony.Sms.Outbox;
++import android.telephony.PhoneNumberUtils;
+ import android.telephony.ServiceState;
+ import android.telephony.SmsManager;
+ import android.telephony.SmsMessage;
+@@ -352,6 +353,11 @@ public class SmsReceiverService extends Service {
+     private void handleSmsReceived(Intent intent, int error) {
+         SmsMessage[] msgs = Intents.getMessagesFromIntent(intent);
+         String format = intent.getStringExtra("format");
++        // jbr [compat API 24]: a blocked sender's message is not stored and not announced
++        if (isBlockedSender(msgs)) {
++            Log.i(TAG, "handleSmsReceived: dropped a message from a blocked number");
++            return;
++        }
+         Uri messageUri = insertMessage(this, msgs, error, format);
+ 
+         if (Log.isLoggable(LogTag.TRANSACTION, Log.VERBOSE) || LogTag.DEBUG_SEND) {
+@@ -370,6 +376,41 @@ public class SmsReceiverService extends Service {
+         }
+     }
+ 
++    /**
++     * jbr [compat API 24]: true only if the block list answered "blocked" within two seconds;
++     * every error or delay delivers the message.
++     */
++    private boolean isBlockedSender(SmsMessage[] msgs) {
++        try {
++            final String address = msgs[0].getOriginatingAddress();
++            if (address == null || address.length() == 0
++                    || PhoneNumberUtils.isEmergencyNumber(address)
++                    || PhoneNumberUtils.isLocalEmergencyNumber(address, this)) {
++                return false;
++            }
++            final boolean[] blocked = new boolean[1];
++            Thread lookup = new Thread("jbrBlockCheck") {
++                @Override
++                public void run() {
++                    try {
++                        android.os.Bundle result = getContentResolver().call(
++                                Uri.parse("content://com.android.blockednumber"),
++                                "is_blocked", address, null);
++                        blocked[0] = result != null && result.getBoolean("blocked");
++                    } catch (Throwable t) {
++                        Log.w(TAG, "block list lookup failed, delivering: " + t);
++                    }
++                }
++            };
++            lookup.start();
++            lookup.join(2000);
++            return !lookup.isAlive() && blocked[0];
++        } catch (Throwable t) {
++            Log.w(TAG, "block list check failed, delivering: " + t);
++            return false;
++        }
++    }
++
+     private void handleBootCompleted() {
+         // Some messages may get stuck in the outbox. At this point, they're probably irrelevant
+         // to the user, so mark them as failed and notify the user, who can then decide whether to
+diff --git a/src/com/android/mms/ui/RespondViaMessageService.java b/src/com/android/mms/ui/RespondViaMessageService.java
+new file mode 100644
+index 0000000..16420ec
+--- /dev/null
++++ b/src/com/android/mms/ui/RespondViaMessageService.java
+@@ -0,0 +1,36 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.mms.ui;
++
++import android.content.Intent;
++
++/**
++ * jbr [compat API 18]: the RESPOND_VIA_MESSAGE service of the stock app. The manifest requires
++ * SEND_RESPOND_VIA_MESSAGE; it only sends the given text, it never opens a screen.
++ */
++public class RespondViaMessageService extends NoConfirmationSendService {
++    @Override
++    protected void onHandleIntent(Intent intent) {
++        if (!"android.intent.action.RESPOND_VIA_MESSAGE".equals(intent.getAction())
++                || intent.getData() == null) {
++            return;
++        }
++        final Intent send = new Intent(SEND_NO_CONFIRM_INTENT_ACTION, intent.getData());
++        send.putExtra(Intent.EXTRA_TEXT, intent.getStringExtra(Intent.EXTRA_TEXT));
++        super.onHandleIntent(send);
++    }
++}
+-- 
+2.56.1
+

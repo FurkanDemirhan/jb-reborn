@@ -1,0 +1,1480 @@
+From 64689dd39ddb71285d5d270e8db532d0ffc6b7d1 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 06:36:40 +0300
+Subject: [PATCH] jbr [round s, AC124-AC138]: app shortcuts, vertical drawer,
+ notification dots, pin confirm screen
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I034371cd56ed01af46e10f080c8854bdf22086e9
+---
+ Android.mk                                    |   2 +-
+ AndroidManifest.xml                           |  36 +++
+ res/values/strings.xml                        |  17 ++
+ .../launcher2/AppsCustomizePagedView.java     |   5 +
+ src/com/android/launcher2/BubbleTextView.java |   2 +
+ src/com/android/launcher2/DragController.java |   4 +
+ .../launcher2/InstallShortcutReceiver.java    |   8 +-
+ src/com/android/launcher2/JbrDots.java        |  86 +++++++
+ src/com/android/launcher2/JbrDotsService.java |  39 +++
+ src/com/android/launcher2/JbrDrawer.java      | 190 ++++++++++++++
+ .../android/launcher2/JbrHomeSettings.java    |  66 +++++
+ src/com/android/launcher2/JbrPinActivity.java | 233 ++++++++++++++++++
+ src/com/android/launcher2/JbrPins.java        |  95 +++++++
+ src/com/android/launcher2/JbrShortcuts.java   | 233 ++++++++++++++++++
+ src/com/android/launcher2/Launcher.java       |  97 +++++++-
+ src/com/android/launcher2/LauncherModel.java  |   4 +
+ src/com/android/launcher2/PagedViewIcon.java  |   7 +
+ src/com/android/launcher2/Workspace.java      |  20 +-
+ 18 files changed, 1129 insertions(+), 15 deletions(-)
+ create mode 100644 src/com/android/launcher2/JbrDots.java
+ create mode 100644 src/com/android/launcher2/JbrDotsService.java
+ create mode 100644 src/com/android/launcher2/JbrDrawer.java
+ create mode 100644 src/com/android/launcher2/JbrHomeSettings.java
+ create mode 100644 src/com/android/launcher2/JbrPinActivity.java
+ create mode 100644 src/com/android/launcher2/JbrPins.java
+ create mode 100644 src/com/android/launcher2/JbrShortcuts.java
+
+diff --git a/Android.mk b/Android.mk
+index 3519541..1b49ddd 100644
+--- a/Android.mk
++++ b/Android.mk
+@@ -22,7 +22,7 @@ LOCAL_MODULE_TAGS := optional
+ LOCAL_STATIC_JAVA_LIBRARIES := android-common android-support-v13
+ 
+ LOCAL_SRC_FILES := $(call all-java-files-under, src) $(call all-renderscript-files-under, src)
+-LOCAL_SDK_VERSION := current
++# jbr: no LOCAL_SDK_VERSION, NotificationListenerService (notification dots) is @hide in this tree
+ 
+ LOCAL_PACKAGE_NAME := Launcher2
+ LOCAL_CERTIFICATE := shared
+diff --git a/AndroidManifest.xml b/AndroidManifest.xml
+index c14b63e..da5a76a 100644
+--- a/AndroidManifest.xml
++++ b/AndroidManifest.xml
+@@ -60,6 +60,8 @@
+     <uses-permission android:name="android.permission.GET_ACCOUNTS" />
+     <uses-permission android:name="com.android.launcher.permission.READ_SETTINGS" />
+     <uses-permission android:name="com.android.launcher.permission.WRITE_SETTINGS" />
++    <!-- jbr: Home settings writes the jbr_* opt-in keys -->
++    <uses-permission android:name="android.permission.WRITE_SETTINGS" />
+ 
+     <application
+         android:name="com.android.launcher2.LauncherApplication"
+@@ -99,6 +101,40 @@
+                 android:resource="@xml/wallpaper_picker_preview" />
+         </activity>
+ 
++        <!-- jbr: the launcher's opt-in switches, reached from its menu -->
++        <activity
++            android:name="com.android.launcher2.JbrHomeSettings"
++            android:label="@string/jbr_menu_home_settings"
++            android:theme="@android:style/Theme.Holo"
++            android:exported="false" />
++
++        <!-- jbr [compat API 26]: confirm screen for pin requests. Disabled until App shortcuts is turned on; not exported,
++             the system's shortcut service starts it. Its own task: the service clears it, which must not touch Home. -->
++        <activity
++            android:name="com.android.launcher2.JbrPinActivity"
++            android:label="@string/application_name"
++            android:theme="@android:style/Theme.Translucent.NoTitleBar"
++            android:taskAffinity=""
++            android:excludeFromRecents="true"
++            android:screenOrientation="nosensor"
++            android:enabled="false"
++            android:exported="false">
++            <intent-filter>
++                <action android:name="android.content.pm.action.CONFIRM_PIN_SHORTCUT" />
++                <action android:name="android.content.pm.action.CONFIRM_PIN_APPWIDGET" />
++            </intent-filter>
++        </activity>
++
++        <!-- jbr [compat API 26]: notification dots; off until the user grants notification access -->
++        <service
++            android:name="com.android.launcher2.JbrDotsService"
++            android:label="@string/application_name"
++            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
++            <intent-filter>
++                <action android:name="android.service.notification.NotificationListenerService" />
++            </intent-filter>
++        </service>
++
+         <!-- Intent received used to prepopulate the default workspace. -->
+         <receiver
+             android:name="com.android.launcher2.PreloadReceiver"
+diff --git a/res/values/strings.xml b/res/values/strings.xml
+index 0ea12c4..ade103f 100644
+--- a/res/values/strings.xml
++++ b/res/values/strings.xml
+@@ -274,4 +274,21 @@ s -->
+     <!-- Dummy string [CHAR_LIMIT=60] -->
+     <string name="custom_workspace_cling_description_2"></string>
+ 
++
++    <!-- jbr: opt-in launcher features -->
++    <string name="jbr_menu_home_settings">Home settings</string>
++    <string name="jbr_search_apps">Search apps</string>
++    <string name="jbr_shortcuts_title">App shortcuts</string>
++    <string name="jbr_shortcuts_summary">Touch and hold an app on a home screen to see its shortcuts, and confirm what apps ask to add</string>
++    <string name="jbr_pin_title">Add to Home screen?</string>
++    <string name="jbr_pin_add">Add</string>
++    <string name="jbr_pin_from">Asked by <xliff:g id="app">%1$s</xliff:g></string>
++    <string name="jbr_shortcut_unavailable">This shortcut isn\'t available</string>
++    <string name="jbr_shortcut_disabled">This shortcut is disabled</string>
++    <string name="jbr_shortcut_not_home">Make Launcher the default Home app to use this shortcut</string>
++    <string name="jbr_drawer_title">Scrolling app list</string>
++    <string name="jbr_drawer_summary">All apps scroll up and down, with a search field</string>
++    <string name="jbr_dots_title">Notification dots</string>
++    <string name="jbr_dots_summary">Mark apps that have notifications. Needs notification access</string>
++    <string name="jbr_dots_access_title">Notification access</string>
+ </resources>
+diff --git a/src/com/android/launcher2/AppsCustomizePagedView.java b/src/com/android/launcher2/AppsCustomizePagedView.java
+index 4bfeb60..796a76c 100644
+--- a/src/com/android/launcher2/AppsCustomizePagedView.java
++++ b/src/com/android/launcher2/AppsCustomizePagedView.java
+@@ -1724,6 +1724,11 @@ public class AppsCustomizePagedView extends PagedViewWithDraggableItems implemen
+         }
+     }
+ 
++    // jbr [compat API 26]: the vertical drawer shows the same list
++    ArrayList<ApplicationInfo> jbrApps() {
++        return mApps;
++    }
++
+     public void setApps(ArrayList<ApplicationInfo> list) {
+         mApps = list;
+         Collections.sort(mApps, LauncherModel.getAppNameComparator());
+diff --git a/src/com/android/launcher2/BubbleTextView.java b/src/com/android/launcher2/BubbleTextView.java
+index c5bed16..febc558 100644
+--- a/src/com/android/launcher2/BubbleTextView.java
++++ b/src/com/android/launcher2/BubbleTextView.java
+@@ -297,6 +297,7 @@ public class BubbleTextView extends TextView {
+         if (getCurrentTextColor() == getResources().getColor(android.R.color.transparent)) {
+             getPaint().clearShadowLayer();
+             super.draw(canvas);
++            JbrDots.draw(canvas, this);   // jbr [compat API 26]
+             return;
+         }
+ 
+@@ -310,6 +311,7 @@ public class BubbleTextView extends TextView {
+         getPaint().setShadowLayer(SHADOW_SMALL_RADIUS, 0.0f, 0.0f, SHADOW_SMALL_COLOUR);
+         super.draw(canvas);
+         canvas.restore();
++        JbrDots.draw(canvas, this);   // jbr [compat API 26]
+     }
+ 
+     @Override
+diff --git a/src/com/android/launcher2/DragController.java b/src/com/android/launcher2/DragController.java
+index 4c42953..78b821b 100644
+--- a/src/com/android/launcher2/DragController.java
++++ b/src/com/android/launcher2/DragController.java
+@@ -509,6 +509,10 @@ public class DragController {
+         // After a scroll, the touch point will still be in the scroll region.
+         // Rather than scrolling immediately, require a bit of twiddling to scroll again
+         final int slop = ViewConfiguration.get(mLauncher).getScaledWindowTouchSlop();
++        // jbr [compat API 25]: a real drag closes the shortcut popup
++        if (Math.abs(x - mMotionDownX) > slop || Math.abs(y - mMotionDownY) > slop) {
++            mLauncher.jbrDismissShortcuts();
++        }
+         mDistanceSinceScroll +=
+             Math.sqrt(Math.pow(mLastTouch[0] - x, 2) + Math.pow(mLastTouch[1] - y, 2));
+         mLastTouch[0] = x;
+diff --git a/src/com/android/launcher2/InstallShortcutReceiver.java b/src/com/android/launcher2/InstallShortcutReceiver.java
+index 20a1966..e572478 100644
+--- a/src/com/android/launcher2/InstallShortcutReceiver.java
++++ b/src/com/android/launcher2/InstallShortcutReceiver.java
+@@ -163,7 +163,7 @@ public class InstallShortcutReceiver extends BroadcastReceiver {
+             String name, Intent intent, final int screen, boolean shortcutExists,
+             final SharedPreferences sharedPrefs, int[] result) {
+         int[] tmpCoordinates = new int[2];
+-        if (findEmptyCell(context, items, tmpCoordinates, screen)) {
++        if (findEmptyCell(context, items, tmpCoordinates, screen, 1, 1)) {
+             if (intent != null) {
+                 if (intent.getAction() == null) {
+                     intent.setAction(Intent.ACTION_VIEW);
+@@ -221,8 +221,8 @@ public class InstallShortcutReceiver extends BroadcastReceiver {
+         return false;
+     }
+ 
+-    private static boolean findEmptyCell(Context context, ArrayList<ItemInfo> items, int[] xy,
+-            int screen) {
++    static boolean findEmptyCell(Context context, ArrayList<ItemInfo> items, int[] xy,
++            int screen, int spanWide, int spanHigh) {   // jbr [compat API 26]: also for pin requests
+         final int xCount = LauncherModel.getCellCountX();
+         final int yCount = LauncherModel.getCellCountY();
+         boolean[][] occupied = new boolean[xCount][yCount];
+@@ -246,6 +246,6 @@ public class InstallShortcutReceiver extends BroadcastReceiver {
+             }
+         }
+ 
+-        return CellLayout.findVacantCell(xy, 1, 1, xCount, yCount, occupied);
++        return CellLayout.findVacantCell(xy, spanWide, spanHigh, xCount, yCount, occupied);
+     }
+ }
+diff --git a/src/com/android/launcher2/JbrDots.java b/src/com/android/launcher2/JbrDots.java
+new file mode 100644
+index 0000000..fae5933
+--- /dev/null
++++ b/src/com/android/launcher2/JbrDots.java
+@@ -0,0 +1,86 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package com.android.launcher2;
++
++import android.app.Notification;
++import android.content.ComponentName;
++import android.content.Intent;
++import android.graphics.Canvas;
++import android.graphics.Paint;
++import android.provider.Settings;
++import android.service.notification.StatusBarNotification;
++import android.view.View;
++import android.view.ViewGroup;
++import android.widget.TextView;
++
++import com.android.launcher.R;
++
++import java.util.HashSet;
++
++/** jbr [compat API 26]: notification dots on app icons. Main thread only (activity, listener and drawing all run there). */
++final class JbrDots {
++    private static final HashSet<String> sPackages = new HashSet<String>();
++    private static final Paint sPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
++    private static Launcher sLauncher;   // only between onResume and onPause
++
++    static void resume(Launcher launcher) {
++        sLauncher = launcher;
++        refresh();
++    }
++
++    static void pause() {
++        sLauncher = null;
++    }
++
++    static void refresh() {
++        Launcher launcher = sLauncher;
++        if (launcher == null) return;
++        HashSet<String> now = new HashSet<String>();
++        JbrDotsService service = JbrDotsService.sInstance;
++        if (service != null && Settings.System.getInt(launcher.getContentResolver(), "jbr_notification_dots", 0) == 1) {
++            for (StatusBarNotification n : service.getActiveNotifications()) {
++                int ongoing = Notification.FLAG_ONGOING_EVENT | Notification.FLAG_FOREGROUND_SERVICE;
++                if ((n.getNotification().flags & ongoing) == 0) now.add(n.getPackageName());
++            }
++        }
++        if (now.equals(sPackages)) return;
++        sPackages.clear();
++        sPackages.addAll(now);
++        invalidateIcons(launcher.getWindow().getDecorView());
++    }
++
++    private static void invalidateIcons(View v) {
++        if (v instanceof BubbleTextView || v instanceof PagedViewIcon) {
++            v.invalidate();
++        } else if (v instanceof ViewGroup) {
++            ViewGroup group = (ViewGroup) v;
++            for (int i = 0; i < group.getChildCount(); i++) invalidateIcons(group.getChildAt(i));
++        }
++    }
++
++    /** Called from onDraw/draw of the icon views: the dot sits on the top right corner of the icon above the label. */
++    static void draw(Canvas canvas, TextView view) {
++        if (sPackages.isEmpty()) return;
++        Object tag = view.getTag();
++        ComponentName component = null;
++        if (tag instanceof ApplicationInfo) {
++            component = ((ApplicationInfo) tag).componentName;
++        } else if (tag instanceof ShortcutInfo) {
++            Intent intent = ((ShortcutInfo) tag).intent;
++            if (Intent.ACTION_MAIN.equals(intent.getAction())) component = intent.getComponent();
++        }
++        if (component == null || !sPackages.contains(component.getPackageName())) return;
++        float radius = 5 * view.getResources().getDisplayMetrics().density;
++        int iconSize = view.getResources().getDimensionPixelSize(R.dimen.app_icon_size);
++        float x = view.getScrollX() + view.getPaddingLeft()
++                + (view.getWidth() - view.getPaddingLeft() - view.getPaddingRight() + iconSize) / 2f - radius;
++        float y = view.getScrollY() + view.getPaddingTop() + radius;
++        sPaint.setColor(view.getResources().getColor(android.R.color.holo_blue_light));
++        canvas.drawCircle(x, y, radius, sPaint);
++    }
++}
+diff --git a/src/com/android/launcher2/JbrDotsService.java b/src/com/android/launcher2/JbrDotsService.java
+new file mode 100644
+index 0000000..b1360f8
+--- /dev/null
++++ b/src/com/android/launcher2/JbrDotsService.java
+@@ -0,0 +1,39 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package com.android.launcher2;
++
++import android.service.notification.NotificationListenerService;
++import android.service.notification.StatusBarNotification;
++
++/** jbr [compat API 26]: bound by the system only after the user ticks Home under Settings > Notification access. */
++public class JbrDotsService extends NotificationListenerService {
++    static JbrDotsService sInstance;
++
++    @Override
++    public void onListenerConnected() {
++        sInstance = this;
++        JbrDots.refresh();
++    }
++
++    @Override
++    public void onNotificationPosted(StatusBarNotification n) {
++        JbrDots.refresh();
++    }
++
++    @Override
++    public void onNotificationRemoved(StatusBarNotification n) {
++        JbrDots.refresh();
++    }
++
++    @Override
++    public void onDestroy() {
++        sInstance = null;
++        JbrDots.refresh();
++        super.onDestroy();
++    }
++}
+diff --git a/src/com/android/launcher2/JbrDrawer.java b/src/com/android/launcher2/JbrDrawer.java
+new file mode 100644
+index 0000000..da5e4ba
+--- /dev/null
++++ b/src/com/android/launcher2/JbrDrawer.java
+@@ -0,0 +1,190 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package com.android.launcher2;
++
++import android.content.Context;
++import android.text.Editable;
++import android.text.TextWatcher;
++import android.view.KeyEvent;
++import android.view.LayoutInflater;
++import android.view.View;
++import android.view.ViewGroup;
++import android.view.inputmethod.EditorInfo;
++import android.view.inputmethod.InputMethodManager;
++import android.widget.AbsListView;
++import android.widget.BaseAdapter;
++import android.widget.Button;
++import android.widget.EditText;
++import android.widget.GridView;
++import android.widget.LinearLayout;
++import android.widget.TextView;
++
++import com.android.launcher.R;
++
++import java.util.ArrayList;
++
++/**
++ * jbr [compat API 26]: opt-in app drawer that scrolls vertically and has a search field. It lies over the workspace in the
++ * DragLayer and shows the ApplicationInfo list of the stock drawer (same icon bitmaps, no second cache).
++ * shortcut: the keyboard covers the lower rows until the list is scrolled (scrolling hides it).
++ */
++final class JbrDrawer extends LinearLayout implements DragSource, View.OnClickListener, View.OnLongClickListener {
++    private final Launcher mLauncher;
++    private final ArrayList<ApplicationInfo> mShown = new ArrayList<ApplicationInfo>();
++    private final EditText mSearch;
++    private final GridView mGrid;
++    private final BaseAdapter mAdapter;
++
++    JbrDrawer(Launcher launcher) {
++        super(launcher);
++        mLauncher = launcher;
++        setOrientation(VERTICAL);
++        setBackgroundColor(0xff000000);
++        setClickable(true);   // nothing falls through to the workspace underneath
++        setFocusableInTouchMode(true);   // keeps the search field from opening the keyboard by itself
++        float density = getResources().getDisplayMetrics().density;
++
++        LinearLayout header = new LinearLayout(launcher);
++        mSearch = new EditText(launcher);
++        mSearch.setSingleLine(true);
++        mSearch.setHint(R.string.jbr_search_apps);
++        mSearch.setImeOptions(EditorInfo.IME_ACTION_SEARCH | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
++        mSearch.addTextChangedListener(new TextWatcher() {
++            public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
++            public void onTextChanged(CharSequence s, int start, int before, int count) { }
++            public void afterTextChanged(Editable s) {
++                refresh();
++            }
++        });
++        mSearch.setOnEditorActionListener(new TextView.OnEditorActionListener() {
++            public boolean onEditorAction(TextView v, int actionId, KeyEvent event) {
++                if (event != null && event.getAction() != KeyEvent.ACTION_DOWN) return true;
++                if (!mShown.isEmpty()) {
++                    mLauncher.startActivitySafely(null, mShown.get(0).intent, mShown.get(0));
++                }
++                return true;
++            }
++        });
++        header.addView(mSearch, new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1));
++        Button widgets = new Button(launcher, null, android.R.attr.borderlessButtonStyle);
++        widgets.setText(R.string.widgets_tab_label);
++        widgets.setOnClickListener(new OnClickListener() {
++            public void onClick(View v) {
++                close();
++                mLauncher.jbrShowWidgets();
++            }
++        });
++        header.addView(widgets);
++        addView(header);
++
++        mAdapter = new BaseAdapter() {
++            public int getCount() {
++                return mShown.size();
++            }
++            public Object getItem(int position) {
++                return mShown.get(position);
++            }
++            public long getItemId(int position) {
++                return position;
++            }
++            public View getView(int position, View convertView, ViewGroup parent) {
++                PagedViewIcon icon = (PagedViewIcon) convertView;
++                if (icon == null) {
++                    icon = (PagedViewIcon) LayoutInflater.from(mLauncher)
++                            .inflate(R.layout.apps_customize_application, parent, false);
++                    icon.setOnClickListener(JbrDrawer.this);
++                    icon.setOnLongClickListener(JbrDrawer.this);
++                }
++                icon.applyFromApplicationInfo(mShown.get(position), false, null);
++                return icon;
++            }
++        };
++        mGrid = new GridView(launcher);
++        mGrid.setNumColumns(GridView.AUTO_FIT);
++        mGrid.setColumnWidth(getResources().getDimensionPixelSize(R.dimen.app_icon_size) + (int) (24 * density));
++        mGrid.setVerticalSpacing((int) (16 * density));
++        mGrid.setPadding(0, (int) (8 * density), 0, (int) (8 * density));
++        mGrid.setClipToPadding(false);
++        mGrid.setAdapter(mAdapter);
++        mGrid.setOnScrollListener(new AbsListView.OnScrollListener() {
++            public void onScrollStateChanged(AbsListView view, int scrollState) {
++                if (scrollState == SCROLL_STATE_TOUCH_SCROLL) hideKeyboard();
++            }
++            public void onScroll(AbsListView view, int first, int visible, int total) { }
++        });
++        addView(mGrid, new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1));
++        setVisibility(GONE);
++    }
++
++    boolean isOpen() {
++        return getVisibility() == VISIBLE;
++    }
++
++    void open() {
++        mSearch.setText("");   // refreshes the list
++        mGrid.setSelection(0);
++        setVisibility(VISIBLE);
++        mLauncher.jbrShowHome(false);
++        requestFocus();
++    }
++
++    void close() {
++        if (!isOpen()) return;
++        hideKeyboard();
++        setVisibility(GONE);
++        mLauncher.jbrShowHome(true);
++    }
++
++    void refresh() {
++        String query = mSearch.getText().toString().trim();
++        mShown.clear();
++        for (ApplicationInfo app : mLauncher.jbrApps()) {
++            if (matches(app.title.toString(), query)) mShown.add(app);
++        }
++        mAdapter.notifyDataSetChanged();
++    }
++
++    /** Case-insensitive "contains" that does not depend on the locale's I rules. */
++    static boolean matches(String title, String query) {
++        for (int i = 0; i <= title.length() - query.length(); i++) {
++            if (title.regionMatches(true, i, query, 0, query.length())) return true;
++        }
++        return false;
++    }
++
++    private void hideKeyboard() {
++        InputMethodManager imm = (InputMethodManager) mLauncher.getSystemService(Context.INPUT_METHOD_SERVICE);
++        imm.hideSoftInputFromWindow(getWindowToken(), 0);
++    }
++
++    public void onClick(View v) {
++        ApplicationInfo app = (ApplicationInfo) v.getTag();
++        hideKeyboard();
++        mLauncher.startActivitySafely(v, app.intent, app);
++    }
++
++    public boolean onLongClick(View v) {
++        if (!v.isInTouchMode() || !mLauncher.isDraggingEnabled() || mLauncher.isWorkspaceLocked()) return false;
++        // same drag as from the stock drawer; Workspace creates the shortcut when it is dropped
++        mLauncher.getWorkspace().onDragStartedWithItem(v);
++        mLauncher.getWorkspace().beginDragShared(v, this);
++        close();
++        return true;
++    }
++
++    public boolean supportsFlingToDelete() {
++        return false;
++    }
++
++    public void onFlingToDeleteCompleted() {
++    }
++
++    public void onDropCompleted(View target, DropTarget.DragObject d, boolean isFlingToDelete, boolean success) {
++        if (!success && target instanceof Workspace) mLauncher.showOutOfSpaceMessage(false);
++    }
++}
+diff --git a/src/com/android/launcher2/JbrHomeSettings.java b/src/com/android/launcher2/JbrHomeSettings.java
+new file mode 100644
+index 0000000..1181059
+--- /dev/null
++++ b/src/com/android/launcher2/JbrHomeSettings.java
+@@ -0,0 +1,66 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package com.android.launcher2;
++
++import android.content.ActivityNotFoundException;
++import android.content.Intent;
++import android.os.Bundle;
++import android.preference.CheckBoxPreference;
++import android.preference.Preference;
++import android.preference.PreferenceActivity;
++import android.preference.PreferenceScreen;
++import android.provider.Settings;
++
++import com.android.launcher.R;
++
++/** jbr: the launcher's opt-in switches (menu > Home settings). All off by default. */
++public class JbrHomeSettings extends PreferenceActivity {
++    @Override
++    protected void onCreate(Bundle savedInstanceState) {
++        super.onCreate(savedInstanceState);
++        PreferenceScreen screen = getPreferenceManager().createPreferenceScreen(this);
++        toggle(screen, "jbr_launcher_shortcuts", R.string.jbr_shortcuts_title, R.string.jbr_shortcuts_summary);
++        toggle(screen, "jbr_launcher_vertical_drawer", R.string.jbr_drawer_title, R.string.jbr_drawer_summary);
++        toggle(screen, "jbr_notification_dots", R.string.jbr_dots_title, R.string.jbr_dots_summary);
++        Preference access = new Preference(this);
++        access.setTitle(R.string.jbr_dots_access_title);
++        access.setIntent(new Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS"));
++        screen.addPreference(access);
++        setPreferenceScreen(screen);
++    }
++
++    private void toggle(PreferenceScreen screen, final String key, int title, int summary) {
++        CheckBoxPreference box = new CheckBoxPreference(this);
++        box.setPersistent(false);
++        box.setTitle(title);
++        box.setSummary(summary);
++        box.setChecked(Settings.System.getInt(getContentResolver(), key, 0) == 1);
++        box.setOnPreferenceChangeListener(new Preference.OnPreferenceChangeListener() {
++            public boolean onPreferenceChange(Preference preference, Object value) {
++                boolean on = (Boolean) value;
++                Settings.System.putInt(getContentResolver(), key, on ? 1 : 0);
++                if ("jbr_launcher_shortcuts".equals(key)) JbrPins.syncConfirmScreen(JbrHomeSettings.this);
++                if (on && "jbr_notification_dots".equals(key)) askForAccess();
++                return true;
++            }
++        });
++        screen.addPreference(box);
++    }
++
++    /** Dots need notification access, which only the user can give, on the system's own screen. */
++    private void askForAccess() {
++        String enabled = Settings.Secure.getString(getContentResolver(), "enabled_notification_listeners");
++        String self = new android.content.ComponentName(this, JbrDotsService.class).flattenToString();
++        if (enabled != null && (":" + enabled + ":").contains(":" + self + ":")) return;
++        try {
++            startActivity(new Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS"));
++        } catch (ActivityNotFoundException e) {
++            android.util.Log.w("JbrHomeSettings", "no notification access screen", e);
++        }
++    }
++}
+diff --git a/src/com/android/launcher2/JbrPinActivity.java b/src/com/android/launcher2/JbrPinActivity.java
+new file mode 100644
+index 0000000..1800c82
+--- /dev/null
++++ b/src/com/android/launcher2/JbrPinActivity.java
+@@ -0,0 +1,233 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package com.android.launcher2;
++
++import android.app.Activity;
++import android.app.AlertDialog;
++import android.appwidget.AppWidgetHost;
++import android.appwidget.AppWidgetManager;
++import android.appwidget.AppWidgetProviderInfo;
++import android.content.DialogInterface;
++import android.content.pm.LauncherApps;
++import android.content.pm.PackageManager;
++import android.graphics.drawable.Drawable;
++import android.os.Bundle;
++import android.text.TextUtils;
++import android.util.Log;
++import android.view.Gravity;
++import android.widget.TextView;
++import android.widget.Toast;
++
++import com.android.launcher.R;
++
++import java.util.ArrayList;
++
++/**
++ * jbr [compat API 26]: asks before an app's shortcut or widget is put on the home screen. Not exported: only the shortcut
++ * service (system) starts it. The request is accepted only by the tap on Add, and that tap is refused while another
++ * window covers the button.
++ */
++public class JbrPinActivity extends Activity {
++    private static final String TAG = "JbrPinActivity";
++
++    private LauncherApps.PinItemRequest mRequest;
++    private AlertDialog mDialog;
++    private AppWidgetProviderInfo mWidget;     // null for a shortcut
++    private CharSequence mLabel;
++    private Drawable mIcon;
++
++    @Override
++    protected void onCreate(Bundle savedInstanceState) {
++        super.onCreate(savedInstanceState);
++        final String publisher;
++        try {
++            final LauncherApps apps = (LauncherApps) getSystemService("launcherapps");
++            mRequest = apps.getPinItemRequest(getIntent());
++            if (mRequest == null || !mRequest.isValid()) {
++                finish();
++                return;
++            }
++            final PackageManager pm = getPackageManager();
++            if (mRequest.getRequestType() == LauncherApps.PinItemRequest.REQUEST_TYPE_APPWIDGET) {
++                mWidget = mRequest.getAppWidgetProviderInfo(this);
++                if (mWidget == null) {
++                    finish();
++                    return;
++                }
++                publisher = mWidget.provider.getPackageName();
++                mLabel = mWidget.label;
++                mIcon = pm.getDrawable(publisher, mWidget.previewImage != 0 ? mWidget.previewImage : mWidget.icon, null);
++            } else {
++                final android.content.pm.ShortcutInfo shortcut = mRequest.getShortcutInfo();
++                publisher = shortcut.getPackage();
++                mLabel = shortcut.getShortLabel() != null ? shortcut.getShortLabel() : shortcut.getId();
++                mIcon = apps.getShortcutIconDrawable(shortcut, 0);
++            }
++            if (mIcon == null) {
++                mIcon = pm.getApplicationIcon(publisher);
++            }
++            show(pm.getApplicationLabel(pm.getApplicationInfo(publisher, 0)));
++        } catch (PackageManager.NameNotFoundException e) {
++            finish();
++        } catch (RuntimeException e) {   // the request's content is another app's
++            Log.w(TAG, "Bad pin request", e);
++            finish();
++        }
++    }
++
++    private void show(CharSequence app) {
++        final AlertDialog.Builder builder = new AlertDialog.Builder(this, AlertDialog.THEME_HOLO_DARK);
++        final TextView content = new TextView(builder.getContext());
++        final int padding = (int) (16 * getResources().getDisplayMetrics().density);
++        content.setPadding(padding, padding, padding, padding);
++        content.setGravity(Gravity.CENTER);
++        // the label is the other app's: kept short, and apart from the line that says who is asking
++        content.setMaxLines(3);
++        content.setEllipsize(TextUtils.TruncateAt.END);
++        content.setText(mLabel);
++        // large previews are scaled to a few icons' size
++        final int max = 4 * padding;
++        final int w = Math.max(1, mIcon.getIntrinsicWidth());
++        final int h = Math.max(1, mIcon.getIntrinsicHeight());
++        final float scale = Math.min(1f, (float) max / Math.max(w, h));
++        mIcon.setBounds(0, 0, (int) (w * scale), (int) (h * scale));
++        content.setCompoundDrawables(null, mIcon, null, null);
++        content.setCompoundDrawablePadding(padding / 2);
++
++        mDialog = builder.setTitle(R.string.jbr_pin_title)
++                .setMessage(getString(R.string.jbr_pin_from, app))
++                .setView(content)
++                .setPositiveButton(R.string.jbr_pin_add, new DialogInterface.OnClickListener() {
++                    public void onClick(DialogInterface dialog, int which) {
++                        add();
++                    }
++                })
++                .setNegativeButton(android.R.string.cancel, null)
++                .create();
++        mDialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
++            public void onDismiss(DialogInterface dialog) {
++                finish();
++            }
++        });
++        mDialog.show();
++        mDialog.getButton(AlertDialog.BUTTON_POSITIVE).setFilterTouchesWhenObscured(true);
++    }
++
++    @Override
++    protected void onDestroy() {
++        if (mDialog != null) {
++            mDialog.setOnDismissListener(null);
++            mDialog.dismiss();
++        }
++        super.onDestroy();
++    }
++
++    private void add() {
++        try {
++            if (LauncherModel.getCellCountX() <= 0 || LauncherModel.getCellCountY() <= 0) {
++                // the process was started for this screen and the home screen has not been built yet
++                LauncherModel.updateWorkspaceLayoutCells(getResources().getInteger(R.integer.cell_count_x),
++                        getResources().getInteger(R.integer.cell_count_y));
++            }
++            if (mWidget == null) {
++                addShortcut();
++            } else {
++                addWidget();
++            }
++        } catch (RuntimeException e) {
++            Log.w(TAG, "Cannot add", e);
++            fail(R.string.jbr_shortcut_unavailable);
++        }
++    }
++
++    private void addShortcut() {
++        final int[] cell = new int[2];
++        final int screen = findScreen(cell, 1, 1);
++        if (screen < 0) {
++            fail(R.string.completely_out_of_space);
++            return;
++        }
++        if (!mRequest.accept()) {
++            fail(R.string.jbr_shortcut_unavailable);
++            return;
++        }
++        final android.content.pm.ShortcutInfo shortcut = mRequest.getShortcutInfo();
++        final ShortcutInfo item = new ShortcutInfo();
++        item.title = mLabel.toString();
++        item.intent = JbrPins.intent(shortcut.getPackage(), shortcut.getId());
++        item.customIcon = true;
++        item.setIcon(Utilities.createIconBitmap(mIcon, this));
++        LauncherModel.addItemToDatabase(this, item, LauncherSettings.Favorites.CONTAINER_DESKTOP, screen,
++                cell[0], cell[1], true);
++    }
++
++    // as on Android 10, a pinned widget's configuration screen is not opened: the asking app knows what it wants
++    private void addWidget() {
++        int[] span = clamp(Launcher.getSpanForWidget(this, mWidget));
++        final int[] minSpan = clamp(Launcher.getMinSpanForWidget(this, mWidget));
++        final int[] cell = new int[2];
++        int screen = findScreen(cell, span[0], span[1]);
++        if (screen < 0) {
++            span = new int[] { Math.min(span[0], minSpan[0]), Math.min(span[1], minSpan[1]) };
++            screen = findScreen(cell, span[0], span[1]);
++        }
++        if (screen < 0) {
++            fail(R.string.completely_out_of_space);
++            return;
++        }
++        final AppWidgetHost host = new AppWidgetHost(this, Launcher.APPWIDGET_HOST_ID);
++        final int id = host.allocateAppWidgetId();
++        boolean added = false;
++        try {
++            if (AppWidgetManager.getInstance(this).bindAppWidgetIdIfAllowed(id, mWidget.provider)) {
++                final Bundle options = new Bundle();
++                options.putInt(AppWidgetManager.EXTRA_APPWIDGET_ID, id);
++                if (mRequest.accept(options)) {
++                    final LauncherAppWidgetInfo item = new LauncherAppWidgetInfo(id, mWidget.provider);
++                    item.spanX = span[0];
++                    item.spanY = span[1];
++                    item.minSpanX = minSpan[0];
++                    item.minSpanY = minSpan[1];
++                    LauncherModel.addItemToDatabase(this, item, LauncherSettings.Favorites.CONTAINER_DESKTOP, screen,
++                            cell[0], cell[1], true);
++                    added = true;
++                }
++            }
++        } finally {
++            if (!added) {
++                host.deleteAppWidgetId(id);
++            }
++        }
++        if (!added) {
++            fail(R.string.jbr_shortcut_unavailable);
++        }
++    }
++
++    private static int[] clamp(int[] span) {
++        return new int[] { Math.max(1, Math.min(span[0], LauncherModel.getCellCountX())),
++                Math.max(1, Math.min(span[1], LauncherModel.getCellCountY())) };
++    }
++
++    /** The default home screen first, then its neighbours, as INSTALL_SHORTCUT does; -1 when all are full. */
++    private int findScreen(int[] cell, int spanX, int spanY) {
++        final ArrayList<ItemInfo> items = LauncherModel.getItemsInLocalCoordinates(this);
++        final int start = Launcher.DEFAULT_SCREEN;
++        for (int i = 0; i < (2 * Launcher.SCREEN_COUNT) + 1; ++i) {
++            final int screen = start + (int) ((i / 2f) + 0.5f) * ((i % 2 == 1) ? 1 : -1);
++            if (0 <= screen && screen < Launcher.SCREEN_COUNT
++                    && InstallShortcutReceiver.findEmptyCell(this, items, cell, screen, spanX, spanY)) {
++                return screen;
++            }
++        }
++        return -1;
++    }
++
++    private void fail(int message) {
++        Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
++    }
++}
+diff --git a/src/com/android/launcher2/JbrPins.java b/src/com/android/launcher2/JbrPins.java
+new file mode 100644
+index 0000000..965e8f9
+--- /dev/null
++++ b/src/com/android/launcher2/JbrPins.java
+@@ -0,0 +1,95 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package com.android.launcher2;
++
++import android.content.ComponentName;
++import android.content.Context;
++import android.content.Intent;
++import android.content.pm.LauncherApps;
++import android.content.pm.PackageManager;
++import android.os.Bundle;
++import android.os.Process;
++import android.provider.Settings;
++import android.util.Log;
++import android.widget.Toast;
++
++import com.android.launcher.R;
++
++import java.util.Collections;
++import java.util.List;
++
++/**
++ * jbr [compat API 26]: pinned app shortcuts on the home screen. The item is an ordinary shortcut row whose intent only names
++ * the publisher and the shortcut id, so an older launcher can still read the database (a tap there says it isn't installed).
++ * A tap asks the shortcut service, which starts what it has stored.
++ * shortcut: removing the icon does not unpin in the service; call pinShortcuts if apps get confused by stale pins.
++ */
++final class JbrPins {
++    private static final String TAG = "JbrPins";
++    private static final String ACTION = "com.android.launcher.action.JBR_PINNED_SHORTCUT";
++    private static final String EXTRA_ID = "jbr_shortcut_id";
++
++    static Intent intent(String packageName, String id) {
++        return new Intent(ACTION).setPackage(packageName).putExtra(EXTRA_ID, id);
++    }
++
++    static boolean isPin(Intent intent) {
++        return intent != null && ACTION.equals(intent.getAction());
++    }
++
++    /** The publisher of a pinned item, null for any other intent. */
++    static String packageOf(Intent intent) {
++        return isPin(intent) ? intent.getPackage() : null;
++    }
++
++    /**
++     * Starts a pinned item. Only a shortcut the service knows as pinned is started: home screen rows can also be written by
++     * other apps.
++     */
++    static boolean start(Context context, Intent intent, Bundle options) {
++        final String packageName = intent.getPackage();
++        final String id = intent.getStringExtra(EXTRA_ID);
++        CharSequence problem = context.getText(R.string.jbr_shortcut_unavailable);
++        try {
++            final LauncherApps apps = (LauncherApps) context.getSystemService("launcherapps");
++            if (!apps.hasShortcutHostPermission()) {
++                problem = context.getText(R.string.jbr_shortcut_not_home);
++            } else if (packageName != null && id != null) {
++                final List<android.content.pm.ShortcutInfo> found = apps.getShortcuts(new LauncherApps.ShortcutQuery()
++                        .setPackage(packageName).setShortcutIds(Collections.singletonList(id))
++                        .setQueryFlags(LauncherApps.ShortcutQuery.FLAG_MATCH_PINNED), Process.myUserHandle());
++                if (!found.isEmpty()) {
++                    if (found.get(0).isEnabled()) {
++                        apps.startShortcut(packageName, id, intent.getSourceBounds(), options, Process.myUserHandle());
++                        return true;
++                    }
++                    final CharSequence message = found.get(0).getDisabledMessage();
++                    problem = message != null ? message : context.getText(R.string.jbr_shortcut_disabled);
++                }
++            }
++        } catch (RuntimeException e) {   // not started: ActivityNotFoundException, SecurityException
++            Log.w(TAG, "Cannot start shortcut " + id + " of " + packageName, e);
++        }
++        Toast.makeText(context, problem, Toast.LENGTH_SHORT).show();
++        return false;
++    }
++
++    /**
++     * The confirm screen exists for apps only while App shortcuts is on; while it is off, pin requests go the old
++     * INSTALL_SHORTCUT way and widget pinning reports unsupported, as before.
++     */
++    static void syncConfirmScreen(Context context) {
++        final PackageManager pm = context.getPackageManager();
++        final ComponentName screen = new ComponentName(context, JbrPinActivity.class);
++        final int wanted = Settings.System.getInt(context.getContentResolver(), "jbr_launcher_shortcuts", 0) == 1
++                ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED : PackageManager.COMPONENT_ENABLED_STATE_DEFAULT;
++        if (pm.getComponentEnabledSetting(screen) != wanted) {
++            pm.setComponentEnabledSetting(screen, wanted, PackageManager.DONT_KILL_APP);
++        }
++    }
++}
+diff --git a/src/com/android/launcher2/JbrShortcuts.java b/src/com/android/launcher2/JbrShortcuts.java
+new file mode 100644
+index 0000000..cf2f352
+--- /dev/null
++++ b/src/com/android/launcher2/JbrShortcuts.java
+@@ -0,0 +1,233 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package com.android.launcher2;
++
++import android.content.ComponentName;
++import android.content.Context;
++import android.content.Intent;
++import android.content.pm.ActivityInfo;
++import android.content.pm.LauncherApps;
++import android.content.pm.PackageManager;
++import android.content.pm.ResolveInfo;
++import android.content.res.Resources;
++import android.content.res.XmlResourceParser;
++import android.graphics.Rect;
++import android.graphics.drawable.Drawable;
++import android.os.AsyncTask;
++import android.os.Process;
++import android.util.AttributeSet;
++import android.util.Log;
++import android.util.Xml;
++import android.view.View;
++import android.view.ViewGroup;
++import android.widget.AdapterView;
++import android.widget.ArrayAdapter;
++import android.widget.ListPopupWindow;
++import android.widget.TextView;
++
++import org.xmlpull.v1.XmlPullParser;
++
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.Comparator;
++import java.util.List;
++
++/**
++ * jbr [compat API 25]: app shortcuts in a popup on long press. As the default home app: manifest, dynamic and pinned ones
++ * from the shortcut service. Otherwise only what the manifest ("android.app.shortcuts") lets any app start.
++ */
++final class JbrShortcuts {
++    private static final String TAG = "JbrShortcuts";
++    private static final String ANDROID_NS = "http://schemas.android.com/apk/res/android";
++    private static final int MAX = 5;
++
++    private static final class Entry {
++        CharSequence label;
++        Drawable icon;
++        Intent intent;                            // from the manifest
++        android.content.pm.ShortcutInfo info;     // or from the service
++
++        @Override
++        public String toString() {
++            return label.toString();
++        }
++    }
++
++    /** Returns the popup at once; it is shown when its entries are read, if the launcher still wants it then. */
++    static ListPopupWindow show(final Launcher launcher, final View anchor, final ComponentName activity) {
++        final ListPopupWindow popup = new ListPopupWindow(launcher);
++        new AsyncTask<Void, Void, ArrayList<Entry>>() {
++            @Override
++            protected ArrayList<Entry> doInBackground(Void... none) {
++                ArrayList<Entry> entries = query(launcher, activity);
++                return entries != null ? entries : load(launcher, activity);
++            }
++
++            @Override
++            protected void onPostExecute(ArrayList<Entry> entries) {
++                // the anchor itself is invisible while its icon is being held, so look at its parent
++                if (!entries.isEmpty() && launcher.jbrWantsShortcuts(popup) && anchor.getWindowToken() != null
++                        && anchor.getParent() instanceof View && ((View) anchor.getParent()).isShown()) {
++                    present(launcher, popup, anchor, entries);
++                }
++            }
++        }.executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR);
++        return popup;
++    }
++
++    private static void present(final Launcher launcher, final ListPopupWindow popup, final View anchor,
++            final ArrayList<Entry> entries) {
++        final float density = launcher.getResources().getDisplayMetrics().density;
++        final int iconSize = (int) (32 * density);
++        ArrayAdapter<Entry> adapter = new ArrayAdapter<Entry>(launcher,
++                android.R.layout.simple_dropdown_item_1line, entries) {
++            @Override
++            public View getView(int position, View convertView, ViewGroup parent) {
++                TextView v = (TextView) super.getView(position, convertView, parent);
++                Drawable icon = getItem(position).icon;
++                if (icon != null) icon.setBounds(0, 0, iconSize, iconSize);
++                v.setCompoundDrawables(icon, null, null, null);
++                v.setCompoundDrawablePadding(iconSize / 4);
++                return v;
++            }
++        };
++        popup.setAdapter(adapter);
++        popup.setAnchorView(anchor);
++        popup.setContentWidth((int) (220 * density));
++        popup.setModal(false);   // the finger that long pressed must keep driving the drag
++        popup.setOnItemClickListener(new AdapterView.OnItemClickListener() {
++            public void onItemClick(AdapterView<?> parent, View view, int position, long id) {
++                popup.dismiss();
++                final Entry entry = entries.get(position);
++                if (entry.info == null) {
++                    launcher.startActivitySafely(null, entry.intent, "shortcut");
++                } else {
++                    start(launcher, anchor, entry.info);
++                }
++            }
++        });
++        popup.show();
++    }
++
++    private static void start(Launcher launcher, View anchor, android.content.pm.ShortcutInfo info) {
++        final int[] at = new int[2];
++        anchor.getLocationOnScreen(at);
++        try {
++            ((LauncherApps) launcher.getSystemService("launcherapps")).startShortcut(info,
++                    new Rect(at[0], at[1], at[0] + anchor.getWidth(), at[1] + anchor.getHeight()), null);
++        } catch (RuntimeException e) {   // gone or disabled meanwhile, or no longer the default home app
++            Log.w(TAG, "start " + info.getId(), e);
++            android.widget.Toast.makeText(launcher, com.android.launcher.R.string.jbr_shortcut_unavailable,
++                    android.widget.Toast.LENGTH_SHORT).show();
++        }
++    }
++
++    /** The service's shortcuts of this activity, or null when this launcher may not ask for them. */
++    private static ArrayList<Entry> query(Context context, ComponentName activity) {
++        try {
++            final LauncherApps apps = (LauncherApps) context.getSystemService("launcherapps");
++            if (!apps.hasShortcutHostPermission()) return null;
++            final List<android.content.pm.ShortcutInfo> found = apps.getShortcuts(new LauncherApps.ShortcutQuery()
++                    .setPackage(activity.getPackageName()).setActivity(activity)
++                    .setQueryFlags(LauncherApps.ShortcutQuery.FLAG_MATCH_MANIFEST
++                            | LauncherApps.ShortcutQuery.FLAG_MATCH_DYNAMIC
++                            | LauncherApps.ShortcutQuery.FLAG_MATCH_PINNED), Process.myUserHandle());
++            // declared ones first, then published, then pinned only; the service has sorted each by rank
++            Collections.sort(found, new Comparator<android.content.pm.ShortcutInfo>() {
++                public int compare(android.content.pm.ShortcutInfo a, android.content.pm.ShortcutInfo b) {
++                    return order(a) - order(b);
++                }
++            });
++            final ArrayList<Entry> out = new ArrayList<Entry>();
++            for (android.content.pm.ShortcutInfo info : found) {
++                if (out.size() >= MAX) break;
++                if (!info.isEnabled()) continue;
++                final Entry entry = new Entry();
++                entry.info = info;
++                entry.label = info.getShortLabel() != null ? info.getShortLabel() : info.getId();
++                entry.icon = apps.getShortcutIconDrawable(info, 0);
++                out.add(entry);
++            }
++            return out;
++        } catch (RuntimeException e) {   // another app's data: fall back to its manifest
++            Log.w(TAG, "shortcuts of " + activity, e);
++            return null;
++        }
++    }
++
++    private static int order(android.content.pm.ShortcutInfo info) {
++        return info.isDeclaredInManifest() ? 0 : info.isDynamic() ? 1 : 2;
++    }
++
++    private static ArrayList<Entry> load(Context context, ComponentName activity) {
++        ArrayList<Entry> out = new ArrayList<Entry>();
++        PackageManager pm = context.getPackageManager();
++        XmlResourceParser parser = null;
++        try {
++            ActivityInfo info = pm.getActivityInfo(activity, PackageManager.GET_META_DATA);
++            parser = info.loadXmlMetaData(pm, "android.app.shortcuts");
++            if (parser == null) return out;
++            Resources res = pm.getResourcesForApplication(info.applicationInfo);
++            AttributeSet attrs = Xml.asAttributeSet(parser);
++            Entry entry = null;
++            int type;
++            while (out.size() < MAX && (type = parser.next()) != XmlPullParser.END_DOCUMENT) {
++                if (type == XmlPullParser.START_TAG && "shortcut".equals(parser.getName())) {
++                    entry = null;
++                    int label = attrs.getAttributeResourceValue(ANDROID_NS, "shortcutShortLabel", 0);
++                    if (label != 0 && attrs.getAttributeBooleanValue(ANDROID_NS, "enabled", true)) {
++                        entry = new Entry();
++                        entry.label = res.getText(label);
++                        entry.icon = loadIcon(res, attrs.getAttributeResourceValue(ANDROID_NS, "icon", 0));
++                    }
++                } else if (type == XmlPullParser.START_TAG && "intent".equals(parser.getName())
++                        && entry != null) {
++                    entry.intent = Intent.parseIntent(res, parser, attrs);   // the last one is the target
++                } else if (type == XmlPullParser.END_TAG && "shortcut".equals(parser.getName())) {
++                    if (entry != null && mayStart(pm, activity.getPackageName(), entry.intent)) {
++                        out.add(entry);
++                    }
++                    entry = null;
++                }
++            }
++        } catch (Exception e) {   // another app's XML and resources: any failure means no shortcuts
++            Log.w(TAG, "shortcuts of " + activity, e);
++        } finally {
++            if (parser != null) parser.close();
++        }
++        return out;
++    }
++
++    private static Drawable loadIcon(Resources res, int id) {
++        if (id == 0) return null;
++        try {
++            return res.getDrawable(id);
++        } catch (Exception e) {
++            return null;   // an icon format this system cannot draw: label only
++        }
++    }
++
++    /**
++     * The launcher starts the intent as itself (CALL_PHONE and so on), so only exported activities whose permission the
++     * publishing app holds are offered. Pins the component that was checked.
++     */
++    private static boolean mayStart(PackageManager pm, String publisher, Intent intent) {
++        if (intent == null || intent.getAction() == null) return false;
++        ResolveInfo ri = pm.resolveActivity(intent, 0);
++        if (ri == null || ri.activityInfo == null) return false;
++        ActivityInfo a = ri.activityInfo;
++        if (!a.exported || (a.permission != null
++                && pm.checkPermission(a.permission, publisher) != PackageManager.PERMISSION_GRANTED)) {
++            return false;
++        }
++        intent.setComponent(new ComponentName(a.packageName, a.name));
++        intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK
++                | Intent.FLAG_ACTIVITY_TASK_ON_HOME);
++        return true;
++    }
++}
+diff --git a/src/com/android/launcher2/Launcher.java b/src/com/android/launcher2/Launcher.java
+index a4ed91f..5ec25d1 100644
+--- a/src/com/android/launcher2/Launcher.java
++++ b/src/com/android/launcher2/Launcher.java
+@@ -90,7 +90,9 @@ import android.view.animation.AccelerateInterpolator;
+ import android.view.animation.DecelerateInterpolator;
+ import android.view.inputmethod.InputMethodManager;
+ import android.widget.Advanceable;
++import android.widget.FrameLayout;
+ import android.widget.ImageView;
++import android.widget.ListPopupWindow;
+ import android.widget.TextView;
+ import android.widget.Toast;
+ 
+@@ -131,6 +133,9 @@ public final class Launcher extends Activity
+     private static final int MENU_MANAGE_APPS = MENU_WALLPAPER_SETTINGS + 1;
+     private static final int MENU_SYSTEM_SETTINGS = MENU_MANAGE_APPS + 1;
+     private static final int MENU_HELP = MENU_SYSTEM_SETTINGS + 1;
++    private static final int MENU_JBR_HOME = MENU_HELP + 1;   // jbr
++    private ListPopupWindow mJbrShortcuts;   // jbr [compat API 25]: shortcut popup while open
++    private JbrDrawer mJbrDrawer;   // jbr [compat API 26]: vertical app drawer, created on first use
+ 
+     private static final int REQUEST_CREATE_SHORTCUT = 1;
+     private static final int REQUEST_CREATE_APPWIDGET = 5;
+@@ -353,6 +358,7 @@ public final class Launcher extends Activity
+         }
+ 
+         super.onCreate(savedInstanceState);
++        JbrPins.syncConfirmScreen(this);   // jbr [compat API 26]
+         LauncherApplication app = ((LauncherApplication)getApplication());
+         mSharedPrefs = getSharedPreferences(LauncherApplication.getSharedPreferencesKey(),
+                 Context.MODE_PRIVATE);
+@@ -760,10 +766,13 @@ public final class Launcher extends Activity
+         // Again, as with the above scenario, it's possible that one or more of the global icons
+         // were updated in the wrong orientation.
+         updateGlobalIcons();
++        JbrDots.resume(this);   // jbr [compat API 26]: notification dots
+     }
+ 
+     @Override
+     protected void onPause() {
++        JbrDots.pause();   // jbr [compat API 26]
++        jbrDismissShortcuts();   // jbr [compat API 25]
+         // NOTE: We want all transitions from launcher to act as if the wallpaper were enabled
+         // to be consistent.  So re-enable the flag here, and we will re-disable it as necessary
+         // when Launcher resumes and we are still in AllApps.
+@@ -1403,8 +1412,10 @@ public final class Launcher extends Activity
+                     Folder openFolder = mWorkspace.getOpenFolder();
+                     // In all these cases, only animate if we're already on home
+                     mWorkspace.exitWidgetResizeMode();
++                    jbrDismissShortcuts();   // jbr [compat API 25]
++                    boolean drawerWasOpen = jbrCloseDrawer();   // jbr [compat API 26]: Home closes the drawer
+                     if (alreadyOnHome && mState == State.WORKSPACE && !mWorkspace.isTouchActive() &&
+-                            openFolder == null) {
++                            openFolder == null && !drawerWasOpen) {
+                         mWorkspace.moveToDefaultScreen(true);
+                     }
+ 
+@@ -1640,6 +1651,9 @@ public final class Launcher extends Activity
+             .setIcon(android.R.drawable.ic_menu_preferences)
+             .setIntent(settings)
+             .setAlphabeticShortcut('P');
++        menu.add(0, MENU_JBR_HOME, 0, R.string.jbr_menu_home_settings)   // jbr
++            .setIcon(android.R.drawable.ic_menu_view)
++            .setIntent(new Intent(this, JbrHomeSettings.class));
+         if (!helpUrl.isEmpty()) {
+             menu.add(0, MENU_HELP, 0, R.string.menu_help)
+                 .setIcon(android.R.drawable.ic_menu_help)
+@@ -1894,6 +1908,7 @@ public final class Launcher extends Activity
+ 
+     @Override
+     public void onBackPressed() {
++        if (jbrDismissShortcuts() || jbrCloseDrawer()) return;   // jbr
+         if (isAllAppsVisible()) {
+             showWorkspace(true);
+         } else if (mWorkspace.getOpenFolder() != null) {
+@@ -2015,9 +2030,79 @@ public final class Launcher extends Activity
+      * @param v The view that was clicked.
+      */
+     public void onClickAllAppsButton(View v) {
++        // jbr [compat API 26]: opt-in vertical drawer instead of the paged one
++        if (Settings.System.getInt(getContentResolver(), "jbr_launcher_vertical_drawer", 0) == 1) {
++            jbrOpenDrawer();
++            return;
++        }
+         showAllApps(true);
+     }
+ 
++    // jbr [compat API 26]: vertical drawer
++    private void jbrOpenDrawer() {
++        if (mState != State.WORKSPACE) return;
++        closeFolder();
++        if (mJbrDrawer == null) {
++            mJbrDrawer = new JbrDrawer(this);
++            mDragLayer.addView(mJbrDrawer, new FrameLayout.LayoutParams(
++                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
++        }
++        mJbrDrawer.bringToFront();
++        mJbrDrawer.open();
++    }
++
++    private boolean jbrCloseDrawer() {
++        if (mJbrDrawer == null || !mJbrDrawer.isOpen()) return false;
++        mJbrDrawer.close();
++        return true;
++    }
++
++    /** Hidden while the drawer covers them, so focus and TalkBack stay inside the drawer. */
++    void jbrShowHome(boolean show) {
++        int visibility = show ? View.VISIBLE : View.INVISIBLE;
++        mWorkspace.setVisibility(visibility);
++        if (mHotseat != null) mHotseat.setVisibility(visibility);
++        if (mSearchDropTargetBar != null) mSearchDropTargetBar.setVisibility(visibility);
++    }
++
++    private void jbrRefreshDrawer() {
++        if (mJbrDrawer != null && mJbrDrawer.isOpen()) mJbrDrawer.refresh();
++    }
++
++    ArrayList<ApplicationInfo> jbrApps() {
++        return mAppsCustomizeContent.jbrApps();
++    }
++
++    /** The vertical drawer has no widget page: open the stock one. */
++    void jbrShowWidgets() {
++        showAllApps(false);
++        mAppsCustomizeTabHost.setCurrentTabByTag(
++                mAppsCustomizeTabHost.getTabTagForContentType(AppsCustomizePagedView.ContentType.Widgets));
++    }
++
++    // jbr [compat API 25]: app shortcuts, shown beside the drag that the long press already started
++    private void jbrShowShortcuts(View v) {
++        if (Settings.System.getInt(getContentResolver(), "jbr_launcher_shortcuts", 0) != 1) return;
++        if (!(v.getTag() instanceof ShortcutInfo)) return;
++        Intent intent = ((ShortcutInfo) v.getTag()).intent;
++        if (!Intent.ACTION_MAIN.equals(intent.getAction()) || intent.getComponent() == null) return;
++        jbrDismissShortcuts();
++        mJbrShortcuts = JbrShortcuts.show(this, v, intent.getComponent());
++    }
++
++    /** False once a drag, back, pause or another long press has dropped this popup while it was loading. */
++    boolean jbrWantsShortcuts(ListPopupWindow popup) {
++        return mJbrShortcuts == popup && !mPaused && !isAllAppsVisible();
++    }
++
++    boolean jbrDismissShortcuts() {
++        if (mJbrShortcuts == null) return false;
++        boolean showing = mJbrShortcuts.isShowing();
++        mJbrShortcuts.dismiss();
++        mJbrShortcuts = null;
++        return showing;
++    }
++
+     public void onTouchDownAllAppsButton(View v) {
+         // Provide the same haptic feedback that the system offers for virtual keys.
+         v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+@@ -2057,6 +2142,11 @@ public final class Launcher extends Activity
+     }
+ 
+     boolean startActivity(View v, Intent intent, Object tag) {
++        // jbr [compat API 26]: a pinned shortcut is started by the shortcut service, never as an intent of ours
++        if (JbrPins.isPin(intent)) {
++            return JbrPins.start(this, intent, v == null ? null : ActivityOptions.makeScaleUpAnimation(v, 0, 0,
++                    v.getMeasuredWidth(), v.getMeasuredHeight()).toBundle());
++        }
+         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+ 
+         try {
+@@ -2324,6 +2414,7 @@ public final class Launcher extends Activity
+                 if (!(itemUnderLongClick instanceof Folder)) {
+                     // User long pressed on an item
+                     mWorkspace.startDrag(longClickCellInfo);
++                    jbrShowShortcuts(itemUnderLongClick);   // jbr [compat API 25]
+                 }
+             }
+         }
+@@ -3564,6 +3655,7 @@ public final class Launcher extends Activity
+             public void run() {
+                 if (mAppsCustomizeContent != null) {
+                     mAppsCustomizeContent.setApps(apps);
++                    jbrRefreshDrawer();   // jbr
+                 }
+             }
+         };
+@@ -3596,6 +3688,7 @@ public final class Launcher extends Activity
+ 
+         if (mAppsCustomizeContent != null) {
+             mAppsCustomizeContent.addApps(apps);
++            jbrRefreshDrawer();   // jbr
+         }
+     }
+ 
+@@ -3612,6 +3705,7 @@ public final class Launcher extends Activity
+ 
+         if (mAppsCustomizeContent != null) {
+             mAppsCustomizeContent.updateApps(apps);
++            jbrRefreshDrawer();   // jbr
+         }
+     }
+ 
+@@ -3627,6 +3721,7 @@ public final class Launcher extends Activity
+ 
+         if (mAppsCustomizeContent != null) {
+             mAppsCustomizeContent.removeApps(packageNames);
++            jbrRefreshDrawer();   // jbr
+         }
+ 
+         // Notify the drag controller
+diff --git a/src/com/android/launcher2/LauncherModel.java b/src/com/android/launcher2/LauncherModel.java
+index ccf8328..8dcf259 100644
+--- a/src/com/android/launcher2/LauncherModel.java
++++ b/src/com/android/launcher2/LauncherModel.java
+@@ -2348,6 +2348,10 @@ public class LauncherModel extends BroadcastReceiver {
+             Log.e(TAG, "Can't construct ShorcutInfo with null intent");
+             return null;
+         }
++        // jbr [compat API 26]: pinned items come from the confirm screen only, not from another app's intent
++        if (JbrPins.isPin(intent)) {
++            return null;
++        }
+ 
+         Bitmap icon = null;
+         boolean customIcon = false;
+diff --git a/src/com/android/launcher2/PagedViewIcon.java b/src/com/android/launcher2/PagedViewIcon.java
+index d2aa31f..74f4103 100644
+--- a/src/com/android/launcher2/PagedViewIcon.java
++++ b/src/com/android/launcher2/PagedViewIcon.java
+@@ -61,6 +61,13 @@ public class PagedViewIcon extends TextView {
+         setTag(info);
+     }
+ 
++    // jbr [compat API 26]: notification dot
++    @Override
++    protected void onDraw(android.graphics.Canvas canvas) {
++        super.onDraw(canvas);
++        JbrDots.draw(canvas, this);
++    }
++
+     public void lockDrawableState() {
+         mLockDrawableState = true;
+     }
+diff --git a/src/com/android/launcher2/Workspace.java b/src/com/android/launcher2/Workspace.java
+index 2c44aca..206bd91 100644
+--- a/src/com/android/launcher2/Workspace.java
++++ b/src/com/android/launcher2/Workspace.java
+@@ -3655,12 +3655,13 @@ public class Workspace extends SmoothPagedView
+                             final ShortcutInfo info = (ShortcutInfo) tag;
+                             final Intent intent = info.intent;
+                             final ComponentName name = intent.getComponent();
++                            // jbr [compat API 26]: a pinned shortcut names only its package
++                            final String owner = name != null ? name.getPackageName()
++                                    : JbrPins.packageOf(intent);
+ 
+-                            if (name != null) {
+-                                if (packageNames.contains(name.getPackageName())) {
+-                                    LauncherModel.deleteItemFromDatabase(mLauncher, info);
+-                                    childrenToRemove.add(view);
+-                                }
++                            if (owner != null && packageNames.contains(owner)) {
++                                LauncherModel.deleteItemFromDatabase(mLauncher, info);
++                                childrenToRemove.add(view);
+                             }
+                         } else if (tag instanceof FolderInfo) {
+                             final FolderInfo info = (FolderInfo) tag;
+@@ -3673,11 +3674,12 @@ public class Workspace extends SmoothPagedView
+                                 final ShortcutInfo appInfo = contents.get(k);
+                                 final Intent intent = appInfo.intent;
+                                 final ComponentName name = intent.getComponent();
++                                // jbr [compat API 26]: a pinned shortcut names only its package
++                                final String owner = name != null ? name.getPackageName()
++                                        : JbrPins.packageOf(intent);
+ 
+-                                if (name != null) {
+-                                    if (packageNames.contains(name.getPackageName())) {
+-                                        appsToRemoveFromFolder.add(appInfo);
+-                                    }
++                                if (owner != null && packageNames.contains(owner)) {
++                                    appsToRemoveFromFolder.add(appInfo);
+                                 }
+                             }
+                             for (ShortcutInfo item: appsToRemoveFromFolder) {
+-- 
+2.56.1
+

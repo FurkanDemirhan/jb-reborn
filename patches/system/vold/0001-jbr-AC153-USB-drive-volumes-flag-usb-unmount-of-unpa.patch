@@ -1,0 +1,96 @@
+From b66ec54c577e602d1520bd7bfefbf4d9cbfb4988 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 14:32:41 +0300
+Subject: [PATCH] jbr [AC153]: USB drive volumes (flag usb), unmount of
+ unpartitioned disks
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ibbae3900313fc891fcafc74a9dc993d35c5a303f
+---
+ DirectVolume.cpp | 7 ++++++-
+ Volume.cpp       | 8 ++++++--
+ cryptfs.h        | 1 +
+ main.cpp         | 4 ++++
+ 4 files changed, 17 insertions(+), 3 deletions(-)
+
+diff --git a/DirectVolume.cpp b/DirectVolume.cpp
+index 2a24376..a3b5f89 100644
+--- a/DirectVolume.cpp
++++ b/DirectVolume.cpp
+@@ -284,6 +284,11 @@ void DirectVolume::handleDiskRemoved(const char *devpath, NetlinkEvent *evt) {
+         mVm->unshareVolume(getLabel(), "ums");
+     }
+ 
++    // jbr: without a partition table there is no partition event, the disk itself is mounted
++    if (!mDiskNumParts) {
++        handlePartitionRemoved(devpath, evt);
++    }
++
+     SLOGD("Volume %s %s disk %d:%d removed\n", getLabel(), getMountpoint(), major, minor);
+     snprintf(msg, sizeof(msg), "Volume %s %s disk removed (%d:%d)",
+              getLabel(), getMountpoint(), major, minor);
+@@ -366,7 +371,7 @@ int DirectVolume::getDeviceNodes(dev_t *devs, int max) {
+                 break;
+             devs[i] = MKDEV(mDiskMajor, mPartMinors[i]);
+         }
+-        return mDiskNumParts;
++        return i;  // jbr: not mDiskNumParts, the caller reads this many of its max entries
+     }
+     devs[0] = MKDEV(mDiskMajor, mPartMinors[mPartIdx -1]);
+     return 1;
+diff --git a/Volume.cpp b/Volume.cpp
+index 0be2e81..32922b0 100644
+--- a/Volume.cpp
++++ b/Volume.cpp
+@@ -417,7 +417,8 @@ int Volume::mountVol() {
+         errno = 0;
+         int gid;
+ 
+-        if (primaryStorage) {
++        // jbr: USB drives too, so that WRITE_EXTERNAL_STORAGE is enough to write them
++        if (primaryStorage || (flags & VOL_USB)) {
+             // Special case the primary SD card.
+             // For this we grant write access to the SDCARD_RW group.
+             gid = AID_SDCARD_RW;
+@@ -433,7 +434,10 @@ int Volume::mountVol() {
+ 
+         SLOGI("Device %s, target %s mounted @ /mnt/secure/staging", devicePath, getMountpoint());
+ 
+-        protectFromAutorunStupidity();
++        // jbr: a USB drive belongs to other computers too, do not delete files from it
++        if (!(flags & VOL_USB)) {
++            protectFromAutorunStupidity();
++        }
+ 
+         // only create android_secure on primary storage
+         if (primaryStorage && createBindMounts()) {
+diff --git a/cryptfs.h b/cryptfs.h
+index 1c1bc1a..ce1f80a 100644
+--- a/cryptfs.h
++++ b/cryptfs.h
+@@ -69,6 +69,7 @@ struct volume_info {
+ };
+ #define VOL_NONREMOVABLE 0x1
+ #define VOL_ENCRYPTABLE  0x2
++#define VOL_USB          0x4
+ 
+ #ifdef __cplusplus
+ extern "C" {
+diff --git a/main.cpp b/main.cpp
+index 5924fe4..44349fb 100644
+--- a/main.cpp
++++ b/main.cpp
+@@ -155,6 +155,10 @@ static int parse_mount_flags(char *mount_flags)
+         flags |= VOL_NONREMOVABLE;
+     }
+ 
++    if (strcasestr(mount_flags, "usb")) {
++        flags |= VOL_USB;
++    }
++
+     return flags;
+ }
+ 
+-- 
+2.56.1
+

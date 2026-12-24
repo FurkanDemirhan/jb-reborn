@@ -12,8 +12,10 @@ ap.add_argument("--log", default=os.path.join(R, "artifacts/logs/session.log"))
 ap.add_argument("--settle", type=int, default=6, help="seconds to wait after each command")
 a = ap.parse_args()
 port = 5600 + os.getpid() % 300
-env = dict(os.environ, QEMU_EXTRA="-vnc none -monitor tcp:127.0.0.1:%d,server,nowait" % port)
-p = subprocess.Popen([os.path.join(R, "scripts/qemu-run"), "headless"], env=env, stdin=subprocess.PIPE,
+env = dict(os.environ, QEMU_EXTRA="-vnc none -monitor tcp:127.0.0.1:%d,server,nowait " % port + os.environ.get("QEMU_EXTRA", ""))
+# QEMU_RUN=scripts/qemu64-run boots QEMU_IMAGES on the arm64 kernel instead (no screenshots there)
+run = [env["QEMU_RUN"], env["QEMU_IMAGES"]] if env.get("QEMU_RUN") else [os.path.join(R, "scripts/qemu-run"), "headless"]
+p = subprocess.Popen(run, env=env, stdin=subprocess.PIPE,
                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 out = []
 def pump():

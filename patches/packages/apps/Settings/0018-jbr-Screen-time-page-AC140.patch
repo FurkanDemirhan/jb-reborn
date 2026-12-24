@@ -1,0 +1,232 @@
+From 188460dddcf2a1e184c544aa6f8ecc7327c7c803 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 09:09:09 +0300
+Subject: [PATCH] jbr: Screen time page (AC140)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I2593102261dd24771676c2edd352fbf345ce054d
+---
+ AndroidManifest.xml                         |   4 +
+ src/com/android/settings/JbrScreenTime.java | 178 ++++++++++++++++++++
+ src/com/android/settings/JbrSettings.java   |   5 +
+ 3 files changed, 187 insertions(+)
+ create mode 100644 src/com/android/settings/JbrScreenTime.java
+
+diff --git a/AndroidManifest.xml b/AndroidManifest.xml
+index 9c0cab8..1c5755c 100644
+--- a/AndroidManifest.xml
++++ b/AndroidManifest.xml
+@@ -1583,6 +1583,10 @@
+         <activity android:name="JbrMemoryUsage" android:label="@string/jbr_memory_usage_title"
+             android:theme="@android:style/Theme.Holo" />
+ 
++        <!-- jbr [compat API 28]: screen time (opened from JB-Reborn only, not exported) -->
++        <activity android:name="JbrScreenTime" android:label="Screen time"
++            android:theme="@android:style/Theme.Holo" />
++
+         <!-- jbr [r12]: confirm device credential for apps (API 21) -->
+         <activity android:name="JbrConfirmCredential" android:label="Confirm your screen lock"
+             android:theme="@android:style/Theme.Translucent.NoTitleBar"
+diff --git a/src/com/android/settings/JbrScreenTime.java b/src/com/android/settings/JbrScreenTime.java
+new file mode 100644
+index 0000000..344ebf0
+--- /dev/null
++++ b/src/com/android/settings/JbrScreenTime.java
+@@ -0,0 +1,178 @@
++package com.android.settings;
++
++import android.app.ActionBar;
++import android.app.FragmentTransaction;
++import android.app.ListActivity;
++import android.app.usage.UsageStats;
++import android.app.usage.UsageStatsManager;
++import android.content.Context;
++import android.content.Intent;
++import android.content.pm.PackageManager;
++import android.net.Uri;
++import android.os.AsyncTask;
++import android.os.Bundle;
++import android.provider.Settings;
++import android.view.View;
++import android.view.ViewGroup;
++import android.widget.ArrayAdapter;
++import android.widget.LinearLayout;
++import android.widget.ListView;
++import android.widget.ProgressBar;
++import android.widget.TextView;
++
++import java.util.ArrayList;
++import java.util.Calendar;
++import java.util.Collections;
++import java.util.Comparator;
++import java.util.List;
++
++/**
++ * jbr [compat API 28]: time in the foreground per app, today or over the last 7 days, longest first. Read once when the
++ * screen is shown or the tab changes; no timers. Settings holds PACKAGE_USAGE_STATS as a system app.
++ */
++public class JbrScreenTime extends ListActivity implements ActionBar.TabListener {
++    private static final String KEY_TAB = "tab";
++
++    private static final class App {
++        String packageName;
++        CharSequence label;
++        long time;
++    }
++
++    private final List<App> mApps = new ArrayList<App>();
++    private ArrayAdapter<App> mAdapter;
++    private TextView mHeader;
++    private long mMax = 1;
++    private int mDays = 1;
++    private int mLoad;   // only the newest load may fill the list
++
++    @Override
++    public void onCreate(Bundle savedInstanceState) {
++        super.onCreate(savedInstanceState);
++        mHeader = (TextView) getLayoutInflater().inflate(android.R.layout.simple_list_item_1, getListView(), false);
++        getListView().addHeaderView(mHeader, null, false);
++        mAdapter = new ArrayAdapter<App>(this, 0, mApps) {
++            @Override
++            public View getView(int position, View convertView, ViewGroup parent) {
++                LinearLayout row = (LinearLayout) (convertView != null ? convertView : newRow());
++                App app = getItem(position);
++                ((TextView) row.getChildAt(0)).setText(app.label);
++                ((TextView) row.getChildAt(1)).setText(duration(app.time));
++                ((ProgressBar) row.getChildAt(2)).setProgress((int) (app.time * 1000 / mMax));
++                return row;
++            }
++        };
++        setListAdapter(mAdapter);
++
++        final int selected = savedInstanceState == null ? 0 : savedInstanceState.getInt(KEY_TAB);
++        final ActionBar bar = getActionBar();
++        bar.setNavigationMode(ActionBar.NAVIGATION_MODE_TABS);
++        bar.addTab(bar.newTab().setText("Today").setTag(1).setTabListener(this), selected == 0);
++        bar.addTab(bar.newTab().setText("Last 7 days").setTag(7).setTabListener(this), selected == 1);
++    }
++
++    private View newRow() {
++        final int pad = (int) (12 * getResources().getDisplayMetrics().density);
++        LinearLayout row = new LinearLayout(this);
++        row.setOrientation(LinearLayout.VERTICAL);
++        row.setPadding(pad, pad / 2, pad, pad / 2);
++        TextView name = new TextView(this);
++        name.setTextAppearance(this, android.R.style.TextAppearance_Holo_Medium);
++        row.addView(name);
++        TextView time = new TextView(this);
++        time.setTextAppearance(this, android.R.style.TextAppearance_Holo_Small);
++        row.addView(time);
++        ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
++        bar.setMax(1000);
++        row.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
++                ViewGroup.LayoutParams.WRAP_CONTENT));
++        return row;
++    }
++
++    private static String duration(long millis) {
++        final long minutes = millis / 60000;
++        if (minutes == 0) return "Less than 1 min";
++        return minutes < 60 ? minutes + " min" : (minutes / 60) + " h " + (minutes % 60) + " min";
++    }
++
++    @Override
++    public void onResume() {
++        super.onResume();
++        load();
++    }
++
++    @Override
++    protected void onSaveInstanceState(Bundle out) {
++        super.onSaveInstanceState(out);
++        out.putInt(KEY_TAB, getActionBar().getSelectedNavigationIndex());
++    }
++
++    public void onTabSelected(ActionBar.Tab tab, FragmentTransaction ft) {
++        mDays = (Integer) tab.getTag();
++        load();
++    }
++
++    public void onTabUnselected(ActionBar.Tab tab, FragmentTransaction ft) {
++    }
++
++    public void onTabReselected(ActionBar.Tab tab, FragmentTransaction ft) {
++    }
++
++    private void load() {
++        final int load = ++mLoad;
++        final Calendar start = Calendar.getInstance();
++        start.set(Calendar.HOUR_OF_DAY, 0);
++        start.set(Calendar.MINUTE, 0);
++        start.set(Calendar.SECOND, 0);
++        start.set(Calendar.MILLISECOND, 0);
++        start.add(Calendar.DAY_OF_MONTH, 1 - mDays);
++        final long begin = start.getTimeInMillis();
++        final UsageStatsManager usage = (UsageStatsManager) getSystemService(Context.USAGE_STATS_SERVICE);
++        final PackageManager pm = getPackageManager();
++        mHeader.setText("Loading\u2026");
++        mApps.clear();
++        mAdapter.notifyDataSetChanged();
++        new AsyncTask<Void, Void, List<App>>() {
++            @Override
++            protected List<App> doInBackground(Void... params) {
++                List<App> apps = new ArrayList<App>();
++                for (UsageStats stats : usage.queryAndAggregateUsageStats(begin, System.currentTimeMillis()).values()) {
++                    if (stats.getTotalTimeInForeground() <= 0) continue;
++                    App app = new App();
++                    app.packageName = stats.getPackageName();
++                    app.time = stats.getTotalTimeInForeground();
++                    try {
++                        app.label = pm.getApplicationInfo(app.packageName, 0).loadLabel(pm);
++                    } catch (PackageManager.NameNotFoundException e) {
++                        app.label = app.packageName;   // uninstalled for this user
++                    }
++                    apps.add(app);
++                }
++                Collections.sort(apps, new Comparator<App>() {
++                    public int compare(App a, App b) {
++                        return a.time < b.time ? 1 : a.time > b.time ? -1 : 0;
++                    }
++                });
++                return apps;
++            }
++
++            @Override
++            protected void onPostExecute(List<App> apps) {
++                if (load != mLoad) return;
++                long total = 0;
++                for (App app : apps) total += app.time;
++                mHeader.setText(apps.isEmpty() ? "No app use recorded yet" : "Total: " + duration(total));
++                mMax = apps.isEmpty() ? 1 : apps.get(0).time;
++                mApps.clear();
++                mApps.addAll(apps);
++                mAdapter.notifyDataSetChanged();
++            }
++        }.execute();
++    }
++
++    @Override
++    protected void onListItemClick(ListView list, View v, int position, long id) {
++        startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
++                Uri.fromParts("package", mApps.get(position - 1).packageName, null)));   // position 0 is the header
++    }
++}
+diff --git a/src/com/android/settings/JbrSettings.java b/src/com/android/settings/JbrSettings.java
+index e8d51df..97f21c4 100644
+--- a/src/com/android/settings/JbrSettings.java
++++ b/src/com/android/settings/JbrSettings.java
+@@ -225,6 +225,11 @@ public class JbrSettings extends PreferenceFragment implements Preference.OnPref
+                 JbrAppControl.ACTION_PERMISSIONS));
+         privacy.addPreference(appControl("Usage access", "Apps that may see which apps you use and for how long.",
+                 "android.settings.USAGE_ACCESS_SETTINGS"));
++        Preference screenTime = new Preference(getActivity());   // jbr [compat API 28]
++        screenTime.setTitle("Screen time");
++        screenTime.setSummary("Time spent in each app today and over the last 7 days.");
++        screenTime.setIntent(new android.content.Intent().setClass(getActivity(), JbrScreenTime.class));
++        privacy.addPreference(screenTime);
+ 
+         PreferenceCategory compat = new PreferenceCategory(getActivity());   // jbr [C108]
+         compat.setTitle("Compatibility");
+-- 
+2.56.1
+

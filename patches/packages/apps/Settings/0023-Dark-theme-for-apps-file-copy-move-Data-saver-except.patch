@@ -1,0 +1,221 @@
+From 0ce89362653a00fe3b1f07f7ce814bf6148e37c1 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 24 Dec 2026 10:09:08 +0300
+Subject: [PATCH] Dark theme for apps, file copy/move, Data saver exceptions,
+ lock screen notification gestures, status bar icon chooser, per-app SMS
+ sending (AC174)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I14bb91b47830b7d56bb4695f4e958550fc4052fe
+---
+ src/com/android/settings/JbrAppControl.java   | 49 +++++++++++++++----
+ src/com/android/settings/JbrFeaturePrefs.java | 49 +++++++++++++++++++
+ 2 files changed, 88 insertions(+), 10 deletions(-)
+
+diff --git a/src/com/android/settings/JbrAppControl.java b/src/com/android/settings/JbrAppControl.java
+index 979dabc..11c12f4 100644
+--- a/src/com/android/settings/JbrAppControl.java
++++ b/src/com/android/settings/JbrAppControl.java
+@@ -8,8 +8,10 @@ import android.content.DialogInterface;
+ import android.content.pm.ApplicationInfo;
+ import android.content.pm.PackageInfo;
+ import android.content.pm.PackageManager;
++import android.net.NetworkPolicyManager;
+ import android.os.Bundle;
+ import android.os.SystemProperties;
++import android.os.UserHandle;
+ import android.provider.Settings;
+ import android.view.View;
+ import android.view.ViewGroup;
+@@ -38,14 +40,16 @@ public class JbrAppControl extends ListActivity {
+     private static final String ACTION_EXEMPT_REQUEST = "android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS";
+     private static final String ACTION_USAGE = "android.settings.USAGE_ACCESS_SETTINGS";
+     static final String ACTION_GLES3 = "com.android.settings.JBR_GLES3";   // no intent filter: only from JB-Reborn settings
++    static final String ACTION_DATA_SAVER = "com.android.settings.JBR_DATA_SAVER";   // same: only from JB-Reborn
+     private static final String GLES3 = "persist.sys.jbr.gles3";   // read by libEGL (eglApi.cpp) and ActivityManagerService
+     private static final String WHITELIST = "jbr_doze_whitelist";
+     private static final String USAGE_ACCESS = "jbr_usage_access";   // Settings.Secure, read by UsageStatsService
+ 
+     private static final String[] GROUPS = { JbrAppPerms.LOCATION, JbrAppPerms.CAMERA, JbrAppPerms.MICROPHONE,
+-            JbrAppPerms.CONTACTS, JbrAppPerms.CALL_LOG, JbrAppPerms.CALENDAR, JbrAppPerms.SMS };
++            JbrAppPerms.CONTACTS, JbrAppPerms.CALL_LOG, JbrAppPerms.CALENDAR, JbrAppPerms.SMS,
++            JbrAppPerms.SMS_SEND };
+     private static final String[] LABELS = { "Location", "Camera", "Microphone", "Contacts", "Call log", "Calendar",
+-            "Text messages (read)" };
++            "Text messages (read)", "Text messages (send)" };
+     private static final String[][] PERMISSIONS = {
+             { "android.permission.ACCESS_FINE_LOCATION", "android.permission.ACCESS_COARSE_LOCATION" },
+             { "android.permission.CAMERA" },
+@@ -53,11 +57,13 @@ public class JbrAppControl extends ListActivity {
+             { "android.permission.READ_CONTACTS", "android.permission.WRITE_CONTACTS" },
+             { "android.permission.READ_CALL_LOG", "android.permission.WRITE_CALL_LOG" },
+             { "android.permission.READ_CALENDAR", "android.permission.WRITE_CALENDAR" },
+-            { "android.permission.READ_SMS", "android.permission.WRITE_SMS" } };
++            { "android.permission.READ_SMS", "android.permission.WRITE_SMS" },
++            { "android.permission.SEND_SMS" } };
+ 
+     private static class App {
+         String packageName;
+         String label;
++        int uid;
+         List<Integer> groups = new ArrayList<Integer>();
+     }
+ 
+@@ -65,6 +71,7 @@ public class JbrAppControl extends ListActivity {
+     private boolean mPermissions;
+     private boolean mUsage;
+     private boolean mGles3;
++    private boolean mDataSaver;   // jbr [compat API 24]: apps Data saver leaves alone
+ 
+     @Override
+     public void onCreate(Bundle savedInstanceState) {
+@@ -77,9 +84,10 @@ public class JbrAppControl extends ListActivity {
+         }
+         mUsage = ACTION_USAGE.equals(action);
+         mGles3 = ACTION_GLES3.equals(action);
+-        mPermissions = !mUsage && !mGles3 && !ACTION_EXEMPT_LIST.equals(action);
++        mDataSaver = ACTION_DATA_SAVER.equals(action);
++        mPermissions = !mUsage && !mGles3 && !mDataSaver && !ACTION_EXEMPT_LIST.equals(action);
+         setTitle(mPermissions ? "App permissions" : mUsage ? "Usage access" : mGles3 ? "OpenGL ES 3.0"
+-                : "Not battery optimised");
++                : mDataSaver ? "Unrestricted data" : "Not battery optimised");
+         loadApps();
+         if (mPermissions) {
+             setListAdapter(new ArrayAdapter<App>(this, android.R.layout.simple_list_item_2, android.R.id.text1, mApps) {
+@@ -101,18 +109,34 @@ public class JbrAppControl extends ListActivity {
+             for (App app : mApps) labels.add(app.label);
+             setListAdapter(new ArrayAdapter<String>(this, android.R.layout.simple_list_item_multiple_choice, labels));
+             getListView().setChoiceMode(ListView.CHOICE_MODE_MULTIPLE);
+-            final Set<String> chosen = read(chosenList());
+-            for (int i = 0; i < mApps.size(); i++) {
+-                getListView().setItemChecked(i, chosen.contains(mApps.get(i).packageName));
+-            }
++            showChosen();
++        }
++    }
++
++    private void showChosen() {
++        final Set<String> chosen = mDataSaver ? null : read(chosenList());
++        for (int i = 0; i < mApps.size(); i++) {
++            final App app = mApps.get(i);
++            getListView().setItemChecked(i, mDataSaver
++                    ? (NetworkPolicyManager.from(this).getUidPolicy(app.uid)
++                            & NetworkPolicyManager.POLICY_ALLOW_METERED_BACKGROUND) != 0
++                    : chosen.contains(app.packageName));
+         }
+     }
+ 
+     private void loadApps() {
+         final PackageManager pm = getPackageManager();
+         for (PackageInfo info : pm.getInstalledPackages(PackageManager.GET_PERMISSIONS)) {
+-            if ((info.applicationInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0) continue;
++            if (mDataSaver) {
++                // system apps too (mail, browser, push services): every app uid that may use the network
++                if (UserHandle.getAppId(info.applicationInfo.uid) < android.os.Process.FIRST_APPLICATION_UID
++                        || info.requestedPermissions == null || !Arrays.asList(info.requestedPermissions)
++                                .contains(android.Manifest.permission.INTERNET)) continue;
++            } else if ((info.applicationInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0) {
++                continue;
++            }
+             final App app = new App();
++            app.uid = info.applicationInfo.uid;
+             app.packageName = info.packageName;
+             app.label = String.valueOf(info.applicationInfo.loadLabel(pm));
+             if (mPermissions && info.requestedPermissions != null) {
+@@ -174,6 +198,11 @@ public class JbrAppControl extends ListActivity {
+         final App app = mApps.get(position);
+         if (mPermissions) {
+             showPermissions(app);
++        } else if (mDataSaver) {
++            // one policy per uid: restricting an app's background data (Data usage) clears this again
++            NetworkPolicyManager.from(this).setUidPolicy(app.uid, list.isItemChecked(position)
++                    ? NetworkPolicyManager.POLICY_ALLOW_METERED_BACKGROUND : NetworkPolicyManager.POLICY_NONE);
++            showChosen();   // apps that share a uid change together
+         } else {
+             setChosen(app.packageName, list.isItemChecked(position));
+         }
+diff --git a/src/com/android/settings/JbrFeaturePrefs.java b/src/com/android/settings/JbrFeaturePrefs.java
+index 5b61f7f..340c022 100644
+--- a/src/com/android/settings/JbrFeaturePrefs.java
++++ b/src/com/android/settings/JbrFeaturePrefs.java
+@@ -17,6 +17,7 @@ import android.content.DialogInterface;
+ import android.content.Intent;
+ import android.hardware.usb.IUsbManager;
+ import android.net.NetworkPolicyManager;
++import android.net.Uri;
+ import android.net.wifi.WifiConfiguration;
+ import android.net.wifi.WifiManager;
+ import android.os.Handler;
+@@ -64,7 +65,10 @@ final class JbrFeaturePrefs {
+         toggle(c, "jbr_night_light", "Night Light", "Warmer screen colours, less blue light. Also a Quick Settings tile.");
+         schedule(c, "jbr_night_light_schedule", "Night Light schedule");
+         displaySize(c);
++        toggle(c, "jbr_dark_theme", "Dark theme for apps", "Apps that have their own dark theme use it. Other apps "
++                + "stay light. Turn off Settings > JB-Reborn > Force dark theme (invert), which would turn them light again.");
+         toggle(c, "jbr_battery_percent", "Battery percentage", "Show the charge in percent next to the status bar battery icon.");
++        statusBarIcons(c);
+         toggle(c, "jbr_battery_estimate", "Battery time estimate", "Time left, or until full, in Settings > Battery "
+                 + "and the Quick Settings battery tile. Appears after the level has changed a couple of times.");
+         toggle(c, "jbr_screenshot_actions", "Edit and delete screenshots", "Adds both to the screenshot notification.");
+@@ -142,6 +146,20 @@ final class JbrFeaturePrefs {
+                 "Turn an accessibility service on or off by holding both volume keys.");
+ 
+         c = category("Background and system");
++        Preference files = new Preference(mActivity);   // jbr [compat API 23]: the file browser of DocumentsUI
++        files.setTitle("Browse files");
++        files.setSummary("Open, share, delete, copy and move files on the phone storage. Hold a file to select it.");
++        files.setIntent(new Intent("android.provider.action.MANAGE_ROOT").setDataAndType(
++                Uri.parse("content://com.android.externalstorage.documents/root/primary"),
++                "vnd.android.document/root"));
++        if (mActivity.getPackageManager().resolveActivity(files.getIntent(), 0) != null) {   // not every product has it
++            c.addPreference(files);
++        }
++        Preference data = new Preference(mActivity);   // jbr [compat API 24]
++        data.setTitle("Data saver: unrestricted apps");
++        data.setSummary("Apps that may still use mobile data in the background while Data saver (restrict background data) is on.");
++        data.setIntent(new Intent(mActivity, JbrAppControl.class).setAction(JbrAppControl.ACTION_DATA_SAVER));
++        c.addPreference(data);
+         CheckBoxPreference usb = new CheckBoxPreference(mActivity);   // jbr: read by UsbDeviceManager (Settings.Global)
+         usb.setTitle("USB charging only");
+         usb.setSummary("A computer gets no access to files when you plug in. Turn on MTP or PTP for one connection in "
+@@ -213,6 +231,37 @@ final class JbrFeaturePrefs {
+         return c;
+     }
+ 
++    /** jbr [compat API 23]: the system icons SystemUI leaves out (Settings.Secure "icon_blacklist", as Android 10). */
++    private void statusBarIcons(PreferenceCategory c) {
++        final String[] slots = { "bluetooth", "alarm_clock", "volume", "mute", "speakerphone", "sync_active" };
++        final CharSequence[] names = { "Bluetooth", "Alarm", "Silent and vibrate", "Muted call", "Speakerphone", "Sync" };
++        Preference p = new Preference(mActivity);
++        p.setTitle("Status bar icons");
++        p.setSummary("Choose which system icons the status bar may show.");
++        p.setOnPreferenceClickListener(new Preference.OnPreferenceClickListener() {
++            public boolean onPreferenceClick(Preference pref) {
++                final String value = Settings.Secure.getString(mCr, "icon_blacklist");
++                final List<String> hidden = new ArrayList<String>();
++                if (value != null && value.length() > 0) java.util.Collections.addAll(hidden, value.split(","));
++                final boolean[] shown = new boolean[slots.length];
++                for (int i = 0; i < slots.length; i++) shown[i] = !hidden.contains(slots[i]);
++                new AlertDialog.Builder(mActivity)
++                        .setTitle("Status bar icons")
++                        .setMultiChoiceItems(names, shown, new DialogInterface.OnMultiChoiceClickListener() {
++                            public void onClick(DialogInterface d, int which, boolean checked) {
++                                // applied at once; entries of other tools stay in the list
++                                if (checked) hidden.remove(slots[which]); else hidden.add(slots[which]);
++                                Settings.Secure.putString(mCr, "icon_blacklist", android.text.TextUtils.join(",", hidden));
++                            }
++                        })
++                        .setPositiveButton(android.R.string.ok, null)
++                        .show();
++                return true;
++            }
++        });
++        c.addPreference(p);
++    }
++
+     private void toggle(PreferenceCategory c, final String key, String title, String summary) {
+         CheckBoxPreference p = new CheckBoxPreference(mActivity);
+         p.setTitle(title);
+-- 
+2.56.1
+

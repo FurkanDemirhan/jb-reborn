@@ -28,7 +28,8 @@ import java.util.concurrent.TimeUnit;
  * jbr [J1c]: the default ("file") FileSystemProvider of java.nio.file on Dalvik 4.2, written over java.io.File and
  * RandomAccessFile (the OpenJDK provider needs libopenjdk JNI). Covers what apps and AndroidX use: paths, streams, byte
  * channels, create/delete/copy/move (rename = atomic on one filesystem), directory streams, basic attributes, temp files.
- * Not supported: POSIX/ACL attribute views beyond "basic", watch services, symbolic link creation, file stores.
+ * Not supported: POSIX/ACL attribute views beyond "basic", watch services, file stores,
+ * AsynchronousFileChannel.
  */
 public final class JbrFileSystemProvider extends FileSystemProvider {
     final JbrFileSystem fs = new JbrFileSystem(this);
@@ -71,6 +72,63 @@ public final class JbrFileSystemProvider extends FileSystemProvider {
             public boolean isOpen() { return ch.isOpen(); }
             public void close() throws IOException { ch.close(); if (deleteOnClose) target.delete(); }
         };
+    }
+
+    // jbr [AC196]: FileChannel.open(Path, Set, attrs) is already real in core.jar
+    @Override
+    public FileChannel newFileChannel(Path path, Set<? extends OpenOption> options, FileAttribute<?>... attrs) throws IOException {
+        file(path);
+        return FileChannel.open(path, options, attrs);
+    }
+
+    // jbr [AC196]: links through libcore.io.Os, by reflection (libcore.* is not visible to the J1 compile)
+    @Override
+    public void createSymbolicLink(Path link, Path target, FileAttribute<?>... attrs) throws IOException {
+        file(link);
+        file(target);
+        if (attrs.length > 0) throw new UnsupportedOperationException("Initial file attributes not supported when creating symbolic link");
+        os("symlink", link, target, target.toString(), link.toString());
+    }
+
+    @Override
+    public void createLink(Path link, Path existing) throws IOException {
+        file(link);
+        file(existing);
+        os("link", link, existing, existing.toString(), link.toString());
+    }
+
+    @Override
+    public Path readSymbolicLink(Path link) throws IOException {
+        file(link);
+        return new JbrPath(fs, (String) os("readlink", link, null, link.toString()));
+    }
+
+    private static Object os(String name, Path first, Path other, String... args) throws IOException {
+        try {
+            Object os = Class.forName("libcore.io.Libcore").getField("os").get(null);
+            Class<?>[] types = new Class<?>[args.length];
+            Arrays.fill(types, String.class);
+            return Class.forName("libcore.io.Os").getMethod(name, types).invoke(os, (Object[]) args);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            throw linkError(e.getCause(), first.toString(), other == null ? null : other.toString());
+        } catch (ReflectiveOperationException e) {
+            throw new UnsupportedOperationException(e);
+        }
+    }
+
+    private static IOException linkError(Throwable cause, String file, String other) {
+        int errno = 0;
+        try {
+            errno = cause.getClass().getField("errno").getInt(cause);   // android.system.ErrnoException
+        } catch (ReflectiveOperationException ignored) {
+        }
+        switch (errno) {   // Linux numbers
+            case 1: case 13: return new AccessDeniedException(file, other, cause.getMessage());
+            case 2: return new NoSuchFileException(file, other, cause.getMessage());
+            case 17: return new FileAlreadyExistsException(file, other, cause.getMessage());
+            case 22: if (other == null) return new NotLinkException(file, null, cause.getMessage());
+        }
+        return new FileSystemException(file, other, cause.getMessage());
     }
 
     @Override
@@ -129,8 +187,16 @@ public final class JbrFileSystemProvider extends FileSystemProvider {
     public void delete(Path path) throws IOException {
         File f = file(path);
         if (!f.exists() && !isBrokenLink(f)) throw new NoSuchFileException(path.toString());
-        if (f.isDirectory()) { String[] l = f.list(); if (l != null && l.length > 0) throw new DirectoryNotEmptyException(path.toString()); }
+        if (f.isDirectory() && !isLink(f)) { String[] l = f.list(); if (l != null && l.length > 0) throw new DirectoryNotEmptyException(path.toString()); }
         if (!f.delete()) throw new FileSystemException(path.toString(), null, "delete failed");
+    }
+
+    // jbr [AC196]: delete() removes a link itself, not the directory behind it
+    private static boolean isLink(File f) throws IOException {
+        File parent = f.getAbsoluteFile().getParentFile();
+        if (parent == null) return false;
+        File c = new File(parent.getCanonicalFile(), f.getName());
+        return !c.getCanonicalPath().equals(c.getAbsolutePath());
     }
 
     private static boolean isBrokenLink(File f) {

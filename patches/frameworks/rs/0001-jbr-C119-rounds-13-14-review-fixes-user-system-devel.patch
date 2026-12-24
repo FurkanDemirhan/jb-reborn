@@ -1,0 +1,641 @@
+From 2a584ade022a015437247cffca73f985acca6a46 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Tue, 22 Dec 2026 19:15:37 +0300
+Subject: [PATCH] jbr [C119]: rounds 13-14: review fixes, user/system/developer
+ features, more APIs, RenderScript, ICU bridge, WebView hosting step 1
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Change-Id: I3633ada5a497aff0246ed7e7e77c6a234bbf5cf5
+---
+ Android.mk                       |   3 +
+ driver/rsdAllocation.cpp         |   1 +
+ driver/rsdBcc.cpp                |  18 +++++
+ driver/rsdBcc.h                  |   7 ++
+ driver/rsdCore.cpp               |   3 +-
+ driver/rsdIntrinsic3DLUT.cpp     |  95 ++++++++++++++++++++++++
+ driver/rsdIntrinsicHistogram.cpp | 119 +++++++++++++++++++++++++++++++
+ driver/rsdIntrinsicResize.cpp    | 110 ++++++++++++++++++++++++++++
+ driver/rsdIntrinsics.cpp         |   9 +++
+ rs.spec                          |  19 +++++
+ rsAllocation.cpp                 |   6 ++
+ rsContext.cpp                    |   4 ++
+ rsDefines.h                      |   5 +-
+ rsScript.cpp                     |  13 ++++
+ rsScript.h                       |   1 +
+ rs_hal.h                         |   6 ++
+ 16 files changed, 417 insertions(+), 2 deletions(-)
+ create mode 100644 driver/rsdIntrinsic3DLUT.cpp
+ create mode 100644 driver/rsdIntrinsicHistogram.cpp
+ create mode 100644 driver/rsdIntrinsicResize.cpp
+
+diff --git a/Android.mk b/Android.mk
+index e169e4e..23081b0 100644
+--- a/Android.mk
++++ b/Android.mk
+@@ -27,6 +27,9 @@ LOCAL_SRC_FILES:= \
+ 	driver/rsdIntrinsicConvolve3x3.cpp \
+ 	driver/rsdIntrinsicConvolve5x5.cpp \
+ 	driver/rsdIntrinsicLUT.cpp \
++	driver/rsdIntrinsic3DLUT.cpp \
++	driver/rsdIntrinsicHistogram.cpp \
++	driver/rsdIntrinsicResize.cpp \
+ 	driver/rsdIntrinsicColorMatrix.cpp \
+ 	driver/rsdIntrinsicYuvToRGB.cpp \
+ 	driver/rsdMesh.cpp \
+diff --git a/driver/rsdAllocation.cpp b/driver/rsdAllocation.cpp
+index 8956b2e..21c99c7 100644
+--- a/driver/rsdAllocation.cpp
++++ b/driver/rsdAllocation.cpp
+@@ -236,6 +236,7 @@ static size_t AllocationBuildPointerTable(const Context *rsc, const Allocation *
+ 
+     drv->lod[0].dimX = type->getDimX();
+     drv->lod[0].dimY = type->getDimY();
++    drv->lod[0].dimZ = type->getDimZ();
+     drv->lod[0].mallocPtr = 0;
+     drv->lod[0].stride = drv->lod[0].dimX * type->getElementSizeBytes();
+     drv->lodCount = type->getLODCount();
+diff --git a/driver/rsdBcc.cpp b/driver/rsdBcc.cpp
+index e17c107..51248de 100644
+--- a/driver/rsdBcc.cpp
++++ b/driver/rsdBcc.cpp
+@@ -343,6 +343,11 @@ void rsdScriptLaunchThreads(const Context *rsc,
+     Context *mrsc = (Context *)rsc;
+     RsdHal * dc = (RsdHal *)mtls->rsc->mHal.drv;
+ 
++    DrvScript *drv = (DrvScript *)s->mHal.drv;
++    if (drv->mIntrinsicID && drv->mIntrinsicFuncs.preLaunch) {
++        drv->mIntrinsicFuncs.preLaunch(drv->mIntrinsicData, ain, aout);
++    }
++
+     if ((dc->mWorkers.mCount >= 1) && s->mHal.info.isThreadable && !dc->mInForEach) {
+         const size_t targetByteChunk = 16 * 1024;
+         dc->mInForEach = true;
+@@ -505,6 +510,19 @@ void rsdScriptSetGlobalVar(const Context *dc, const Script *script,
+     memcpy(destPtr, data, dataLength);
+ }
+ 
++void rsdScriptGetGlobalVar(const Context *dc, const Script *script,
++                           uint32_t slot, void *data, size_t dataLength) {
++    DrvScript *drv = (DrvScript *)script->mHal.drv;
++    if (drv->mIntrinsicID) {
++        return;
++    }
++
++    void *srcPtr = drv->mExecutable->getExportVarAddrs()[slot];
++    if (srcPtr) {
++        memcpy(data, srcPtr, dataLength);
++    }
++}
++
+ void rsdScriptSetGlobalVarWithElemDims(
+         const android::renderscript::Context *dc,
+         const android::renderscript::Script *script,
+diff --git a/driver/rsdBcc.h b/driver/rsdBcc.h
+index ab62f14..d7f989d 100644
+--- a/driver/rsdBcc.h
++++ b/driver/rsdBcc.h
+@@ -83,6 +83,9 @@ void rsdScriptGetGlobal(const android::renderscript::Context *dc,
+                         uint32_t slot,
+                         void *data,
+                         size_t dataLength);
++void rsdScriptGetGlobalVar(const android::renderscript::Context *,
++                           const android::renderscript::Script *,
++                           uint32_t slot, void *data, size_t dataLength);
+ void rsdScriptDestroy(const android::renderscript::Context *dc,
+                       android::renderscript::Script *script);
+ 
+@@ -113,6 +116,10 @@ typedef struct RsdIntriniscFuncs_rec {
+     void (*destroy)(const android::renderscript::Context *dc,
+                     const android::renderscript::Script *script,
+                     void * intrinsicData);
++
++    // Optional: runs once on the calling thread before each launch.
++    void (*preLaunch)(void * intrinsicData, const android::renderscript::Allocation *ain,
++                      android::renderscript::Allocation *aout);
+ } RsdIntriniscFuncs_t;
+ 
+ struct DrvScript {
+diff --git a/driver/rsdCore.cpp b/driver/rsdCore.cpp
+index c8b8014..df227be 100644
+--- a/driver/rsdCore.cpp
++++ b/driver/rsdCore.cpp
+@@ -65,7 +65,8 @@ static RsdHalFunctions FunctionTable = {
+         rsdScriptSetGlobalVarWithElemDims,
+         rsdScriptSetGlobalBind,
+         rsdScriptSetGlobalObj,
+-        rsdScriptDestroy
++        rsdScriptDestroy,
++        rsdScriptGetGlobalVar
+     },
+ 
+     {
+diff --git a/driver/rsdIntrinsic3DLUT.cpp b/driver/rsdIntrinsic3DLUT.cpp
+new file mode 100644
+index 0000000..774592b
+--- /dev/null
++++ b/driver/rsdIntrinsic3DLUT.cpp
+@@ -0,0 +1,95 @@
++/*
++ * Copyright (C) 2013 The Android Open Source Project
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ */
++
++#include "rsdCore.h"
++#include "rsdIntrinsics.h"
++#include "rsdAllocation.h"
++
++#include "rsdIntrinsicInlines.h"
++
++using namespace android;
++using namespace android::renderscript;
++
++struct LUT3DParams {
++    ObjectBaseRef<Allocation> lut;
++};
++
++static void LUT3D_Bind(const Context *dc, const Script *script,
++                       void * intrinsicData, uint32_t slot, Allocation *data) {
++    LUT3DParams *cp = (LUT3DParams *)intrinsicData;
++    rsAssert(slot == 0);
++    cp->lut.set(data);
++}
++
++static void LUT3D_Destroy(const Context *dc, const Script *script, void * intrinsicData) {
++    LUT3DParams *cp = (LUT3DParams *)intrinsicData;
++    cp->lut.clear();
++    free(cp);
++}
++
++// Trilinear interpolation in 17.15 / 24.8 fixed point, alpha copied from the input.
++static void LUT3D_uchar4(const RsForEachStubParamStruct *p,
++                         uint32_t xstart, uint32_t xend,
++                         uint32_t instep, uint32_t outstep) {
++    LUT3DParams *cp = (LUT3DParams *)p->usr;
++    const Allocation *lut = cp->lut.get();
++    if (!lut || instep != 4 || outstep != 4 || !lut->getType()->getDimZ()
++            || lut->getType()->getElementSizeBytes() != 4) {
++        return;
++    }
++    const DrvAllocation *din = (const DrvAllocation *)lut->mHal.drv;
++    const uchar *bp = (const uchar *)din->lod[0].mallocPtr;
++    const size_t strideY = din->lod[0].stride;
++    const size_t strideZ = strideY * lut->getType()->getDimY();
++    const int dims[3] = {
++        (int)lut->getType()->getDimX() - 1,
++        (int)lut->getType()->getDimY() - 1,
++        (int)lut->getType()->getDimZ() - 1
++    };
++    int mul[3];
++    for (int i = 0; i < 3; i++) {
++        mul[i] = (int)((1.f / 255.f) * dims[i] * 32768.0f);
++    }
++
++    const uchar *in = (const uchar *)p->in;
++    uchar *out = (uchar *)p->out;
++    for (uint32_t x = xstart; x < xend; x++, in += 4, out += 4) {
++        int c1[3], c2[3], w1[3], w2[3];
++        for (int i = 0; i < 3; i++) {
++            const int base = in[i] * mul[i];
++            c1[i] = base >> 15;
++            c2[i] = c1[i] < dims[i] ? c1[i] + 1 : dims[i];
++            w2[i] = base & 0x7fff;
++            w1[i] = 0x8000 - w2[i];
++        }
++        const uchar *y1z1 = bp + c1[1] * strideY + c1[2] * strideZ;
++        const uchar *y2z1 = bp + c2[1] * strideY + c1[2] * strideZ;
++        const uchar *y1z2 = bp + c1[1] * strideY + c2[2] * strideZ;
++        const uchar *y2z2 = bp + c2[1] * strideY + c2[2] * strideZ;
++        const int a = c1[0] * 4, b = c2[0] * 4;
++        const uchar alpha = in[3];
++        for (int i = 0; i < 3; i++) {
++            const uint32_t yz00 = (y1z1[a + i] * w1[0] + y1z1[b + i] * w2[0]) >> 7;
++            const uint32_t yz10 = (y2z1[a + i] * w1[0] + y2z1[b + i] * w2[0]) >> 7;
++            const uint32_t yz01 = (y1z2[a + i] * w1[0] + y1z2[b + i] * w2[0]) >> 7;
++            const uint32_t yz11 = (y2z2[a + i] * w1[0] + y2z2[b + i] * w2[0]) >> 7;
++            const uint32_t z0 = (yz00 * w1[1] + yz10 * w2[1]) >> 15;
++            const uint32_t z1 = (yz01 * w1[1] + yz11 * w2[1]) >> 15;
++            const uint32_t v = (z0 * w1[2] + z1 * w2[2]) >> 15;
++            out[i] = (uchar)((v + 0x7f) >> 8);
++        }
++        out[3] = alpha;
++    }
++}
++
++void * rsdIntrinsic_Init3DLUT(const android::renderscript::Context *dc,
++                              android::renderscript::Script *script,
++                              RsdIntriniscFuncs_t *funcs) {
++    script->mHal.info.exportedVariableCount = 1;
++    funcs->setVarObj = LUT3D_Bind;
++    funcs->destroy = LUT3D_Destroy;
++    funcs->root = LUT3D_uchar4;
++    return calloc(1, sizeof(LUT3DParams));
++}
+diff --git a/driver/rsdIntrinsicHistogram.cpp b/driver/rsdIntrinsicHistogram.cpp
+new file mode 100644
+index 0000000..57dba14
+--- /dev/null
++++ b/driver/rsdIntrinsicHistogram.cpp
+@@ -0,0 +1,119 @@
++/*
++ * Copyright (C) 2013 The Android Open Source Project
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ */
++
++#include "rsdCore.h"
++#include "rsdIntrinsics.h"
++#include "rsdAllocation.h"
++
++#include "rsdIntrinsicInlines.h"
++
++using namespace android;
++using namespace android::renderscript;
++
++struct HistogramParams {
++    ObjectBaseRef<Allocation> out;
++    int dot[4];            // 24.8 fixed point
++    uint32_t inChannels;   // set per launch
++};
++
++static void Histogram_SetDot(HistogramParams *cp, const float *v) {
++    for (int i = 0; i < 4; i++) {
++        cp->dot[i] = (int)(v[i] * 256.f + 0.5f);
++    }
++}
++
++static void Histogram_SetVar(const Context *dc, const Script *script,
++                             void * intrinsicData, uint32_t slot, void *data, size_t len) {
++    if (slot == 0 && len >= 4 * sizeof(float)) {
++        Histogram_SetDot((HistogramParams *)intrinsicData, (const float *)data);
++    }
++}
++
++static void Histogram_Bind(const Context *dc, const Script *script,
++                           void * intrinsicData, uint32_t slot, Allocation *data) {
++    HistogramParams *cp = (HistogramParams *)intrinsicData;
++    if (slot == 1) {
++        cp->out.set(data);
++    }
++}
++
++static void Histogram_Destroy(const Context *dc, const Script *script, void * intrinsicData) {
++    HistogramParams *cp = (HistogramParams *)intrinsicData;
++    cp->out.clear();
++    free(cp);
++}
++
++static bool Histogram_OutputOk(const Allocation *out) {
++    return out && out->getType()->getDimX() >= 256 && !(out->getType()->getElementSizeBytes() & 3)
++            && out->getType()->getElementSizeBytes() <= 16;
++}
++
++static void Histogram_PreLaunch(void * intrinsicData, const Allocation *ain, Allocation *aout) {
++    HistogramParams *cp = (HistogramParams *)intrinsicData;
++    const Allocation *out = cp->out.get();
++    cp->inChannels = ain ? ain->getType()->getElement()->getComponent().getVectorSize() : 0;
++    if (Histogram_OutputOk(out)) {
++        const DrvAllocation *drv = (const DrvAllocation *)out->mHal.drv;
++        memset(drv->lod[0].mallocPtr, 0, 256 * out->getType()->getElementSizeBytes());
++    }
++}
++
++// Slot 0 counts each channel separately, slot 1 counts the dot product of the channels.
++// Each slice accumulates locally and adds atomically, so no per-thread state is needed.
++static void Histogram_root(const RsForEachStubParamStruct *p,
++                           uint32_t xstart, uint32_t xend,
++                           uint32_t instep, uint32_t outstep) {
++    HistogramParams *cp = (HistogramParams *)p->usr;
++    const Allocation *out = cp->out.get();
++    if (!Histogram_OutputOk(out)) {
++        return;
++    }
++    const uint32_t binSlots = out->getType()->getElementSizeBytes() / 4;
++    uint32_t channels = p->slot ? cp->inChannels
++            : out->getType()->getElement()->getComponent().getVectorSize();
++    if (channels > instep || channels > 4) {
++        return;
++    }
++
++    uint32_t sums[256 * 4];
++    memset(sums, 0, sizeof(sums));
++    const uchar *in = (const uchar *)p->in;
++    for (uint32_t x = xstart; x < xend; x++, in += instep) {
++        if (p->slot) {
++            int t = 0;
++            for (uint32_t c = 0; c < channels; c++) {
++                t += cp->dot[c] * in[c];
++            }
++            int bin = (t + 0x7f) >> 8;
++            sums[(bin > 255 ? 255 : bin) * binSlots]++;
++        } else {
++            for (uint32_t c = 0; c < channels; c++) {
++                sums[in[c] * binSlots + c]++;
++            }
++        }
++    }
++
++    uint32_t *dst = (uint32_t *)((const DrvAllocation *)out->mHal.drv)->lod[0].mallocPtr;
++    for (uint32_t i = 0; i < 256 * binSlots; i++) {
++        if (sums[i]) {
++            __sync_fetch_and_add(&dst[i], sums[i]);
++        }
++    }
++}
++
++void * rsdIntrinsic_InitHistogram(const android::renderscript::Context *dc,
++                                  android::renderscript::Script *script,
++                                  RsdIntriniscFuncs_t *funcs) {
++    script->mHal.info.exportedVariableCount = 2;
++    funcs->setVar = Histogram_SetVar;
++    funcs->setVarObj = Histogram_Bind;
++    funcs->destroy = Histogram_Destroy;
++    funcs->preLaunch = Histogram_PreLaunch;
++    funcs->root = Histogram_root;
++    HistogramParams *cp = (HistogramParams *)calloc(1, sizeof(HistogramParams));
++    static const float kLuminance[4] = {0.299f, 0.587f, 0.114f, 0.f};
++    Histogram_SetDot(cp, kLuminance);
++    return cp;
++}
+diff --git a/driver/rsdIntrinsicResize.cpp b/driver/rsdIntrinsicResize.cpp
+new file mode 100644
+index 0000000..d5196ae
+--- /dev/null
++++ b/driver/rsdIntrinsicResize.cpp
+@@ -0,0 +1,110 @@
++/*
++ * Copyright (C) 2014 The Android Open Source Project
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ */
++
++#include <math.h>
++
++#include "rsdCore.h"
++#include "rsdIntrinsics.h"
++#include "rsdAllocation.h"
++
++#include "rsdIntrinsicInlines.h"
++
++using namespace android;
++using namespace android::renderscript;
++
++struct ResizeParams {
++    ObjectBaseRef<Allocation> in;
++};
++
++static void Resize_Bind(const Context *dc, const Script *script,
++                        void * intrinsicData, uint32_t slot, Allocation *data) {
++    ResizeParams *cp = (ResizeParams *)intrinsicData;
++    rsAssert(slot == 0);
++    cp->in.set(data);
++}
++
++static void Resize_Destroy(const Context *dc, const Script *script, void * intrinsicData) {
++    ResizeParams *cp = (ResizeParams *)intrinsicData;
++    cp->in.clear();
++    free(cp);
++}
++
++static float cubic(float p0, float p1, float p2, float p3, float x) {
++    return p1 + 0.5f * x * (p2 - p0 + x * (2.f * p0 - 5.f * p1 + 4.f * p2 - p3
++            + x * (3.f * (p1 - p2) + p3 - p0)));
++}
++
++// The four source samples around pos, clamped to the edges; returns the fraction.
++static float taps(float pos, int size, int idx[4]) {
++    const int start = (int)floorf(pos - 1);
++    for (int i = 0; i < 4; i++) {
++        int v = start + i;
++        idx[i] = v < 0 ? 0 : (v > size - 1 ? size - 1 : v);
++    }
++    return pos - floorf(pos);
++}
++
++// Bicubic for U8 and F32 elements of 1 to 4 components.
++static void Resize_root(const RsForEachStubParamStruct *p,
++                        uint32_t xstart, uint32_t xend,
++                        uint32_t instep, uint32_t outstep) {
++    ResizeParams *cp = (ResizeParams *)p->usr;
++    const Allocation *src = cp->in.get();
++    if (!src) {
++        return;
++    }
++    const Type *t = src->getType();
++    const Component &comp = t->getElement()->getComponent();
++    const bool isFloat = comp.getType() == RS_TYPE_FLOAT_32;
++    const uint32_t channels = comp.getVectorSize();
++    if ((!isFloat && comp.getType() != RS_TYPE_UNSIGNED_8) || channels > 4
++            || outstep != t->getElementSizeBytes()) {
++        return;
++    }
++    const DrvAllocation *drv = (const DrvAllocation *)src->mHal.drv;
++    const uchar *base = (const uchar *)drv->lod[0].mallocPtr;
++    const size_t stride = drv->lod[0].stride;
++    const size_t eSize = t->getElementSizeBytes();
++    const int srcW = t->getDimX();
++    const int srcH = t->getDimY() ? t->getDimY() : 1;
++    const float scaleX = (float)srcW / p->dimX;
++    const float scaleY = (float)srcH / (p->dimY ? p->dimY : 1);
++
++    int ys[4], xs[4];
++    const float yf = taps((p->y + 0.5f) * scaleY - 0.5f, srcH, ys);
++    uchar *out = (uchar *)p->out;
++    for (uint32_t x = xstart; x < xend; x++, out += outstep) {
++        const float xf = taps((x + 0.5f) * scaleX - 0.5f, srcW, xs);
++        for (uint32_t c = 0; c < channels; c++) {
++            float col[4];
++            for (int j = 0; j < 4; j++) {
++                const uchar *row = base + ys[j] * stride;
++                float s[4];
++                for (int i = 0; i < 4; i++) {
++                    const uchar *e = row + xs[i] * eSize;
++                    s[i] = isFloat ? ((const float *)e)[c] : (float)e[c];
++                }
++                col[j] = cubic(s[0], s[1], s[2], s[3], xf);
++            }
++            float v = cubic(col[0], col[1], col[2], col[3], yf);
++            if (isFloat) {
++                ((float *)out)[c] = v;
++            } else {
++                v += 0.5f;
++                out[c] = (uchar)(v < 0.f ? 0.f : (v > 255.f ? 255.f : v));
++            }
++        }
++    }
++}
++
++void * rsdIntrinsic_InitResize(const android::renderscript::Context *dc,
++                               android::renderscript::Script *script,
++                               RsdIntriniscFuncs_t *funcs) {
++    script->mHal.info.exportedVariableCount = 1;
++    funcs->setVarObj = Resize_Bind;
++    funcs->destroy = Resize_Destroy;
++    funcs->root = Resize_root;
++    return calloc(1, sizeof(ResizeParams));
++}
+diff --git a/driver/rsdIntrinsics.cpp b/driver/rsdIntrinsics.cpp
+index 0f747fa..fa38295 100644
+--- a/driver/rsdIntrinsics.cpp
++++ b/driver/rsdIntrinsics.cpp
+@@ -29,6 +29,9 @@ void * rsdIntrinsic_InitColorMatrix(const Context *, Script *, RsdIntriniscFuncs
+ void * rsdIntrinsic_InitLUT(const Context *, Script *, RsdIntriniscFuncs_t *);
+ void * rsdIntrinsic_InitYuvToRGB(const Context *, Script *, RsdIntriniscFuncs_t *);
+ void * rsdIntrinsic_InitBlend(const Context *, Script *, RsdIntriniscFuncs_t *);
++void * rsdIntrinsic_Init3DLUT(const Context *, Script *, RsdIntriniscFuncs_t *);
++void * rsdIntrinsic_InitHistogram(const Context *, Script *, RsdIntriniscFuncs_t *);
++void * rsdIntrinsic_InitResize(const Context *, Script *, RsdIntriniscFuncs_t *);
+ 
+ static void SetVarObj(const Context *, const Script *, void *, uint32_t, Allocation *) {
+     rsAssert(!"Intrinsic_SetVarObj unexpectedly called");
+@@ -66,6 +69,12 @@ void * rsdIntrinsic_Init(const android::renderscript::Context *dc,
+         return rsdIntrinsic_InitYuvToRGB(dc, script, funcs);
+     case RS_SCRIPT_INTRINSIC_ID_BLEND:
+         return rsdIntrinsic_InitBlend(dc, script, funcs);
++    case RS_SCRIPT_INTRINSIC_ID_3DLUT:
++        return rsdIntrinsic_Init3DLUT(dc, script, funcs);
++    case RS_SCRIPT_INTRINSIC_ID_HISTOGRAM:
++        return rsdIntrinsic_InitHistogram(dc, script, funcs);
++    case RS_SCRIPT_INTRINSIC_ID_RESIZE:
++        return rsdIntrinsic_InitResize(dc, script, funcs);
+ 
+     default:
+         return NULL;
+diff --git a/rs.spec b/rs.spec
+index a9ec6fb..48f9fc4 100644
+--- a/rs.spec
++++ b/rs.spec
+@@ -330,6 +330,25 @@ ScriptSetVarV {
+     param const void * data
+     }
+ 
++ScriptGetVarV {
++    param RsScript s
++    param uint32_t slot
++    param void * data
++    }
++
++ContextSendMessage {
++    param uint32_t id
++    param const uint8_t *data
++    }
++
++Allocation1DRead {
++    param RsAllocation va
++    param uint32_t xoff
++    param uint32_t lod
++    param uint32_t count
++    param void * data
++    }
++
+ ScriptSetVarVE {
+     param RsScript s
+     param uint32_t slot
+diff --git a/rsAllocation.cpp b/rsAllocation.cpp
+index ca747e7..bdacd79 100644
+--- a/rsAllocation.cpp
++++ b/rsAllocation.cpp
+@@ -501,6 +501,12 @@ void rsi_AllocationCopyToBitmap(Context *rsc, RsAllocation va, void *data, size_
+             t->getDimX(), t->getDimY(), data, sizeBytes);
+ }
+ 
++void rsi_Allocation1DRead(Context *rsc, RsAllocation va, uint32_t xoff, uint32_t lod,
++                          uint32_t count, void *data, size_t sizeBytes) {
++    Allocation *a = static_cast<Allocation *>(va);
++    a->read(rsc, xoff, lod, count, data, sizeBytes);
++}
++
+ void rsi_Allocation1DData(Context *rsc, RsAllocation va, uint32_t xoff, uint32_t lod,
+                           uint32_t count, const void *data, size_t sizeBytes) {
+     Allocation *a = static_cast<Allocation *>(va);
+diff --git a/rsContext.cpp b/rsContext.cpp
+index 6830570..fcef1cf 100644
+--- a/rsContext.cpp
++++ b/rsContext.cpp
+@@ -681,6 +681,10 @@ namespace renderscript {
+ void rsi_ContextFinish(Context *rsc) {
+ }
+ 
++void rsi_ContextSendMessage(Context *rsc, uint32_t id, const uint8_t *data, size_t len) {
++    rsc->sendMessageToClient(data, RS_MESSAGE_TO_CLIENT_USER, id, len, true);
++}
++
+ void rsi_ContextBindRootScript(Context *rsc, RsScript vs) {
+     Script *s = static_cast<Script *>(vs);
+     rsc->setRootScript(s);
+diff --git a/rsDefines.h b/rsDefines.h
+index 8900c13..4720b8a 100644
+--- a/rsDefines.h
++++ b/rsDefines.h
+@@ -349,7 +349,10 @@ enum RsScriptIntrinsicID {
+     RS_SCRIPT_INTRINSIC_ID_CONVOLVE_5x5 = 4,
+     RS_SCRIPT_INTRINSIC_ID_BLUR = 5,
+     RS_SCRIPT_INTRINSIC_ID_YUV_TO_RGB = 6,
+-    RS_SCRIPT_INTRINSIC_ID_BLEND = 7
++    RS_SCRIPT_INTRINSIC_ID_BLEND = 7,
++    RS_SCRIPT_INTRINSIC_ID_3DLUT = 8,
++    RS_SCRIPT_INTRINSIC_ID_HISTOGRAM = 9,
++    RS_SCRIPT_INTRINSIC_ID_RESIZE = 12
+ };
+ 
+ typedef struct {
+diff --git a/rsScript.cpp b/rsScript.cpp
+index 9bbc2ba..9cf259e 100644
+--- a/rsScript.cpp
++++ b/rsScript.cpp
+@@ -70,6 +70,14 @@ void Script::setVar(uint32_t slot, const void *val, size_t len, Element *e,
+             (void *)val, len, e, dims, dimLen);
+ }
+ 
++void Script::getVar(uint32_t slot, void *val, size_t len) {
++    if (slot >= mHal.info.exportedVariableCount) {
++        ALOGE("Script::getVar unable to get variable, invalid slot index");
++        return;
++    }
++    mRSC->mHal.funcs.script.getGlobalVar(mRSC, this, slot, val, len);
++}
++
+ void Script::setVarObj(uint32_t slot, ObjectBase *val) {
+     //ALOGE("setVarObj %i %p", slot, val);
+     if (slot >= mHal.info.exportedVariableCount) {
+@@ -218,6 +226,11 @@ void rsi_ScriptSetVarV(Context *rsc, RsScript vs, uint32_t slot, const void *dat
+     s->setVar(slot, data, len);
+ }
+ 
++void rsi_ScriptGetVarV(Context *rsc, RsScript vs, uint32_t slot, void *data, size_t len) {
++    Script *s = static_cast<Script *>(vs);
++    s->getVar(slot, data, len);
++}
++
+ void rsi_ScriptSetVarVE(Context *rsc, RsScript vs, uint32_t slot,
+                         const void *data, size_t len, RsElement ve,
+                         const size_t *dims, size_t dimLen) {
+diff --git a/rsScript.h b/rsScript.h
+index 6339f49..3a07abd 100644
+--- a/rsScript.h
++++ b/rsScript.h
+@@ -99,6 +99,7 @@ public:
+     void setVar(uint32_t slot, const void *val, size_t len, Element *e,
+                 const size_t *dims, size_t dimLen);
+     void setVarObj(uint32_t slot, ObjectBase *val);
++    void getVar(uint32_t slot, void *val, size_t len);
+ 
+     virtual bool freeChildren();
+ 
+diff --git a/rs_hal.h b/rs_hal.h
+index f172fbf..30a6b4f 100644
+--- a/rs_hal.h
++++ b/rs_hal.h
+@@ -135,6 +135,12 @@ typedef struct {
+                              ObjectBase *data);
+ 
+         void (*destroy)(const Context *rsc, Script *s);
++
++        // Appended last so the existing table layout does not move.
++        void (*getGlobalVar)(const Context *rsc, const Script *s,
++                             uint32_t slot,
++                             void *data,
++                             size_t dataLength);
+     } script;
+ 
+     struct {
+-- 
+2.56.1
+

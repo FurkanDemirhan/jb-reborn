@@ -16,6 +16,9 @@
 
 package android.hardware.camera2;
 
+import android.hardware.camera2.params.OutputConfiguration;
+import android.os.Looper;
+import java.util.concurrent.Executor;
 import android.view.Surface;
 import android.os.Handler;
 import java.util.List;
@@ -438,6 +441,10 @@ public abstract class CameraCaptureSession implements AutoCloseable {
         public void onClosed(CameraCaptureSession session) {
             // default empty implementation
         }
+
+        public void onCaptureQueueEmpty(CameraCaptureSession session) { }
+
+        public void onSurfacePrepared(CameraCaptureSession session, Surface surface) { }
     }
 
     /**
@@ -704,6 +711,9 @@ public abstract class CameraCaptureSession implements AutoCloseable {
                 int sequenceId) {
             // default empty implementation
         }
+
+        public void onCaptureBufferLost(CameraCaptureSession session, CaptureRequest request,
+                Surface target, long frameNumber) { }
     }
 
     /**
@@ -714,8 +724,129 @@ public abstract class CameraCaptureSession implements AutoCloseable {
     }
 
 
-    // jbr [C74]: Android 10 members the 5.1 sources lack (link-only)
-        public void onCaptureQueueEmpty(CameraCaptureSession session) { }
-        public void onSurfacePrepared(CameraCaptureSession session, Surface surface) { }
-        public void onCaptureBufferLost(CameraCaptureSession session, CaptureRequest request, Surface target, long frameNumber) { }
+    // jbr [API 26-29]: Android 10 legacy (HAL1) behaviour
+    public void prepare(Surface surface) throws CameraAccessException {
+        throw new UnsupportedOperationException("Subclasses must override this method");
+    }
+
+    public void finalizeOutputConfigurations(List<OutputConfiguration> outputConfigs)
+            throws CameraAccessException {
+        throw new UnsupportedOperationException(
+                "Finalizing output configuration is not supported on legacy devices");
+    }
+
+    public void updateOutputConfiguration(OutputConfiguration config)
+            throws CameraAccessException {
+        throw new UnsupportedOperationException(
+                "Updating output configuration is not supported on legacy devices");
+    }
+
+    public boolean isReprocessable() {
+        return false;
+    }
+
+    public Surface getInputSurface() {
+        return null;
+    }
+
+    public int captureSingleRequest(CaptureRequest request, Executor executor,
+            CaptureCallback listener) throws CameraAccessException {
+        return capture(request, onExecutor(executor, listener), mainHandler());
+    }
+
+    public int captureBurstRequests(List<CaptureRequest> requests, Executor executor,
+            CaptureCallback listener) throws CameraAccessException {
+        return captureBurst(requests, onExecutor(executor, listener), mainHandler());
+    }
+
+    public int setSingleRepeatingRequest(CaptureRequest request, Executor executor,
+            CaptureCallback listener) throws CameraAccessException {
+        return setRepeatingRequest(request, onExecutor(executor, listener), mainHandler());
+    }
+
+    public int setRepeatingBurstRequests(List<CaptureRequest> requests, Executor executor,
+            CaptureCallback listener) throws CameraAccessException {
+        return setRepeatingBurst(requests, onExecutor(executor, listener), mainHandler());
+    }
+
+    private static Handler mainHandler() {
+        return new Handler(Looper.getMainLooper());
+    }
+
+    static StateCallback onExecutor(final Executor executor, final StateCallback cb) {
+        return new StateCallback() {
+            public void onConfigured(final CameraCaptureSession s) {
+                executor.execute(new Runnable() { public void run() { cb.onConfigured(s); } });
+            }
+            public void onConfigureFailed(final CameraCaptureSession s) {
+                executor.execute(new Runnable() { public void run() { cb.onConfigureFailed(s); } });
+            }
+            public void onReady(final CameraCaptureSession s) {
+                executor.execute(new Runnable() { public void run() { cb.onReady(s); } });
+            }
+            public void onActive(final CameraCaptureSession s) {
+                executor.execute(new Runnable() { public void run() { cb.onActive(s); } });
+            }
+            public void onClosed(final CameraCaptureSession s) {
+                executor.execute(new Runnable() { public void run() { cb.onClosed(s); } });
+            }
+            public void onSurfacePrepared(final CameraCaptureSession s, final Surface surface) {
+                executor.execute(new Runnable() {
+                    public void run() { cb.onSurfacePrepared(s, surface); }
+                });
+            }
+        };
+    }
+
+    private static CaptureCallback onExecutor(final Executor executor, final CaptureCallback cb) {
+        if (executor == null) {
+            throw new IllegalArgumentException("executor must not be null");
+        }
+        if (cb == null) {
+            throw new IllegalArgumentException("callback must not be null");
+        }
+        return new CaptureCallback() {
+            public void onCaptureStarted(final CameraCaptureSession s, final CaptureRequest r,
+                    final long timestamp, final long frame) {
+                executor.execute(new Runnable() {
+                    public void run() { cb.onCaptureStarted(s, r, timestamp, frame); }
+                });
+            }
+            public void onCapturePartial(final CameraCaptureSession s, final CaptureRequest r,
+                    final CaptureResult result) {
+                executor.execute(new Runnable() {
+                    public void run() { cb.onCapturePartial(s, r, result); }
+                });
+            }
+            public void onCaptureProgressed(final CameraCaptureSession s, final CaptureRequest r,
+                    final CaptureResult result) {
+                executor.execute(new Runnable() {
+                    public void run() { cb.onCaptureProgressed(s, r, result); }
+                });
+            }
+            public void onCaptureCompleted(final CameraCaptureSession s, final CaptureRequest r,
+                    final TotalCaptureResult result) {
+                executor.execute(new Runnable() {
+                    public void run() { cb.onCaptureCompleted(s, r, result); }
+                });
+            }
+            public void onCaptureFailed(final CameraCaptureSession s, final CaptureRequest r,
+                    final CaptureFailure failure) {
+                executor.execute(new Runnable() {
+                    public void run() { cb.onCaptureFailed(s, r, failure); }
+                });
+            }
+            public void onCaptureSequenceCompleted(final CameraCaptureSession s, final int id,
+                    final long frame) {
+                executor.execute(new Runnable() {
+                    public void run() { cb.onCaptureSequenceCompleted(s, id, frame); }
+                });
+            }
+            public void onCaptureSequenceAborted(final CameraCaptureSession s, final int id) {
+                executor.execute(new Runnable() {
+                    public void run() { cb.onCaptureSequenceAborted(s, id); }
+                });
+            }
+        };
+    }
 }

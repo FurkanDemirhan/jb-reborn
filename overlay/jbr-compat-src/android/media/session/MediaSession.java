@@ -17,12 +17,15 @@ import android.media.MediaMetadata;
 import android.media.Rating;
 import android.media.VolumeProvider;
 import android.net.Uri;
+import android.os.Binder;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.IBinder;
 import android.os.Looper;
 import android.os.Parcel;
 import android.os.Parcelable;
 import android.os.Process;
+import android.os.RemoteException;
 import android.os.ResultReceiver;
 import android.text.TextUtils;
 import android.view.KeyEvent;
@@ -36,8 +39,8 @@ import java.util.List;
  * IN-PROCESS media session. It stores state, hands it to MediaControllers built from its Token in the same process, and runs
  * transport controls / media buttons on the session callback's Handler. That is what MediaSessionCompat (AndroidX media)
  * needs on its API 21+ path, which R8 makes unconditional for minSdk >= 21 apps (noice, AntennaPod, NewPipe, VLC ...).
- * shortcut: no system-wide session service — other processes (and SystemUI) do not see the session, a Token parcelled to
- * another process resolves to "no session"; hardware media buttons reach the app through its own MediaButtonReceiver as on
+ * shortcut: no system-wide session service — other processes do not see the session, a Token parcelled to another process
+ * resolves to "no session" (a media notification's seek bar talks to the token's binder, jbr [AC192]); hardware media buttons reach the app through its own MediaButtonReceiver as on
  * 4.2. An active session with a media-button PendingIntent also drives a RemoteControlClient (4.2 lock-screen controls, C31).
  * @hide
  */
@@ -46,6 +49,14 @@ public final class MediaSession {
     public static final int FLAG_HANDLES_TRANSPORT_CONTROLS = 1 << 1;
     /** @hide */
     public static final int FLAG_EXCLUSIVE_GLOBAL_PRIORITY = 1 << 16;
+
+    // jbr [AC192]: the seek bar of a media notification (SystemUI) talks to the session through its token. Every call in
+    // both directions is one-way, so neither side can block the other.
+    /** @hide */ public static final int JBR_WATCH = IBinder.FIRST_CALL_TRANSACTION;          // binder of the watcher
+    /** @hide */ public static final int JBR_UNWATCH = IBinder.FIRST_CALL_TRANSACTION + 1;    // binder of the watcher
+    /** @hide */ public static final int JBR_SEEK = IBinder.FIRST_CALL_TRANSACTION + 2;       // long position
+    /** @hide to the watcher: long duration, long position now, float speed (0 = standing), int seekable */
+    public static final int JBR_STATE = IBinder.FIRST_CALL_TRANSACTION + 3;
 
     private static final ArrayList<WeakReference<MediaSession>> sSessions = new ArrayList<WeakReference<MediaSession>>();
     private static int sNextId = 1;
@@ -70,6 +81,7 @@ public final class MediaSession {
     private Bundle mExtras;
     private AudioAttributes mAudioAttributes;
     private VolumeProvider mVolumeProvider;
+    private final ArrayList<IBinder> mWatchers = new ArrayList<IBinder>();   // jbr [AC192]
 
     public MediaSession(Context context, String tag) {
         this(context, tag, null);
@@ -82,7 +94,7 @@ public final class MediaSession {
         mTag = tag;
         mSessionInfo = sessionInfo;
         synchronized (sSessions) {
-            mToken = new Token(Process.myPid(), sNextId++);
+            mToken = new Token(Process.myPid(), sNextId++, new Remote(this));
             sSessions.add(new WeakReference<MediaSession>(this));
         }
         mController = new MediaController(context, mToken);
@@ -173,6 +185,8 @@ public final class MediaSession {
         synchronized (mLock) { mControllerCbs.clear(); }
         MediaSessionManager.notifyActiveSessionsChanged();
         jbrUpdateRcc();
+        jbrPushState();
+        synchronized (mLock) { mWatchers.clear(); }
     }
 
     public Token getSessionToken() { return mToken; }
@@ -181,6 +195,7 @@ public final class MediaSession {
     public void setPlaybackState(final PlaybackState state) {
         synchronized (mLock) { mPlaybackState = state; }
         jbrUpdateRcc();
+        jbrPushState();
         for (final ControllerCb c : cbs()) c.post(new Runnable() { public void run() { c.cb.onPlaybackStateChanged(state); } });
     }
 
@@ -188,6 +203,7 @@ public final class MediaSession {
         final MediaMetadata m = metadata;
         synchronized (mLock) { mMetadata = m; }
         jbrUpdateRcc();
+        jbrPushState();
         for (final ControllerCb c : cbs()) c.post(new Runnable() { public void run() { c.cb.onMetadataChanged(m); } });
     }
 
@@ -242,7 +258,14 @@ public final class MediaSession {
                 am.registerRemoteControlClient(mRcc);
             }
             if (st != null) {
-                mRcc.setPlaybackState(rccState(st.getState()));
+                long position = positionNow(st);
+                mRcc.setPlaybackState(rccState(st.getState()), position, st.getPlaybackSpeed());
+                mRcc.setPlaybackPositionUpdateListener((st.getActions() & PlaybackState.ACTION_SEEK_TO) == 0 ? null
+                        : new android.media.RemoteControlClient.OnPlaybackPositionUpdateListener() {
+                    public void onPlaybackPositionUpdate(final long newPosition) {
+                        dispatch(new CallbackCall() { public void run(Callback cb) { cb.onSeekTo(newPosition); } });
+                    }
+                });
                 mRcc.setTransportControlFlags(rccFlags(st.getActions()));
             }
             if (md != null) {
@@ -261,6 +284,87 @@ public final class MediaSession {
             }
         } catch (RuntimeException e) {
             android.util.Log.w("MediaSession", "RemoteControlClient bridge: " + e);   // lock-screen controls are best effort
+        }
+    }
+
+    // jbr: the position is extrapolated to now, state pushes also run for metadata changes
+    private static long positionNow(PlaybackState st) {
+        long position = st.getPosition();
+        if (position >= 0 && st.getState() == PlaybackState.STATE_PLAYING && st.getLastPositionUpdateTime() > 0) {
+            position += (long) ((android.os.SystemClock.elapsedRealtime() - st.getLastPositionUpdateTime())
+                    * st.getPlaybackSpeed());
+        }
+        return position;
+    }
+
+    // ---- jbr [AC192]: seek bar of the media notification -------------------------------------------------------------
+    /** Weak: SystemUI and listeners keep the binder longer than the app keeps the session. */
+    private static final class Remote extends Binder {
+        private final WeakReference<MediaSession> mSession;
+
+        Remote(MediaSession session) { mSession = new WeakReference<MediaSession>(session); }
+
+        @Override
+        protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+            if (code != JBR_WATCH && code != JBR_UNWATCH && code != JBR_SEEK) {
+                return super.onTransact(code, data, reply, flags);
+            }
+            MediaSession s = mSession.get();
+            if (code == JBR_SEEK) {
+                final long position = data.readLong();
+                if (s != null) s.jbrSeek(position);
+            } else {
+                IBinder watcher = data.readStrongBinder();
+                if (s != null && watcher != null) s.jbrWatch(watcher, code == JBR_WATCH);
+            }
+            return true;
+        }
+    }
+
+    private void jbrSeek(final long position) {
+        final PlaybackState st = playbackState();
+        if (st == null || (st.getActions() & PlaybackState.ACTION_SEEK_TO) == 0 || position < 0) return;
+        dispatch(new CallbackCall() { public void run(Callback cb) { cb.onSeekTo(position); } });
+    }
+
+    private void jbrWatch(IBinder watcher, boolean on) {
+        synchronized (mLock) {
+            mWatchers.remove(watcher);
+            if (!on || mReleased) return;
+            if (mWatchers.size() >= 4) mWatchers.remove(0);
+            mWatchers.add(watcher);
+        }
+        jbrPushState();
+    }
+
+    private void jbrPushState() {
+        final ArrayList<IBinder> watchers;
+        final PlaybackState st;
+        final MediaMetadata md;
+        final boolean released;
+        synchronized (mLock) {
+            if (mWatchers.isEmpty()) return;
+            watchers = new ArrayList<IBinder>(mWatchers);
+            st = mPlaybackState;
+            md = mMetadata;
+            released = mReleased;
+        }
+        final long duration = md == null ? 0 : md.getLong(MediaMetadata.METADATA_KEY_DURATION);
+        final boolean seekable = !released && st != null && duration > 0
+                && (st.getActions() & PlaybackState.ACTION_SEEK_TO) != 0;
+        for (IBinder watcher : watchers) {
+            Parcel data = Parcel.obtain();
+            try {
+                data.writeLong(duration);
+                data.writeLong(st == null ? 0 : positionNow(st));
+                data.writeFloat(st != null && st.getState() == PlaybackState.STATE_PLAYING ? st.getPlaybackSpeed() : 0);
+                data.writeInt(seekable ? 1 : 0);
+                watcher.transact(JBR_STATE, data, null, IBinder.FLAG_ONEWAY);
+            } catch (RemoteException e) {
+                synchronized (mLock) { mWatchers.remove(watcher); }
+            } finally {
+                data.recycle();
+            }
         }
     }
 
@@ -418,12 +522,16 @@ public final class MediaSession {
 
     public static final class Token implements Parcelable {
         final int mPid, mId;
+        private final IBinder mRemote;   // jbr [AC192]
 
-        Token(int pid, int id) { mPid = pid; mId = id; }
+        Token(int pid, int id, IBinder remote) { mPid = pid; mId = id; mRemote = remote; }
+
+        /** @hide jbr [AC192]: see MediaSession.JBR_WATCH */
+        public IBinder jbrRemote() { return mRemote; }
 
         public int describeContents() { return 0; }
 
-        public void writeToParcel(Parcel dest, int flags) { dest.writeInt(mPid); dest.writeInt(mId); }
+        public void writeToParcel(Parcel dest, int flags) { dest.writeInt(mPid); dest.writeInt(mId); dest.writeStrongBinder(mRemote); }
 
         @Override public int hashCode() { return 31 * mPid + mId; }
 
@@ -432,7 +540,7 @@ public final class MediaSession {
         }
 
         public static final Parcelable.Creator<Token> CREATOR = new Parcelable.Creator<Token>() {
-            public Token createFromParcel(Parcel in) { return new Token(in.readInt(), in.readInt()); }
+            public Token createFromParcel(Parcel in) { return new Token(in.readInt(), in.readInt(), in.readStrongBinder()); }
             public Token[] newArray(int size) { return new Token[size]; }
         };
     }

@@ -138,6 +138,16 @@ public class CameraCaptureSessionImpl extends CameraCaptureSession {
         }
     }
 
+    /** jbr: legacy devices cannot preallocate buffers; signal success at once, as Android 10 does */
+    @Override
+    public synchronized void prepare(Surface surface) throws CameraAccessException {
+        checkNotClosed();
+        if (!mOutputs.contains(surface)) {
+            throw new IllegalArgumentException("Surface is not an output of this session");
+        }
+        mStateCallback.onSurfacePrepared(this, surface);
+    }
+
     @Override
     public CameraDevice getDevice() {
         return mDeviceImpl;

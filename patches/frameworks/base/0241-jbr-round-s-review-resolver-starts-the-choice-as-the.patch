@@ -1,0 +1,166 @@
+From ff1f9a98b11429b866ba8c3230e49806e19c6c36 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 07:20:29 +0300
+Subject: [PATCH] jbr [round s review]: resolver starts the choice as the
+ asking app, toolbar presenter reference, job work redelivery, blocked numbers
+ screen crash, ES 3.0 layer bounds and lock fixes
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ic069c21d0d03099820f62d84bf9e6c629ff57b19
+---
+ .../java/android/app/job/JbrJobScheduler.java |  7 +++++++
+ core/java/android/widget/Toolbar.java         | 14 ++++++++++++--
+ .../internal/app/JbrDirectShareActivity.java  | 16 ----------------
+ .../internal/app/ResolverActivity.java        | 19 ++++++++++++++++++-
+ core/jni/android_opengl_EGL15.cpp             |  6 ++++++
+ 5 files changed, 43 insertions(+), 19 deletions(-)
+
+diff --git a/core/java/android/app/job/JbrJobScheduler.java b/core/java/android/app/job/JbrJobScheduler.java
+index 8b216a7a..f9be22ae 100644
+--- a/core/java/android/app/job/JbrJobScheduler.java
++++ b/core/java/android/app/job/JbrJobScheduler.java
+@@ -181,6 +181,13 @@ public final class JbrJobScheduler extends JobScheduler {
+         JobInfo job;
+         boolean expired;
+         synchronized (sPending) {
++            // jbr [compat API 26]: a new run; redeliver what a destroyed service never completed
++            ArrayList<JobWorkItem> stale = sExecuting.remove(jobId);
++            if (stale != null) {
++                ArrayList<JobWorkItem> queue = sWork.get(jobId);
++                if (queue != null) stale.addAll(queue);
++                if (!stale.isEmpty()) sWork.put(jobId, stale);
++            }
+             job = sPending.get(jobId);
+             Long deadline = sDeadlines.get(jobId);
+             expired = deadline != null && SystemClock.elapsedRealtime() >= deadline;
+diff --git a/core/java/android/widget/Toolbar.java b/core/java/android/widget/Toolbar.java
+index 40a6f714..29212b59 100644
+--- a/core/java/android/widget/Toolbar.java
++++ b/core/java/android/widget/Toolbar.java
+@@ -75,6 +75,7 @@ public class Toolbar extends ViewGroup {
+     private int mPopupTheme;
+ 
+     private MenuBuilder mMenu;
++    private Presenter mPresenter;   // jbr: MenuBuilder holds presenters weakly
+     private OnMenuItemClickListener mOnMenuItemClickListener;
+     boolean mJbrWrapWidth;   // set by ActionMenuView
+     private final ArrayList<View> mTmpCustom = new ArrayList<View>();
+@@ -300,6 +301,7 @@ public class Toolbar extends ViewGroup {
+     public void setOverflowIcon(Drawable icon) { mOverflowIcon = icon; if (mOverflowButton != null) mOverflowButton.setImageDrawable(icon); }
+     public boolean isOverflowMenuShowing() { return mOverflowPopup != null; }
+     public boolean showOverflowMenu() {
++        if (mExpandedItem != null) return false;   // jbr: the menu is hidden while an action view is expanded
+         if (mOverflowButton == null || mOverflowButton.getVisibility() != VISIBLE) return false;
+         showOverflow(mOverflowButton);
+         return true;
+@@ -324,7 +326,8 @@ public class Toolbar extends ViewGroup {
+             }
+             public void onMenuModeChange(MenuBuilder menu) { }
+         });
+-        mMenu.addMenuPresenter(new Presenter());
++        mPresenter = new Presenter();
++        mMenu.addMenuPresenter(mPresenter);
+     }
+ 
+     private boolean hasActionViews() { return mMenuView != null && mMenuView.getChildCount() > 0; }
+@@ -441,6 +444,8 @@ public class Toolbar extends ViewGroup {
+         public boolean expandItemActionView(MenuBuilder menu, MenuItemImpl item) {
+             View view = item.getActionView();
+             if (mJbrWrapWidth || view == null) return false;
++            if (mExpandedItem == item) return true;   // jbr: a second expand would hide the collapse button's copy
++            if (mExpandedItem != null) collapseItemActionView(menu, mExpandedItem);
+             if (view.getParent() instanceof ViewGroup) ((ViewGroup) view.getParent()).removeView(view);
+             for (int i = getChildCount() - 1; i >= 0; i--) {
+                 mHidden.add(getChildAt(i));
+@@ -482,7 +487,12 @@ public class Toolbar extends ViewGroup {
+     private void addSystemView(View v) {
+         LayoutParams lp = (LayoutParams) generateDefaultLayoutParams();
+         lp.mSystem = true;
+-        addView(v, lp);
++        if (mExpandedItem != null) {   // jbr: created while expanded (setSubtitle, menu): show it after collapse
++            v.setLayoutParams(lp);
++            mHidden.add(0, v);
++        } else {
++            addView(v, lp);
++        }
+     }
+ 
+     private static boolean shown(View v) { return v != null && v.getParent() != null && v.getVisibility() != GONE; }
+diff --git a/core/java/com/android/internal/app/JbrDirectShareActivity.java b/core/java/com/android/internal/app/JbrDirectShareActivity.java
+index b6c3a874..34307f89 100644
+--- a/core/java/com/android/internal/app/JbrDirectShareActivity.java
++++ b/core/java/com/android/internal/app/JbrDirectShareActivity.java
+@@ -215,22 +215,6 @@ public class JbrDirectShareActivity extends ChooserActivity {
+         super.onDestroy();
+     }
+ 
+-    @Override
+-    void startTarget(Intent intent) {
+-        try {
+-            intent.setAllowFds(false);
+-            final int result = ActivityManagerNative.getDefault().startActivityAsCaller(intent,
+-                    intent.resolveTypeIfNeeded(getContentResolver()), getActivityToken());
+-            if (result < 0) {
+-                Log.w(TAG, "Start failed (" + result + "): " + intent);
+-            }
+-        } catch (RemoteException e) {
+-            Log.w(TAG, "Activity manager gone", e);
+-        } catch (RuntimeException e) {
+-            Log.w(TAG, "Cannot start " + intent, e);
+-        }
+-    }
+-
+     private static boolean contains(List<ResolveInfo> list, ResolveInfo wanted) {
+         for (ResolveInfo ri : list) {
+             if (ri.activityInfo.packageName.equals(wanted.activityInfo.packageName)
+diff --git a/core/java/com/android/internal/app/ResolverActivity.java b/core/java/com/android/internal/app/ResolverActivity.java
+index be7305fe..a4b952a8 100644
+--- a/core/java/com/android/internal/app/ResolverActivity.java
++++ b/core/java/com/android/internal/app/ResolverActivity.java
+@@ -185,8 +185,25 @@ public class ResolverActivity extends AlertActivity implements AdapterView.OnIte
+         return false;
+     }
+ 
++    // jbr [compat API 21]: in a system process, start the choice as the app that asked, or it would pass for a system start
++    // (permissions, URI grants, getLaunchedFromUid)
+     void startTarget(Intent intent) {
+-        startActivity(intent);
++        if (UserHandle.getAppId(Process.myUid()) != Process.SYSTEM_UID) {
++            startActivity(intent);
++            return;
++        }
++        try {
++            intent.setAllowFds(false);
++            final int result = ActivityManagerNative.getDefault().startActivityAsCaller(intent,
++                    intent.resolveTypeIfNeeded(getContentResolver()), getActivityToken());
++            if (result < 0) {
++                Log.w("ResolverActivity", "Start failed (" + result + "): " + intent);
++            }
++        } catch (RemoteException e) {
++            Log.w("ResolverActivity", "Activity manager gone", e);
++        } catch (RuntimeException e) {
++            Log.w("ResolverActivity", "Cannot start " + intent, e);
++        }
+     }
+ 
+     /** The activities in the list, or an empty list when no grid is shown. */
+diff --git a/core/jni/android_opengl_EGL15.cpp b/core/jni/android_opengl_EGL15.cpp
+index 7a4daf7a..7dea77da 100644
+--- a/core/jni/android_opengl_EGL15.cpp
++++ b/core/jni/android_opengl_EGL15.cpp
+@@ -159,6 +159,12 @@ android_eglGetSyncAttrib
+         goto exit;
+     }
+     _remaining = _env->GetArrayLength(value_ref) - offset;
++    if (_remaining < 1) {   // jbr: upstream writes past the array here
++        _exception = 1;
++        _exceptionType = "java/lang/IllegalArgumentException";
++        _exceptionMessage = "length - offset < 1 < needed";
++        goto exit;
++    }
+     value_base = (jlong *)
+         _env->GetLongArrayElements(value_ref, (jboolean *)0);
+ 
+-- 
+2.56.1
+

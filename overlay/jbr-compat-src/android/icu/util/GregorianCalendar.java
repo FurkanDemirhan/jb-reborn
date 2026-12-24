@@ -12,7 +12,11 @@ public class GregorianCalendar extends Calendar {
     public GregorianCalendar(int year, int month, int date) { super(new java.util.GregorianCalendar(year, month, date)); }
     public GregorianCalendar(int year, int month, int date, int hour, int minute) { super(new java.util.GregorianCalendar(year, month, date, hour, minute)); }
     public GregorianCalendar(int year, int month, int date, int hour, int minute, int second) { super(new java.util.GregorianCalendar(year, month, date, hour, minute, second)); }
-    public boolean isLeapYear(int year) { return ((java.util.GregorianCalendar) mCal).isLeapYear(year); }
-    public void setGregorianChange(java.util.Date date) { ((java.util.GregorianCalendar) mCal).setGregorianChange(date); }
-    public final java.util.Date getGregorianChange() { return ((java.util.GregorianCalendar) mCal).getGregorianChange(); }
+    public boolean isLeapYear(int year) { return gregorian().isLeapYear(year); }
+    public void setGregorianChange(java.util.Date date) { gregorian().setGregorianChange(date); }
+    public final java.util.Date getGregorianChange() { return gregorian().getGregorianChange(); }
+    /** The Buddhist and Taiwan subclasses count in Gregorian years but are not java.util.GregorianCalendar. */
+    private java.util.GregorianCalendar gregorian() {
+        return mCal instanceof java.util.GregorianCalendar ? (java.util.GregorianCalendar) mCal : new java.util.GregorianCalendar();
+    }
 }

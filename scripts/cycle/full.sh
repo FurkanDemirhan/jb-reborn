@@ -6,6 +6,7 @@ N=$1; cd /Volumes/Android-Source || exit 1
 [ -e /tmp/r$N.done ] && ! grep -q 'error:' artifacts/logs/art-device-build.log || { echo "BUILD FAILED"; cat /tmp/r$N.bad 2>/dev/null; grep -m5 'error:' artifacts/logs/art-device-build.log; exit 1; }
 rm -f /tmp/flash.out
 sh scripts/cycle/flash.sh artifacts/device-art-r${N}2/system.img > /tmp/flash.out 2>&1; tail -1 /tmp/flash.out
+grep -q flashed-and-booted /tmp/flash.out || { tail -3 /tmp/flash.out; exit 1; }
 sh scripts/cycle/selftest.sh $N
 S=$(adb devices | awk '$2=="device" && $1!~/^emulator/ {print $1; exit}')
 python3 scripts/api-diff.py build | tail -1

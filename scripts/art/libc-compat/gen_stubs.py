@@ -63,7 +63,9 @@ STR_SYMS = {"libmediandk": {"AMEDIAFORMAT_KEY_MIME": "mime", "AMEDIAFORMAT_KEY_W
     "AMEDIAFORMAT_KEY_SAMPLE_RATE": "sample-rate", "AMEDIAFORMAT_KEY_BIT_RATE": "bitrate", "AMEDIAFORMAT_KEY_DURATION": "durationUs", "AMEDIAFORMAT_KEY_FRAME_RATE": "frame-rate",
     "AMEDIAFORMAT_KEY_COLOR_FORMAT": "color-format", "AMEDIAFORMAT_KEY_I_FRAME_INTERVAL": "i-frame-interval", "AMEDIAFORMAT_KEY_MAX_INPUT_SIZE": "max-input-size", "AMEDIAFORMAT_KEY_CSD_0": "csd-0",
     "AMEDIAFORMAT_KEY_CSD_1": "csd-1", "AMEDIAFORMAT_KEY_LANGUAGE": "language", "AMEDIAFORMAT_KEY_ROTATION": "rotation-degrees", "AMEDIAFORMAT_KEY_STRIDE": "stride", "AMEDIAFORMAT_KEY_PROFILE": "profile",
-    "AMEDIAFORMAT_KEY_LEVEL": "level", "AMEDIAFORMAT_KEY_IS_ADTS": "is-adts", "AMEDIAFORMAT_KEY_AAC_PROFILE": "aac-profile", "AMEDIAFORMAT_KEY_MAX_HEIGHT": "max-height", "AMEDIAFORMAT_KEY_MAX_WIDTH": "max-width"}}
+    "AMEDIAFORMAT_KEY_LEVEL": "level", "AMEDIAFORMAT_KEY_IS_ADTS": "is-adts", "AMEDIAFORMAT_KEY_AAC_PROFILE": "aac-profile", "AMEDIAFORMAT_KEY_MAX_HEIGHT": "max-height", "AMEDIAFORMAT_KEY_MAX_WIDTH": "max-width",
+    "AMEDIAFORMAT_KEY_BITRATE_MODE": "bitrate-mode", "AMEDIAFORMAT_KEY_COLOR_RANGE": "color-range", "AMEDIAFORMAT_KEY_COLOR_STANDARD": "color-standard", "AMEDIAFORMAT_KEY_COLOR_TRANSFER": "color-transfer",
+    "AMEDIAFORMAT_KEY_LATENCY": "latency", "AMEDIAFORMAT_KEY_PRIORITY": "priority", "AMEDIAFORMAT_KEY_SLICE_HEIGHT": "slice-height", "AMEDIAFORMAT_KEY_TEMPORAL_LAYERING": "ts-schema"}}
 out = sys.argv[1]; os.makedirs(out, exist_ok=True)
 # symbols of A10 libandroid / liblog that this platform lacks: generic "unsupported" stubs, compiled into the preload shim (hand-written real ones are excluded in REAL)
 REAL = {"ASharedMemory_create", "ASharedMemory_getSize", "ASharedMemory_setProt", "android_get_application_target_sdk_version"}

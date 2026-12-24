@@ -1,0 +1,2145 @@
+From 26e5ed4ba123ccea7e4e344aef3568f559dbbf20 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 24 Dec 2026 15:44:41 +0300
+Subject: [PATCH] jbr: tints, shadows, letter spacing (AC184, AC185), pm
+ install with splits, AudioRecord short[] (AC193)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I98f2f017187bf4ac00d3634287125bccef8d55d9
+---
+ cmds/pm/src/com/android/commands/pm/Pm.java   |   4 +-
+ .../android/animation/AnimatorInflater.java   |  41 +++-
+ .../android/animation/StateListAnimator.java  |  47 +++-
+ core/java/android/view/DisplayList.java       |   3 +
+ core/java/android/view/GLES20DisplayList.java |   9 +
+ core/java/android/view/View.java              | 126 +++++++++-
+ core/java/android/view/ViewGroup.java         |  71 +++++-
+ .../android/view/ViewOutlineProvider.java     |   8 +-
+ core/java/android/widget/AbsSeekBar.java      |  72 ++++--
+ core/java/android/widget/FrameLayout.java     |   2 +
+ core/java/android/widget/ProgressBar.java     | 217 ++++++++++++------
+ core/java/android/widget/TextView.java        |  14 +-
+ core/jni/android/graphics/Paint.cpp           |  50 +++-
+ core/jni/android/graphics/TextLayoutCache.cpp |  59 ++++-
+ core/jni/android/graphics/TextLayoutCache.h   |   8 +
+ core/jni/android_media_AudioRecord.cpp        |  22 +-
+ core/jni/android_view_GLES20DisplayList.cpp   |   8 +
+ graphics/java/android/graphics/Canvas.java    |   7 +-
+ graphics/java/android/graphics/Outline.java   |  25 +-
+ graphics/java/android/graphics/Paint.java     |  18 +-
+ .../graphics/drawable/BitmapDrawable.java     |  10 +
+ .../graphics/drawable/ColorDrawable.java      |  22 +-
+ .../graphics/drawable/DrawableContainer.java  |   6 +
+ .../graphics/drawable/GradientDrawable.java   |  27 +++
+ .../graphics/drawable/InsetDrawable.java      |   6 +
+ .../graphics/drawable/LayerDrawable.java      |  37 ++-
+ .../graphics/drawable/ShapeDrawable.java      |   9 +
+ libs/hwui/DisplayListRenderer.cpp             |  12 +-
+ libs/hwui/DisplayListRenderer.h               |  20 +-
+ libs/hwui/OpenGLRenderer.cpp                  |  82 ++++++-
+ libs/hwui/OpenGLRenderer.h                    |   3 +
+ 31 files changed, 883 insertions(+), 162 deletions(-)
+
+diff --git a/cmds/pm/src/com/android/commands/pm/Pm.java b/cmds/pm/src/com/android/commands/pm/Pm.java
+index d690682c..a9c3555a 100644
+--- a/cmds/pm/src/com/android/commands/pm/Pm.java
++++ b/cmds/pm/src/com/android/commands/pm/Pm.java
+@@ -949,7 +949,9 @@ public final class Pm {
+         final String apkFilePath = nextArg();
+         System.err.println("\tpkg: " + apkFilePath);
+         if (apkFilePath != null) {
+-            apkURI = Uri.fromFile(new File(apkFilePath));
++            // jbr [AC181]: pm install '/path/base.apk?jbr_splits=/path/a.apk:/path/b.apk'
++            apkURI = apkFilePath.contains("?jbr_splits=") ? Uri.parse("file://" + apkFilePath)
++                    : Uri.fromFile(new File(apkFilePath));
+         } else {
+             System.err.println("Error: no package specified");
+             return;
+diff --git a/core/java/android/animation/AnimatorInflater.java b/core/java/android/animation/AnimatorInflater.java
+index e80c7b75..14070fb9 100644
+--- a/core/java/android/animation/AnimatorInflater.java
++++ b/core/java/android/animation/AnimatorInflater.java
+@@ -65,10 +65,47 @@ public class AnimatorInflater {
+      * @return The animator object reference by the specified id
+      * @throws android.content.res.Resources.NotFoundException when the animation cannot be loaded
+      */
+-    /** jbr [compat API 21]: state-list animators are accepted but not interpreted; an empty one is returned. */
++    /** jbr [AC185]: a selector of items with state_* attributes, each holding one animator. */
+     public static StateListAnimator loadStateListAnimator(Context context, int id)
+             throws android.content.res.Resources.NotFoundException {
+-        return new StateListAnimator();
++        XmlResourceParser parser = null;
++        try {
++            parser = context.getResources().getAnimation(id);
++            final AttributeSet attrs = Xml.asAttributeSet(parser);
++            final StateListAnimator result = new StateListAnimator();
++            int type;
++            while ((type = parser.next()) != XmlPullParser.END_DOCUMENT) {
++                if (type != XmlPullParser.START_TAG || !"item".equals(parser.getName())) continue;
++                Animator animator = null;
++                final int[] states = new int[attrs.getAttributeCount()];
++                int count = 0;
++                for (int i = 0; i < attrs.getAttributeCount(); i++) {
++                    final int name = attrs.getAttributeNameResource(i);
++                    if (name == android.R.attr.animation) {
++                        animator = loadAnimator(context, attrs.getAttributeResourceValue(i, 0));
++                    } else if (name != 0) {
++                        states[count++] = attrs.getAttributeBooleanValue(i, false) ? name : -name;
++                    }
++                }
++                final int[] specs = android.util.StateSet.trimStateSet(states, count);
++                if (animator == null) animator = createAnimatorFromXml(context, parser);
++                if (animator != null) result.addState(specs, animator);
++            }
++            return result;
++        } catch (XmlPullParserException e) {
++            throw jbrNotFound(id, e);
++        } catch (IOException e) {
++            throw jbrNotFound(id, e);
++        } finally {
++            if (parser != null) parser.close();
++        }
++    }
++
++    private static NotFoundException jbrNotFound(int id, Exception cause) {
++        final NotFoundException e = new NotFoundException(
++                "Can't load state list animator resource ID #0x" + Integer.toHexString(id));
++        e.initCause(cause);
++        return e;
+     }
+ 
+     public static Animator loadAnimator(Context context, int id)
+diff --git a/core/java/android/animation/StateListAnimator.java b/core/java/android/animation/StateListAnimator.java
+index 634077da..d55519ef 100644
+--- a/core/java/android/animation/StateListAnimator.java
++++ b/core/java/android/animation/StateListAnimator.java
+@@ -3,31 +3,66 @@
+  */
+ package android.animation;
+ 
++import android.util.StateSet;
++import android.view.View;
++
+ import java.util.ArrayList;
+ 
+-/** Animations bound to view states (API 21). States and animators are stored; they are not run by this platform. */
++/** Animations bound to view states (API 21); View drives it from its drawable state (jbr [AC185]). */
+ public class StateListAnimator implements Cloneable {
+     private final ArrayList<int[]> mSpecs = new ArrayList<int[]>();
+     private final ArrayList<Animator> mAnimators = new ArrayList<Animator>();
++    private View mView;
++    private Animator mRunning;
++    private int mMatch = -1;
+ 
+     public void addState(int[] specs, Animator animator) {
+         mSpecs.add(specs);
+         mAnimators.add(animator);
+     }
+ 
+-    public void jumpToCurrentState() {
+-        for (Animator a : mAnimators) {
+-            if (a.isRunning()) {
+-                a.end();
++    /** @hide */
++    public void jbrSetTarget(View view) {
++        if (mRunning != null) mRunning.cancel();
++        mRunning = null;
++        mMatch = -1;
++        mView = view;
++    }
++
++    /** @hide */
++    public void jbrSetState(int[] state) {
++        if (mView == null) return;
++        int match = -1;
++        for (int i = 0; i < mSpecs.size(); i++) {
++            if (StateSet.stateSetMatches(mSpecs.get(i), state)) {
++                match = i;
++                break;
+             }
+         }
++        if (match == mMatch) return;
++        mMatch = match;
++        if (mRunning != null) mRunning.cancel();
++        mRunning = null;
++        if (match >= 0) {
++            // a fresh copy each time: 4.2 keeps the first start value of an animator that only has valueTo
++            mRunning = mAnimators.get(match).clone();
++            mRunning.setTarget(mView);
++            mRunning.start();
++        }
++    }
++
++    public void jumpToCurrentState() {
++        if (mRunning != null) {
++            if (mRunning.isStarted()) mRunning.end();
++            mRunning = null;
++        }
+     }
+ 
+     @Override
+     public StateListAnimator clone() {
+         StateListAnimator c = new StateListAnimator();
+         c.mSpecs.addAll(mSpecs);
+-        c.mAnimators.addAll(mAnimators);
++        for (Animator a : mAnimators) c.mAnimators.add(a.clone());
+         return c;
+     }
+ }
+diff --git a/core/java/android/view/DisplayList.java b/core/java/android/view/DisplayList.java
+index 5e34a36b..96a37ea2 100644
+--- a/core/java/android/view/DisplayList.java
++++ b/core/java/android/view/DisplayList.java
+@@ -28,6 +28,9 @@ import android.graphics.Matrix;
+  * @hide 
+  */
+ public abstract class DisplayList {
++    /** @hide jbr [AC185]: the shadow drawn under this list (view coordinates); z &lt;= 0 for none. */
++    public abstract void setShadow(float left, float top, float right, float bottom, float radius, float z, float alpha);
++
+     /**
+      * Flag used when calling
+      * {@link HardwareCanvas#drawDisplayList(DisplayList, android.graphics.Rect, int)} 
+diff --git a/core/java/android/view/GLES20DisplayList.java b/core/java/android/view/GLES20DisplayList.java
+index e9bd0c43..b9665a5c 100644
+--- a/core/java/android/view/GLES20DisplayList.java
++++ b/core/java/android/view/GLES20DisplayList.java
+@@ -123,6 +123,13 @@ class GLES20DisplayList extends DisplayList {
+     // Native View Properties
+     ///////////////////////////////////////////////////////////////////////////
+ 
++    @Override
++    public void setShadow(float left, float top, float right, float bottom, float radius, float z, float alpha) {
++        if (hasNativeDisplayList()) {   // jbr [AC185]
++            nSetShadow(mFinalizer.mNativeDisplayList, left, top, right, bottom, radius, z, alpha);
++        }
++    }
++
+     @Override
+     public void setCaching(boolean caching) {
+         if (hasNativeDisplayList()) {
+@@ -315,6 +322,8 @@ class GLES20DisplayList extends DisplayList {
+     private static native void nSetPivotY(int displayList, float pivotY);
+     private static native void nSetPivotX(int displayList, float pivotX);
+     private static native void nSetCaching(int displayList, boolean caching);
++    private static native void nSetShadow(int displayList, float left, float top, float right, float bottom,
++            float radius, float z, float alpha);
+     private static native void nSetClipChildren(int displayList, boolean clipChildren);
+     private static native void nSetAlpha(int displayList, float alpha);
+     private static native void nSetHasOverlappingRendering(int displayList,
+diff --git a/core/java/android/view/View.java b/core/java/android/view/View.java
+index 7d98ba9a..6c900443 100644
+--- a/core/java/android/view/View.java
++++ b/core/java/android/view/View.java
+@@ -12177,6 +12177,10 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+         }
+         performCollectViewAttributes(mAttachInfo, visibility);
+         onAttachedToWindow();
++        if (mJbrStateListAnimator != null) {   // jbr [AC185]: the initial state may set elevation
++            refreshDrawableState();
++            mJbrStateListAnimator.jumpToCurrentState();
++        }
+ 
+         ListenerInfo li = mListenerInfo;
+         final CopyOnWriteArrayList<OnAttachStateChangeListener> listeners =
+@@ -13552,6 +13556,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+             } else if (alpha < 1) {
+                 displayList.setAlpha(alpha);
+             }
++            if (mJbrShadowOutset != 0) jbrUpdateShadow(displayList);   // jbr [AC185]: re-recording reset it
+         }
+     }
+ 
+@@ -14321,10 +14326,13 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+     private boolean mJbrClipToOutline;
+     private float mJbrTransitionAlpha = 1f;
+ 
+-    /** jbr [compat API 21]: outlines are accepted but not used for shadows/clipping. */
+-    public void setOutlineProvider(ViewOutlineProvider provider) { mJbrOutlineProvider = provider; }
++    /** jbr [AC185]: the outline shapes the shadow; clipToOutline is still only stored. */
++    public void setOutlineProvider(ViewOutlineProvider provider) {
++        mJbrOutlineProvider = provider;
++        if (mJbrZ != 0) invalidate();
++    }
+     public ViewOutlineProvider getOutlineProvider() { return mJbrOutlineProvider; }
+-    /** shortcut: outlines are not drawn in 4.2.2, so this only requests a redraw. */
++    /** jbr [AC185]: the re-recorded display list asks the provider again. */
+     public void invalidateOutline() { invalidate(); }
+     public void setClipToOutline(boolean clipToOutline) { mJbrClipToOutline = clipToOutline; }
+     public boolean getClipToOutline() { return mJbrClipToOutline; }
+@@ -14338,7 +14346,15 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+     private android.graphics.PorterDuff.Mode mJbrBackgroundTintMode = android.graphics.PorterDuff.Mode.SRC_IN;
+ 
+     /** jbr [compat API 21] */
+-    public void setStateListAnimator(android.animation.StateListAnimator a) { mJbrStateListAnimator = a; }
++    public void setStateListAnimator(android.animation.StateListAnimator a) {
++        if (mJbrStateListAnimator == a) return;   // jbr [AC185]: the animator now follows the drawable state
++        if (mJbrStateListAnimator != null) mJbrStateListAnimator.jbrSetTarget(null);
++        mJbrStateListAnimator = a;
++        if (a != null) {
++            a.jbrSetTarget(this);
++            if (mAttachInfo != null) a.jbrSetState(getDrawableState());
++        }
++    }
+     public android.animation.StateListAnimator getStateListAnimator() { return mJbrStateListAnimator; }
+ 
+     /** jbr [compat API 21]: approximated with a colour filter on the background. */
+@@ -14365,14 +14381,26 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+             bg.setColorFilter(mJbrBackgroundTint.getColorForState(getDrawableState(), mJbrBackgroundTint.getDefaultColor()),
+                     mJbrBackgroundTintMode != null ? mJbrBackgroundTintMode : android.graphics.PorterDuff.Mode.SRC_IN);
+         }
++        computeOpaqueFlags();   // jbr [AC184]: a translucent tint makes an opaque background see-through
+     }
+ 
+     private float mJbrElevation;
+     private float mJbrTranslationZ;
+ 
+-    /** jbr [compat API 21]: elevation/Z are stored but not rendered (no shadows on this pipeline). */
++    /**
++     * jbr [AC185]: elevation + translationZ for apps targeting 21+, else 0. It orders drawing and touch within the
++     * parent and, if positive, casts a shadow (hardware windows only).
++     */
++    float mJbrZ;
++    /** jbr [AC185]: how far the shadow reaches past the bounds (0: none); dirty rects grow by it. */
++    int mJbrShadowOutset;
++    private static Boolean sJbrShadows;   // Settings.Global jbr_shadows, read once per process
++
+     public void setElevation(float elevation) {
+-        mJbrElevation = elevation;
++        if (mJbrElevation != elevation) {
++            mJbrElevation = elevation;
++            jbrUpdateZ();
++        }
+     }
+ 
+     public float getElevation() {
+@@ -14380,7 +14408,10 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+     }
+ 
+     public void setTranslationZ(float translationZ) {
+-        mJbrTranslationZ = translationZ;
++        if (mJbrTranslationZ != translationZ) {
++            mJbrTranslationZ = translationZ;
++            jbrUpdateZ();
++        }
+     }
+ 
+     public float getTranslationZ() {
+@@ -14388,13 +14419,62 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+     }
+ 
+     public void setZ(float z) {
+-        mJbrTranslationZ = z - mJbrElevation;
++        setTranslationZ(z - mJbrElevation);
+     }
+ 
+     public float getZ() {
+         return mJbrElevation + mJbrTranslationZ;
+     }
+ 
++    private void jbrUpdateZ() {
++        if (mContext.getApplicationInfo().targetSdkVersion < 21) return;
++        final float z = mJbrElevation + mJbrTranslationZ;
++        if (z == mJbrZ) return;
++        int outset = 0;
++        if (z > 0) {
++            if (sJbrShadows == null) sJbrShadows = jbrReadShadowSetting();
++            if (sJbrShadows) outset = (int) (z * 1.5f) + 2;   // the ring reaches 1.4 * z, see OpenGLRenderer::drawShadow
++        }
++        mJbrZ = z;
++        final int oldOutset = mJbrShadowOutset;
++        mJbrShadowOutset = Math.max(oldOutset, outset);   // the old shadow has to be repainted too
++        if (mParent != null) {   // not from a constructor: invalidate() calls isOpaque(), which apps override
++            invalidateParentCaches();   // the parent records its children in Z order
++            invalidate(false);
++        }
++        mJbrShadowOutset = outset;
++        jbrUpdateShadow(mDisplayList);
++    }
++
++    private boolean jbrReadShadowSetting() {
++        try {
++            return android.provider.Settings.Global.getInt(mContext.getContentResolver(), "jbr_shadows", 1) != 0;
++        } catch (RuntimeException e) {   // no settings provider (isolated process)
++            return true;
++        }
++    }
++
++    /** jbr [AC185]: hands the outline and Z to the native display list, which draws the shadow when replayed. */
++    private void jbrUpdateShadow(DisplayList displayList) {
++        if (displayList == null) return;
++        if (mJbrShadowOutset != 0 && mJbrOutlineProvider != null) {
++            if (mBackground != null && mBackgroundSizeChanged) {   // not drawn yet: as draw() would
++                mBackground.setBounds(0, 0, mRight - mLeft, mBottom - mTop);
++                mBackgroundSizeChanged = false;
++            }
++            final android.graphics.Outline outline = new android.graphics.Outline();
++            outline.setAlpha(1f);
++            mJbrOutlineProvider.getOutline(this, outline);
++            final Rect r = new Rect();
++            if (outline.jbrShadowBounds(r)) {
++                final float radius = Math.max(0f, Math.min(outline.getRadius(), Math.min(r.width(), r.height()) * 0.5f));
++                displayList.setShadow(r.left, r.top, r.right, r.bottom, radius, mJbrZ, outline.getAlpha());
++                return;
++            }
++        }
++        displayList.setShadow(0, 0, 0, 0, 0, 0, 0);
++    }
++
+     public boolean isLaidOut() {
+         return mJbrLaidOut;
+     }
+@@ -14692,6 +14772,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+             d.setState(getDrawableState());
+         }
+         if (mJbrBackgroundTint != null && mJbrBackgroundTint.isStateful()) applyJbrBackgroundTint();   // jbr [AC182]
++        if (mJbrExtras != null && mJbrExtras.mForegroundTintList != null) jbrApplyForegroundTint();   // jbr [AC184]
++        if (mJbrStateListAnimator != null) mJbrStateListAnimator.jbrSetState(getDrawableState());   // jbr [AC185]
+     }
+ 
+     /**
+@@ -14841,6 +14923,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+         if (mBackground != null) {
+             mBackground.jumpToCurrentState();
+         }
++        if (mJbrStateListAnimator != null) mJbrStateListAnimator.jumpToCurrentState();   // jbr [AC185]
+     }
+ 
+     /**
+@@ -19029,6 +19112,19 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+     }
+     // jbr-stubgen-classes end
+ 
++    /** @hide jbr [AC184]: tints whatever getForeground() is (FrameLayout keeps its own). No-op without a tint. */
++    public void jbrApplyForegroundTint() {
++        final JbrViewExtras e = mJbrExtras;
++        if (e == null || e.mForegroundTintList == null) return;
++        final android.graphics.drawable.Drawable fg = getForeground();
++        if (fg == null) return;
++        fg.mutate();
++        fg.setState(getDrawableState());
++        if (e.mForegroundTintMode != null) fg.setTintMode(e.mForegroundTintMode);
++        fg.setTintList(e.mForegroundTintList);
++        invalidate();
++    }
++
+     private JbrViewExtras mJbrExtras;
+     private JbrViewExtras jbrExtras() {
+         if (mJbrExtras == null) mJbrExtras = new JbrViewExtras();
+@@ -19887,7 +19983,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setForeground(android.graphics.drawable.Drawable p0) { jbrExtras().mForeground = p0; invalidate(); }
++    public void setForeground(android.graphics.drawable.Drawable p0) { jbrExtras().mForeground = p0; jbrApplyForegroundTint(); invalidate(); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -19902,12 +19998,20 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setForegroundTintList(android.content.res.ColorStateList p0) { jbrExtras().mForegroundTintList = p0; }
++    public void setForegroundTintList(android.content.res.ColorStateList p0) {
++        final android.graphics.drawable.Drawable fg = getForeground();
++        if (p0 == null && jbrExtras().mForegroundTintList != null && fg != null) fg.setTintList(null);
++        jbrExtras().mForegroundTintList = p0;
++        jbrApplyForegroundTint();
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setForegroundTintMode(android.graphics.PorterDuff.Mode p0) { jbrExtras().mForegroundTintMode = p0; }
++    public void setForegroundTintMode(android.graphics.PorterDuff.Mode p0) {
++        jbrExtras().mForegroundTintMode = p0;
++        jbrApplyForegroundTint();
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/view/ViewGroup.java b/core/java/android/view/ViewGroup.java
+index 17336a70..e04fdf21 100644
+--- a/core/java/android/view/ViewGroup.java
++++ b/core/java/android/view/ViewGroup.java
+@@ -1498,8 +1498,9 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager
+             if (childrenCount != 0) {
+                 final View[] children = mChildren;
+                 HoverTarget lastHoverTarget = null;
++                final ArrayList<View> zOrder = jbrBuildZOrder();   // jbr [AC185]
+                 for (int i = childrenCount - 1; i >= 0; i--) {
+-                    final View child = children[i];
++                    final View child = zOrder != null ? zOrder.get(i) : children[i];
+                     if (!canViewReceivePointerEvents(child)
+                             || !isTransformedTouchPointInView(x, y, child, null)) {
+                         continue;
+@@ -1566,6 +1567,7 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager
+                         break;
+                     }
+                 }
++                jbrRecycle(zOrder);
+             }
+         }
+ 
+@@ -1787,18 +1789,21 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager
+             final float y = event.getY();
+ 
+             final boolean customOrder = isChildrenDrawingOrderEnabled();
++            final ArrayList<View> zOrder = jbrBuildZOrder();   // jbr [AC185]
+             for (int i = childrenCount - 1; i >= 0; i--) {
+-                final int childIndex = customOrder ? getChildDrawingOrder(childrenCount, i) : i;
+-                final View child = children[childIndex];
++                final View child = zOrder != null ? zOrder.get(i)
++                        : children[customOrder ? getChildDrawingOrder(childrenCount, i) : i];
+                 if (!canViewReceivePointerEvents(child)
+                         || !isTransformedTouchPointInView(x, y, child, null)) {
+                     continue;
+                 }
+ 
+                 if (dispatchTransformedGenericPointerEvent(event, child)) {
++                    jbrRecycle(zOrder);
+                     return true;
+                 }
+             }
++            jbrRecycle(zOrder);
+         }
+ 
+         // No child handled the event.  Send it to this view group.
+@@ -1917,10 +1922,11 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager
+                         final float y = ev.getY(actionIndex);
+ 
+                         final boolean customOrder = isChildrenDrawingOrderEnabled();
++                        final ArrayList<View> zOrder = jbrBuildZOrder();   // jbr [AC185]
+                         for (int i = childrenCount - 1; i >= 0; i--) {
+-                            final int childIndex = customOrder ?
++                            final int childIndex = zOrder != null ? indexOfChild(zOrder.get(i)) : customOrder ?
+                                     getChildDrawingOrder(childrenCount, i) : i;
+-                            final View child = children[childIndex];
++                            final View child = zOrder != null ? zOrder.get(i) : children[childIndex];
+                             if (!canViewReceivePointerEvents(child)
+                                     || !isTransformedTouchPointInView(x, y, child, null)) {
+                                 continue;
+@@ -1946,6 +1952,7 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager
+                                 break;
+                             }
+                         }
++                        jbrRecycle(zOrder);
+                     }
+ 
+                     if (newTouchTarget == null && mFirstTouchTarget != null) {
+@@ -2853,7 +2860,16 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager
+         boolean more = false;
+         final long drawingTime = getDrawingTime();
+ 
+-        if ((flags & FLAG_USE_CHILD_DRAWING_ORDER) == 0) {
++        final ArrayList<View> zOrder = jbrBuildZOrder();   // jbr [AC185]
++        if (zOrder != null) {
++            for (int i = 0; i < zOrder.size(); i++) {
++                final View child = zOrder.get(i);
++                if ((child.mViewFlags & VISIBILITY_MASK) == VISIBLE || child.getAnimation() != null) {
++                    more |= drawChild(canvas, child, drawingTime);
++                }
++            }
++            jbrRecycle(zOrder);
++        } else if ((flags & FLAG_USE_CHILD_DRAWING_ORDER) == 0) {
+             for (int i = 0; i < count; i++) {
+                 final View child = children[i];
+                 if ((child.mViewFlags & VISIBILITY_MASK) == VISIBLE || child.getAnimation() != null) {
+@@ -2910,6 +2926,39 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager
+         }
+     }
+ 
++    private ArrayList<View> mJbrZOrder;
++
++    /**
++     * jbr [AC185]: as Android 10's buildOrderedChildList: the children sorted by Z (stable, after the child drawing
++     * order), or null when no child has a Z. The caller owns the list until jbrRecycle, so re-entrancy is safe.
++     */
++    private ArrayList<View> jbrBuildZOrder() {
++        final int count = mChildrenCount;
++        if (count <= 1) return null;
++        final View[] children = mChildren;
++        int first = 0;
++        while (first < count && children[first].mJbrZ == 0) first++;
++        if (first == count) return null;
++        ArrayList<View> list = mJbrZOrder;
++        mJbrZOrder = null;
++        if (list == null) list = new ArrayList<View>(count);
++        final boolean customOrder = isChildrenDrawingOrderEnabled();
++        for (int i = 0; i < count; i++) {
++            final View next = children[customOrder ? getChildDrawingOrder(count, i) : i];
++            int at = i;
++            while (at > 0 && list.get(at - 1).mJbrZ > next.mJbrZ) at--;
++            list.add(at, next);
++        }
++        return list;
++    }
++
++    private void jbrRecycle(ArrayList<View> list) {
++        if (list != null) {
++            list.clear();
++            mJbrZOrder = list;
++        }
++    }
++
+     /**
+      * Returns the index of the child to draw for this iteration. Override this
+      * if you want to change the drawing order of children. By default, it
+@@ -4068,7 +4117,8 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager
+             // be invalidating their old position and need the parent to paint behind them.
+             Matrix childMatrix = child.getMatrix();
+             final boolean isOpaque = child.isOpaque() && !drawAnimation &&
+-                    child.getAnimation() == null && childMatrix.isIdentity();
++                    child.getAnimation() == null && childMatrix.isIdentity() &&
++                    child.mJbrShadowOutset == 0;   // jbr [AC185]: the parent shows through the shadow
+             // Mark the child as dirty, using the appropriate flag
+             // Make sure we do not set both flags at the same time
+             int opaqueFlag = isOpaque ? PFLAG_DIRTY_OPAQUE : PFLAG_DIRTY;
+@@ -4078,6 +4128,9 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager
+                 mPrivateFlags &= ~PFLAG_DRAWING_CACHE_VALID;
+                 child.mLocalDirtyRect.union(dirty);
+             }
++            if (child.mJbrShadowOutset != 0 && dirty != null) {   // jbr [AC185]
++                dirty.inset(-child.mJbrShadowOutset, -child.mJbrShadowOutset);
++            }
+ 
+             final int[] location = attachInfo.mInvalidateChildLocation;
+             location[CHILD_LEFT_INDEX] = child.mLeft;
+@@ -4229,6 +4282,10 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager
+                 child.mLocalDirtyRect.union(dirty);
+             }
+ 
++            if (child.mJbrShadowOutset != 0) {   // jbr [AC185]
++                dirty.inset(-child.mJbrShadowOutset, -child.mJbrShadowOutset);
++            }
++
+             int left = child.mLeft;
+             int top = child.mTop;
+             if (!child.getMatrix().isIdentity()) {
+diff --git a/core/java/android/view/ViewOutlineProvider.java b/core/java/android/view/ViewOutlineProvider.java
+index 44774813..aa858f0d 100644
+--- a/core/java/android/view/ViewOutlineProvider.java
++++ b/core/java/android/view/ViewOutlineProvider.java
+@@ -10,7 +10,13 @@ public abstract class ViewOutlineProvider {
+     public static final ViewOutlineProvider BACKGROUND = new ViewOutlineProvider() {
+         @Override
+         public void getOutline(View view, Outline outline) {
+-            outline.setRect(0, 0, view.getWidth(), view.getHeight());
++            final android.graphics.drawable.Drawable background = view.getBackground();   // jbr [AC185]: as Android 10
++            if (background != null) {
++                background.getOutline(outline);
++            } else {
++                outline.setRect(0, 0, view.getWidth(), view.getHeight());
++                outline.setAlpha(0.0f);
++            }
+         }
+     };
+ 
+diff --git a/core/java/android/widget/AbsSeekBar.java b/core/java/android/widget/AbsSeekBar.java
+index fe16aac2..b7151320 100644
+--- a/core/java/android/widget/AbsSeekBar.java
++++ b/core/java/android/widget/AbsSeekBar.java
+@@ -90,7 +90,7 @@ public abstract class AbsSeekBar extends ProgressBar {
+ 
+         mScaledTouchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
+ 
+-        // jbr [AC182]: splitTrack and tickMark are stored, not drawn
++        // jbr [AC182]: splitTrack and tickMark
+         final TypedArray jbr = jbrXmlAttrs(context, attrs, JBR_SEEK_ATTRS, defStyle, defStyleRes);
+         if (jbr != null) {
+             if (mThumb != null) mThumb.setState(getDrawableState());   // so a state list tint picks the right colour
+@@ -223,10 +223,23 @@ public abstract class AbsSeekBar extends ProgressBar {
+     public synchronized void setMax(int max) {
+         super.setMax(max);
+ 
+-        if ((mKeyProgressIncrement == 0) || (getMax() / mKeyProgressIncrement > 20)) {
++        jbrAdjustKeyIncrement();
++    }
++
++    // jbr [AC184]
++    @Override
++    public synchronized void setMin(int min) {
++        super.setMin(min);
++        jbrAdjustKeyIncrement();
++        updateThumbPos(getWidth(), getHeight());
++    }
++
++    private void jbrAdjustKeyIncrement() {
++        final int range = getMax() - getMin();
++        if ((mKeyProgressIncrement == 0) || (range / mKeyProgressIncrement > 20)) {
+             // It will take the user too long to change this via keys, change it
+             // to something more reasonable
+-            setKeyProgressIncrement(Math.max(1, Math.round((float) getMax() / 20)));
++            setKeyProgressIncrement(Math.max(1, Math.round((float) range / 20)));
+         }
+     }
+ 
+@@ -255,6 +268,10 @@ public abstract class AbsSeekBar extends ProgressBar {
+             int[] state = getDrawableState();
+             mThumb.setState(state);
+         }
++        if (mJbrTickMark != null && (mJbrTickMark.isStateful()
++                || mJbrTickTint != null && mJbrTickTint.isStateful())) {   // jbr [AC184]
++            mJbrTickMark.setState(getDrawableState());
++        }
+     }
+     
+     @Override
+@@ -287,8 +304,7 @@ public abstract class AbsSeekBar extends ProgressBar {
+         // parameter does
+         int trackHeight = Math.min(mMaxHeight, h - mPaddingTop - mPaddingBottom);
+         
+-        int max = getMax();
+-        float scale = max > 0 ? (float) getProgress() / (float) max : 0;
++        float scale = jbrProgressScale();
+         
+         if (thumbHeight > trackHeight) {
+             if (thumb != null) {
+@@ -357,8 +373,16 @@ public abstract class AbsSeekBar extends ProgressBar {
+ 
+     @Override
+     protected synchronized void onDraw(Canvas canvas) {
+-        super.onDraw(canvas);
+-        drawTickMarks(canvas);
++        if (mJbrSplitTrack && mThumb != null && !isIndeterminate()) {
++            // jbr [AC184]: leave the thumb's area out of the track. Two rect clips: 4.2 hwui has no difference clip.
++            final Rect r = mThumb.getBounds();
++            final int dx = mPaddingLeft - mThumbOffset;
++            jbrDrawTrack(canvas, 0, r.left + dx);
++            jbrDrawTrack(canvas, r.right + dx, getWidth());
++        } else {
++            super.onDraw(canvas);
++            drawTickMarks(canvas);
++        }
+         if (mThumb != null) {
+             canvas.save();
+             // Translate the padding. For the x, we need to allow the thumb to
+@@ -369,10 +393,19 @@ public abstract class AbsSeekBar extends ProgressBar {
+         }
+     }
+ 
++    private void jbrDrawTrack(Canvas canvas, int left, int right) {
++        if (left >= right) return;
++        canvas.save();
++        canvas.clipRect(left, 0, right, getHeight());
++        super.onDraw(canvas);
++        drawTickMarks(canvas);
++        canvas.restore();
++    }
++
+     /** API 24: a tick mark at every step, between the track and the thumb. */
+     private void drawTickMarks(Canvas canvas) {
+         final android.graphics.drawable.Drawable tick = mJbrTickMark;
+-        final int count = tick != null ? getMax() : 0;
++        final int count = tick != null ? getMax() - getMin() : 0;
+         if (count <= 1) return;
+         final int halfW = tick.getIntrinsicWidth() >= 0 ? tick.getIntrinsicWidth() / 2 : 1;
+         final int halfH = tick.getIntrinsicHeight() >= 0 ? tick.getIntrinsicHeight() / 2 : 1;
+@@ -498,10 +531,10 @@ public abstract class AbsSeekBar extends ProgressBar {
+                 progress = mTouchProgressOffset;
+             }
+         }
+-        final int max = getMax();
+-        progress += scale * max;
++        final int min = getMin();
++        progress += scale * (getMax() - min) + min;
+         
+-        setProgressInternal((int) progress, true);
++        setProgressInternal((int) Math.floor(progress), true);
+     }
+ 
+     /**
+@@ -541,7 +574,7 @@ public abstract class AbsSeekBar extends ProgressBar {
+             int progress = getProgress();
+             switch (keyCode) {
+                 case KeyEvent.KEYCODE_DPAD_LEFT:
+-                    if (progress <= 0) break;
++                    if (progress <= getMin()) break;
+                     setProgressInternal(progress - mKeyProgressIncrement, true);
+                     onKeyChange();
+                     return true;
+@@ -570,7 +603,7 @@ public abstract class AbsSeekBar extends ProgressBar {
+ 
+         if (isEnabled()) {
+             final int progress = getProgress();
+-            if (progress > 0) {
++            if (progress > getMin()) {
+                 info.addAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD);
+             }
+             if (progress < getMax()) {
+@@ -588,10 +621,10 @@ public abstract class AbsSeekBar extends ProgressBar {
+             return false;
+         }
+         final int progress = getProgress();
+-        final int increment = Math.max(1, Math.round((float) getMax() / 5));
++        final int increment = Math.max(1, Math.round((float) (getMax() - getMin()) / 5));
+         switch (action) {
+             case AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD: {
+-                if (progress <= 0) {
++                if (progress <= getMin()) {
+                     return false;
+                 }
+                 setProgressInternal(progress - increment, true);
+@@ -614,8 +647,7 @@ public abstract class AbsSeekBar extends ProgressBar {
+     public void onRtlPropertiesChanged(int layoutDirection) {
+         super.onRtlPropertiesChanged(layoutDirection);
+ 
+-        int max = getMax();
+-        float scale = max > 0 ? (float) getProgress() / (float) max : 0;
++        float scale = jbrProgressScale();
+ 
+         Drawable thumb = mThumb;
+         if (thumb != null) {
+@@ -719,11 +751,7 @@ public abstract class AbsSeekBar extends ProgressBar {
+      * @hide
+      */
+     public android.graphics.PorterDuff.Mode getTickMarkTintMode() { return mJbrTickTintMode; }
+-    /**
+-     * jbr [compat]: stores the flag and redraws, as Android 10 does. shortcut: 4.2.2 draws the track without a
+-     * thumb gap, so the flag has no visible effect yet.
+-     * @hide
+-     */
++    /** @hide jbr [AC184]: onDraw leaves a gap in the track under the thumb. */
+     public void setSplitTrack(boolean splitTrack) {
+         mJbrSplitTrack = splitTrack;
+         invalidate();
+diff --git a/core/java/android/widget/FrameLayout.java b/core/java/android/widget/FrameLayout.java
+index 7d4ffa5a..74ba7600 100644
+--- a/core/java/android/widget/FrameLayout.java
++++ b/core/java/android/widget/FrameLayout.java
+@@ -239,6 +239,8 @@ public class FrameLayout extends ViewGroup {
+             mForegroundPaddingRight = 0;
+             mForegroundPaddingBottom = 0;
+ 
++            jbrApplyForegroundTint();   // jbr [AC184]
++
+             if (drawable != null) {
+                 setWillNotDraw(false);
+                 drawable.setCallback(this);
+diff --git a/core/java/android/widget/ProgressBar.java b/core/java/android/widget/ProgressBar.java
+index 1c8f5017..dc45c50c 100644
+--- a/core/java/android/widget/ProgressBar.java
++++ b/core/java/android/widget/ProgressBar.java
+@@ -284,6 +284,13 @@ public class ProgressBar extends View {
+             setInterpolator(context, resID);
+         } 
+ 
++        // jbr [AC182]: tints and min; before max and progress, which min bounds (jbr [AC184])
++        final TypedArray jbr = jbrXmlAttrs(context, attrs, JBR_PROGRESS_ATTRS, defStyle, styleRes);
++        if (jbr != null) {
++            jbrApplyProgressAttrs(jbr);
++            jbr.recycle();
++        }
++
+         setMax(a.getInt(R.styleable.ProgressBar_max, mMax));
+ 
+         setProgress(a.getInt(R.styleable.ProgressBar_progress, mProgress));
+@@ -307,11 +314,9 @@ public class ProgressBar extends View {
+ 
+         a.recycle();
+ 
+-        // jbr [AC182]: stored as the app's XML says; the tints (except secondary) and min are not drawn yet
+-        final TypedArray jbr = jbrXmlAttrs(context, attrs, JBR_PROGRESS_ATTRS, defStyle, styleRes);
+-        if (jbr != null) {
+-            jbrApplyProgressAttrs(jbr);
+-            jbr.recycle();
++        if (mJbrMin != 0) {   // jbr [AC184]: setProgress() above is a no-op for an unchanged value
++            refreshProgress(R.id.progress, mProgress, false);
++            refreshProgress(R.id.secondaryProgress, mSecondaryProgress, false);
+         }
+     }
+ 
+@@ -485,6 +490,7 @@ public class ProgressBar extends View {
+             d.setCallback(this);
+         }
+         mIndeterminateDrawable = d;
++        jbrApplyIndeterminateTint();   // jbr [AC184]
+         if (mIndeterminateDrawable != null && canResolveLayoutDirection()) {
+             mIndeterminateDrawable.setLayoutDirection(getLayoutDirection());
+         }
+@@ -539,6 +545,7 @@ public class ProgressBar extends View {
+             }
+         }
+         mProgressDrawable = d;
++        jbrApplyProgressTints();   // jbr [AC184]
+         if (!mIndeterminate) {
+             mCurrentDrawable = d;
+             postInvalidate();
+@@ -671,7 +678,7 @@ public class ProgressBar extends View {
+     
+     private synchronized void doRefreshProgress(int id, int progress, boolean fromUser,
+             boolean callBackToApp) {
+-        float scale = mMax > 0 ? (float) progress / (float) mMax : 0;
++        float scale = mMax > mJbrMin ? (float) (progress - mJbrMin) / (float) (mMax - mJbrMin) : 0;   // jbr [AC184]
+         final Drawable d = mCurrentDrawable;
+         if (d != null) {
+             Drawable progressDrawable = null;
+@@ -748,8 +755,8 @@ public class ProgressBar extends View {
+             return;
+         }
+ 
+-        if (progress < 0) {
+-            progress = 0;
++        if (progress < mJbrMin) {
++            progress = mJbrMin;
+         }
+ 
+         if (progress > mMax) {
+@@ -780,8 +787,8 @@ public class ProgressBar extends View {
+             return;
+         }
+ 
+-        if (secondaryProgress < 0) {
+-            secondaryProgress = 0;
++        if (secondaryProgress < mJbrMin) {
++            secondaryProgress = mJbrMin;
+         }
+ 
+         if (secondaryProgress > mMax) {
+@@ -853,8 +860,8 @@ public class ProgressBar extends View {
+      */
+     @android.view.RemotableViewMethod
+     public synchronized void setMax(int max) {
+-        if (max < 0) {
+-            max = 0;
++        if (max < mJbrMin) {
++            max = mJbrMin;
+         }
+         if (max != mMax) {
+             mMax = max;
+@@ -1132,11 +1139,12 @@ public class ProgressBar extends View {
+     private void updateDrawableState() {
+         int[] state = getDrawableState();
+         
+-        if (mProgressDrawable != null && mProgressDrawable.isStateful()) {
++        if (mProgressDrawable != null && (mProgressDrawable.isStateful()
++                || jbrStateful(mJbrProgTint) || jbrStateful(mJbrBgTint) || jbrStateful(mJbrSecTint))) {   // jbr [AC184]
+             mProgressDrawable.setState(state);
+         }
+         
+-        if (mIndeterminateDrawable != null && mIndeterminateDrawable.isStateful()) {
++        if (mIndeterminateDrawable != null && (mIndeterminateDrawable.isStateful() || jbrStateful(mJbrIndetTint))) {
+             mIndeterminateDrawable.setState(state);
+         }
+     }
+@@ -1347,7 +1355,10 @@ public class ProgressBar extends View {
+                     case 0x01010468: setSecondaryProgressTintMode(jbrTintMode(a.getInt(attr, 5))); break;
+                     case 0x01010469: setIndeterminateTintList(a.getColorStateList(attr)); break;
+                     case 0x0101046a: setIndeterminateTintMode(jbrTintMode(a.getInt(attr, 5))); break;
+-                    case 0x01010539: setMin(a.getInt(attr, 0)); break;
++                    case 0x01010539:   // not setMin(): max is not read yet, so nothing to clamp against
++                        mJbrMin = a.getInt(attr, 0);
++                        mProgress = mSecondaryProgress = Math.max(0, mJbrMin);
++                        break;
+                 }
+             } catch (RuntimeException e) {
+                 android.util.Log.w("ProgressBar", "jbr: attribute ignored", e);
+@@ -1360,20 +1371,121 @@ public class ProgressBar extends View {
+     private android.graphics.PorterDuff.Mode mJbrIndetMode, mJbrProgMode, mJbrBgMode, mJbrSecMode;
+     private android.graphics.BlendMode mJbrIndetBm, mJbrProgBm, mJbrBgBm, mJbrSecBm;
+ 
+-    /**
+-     * Tints the secondary progress layer of the progress drawable.
+-     * shortcut: a progress drawable set after this call is not tinted.
+-     *
+-     * @param tint The tint, or null to remove it.
+-     * @hide
+-     */
+-    public void setSecondaryProgressTintList(android.content.res.ColorStateList tint) {
+-        mJbrSecTint = tint;
++    // jbr [AC184]: draws the API 21 progress tints as Android 10 does. Nothing happens without a tint list.
++    private static boolean jbrStateful(android.content.res.ColorStateList tint) {
++        return tint != null && tint.isStateful();
++    }
++
++    /** The layer with this id; the primary tint falls back to the whole drawable. */
++    private Drawable jbrProgressLayer(int id) {
++        Drawable layer = null;
+         if (mProgressDrawable instanceof android.graphics.drawable.LayerDrawable) {
+-            Drawable layer = ((android.graphics.drawable.LayerDrawable) mProgressDrawable)
+-                    .findDrawableByLayerId(R.id.secondaryProgress);
+-            if (layer != null) layer.setTintList(tint);
++            layer = ((android.graphics.drawable.LayerDrawable) mProgressDrawable).findDrawableByLayerId(id);
+         }
++        return layer == null && id == R.id.progress ? mProgressDrawable : layer;
++    }
++
++    private void jbrTint(Drawable target, android.content.res.ColorStateList tint,
++            android.graphics.PorterDuff.Mode mode) {
++        if (target == null || tint == null) return;
++        target.setState(getDrawableState());   // the tint is resolved in the drawable's state
++        if (mode != null) target.setTintMode(mode);
++        target.setTintList(tint);
++    }
++
++    private void jbrApplyProgressTints() {
++        if (mProgressDrawable == null || (mJbrProgTint == null && mJbrBgTint == null && mJbrSecTint == null)) return;
++        mProgressDrawable.mutate();   // do not tint other users of the resource; replaces the layers, so first
++        jbrTint(jbrProgressLayer(R.id.progress), mJbrProgTint, mJbrProgMode);
++        jbrTint(jbrProgressLayer(R.id.background), mJbrBgTint, mJbrBgMode);
++        jbrTint(jbrProgressLayer(R.id.secondaryProgress), mJbrSecTint, mJbrSecMode);
++        invalidate();
++    }
++
++    private void jbrApplyIndeterminateTint() {
++        if (mIndeterminateDrawable == null || mJbrIndetTint == null) return;
++        mIndeterminateDrawable.mutate();
++        jbrTint(mIndeterminateDrawable, mJbrIndetTint, mJbrIndetMode);
++        invalidate();
++    }
++
++    /** Before a tint list is set to null. */
++    private void jbrClearTint(Drawable target, android.content.res.ColorStateList old,
++            android.content.res.ColorStateList tint) {
++        if (tint == null && old != null && target != null) target.setTintList(null);
++    }
++
++    /** @hide */
++    @android.view.RemotableViewMethod   // jbr [compat]: A10 marks it, RemoteViews needs it
++    public void setProgressTintList(android.content.res.ColorStateList tint) {
++        jbrClearTint(jbrProgressLayer(R.id.progress), mJbrProgTint, tint);
++        mJbrProgTint = tint;
++        jbrApplyProgressTints();
++    }
++
++    /** @hide */
++    @android.view.RemotableViewMethod   // jbr [compat]: A10 marks it, RemoteViews needs it
++    public void setProgressBackgroundTintList(android.content.res.ColorStateList tint) {
++        jbrClearTint(jbrProgressLayer(R.id.background), mJbrBgTint, tint);
++        mJbrBgTint = tint;
++        jbrApplyProgressTints();
++    }
++
++    /** @hide */
++    public void setSecondaryProgressTintList(android.content.res.ColorStateList tint) {
++        jbrClearTint(jbrProgressLayer(R.id.secondaryProgress), mJbrSecTint, tint);
++        mJbrSecTint = tint;
++        jbrApplyProgressTints();
++    }
++
++    /** @hide */
++    @android.view.RemotableViewMethod   // jbr [compat]: A10 marks it, RemoteViews needs it
++    public void setIndeterminateTintList(android.content.res.ColorStateList tint) {
++        jbrClearTint(mIndeterminateDrawable, mJbrIndetTint, tint);
++        mJbrIndetTint = tint;
++        jbrApplyIndeterminateTint();
++    }
++
++    /** @hide */
++    public void setProgressTintMode(android.graphics.PorterDuff.Mode mode) {
++        mJbrProgMode = mode;
++        jbrApplyProgressTints();
++    }
++
++    /** @hide */
++    public void setProgressBackgroundTintMode(android.graphics.PorterDuff.Mode mode) {
++        mJbrBgMode = mode;
++        jbrApplyProgressTints();
++    }
++
++    /** @hide */
++    public void setSecondaryProgressTintMode(android.graphics.PorterDuff.Mode mode) {
++        mJbrSecMode = mode;
++        jbrApplyProgressTints();
++    }
++
++    /** @hide */
++    public void setIndeterminateTintMode(android.graphics.PorterDuff.Mode mode) {
++        mJbrIndetMode = mode;
++        jbrApplyIndeterminateTint();
++    }
++
++    /** @hide Android 8.0: the lower end of the range, may be negative. */
++    public synchronized void setMin(int min) {
++        if (min > mMax) min = mMax;
++        if (min == mJbrMin) return;
++        mJbrMin = min;
++        if (mProgress < min) mProgress = min;
++        if (mSecondaryProgress < min) mSecondaryProgress = min;
++        postInvalidate();
++        refreshProgress(R.id.progress, mProgress, false);
++        refreshProgress(R.id.secondaryProgress, mSecondaryProgress, false);
++    }
++
++    /** Position of the progress in [min, max] as 0..1. */
++    float jbrProgressScale() {
++        final int min = mJbrMin, max = getMax();
++        return max > min ? (float) (getProgress() - min) / (float) (max - min) : 0;
+     }
+ 
+     // jbr-stubgen begin
+@@ -1478,18 +1590,7 @@ public class ProgressBar extends View {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setIndeterminateTintBlendMode(android.graphics.BlendMode p0) { mJbrIndetBm = p0; }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    @android.view.RemotableViewMethod   // jbr [compat]: A10 marks it, RemoteViews needs it
+-    public void setIndeterminateTintList(android.content.res.ColorStateList p0) { mJbrIndetTint = p0; }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public void setIndeterminateTintMode(android.graphics.PorterDuff.Mode p0) { mJbrIndetMode = p0; }
++    public void setIndeterminateTintBlendMode(android.graphics.BlendMode p0) { mJbrIndetBm = p0; setIndeterminateTintMode(JbrTints.mode(p0)); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -1500,11 +1601,6 @@ public class ProgressBar extends View {
+      * @hide
+      */
+     public void setMaxWidth(int p0) { mMaxWidth = p0; requestLayout(); }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public void setMin(int p0) { mJbrMin = p0; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -1519,18 +1615,7 @@ public class ProgressBar extends View {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setProgressBackgroundTintBlendMode(android.graphics.BlendMode p0) { mJbrBgBm = p0; }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    @android.view.RemotableViewMethod   // jbr [compat]: A10 marks it, RemoteViews needs it
+-    public void setProgressBackgroundTintList(android.content.res.ColorStateList p0) { mJbrBgTint = p0; }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public void setProgressBackgroundTintMode(android.graphics.PorterDuff.Mode p0) { mJbrBgMode = p0; }
++    public void setProgressBackgroundTintBlendMode(android.graphics.BlendMode p0) { mJbrBgBm = p0; setProgressBackgroundTintMode(JbrTints.mode(p0)); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -1540,27 +1625,11 @@ public class ProgressBar extends View {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setProgressTintBlendMode(android.graphics.BlendMode p0) { mJbrProgBm = p0; }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    @android.view.RemotableViewMethod   // jbr [compat]: A10 marks it, RemoteViews needs it
+-    public void setProgressTintList(android.content.res.ColorStateList p0) { mJbrProgTint = p0; }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public void setProgressTintMode(android.graphics.PorterDuff.Mode p0) { mJbrProgMode = p0; }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public void setSecondaryProgressTintBlendMode(android.graphics.BlendMode p0) { mJbrSecBm = p0; }
++    public void setProgressTintBlendMode(android.graphics.BlendMode p0) { mJbrProgBm = p0; setProgressTintMode(JbrTints.mode(p0)); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setSecondaryProgressTintMode(android.graphics.PorterDuff.Mode p0) { mJbrSecMode = p0; }
++    public void setSecondaryProgressTintBlendMode(android.graphics.BlendMode p0) { mJbrSecBm = p0; setSecondaryProgressTintMode(JbrTints.mode(p0)); }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/widget/TextView.java b/core/java/android/widget/TextView.java
+index 8a327da7..7fc02502 100644
+--- a/core/java/android/widget/TextView.java
++++ b/core/java/android/widget/TextView.java
+@@ -508,7 +508,6 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
+ 
+     private TextDirectionHeuristic mTextDir;
+ 
+-    private float mLetterSpacing = 0f;
+     private String mFontFeatureSettings;
+     private boolean mElegantTextHeight = false;
+     private boolean mFallbackLineSpacing = true;
+@@ -9459,7 +9458,7 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public float getLetterSpacing() { return mLetterSpacing; }
++    public float getLetterSpacing() { return mTextPaint.getLetterSpacing(); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -9660,7 +9659,16 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setLetterSpacing(float p0) { mLetterSpacing = p0; }
++    public void setLetterSpacing(float p0) {   // jbr [AC184]: in em, part of measuring and drawing
++        if (p0 != mTextPaint.getLetterSpacing()) {
++            mTextPaint.setLetterSpacing(p0);
++            if (mLayout != null) {
++                nullLayouts();
++                requestLayout();
++                invalidate();
++            }
++        }
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/jni/android/graphics/Paint.cpp b/core/jni/android/graphics/Paint.cpp
+index 150caf3c..13d6f0d0 100644
+--- a/core/jni/android/graphics/Paint.cpp
++++ b/core/jni/android/graphics/Paint.cpp
+@@ -34,6 +34,7 @@
+ #include "unicode/uloc.h"
+ #include "unicode/ushape.h"
+ #include "TextLayout.h"
++#include "TextLayoutCache.h"
+ 
+ // temporary for debugging
+ #include <Caches.h>
+@@ -67,27 +68,32 @@ public:
+     };
+ 
+     static void finalizer(JNIEnv* env, jobject clazz, SkPaint* obj) {
+-        delete obj;
++        delete static_cast<JbrPaint*>(obj);   // jbr [AC184]
+     }
+ 
+     static SkPaint* init(JNIEnv* env, jobject clazz) {
+-        SkPaint* obj = new SkPaint();
++        SkPaint* obj = new JbrPaint();
+         defaultSettingsForAndroid(obj);
+         return obj;
+     }
+ 
+     static SkPaint* intiWithPaint(JNIEnv* env, jobject clazz, SkPaint* paint) {
+-        SkPaint* obj = new SkPaint(*paint);
++        SkPaint* obj = new JbrPaint(*static_cast<JbrPaint*>(paint));
+         return obj;
+     }
+ 
+     static void reset(JNIEnv* env, jobject clazz, SkPaint* obj) {
+         obj->reset();
++        static_cast<JbrPaint*>(obj)->letterSpacing = 0;
+         defaultSettingsForAndroid(obj);
+     }
+ 
+     static void assign(JNIEnv* env, jobject clazz, SkPaint* dst, const SkPaint* src) {
+-        *dst = *src;
++        *static_cast<JbrPaint*>(dst) = *static_cast<const JbrPaint*>(src);
++    }
++
++    static void setLetterSpacing(JNIEnv* env, jobject clazz, SkPaint* obj, jfloat letterSpacing) {
++        static_cast<JbrPaint*>(obj)->letterSpacing = letterSpacing;
+     }
+ 
+     static jint getFlags(JNIEnv* env, jobject paint) {
+@@ -730,6 +736,28 @@ public:
+         if (value == NULL) {
+             return 0;
+         }
++        // jbr [AC184]: Skia measures the glyphs itself and would miss the spacing
++        if (static_cast<JbrPaint&>(paint).letterSpacing != 0) {
++            const jfloat* advances = value->getAdvances();
++            const int n = value->getAdvancesCount();
++            float width = 0, fitted = 0;
++            int chars = 0;
++            for (int i = 0; i < n; i++) {
++                const int at = tbd == SkPaint::kForward_TextBufferDirection ? i : n - 1 - i;
++                width += advances[at];
++                if (width > maxWidth) break;
++                // backwards, a cluster is complete only at its first unit (the one with the advance)
++                if (tbd == SkPaint::kForward_TextBufferDirection || advances[at] != 0 || at == 0) {
++                    chars = i + 1;
++                    fitted = width;
++                }
++            }
++            if (jmeasured && env->GetArrayLength(jmeasured) > 0) {
++                AutoJavaFloatArray autoMeasured(env, jmeasured, 1);
++                autoMeasured.ptr()[0] = fitted;
++            }
++            return chars;
++        }
+         SkScalar     measured;
+         size_t       bytes = paint.breakText(value->getGlyphs(), value->getGlyphsCount() << 1,
+                                    SkFloatToScalar(maxWidth), &measured, tbd);
+@@ -800,7 +828,18 @@ public:
+         if (value == NULL) {
+             return;
+         }
+-        paint.measureText(value->getGlyphs(), value->getGlyphsCount() << 1, &r);
++        if (static_cast<const JbrPaint&>(paint).letterSpacing == 0) {
++            paint.measureText(value->getGlyphs(), value->getGlyphsCount() << 1, &r);
++        } else {
++            // jbr [AC184]: union of the glyphs where they are drawn
++            const jfloat* pos = value->getPos();
++            for (size_t i = 0; i < value->getGlyphsCount(); i++) {
++                SkRect glyph = SkRect::MakeEmpty();
++                paint.measureText(value->getGlyphs() + i, sizeof(jchar), &glyph);
++                glyph.offset(SkFloatToScalar(pos[i * 2]), SkFloatToScalar(pos[i * 2 + 1]));
++                r.join(glyph);
++            }
++        }
+         r.roundOut(&ir);
+         GraphicsJNI::irect_to_jrect(ir, env, bounds);
+     }
+@@ -830,6 +869,7 @@ static JNINativeMethod methods[] = {
+     {"native_initWithPaint","(I)I", (void*) SkPaintGlue::intiWithPaint},
+     {"native_reset","(I)V", (void*) SkPaintGlue::reset},
+     {"native_set","(II)V", (void*) SkPaintGlue::assign},
++    {"native_setLetterSpacing","(IF)V", (void*) SkPaintGlue::setLetterSpacing},
+     {"getFlags","()I", (void*) SkPaintGlue::getFlags},
+     {"setFlags","(I)V", (void*) SkPaintGlue::setFlags},
+     {"getHinting","()I", (void*) SkPaintGlue::getHinting},
+diff --git a/core/jni/android/graphics/TextLayoutCache.cpp b/core/jni/android/graphics/TextLayoutCache.cpp
+index 4669c378..27ef1bee 100644
+--- a/core/jni/android/graphics/TextLayoutCache.cpp
++++ b/core/jni/android/graphics/TextLayoutCache.cpp
+@@ -224,7 +224,7 @@ void TextLayoutCache::dumpCacheStats() {
+  */
+ TextLayoutCacheKey::TextLayoutCacheKey(): start(0), count(0), contextCount(0),
+         dirFlags(0), typeface(NULL), textSize(0), textSkewX(0), textScaleX(0), flags(0),
+-        hinting(SkPaint::kNo_Hinting), variant(SkPaint::kDefault_Variant), language()  {
++        hinting(SkPaint::kNo_Hinting), variant(SkPaint::kDefault_Variant), language(), letterSpacing(0)  {
+ }
+ 
+ TextLayoutCacheKey::TextLayoutCacheKey(const SkPaint* paint, const UChar* text,
+@@ -240,6 +240,7 @@ TextLayoutCacheKey::TextLayoutCacheKey(const SkPaint* paint, const UChar* text,
+     hinting = paint->getHinting();
+     variant = paint->getFontVariant();
+     language = paint->getLanguage();
++    letterSpacing = static_cast<const JbrPaint*>(paint)->letterSpacing;   // jbr [AC184]
+ }
+ 
+ TextLayoutCacheKey::TextLayoutCacheKey(const TextLayoutCacheKey& other) :
+@@ -255,7 +256,8 @@ TextLayoutCacheKey::TextLayoutCacheKey(const TextLayoutCacheKey& other) :
+         flags(other.flags),
+         hinting(other.hinting),
+         variant(other.variant),
+-        language(other.language) {
++        language(other.language),
++        letterSpacing(other.letterSpacing) {
+ }
+ 
+ int TextLayoutCacheKey::compare(const TextLayoutCacheKey& lhs, const TextLayoutCacheKey& rhs) {
+@@ -292,6 +294,9 @@ int TextLayoutCacheKey::compare(const TextLayoutCacheKey& lhs, const TextLayoutC
+     deltaInt = lhs.variant - rhs.variant;
+     if (deltaInt) return (deltaInt);
+ 
++    if (lhs.letterSpacing < rhs.letterSpacing) return -1;   // jbr [AC184]
++    if (lhs.letterSpacing > rhs.letterSpacing) return +1;
++
+     if (lhs.language < rhs.language) return -1;
+     if (lhs.language > rhs.language) return +1;
+ 
+@@ -497,6 +502,22 @@ void TextLayoutShaper::computeValues(const SkPaint* paint, const UChar* chars,
+ #endif
+ }
+ 
++// jbr [AC184]: letter spacing as Android 10 (minikin) applies it. Cursive scripts get none.
++static bool isScriptOkForLetterSpacing(HB_Script script) {
++    return !(script == HB_Script_Arabic || script == HB_Script_Nko || script == HB_Script_Devanagari
++            || script == HB_Script_Bengali || script == HB_Script_Gurmukhi || script == HB_Script_Ogham);
++}
++
++// True when the UTF-16 unit cannot start a spacing cluster of its own: the second half of a surrogate
++// pair, a combining mark, or an invisible format character (ZWJ, the ZWSP padding added above).
++static bool continuesCluster(const UChar* text, size_t length, size_t i) {
++    if (U16_IS_TRAIL(text[i]) && i > 0 && U16_IS_LEAD(text[i - 1])) return true;
++    UChar32 ch;
++    U16_GET(text, 0, i, length, ch);
++    const int8_t type = u_charType(ch);
++    return type == U_NON_SPACING_MARK || type == U_ENCLOSING_MARK || type == U_FORMAT_CHAR;
++}
++
+ static void logGlyphs(HB_ShaperItem shaperItem) {
+     ALOGD("         -- glyphs count=%d", shaperItem.num_glyphs);
+     for (size_t i = 0; i < shaperItem.num_glyphs; i++) {
+@@ -647,6 +668,13 @@ void TextLayoutShaper::computeRunValues(const SkPaint* paint, const UChar* chars
+         ALOGD("         -- string = '%s'", String8(chars, count).string());
+ #endif
+ 
++        // jbr [AC184]: in pixels per cluster; 0 keeps the 4.2 path
++        const float em = static_cast<const JbrPaint*>(paint)->letterSpacing;
++        const float letterSpace = em != 0 && isScriptOkForLetterSpacing(mShaperItem.item.script)
++                ? em * paint->getTextSize() * paint->getTextScaleX() : 0;
++        // as Android 10: no optional ligatures between spaced letters
++        mShaperItem.shaperFlags = fabsf(em) > 0.03f ? HB_ShaperFlag_NoLigatures : HB_ShaperFlag_Default;
++
+         // Initialize Harfbuzz Shaper and get the base glyph count for offsetting the glyphIDs
+         // and shape the Font run
+         size_t glyphBaseCount = shapeFontRun(paint, isRTL);
+@@ -694,6 +722,24 @@ void TextLayoutShaper::computeRunValues(const SkPaint* paint, const UChar* chars
+             }
+         }
+ 
++        // jbr [AC184]: add the spacing to each cluster's advance and remember which glyphs begin one
++        Vector<uint8_t> glyphStartsCluster;
++        if (letterSpace != 0) {
++            glyphStartsCluster.insertAt(0, 0, mShaperItem.num_glyphs);
++            const UChar* run = mShaperItem.string + startScriptRun;
++            for (size_t i = 0; i < countScriptRun; i++) {
++                const size_t glyph = mShaperItem.log_clusters[i];
++                if (i != 0 && (glyph == mShaperItem.log_clusters[i - 1]
++                        || continuesCluster(run, countScriptRun, i))) {
++                    continue;
++                }
++                if (glyph >= mShaperItem.num_glyphs) continue;
++                glyphStartsCluster.editItemAt(glyph) = 1;
++                outAdvances->editItemAt(startScriptRun + i) += letterSpace;
++                totalFontRunAdvance += letterSpace;
++            }
++        }
++
+ #if DEBUG_ADVANCES
+         ALOGD("Returned advances");
+         for (size_t i = 0; i < countScriptRun; i++) {
+@@ -726,6 +772,14 @@ void TextLayoutShaper::computeRunValues(const SkPaint* paint, const UChar* chars
+                 size_t index = (!isRTL) ? i : countGlyphs - 1 - i;
+                 float xo = HBFixedToFloat(mShaperItem.offsets[index].x);
+                 float yo = HBFixedToFloat(mShaperItem.offsets[index].y);
++                // jbr [AC184]: half the spacing before a cluster's glyphs and half after (visual order)
++                bool halfAfter = false;
++                if (letterSpace != 0) {
++                    const bool first = glyphStartsCluster[index];
++                    const bool last = index + 1 == countGlyphs || glyphStartsCluster[index + 1];
++                    if (isRTL ? last : first) x += letterSpace * 0.5f;
++                    halfAfter = isRTL ? first : last;
++                }
+                 // Apply skewX component of transform to position offsets. Note
+                 // that scale has already been applied through x_ and y_scale
+                 // set in the mFontRec.
+@@ -737,6 +791,7 @@ void TextLayoutShaper::computeRunValues(const SkPaint* paint, const UChar* chars
+                         index, mShaperItem.log_clusters[index]);
+ #endif
+                 x += HBFixedToFloat(mShaperItem.advances[index]);
++                if (halfAfter) x += letterSpace * 0.5f;
+             }
+         }
+ 
+diff --git a/core/jni/android/graphics/TextLayoutCache.h b/core/jni/android/graphics/TextLayoutCache.h
+index 9994393a..9a1a9931 100644
+--- a/core/jni/android/graphics/TextLayoutCache.h
++++ b/core/jni/android/graphics/TextLayoutCache.h
+@@ -64,6 +64,13 @@
+ 
+ namespace android {
+ 
++// jbr [AC184]: the SkPaint behind every android.graphics.Paint. Paint.cpp is the only allocator, so a
++// paint that came from Java may be static_cast to this; never pass getValue() an SkPaint made natively.
++struct JbrPaint : public SkPaint {
++    JbrPaint() : letterSpacing(0) {}
++    float letterSpacing;   // em
++};
++
+ /**
+  * TextLayoutCacheKey is the Cache key
+  */
+@@ -99,6 +106,7 @@ private:
+     SkPaint::Hinting hinting;
+     SkPaint::FontVariant variant;
+     SkLanguage language;
++    float letterSpacing;   // jbr [AC184]
+ 
+ }; // TextLayoutCacheKey
+ 
+diff --git a/core/jni/android_media_AudioRecord.cpp b/core/jni/android_media_AudioRecord.cpp
+index c76cb644..efd3cc6c 100644
+--- a/core/jni/android_media_AudioRecord.cpp
++++ b/core/jni/android_media_AudioRecord.cpp
+@@ -405,11 +405,23 @@ static jint android_media_AudioRecord_readInByteArray(JNIEnv *env,  jobject thiz
+ static jint android_media_AudioRecord_readInShortArray(JNIEnv *env,  jobject thiz,
+                                                         jshortArray javaAudioData,
+                                                         jint offsetInShorts, jint sizeInShorts) {
+-
+-    return (android_media_AudioRecord_readInByteArray(env, thiz,
+-                                                        (jbyteArray) javaAudioData,
+-                                                        offsetInShorts*2, sizeInShorts*2)
+-            / 2);
++    // jbr [AC193]: 4.2 passed this array on as a jbyteArray; ART aborts the app for that
++    sp<AudioRecord> lpRecorder = getAudioRecord(env, thiz);
++    if (lpRecorder == NULL || !javaAudioData) {
++        ALOGE("No AudioRecord object or no array, can't record");
++        return 0;
++    }
++    jshort* recordBuff = env->GetShortArrayElements(javaAudioData, NULL);
++    if (recordBuff == NULL) {
++        ALOGE("Error retrieving destination for recorded audio data, can't record");
++        return 0;
++    }
++    jint maxBytes = lpRecorder->frameCount()*lpRecorder->frameSize();
++    jint sizeInBytes = sizeInShorts * 2;
++    ssize_t readSize = lpRecorder->read(recordBuff + offsetInShorts,
++                                        sizeInBytes > maxBytes ? maxBytes : sizeInBytes);
++    env->ReleaseShortArrayElements(javaAudioData, recordBuff, 0);
++    return readSize < 0 ? (jint) readSize : (jint) (readSize / 2);   // errors stay whole
+ }
+ 
+ // ----------------------------------------------------------------------------
+diff --git a/core/jni/android_view_GLES20DisplayList.cpp b/core/jni/android_view_GLES20DisplayList.cpp
+index c5f52df5..2a3533c0 100644
+--- a/core/jni/android_view_GLES20DisplayList.cpp
++++ b/core/jni/android_view_GLES20DisplayList.cpp
+@@ -50,6 +50,13 @@ static void android_view_GLES20DisplayList_setCaching(JNIEnv* env,
+     displayList->setCaching(caching);
+ }
+ 
++// jbr [AC185]
++static void android_view_GLES20DisplayList_setShadow(JNIEnv* env,
++        jobject clazz, DisplayList* displayList, jfloat left, jfloat top, jfloat right, jfloat bottom,
++        jfloat radius, jfloat z, jfloat alpha) {
++    displayList->setShadow(left, top, right, bottom, radius, z, alpha);
++}
++
+ static void android_view_GLES20DisplayList_setStaticMatrix(JNIEnv* env,
+         jobject clazz, DisplayList* displayList, SkMatrix* matrix) {
+     displayList->setStaticMatrix(matrix);
+@@ -192,6 +199,7 @@ static JNINativeMethod gMethods[] = {
+ #ifdef USE_OPENGL_RENDERER
+     { "nReset",                "(I)V",   (void*) android_view_GLES20DisplayList_reset },
+     { "nSetCaching",           "(IZ)V",  (void*) android_view_GLES20DisplayList_setCaching },
++    { "nSetShadow",            "(IFFFFFFF)V", (void*) android_view_GLES20DisplayList_setShadow },
+     { "nSetStaticMatrix",      "(II)V",  (void*) android_view_GLES20DisplayList_setStaticMatrix },
+     { "nSetAnimationMatrix",   "(II)V",  (void*) android_view_GLES20DisplayList_setAnimationMatrix },
+     { "nSetClipChildren",      "(IZ)V",  (void*) android_view_GLES20DisplayList_setClipChildren },
+diff --git a/graphics/java/android/graphics/Canvas.java b/graphics/java/android/graphics/Canvas.java
+index 020dc1f7..c40c2bc9 100644
+--- a/graphics/java/android/graphics/Canvas.java
++++ b/graphics/java/android/graphics/Canvas.java
+@@ -1348,6 +1348,7 @@ public class Canvas {
+             paint.setTextAlign(Paint.Align.LEFT);
+         }
+         float side = -1f;
++        float advance = 0;   // jbr [AC184]: side plus letter spacing
+         RectF dst = null;
+         Paint spritePaint = null;
+         int segStart = index;
+@@ -1366,6 +1367,7 @@ public class Canvas {
+                             }
+                             if (side < 0f) {
+                                 side = EmojiSprites.width(paint.ascent());
++                                advance = paint.jbrEmojiAdvance();
+                                 dst = new RectF();
+                                 spritePaint = EmojiSprites.paint();
+                                 int alpha = paint.getAlpha();
+@@ -1374,9 +1376,10 @@ public class Canvas {
+                                     spritePaint.setAlpha(alpha);
+                                 }
+                             }
+-                            dst.set(curX, y - 0.80f * side, curX + side, y + 0.20f * side);
++                            final float left = curX + (advance - side) * 0.5f;
++                            dst.set(left, y - 0.80f * side, left + side, y + 0.20f * side);
+                             drawBitmap(bm, null, dst, spritePaint);
+-                            curX += side;
++                            curX += advance;
+                             segStart = ee;
+                             j = ee - 1;
+                         }
+diff --git a/graphics/java/android/graphics/Outline.java b/graphics/java/android/graphics/Outline.java
+index 7a9b259f..bb4628b5 100644
+--- a/graphics/java/android/graphics/Outline.java
++++ b/graphics/java/android/graphics/Outline.java
+@@ -9,6 +9,7 @@ public final class Outline {
+     private float mRadius = Float.NEGATIVE_INFINITY;
+     private float mAlpha;
+     private boolean mEmpty = true;
++    private boolean mIsPath;   // jbr [AC185]: mRect is only the bounds of a convex path
+ 
+     public Outline() {
+     }
+@@ -17,9 +18,9 @@ public final class Outline {
+         set(src);
+     }
+ 
+-    public void setEmpty() { mRect = null; mRadius = Float.NEGATIVE_INFINITY; mEmpty = true; }
++    public void setEmpty() { mIsPath = false; mRect = null; mRadius = Float.NEGATIVE_INFINITY; mEmpty = true; }
+     public boolean isEmpty() { return mEmpty; }
+-    public boolean canClip() { return mRect != null || mEmpty; }  // only a convex path (non-empty, no rect) cannot clip
++    public boolean canClip() { return !mIsPath && (mRect != null || mEmpty); }  // only a convex path (non-empty, no rect) cannot clip
+     public void setAlpha(float alpha) { mAlpha = alpha; }
+     public float getAlpha() { return mAlpha; }
+ 
+@@ -28,6 +29,7 @@ public final class Outline {
+         mRadius = src.mRadius;
+         mAlpha = src.mAlpha;
+         mEmpty = src.mEmpty;
++        mIsPath = src.mIsPath;
+     }
+ 
+     public void setRect(int left, int top, int right, int bottom) { setRoundRect(left, top, right, bottom, 0.0f); }
+@@ -41,12 +43,13 @@ public final class Outline {
+         mRect = new Rect(left, top, right, bottom);
+         mRadius = radius;
+         mEmpty = false;
++        mIsPath = false;
+     }
+ 
+     public void setRoundRect(Rect rect, float radius) { setRoundRect(rect.left, rect.top, rect.right, rect.bottom, radius); }
+ 
+     public boolean getRect(Rect outRect) {
+-        if (mRect == null) return false;
++        if (mRect == null || mIsPath) return false;
+         outRect.set(mRect);
+         return true;
+     }
+@@ -63,18 +66,30 @@ public final class Outline {
+         mRect = new Rect(left, top, right, bottom);
+         mRadius = (bottom - top) / 2.0f;
+         mEmpty = false;
++        mIsPath = false;
+     }
+ 
+     public void setOval(Rect rect) { setOval(rect.left, rect.top, rect.right, rect.bottom); }
+ 
+-    /** @param convexPath not retained; only the emptiness state is tracked */
++    /** @hide jbr [AC185]: the rectangle that casts the shadow; a convex path casts that of its bounds. */
++    public boolean jbrShadowBounds(Rect outRect) {
++        if (mEmpty || mRect == null) return false;
++        outRect.set(mRect);
++        return true;
++    }
++
++    /** @param convexPath only its bounds are retained */
+     public void setConvexPath(Path convexPath) {
+         if (convexPath.isEmpty()) {
+             setEmpty();
+         } else {
+-            mRect = null;
++            final RectF bounds = new RectF();   // jbr [AC185]
++            convexPath.computeBounds(bounds, true);
++            mRect = new Rect();
++            bounds.roundOut(mRect);
+             mRadius = Float.NEGATIVE_INFINITY;
+             mEmpty = false;
++            mIsPath = true;
+         }
+     }
+ }
+diff --git a/graphics/java/android/graphics/Paint.java b/graphics/java/android/graphics/Paint.java
+index 40548a00..2de93e0a 100644
+--- a/graphics/java/android/graphics/Paint.java
++++ b/graphics/java/android/graphics/Paint.java
+@@ -400,6 +400,7 @@ public class Paint {
+         mHasCompatScaling = false;
+         mCompatScaling = 1;
+         mInvCompatScaling = 1;
++        mLetterSpacing = 0;   // jbr [AC184]: native_reset cleared the native copy
+ 
+         hasShadow = false;
+         shadowDx = 0;
+@@ -1338,6 +1339,14 @@ public class Paint {
+         return w*mInvCompatScaling;
+     }
+ 
++    private static native void native_setLetterSpacing(int native_object, float letterSpacing);
++
++    /** jbr [AC184]: an emoji sprite's advance, letter spacing included (also used by Canvas). */
++    float jbrEmojiAdvance() {
++        final float w = EmojiSprites.width(ascent());
++        return mLetterSpacing == 0 ? w : w + mLetterSpacing * getTextSize() * getTextScaleX();
++    }
++
+     private float measureTextWithEmoji(char[] text, int start, int end) {
+         float total = 0f;
+         float spriteW = -1f;
+@@ -1349,7 +1358,7 @@ public class Paint {
+                     if (segStart < j) {
+                         total += native_measureText(text, segStart, j - segStart);
+                     }
+-                    if (spriteW < 0f) spriteW = EmojiSprites.width(ascent());
++                    if (spriteW < 0f) spriteW = jbrEmojiAdvance();
+                     total += spriteW;
+                     segStart = ee;
+                     j = ee - 1;
+@@ -1658,7 +1667,7 @@ public class Paint {
+                         native_getTextWidths(mNativePaint, text, segStart, segLen, tmp);
+                         System.arraycopy(tmp, 0, widths, segStart - start, segLen);
+                     }
+-                    if (spriteW < 0f) spriteW = EmojiSprites.width(ascent());
++                    if (spriteW < 0f) spriteW = jbrEmojiAdvance();
+                     widths[j - start] = spriteW;
+                     for (int k = j + 1; k < ee; k++) {
+                         widths[k - start] = 0f;
+@@ -2652,7 +2661,10 @@ public class Paint {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setLetterSpacing(float p0) { mLetterSpacing = p0; }
++    public void setLetterSpacing(float p0) {   // jbr [AC184]: in em; native measuring and drawing add it
++        mLetterSpacing = p0;
++        native_setLetterSpacing(mNativePaint, p0);
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/graphics/java/android/graphics/drawable/BitmapDrawable.java b/graphics/java/android/graphics/drawable/BitmapDrawable.java
+index f9ef2b48..75939cbc 100644
+--- a/graphics/java/android/graphics/drawable/BitmapDrawable.java
++++ b/graphics/java/android/graphics/drawable/BitmapDrawable.java
+@@ -528,6 +528,16 @@ public class BitmapDrawable extends Drawable {
+         return mBitmapHeight;
+     }
+ 
++    /** {@hide} jbr [AC185]: outline for elevation shadows, as Android 10. */
++    @Override
++    public void getOutline(android.graphics.Outline outline) {
++        // shortcut: the bounds, not the gravity rectangle; only an opaque bitmap casts a shadow
++        outline.setRect(getBounds());
++        final boolean opaque = mBitmap != null && !mBitmap.hasAlpha()
++                && mBitmapState.mGravity == Gravity.FILL;
++        outline.setAlpha(opaque ? mBitmapState.mPaint.getAlpha() / 255.0f : 0.0f);
++    }
++
+     @Override
+     public int getOpacity() {
+         if (mBitmapState.mGravity != Gravity.FILL) {
+diff --git a/graphics/java/android/graphics/drawable/ColorDrawable.java b/graphics/java/android/graphics/drawable/ColorDrawable.java
+index 5c418f9a..55870976 100644
+--- a/graphics/java/android/graphics/drawable/ColorDrawable.java
++++ b/graphics/java/android/graphics/drawable/ColorDrawable.java
+@@ -28,7 +28,7 @@ import java.io.IOException;
+ 
+ /**
+  * A specialized Drawable that fills the Canvas with a specified color.
+- * Note that a ColorDrawable ignores the ColorFilter.
++ * Note that a ColorDrawable ignores the ColorFilter for apps targeting below API 21.
+  *
+  * <p>It can be defined in an XML file with the <code>&lt;color></code> element.</p>
+  *
+@@ -39,7 +39,7 @@ public class ColorDrawable extends Drawable {
+     private ColorState mState;
+     private final Paint mPaint = new Paint();
+     private boolean mMutated;
+-    private ColorFilter mColorFilter;   // only reported by getColorFilter(), never painted (mPaint is drawn with)
++    private ColorFilter mColorFilter;
+ 
+     /**
+      * Creates a new black ColorDrawable.
+@@ -84,7 +84,7 @@ public class ColorDrawable extends Drawable {
+ 
+     @Override
+     public void draw(Canvas canvas) {
+-        if ((mState.mUseColor >>> 24) != 0) {
++        if ((mState.mUseColor >>> 24) != 0 || mPaint.getColorFilter() != null) {
+             mPaint.setColor(mState.mUseColor);
+             canvas.drawRect(getBounds(), mPaint);
+         }
+@@ -138,13 +138,17 @@ public class ColorDrawable extends Drawable {
+     }
+ 
+     /**
+-     * Records the color filter so getColorFilter() returns it (Android 10). Drawing still ignores it, as in 4.2.
+-     * shortcut: draw() never applies the filter, upgrade by painting with it when the 4.2 draw path is replaced.
++     * jbr [AC184]: painted for apps targeting 21+, so tints reach colour backgrounds (also inside selectors and
++     * layer lists). Older apps keep the 4.2 behaviour: only getColorFilter() reports it.
+      *
+      * @param colorFilter The filter to report.
+      */
+     public void setColorFilter(ColorFilter colorFilter) {
+         mColorFilter = colorFilter;
++        if (android.util.UtilConfig.sTargetSdk >= 21 && mPaint.getColorFilter() != colorFilter) {
++            mPaint.setColorFilter(colorFilter);
++            invalidateSelf();
++        }
+     }
+ 
+     @Override
+@@ -152,7 +156,15 @@ public class ColorDrawable extends Drawable {
+         return mColorFilter;
+     }
+ 
++    /** {@hide} jbr [AC185]: outline for elevation shadows, as Android 10. */
++    @Override
++    public void getOutline(android.graphics.Outline outline) {
++        outline.setRect(getBounds());
++        outline.setAlpha((mState.mUseColor >>> 24) / 255.0f);
++    }
++
+     public int getOpacity() {
++        if (mPaint.getColorFilter() != null) return PixelFormat.TRANSLUCENT;   // jbr [AC184]: the tint may be
+         switch (mState.mUseColor >>> 24) {
+             case 255:
+                 return PixelFormat.OPAQUE;
+diff --git a/graphics/java/android/graphics/drawable/DrawableContainer.java b/graphics/java/android/graphics/drawable/DrawableContainer.java
+index 19fae88c..715982ba 100644
+--- a/graphics/java/android/graphics/drawable/DrawableContainer.java
++++ b/graphics/java/android/graphics/drawable/DrawableContainer.java
+@@ -294,6 +294,12 @@ public class DrawableContainer extends Drawable implements Drawable.Callback {
+         return changed;
+     }
+ 
++    /** {@hide} jbr [AC185]: outline for elevation shadows, as Android 10. */
++    @Override
++    public void getOutline(android.graphics.Outline outline) {
++        if (mCurrDrawable != null) mCurrDrawable.getOutline(outline);
++    }
++
+     @Override
+     public int getOpacity() {
+         return mCurrDrawable == null || !mCurrDrawable.isVisible() ? PixelFormat.TRANSPARENT :
+diff --git a/graphics/java/android/graphics/drawable/GradientDrawable.java b/graphics/java/android/graphics/drawable/GradientDrawable.java
+index 488f8e98..617f7ff1 100644
+--- a/graphics/java/android/graphics/drawable/GradientDrawable.java
++++ b/graphics/java/android/graphics/drawable/GradientDrawable.java
+@@ -689,6 +689,33 @@ public class GradientDrawable extends Drawable {
+         return mColorFilter;
+     }
+ 
++    /** {@hide} jbr [AC185]: outline for elevation shadows, as Android 10. */
++    @Override
++    public void getOutline(android.graphics.Outline outline) {
++        final GradientState st = mGradientState;
++        final Rect bounds = getBounds();
++        int fill = 0;   // a non-zero alpha only if the whole shape is painted evenly
++        if (st.mHasSolidColor) {
++            fill = mFillPaint.getAlpha();
++        } else if (st.mColors != null) {
++            fill = 0xFF;
++            for (int color : st.mColors) {
++                if ((color >>> 24) != 0xFF) fill = 0;
++            }
++        }
++        if (st.mStrokeWidth > 0 && mStrokePaint != null && mStrokePaint.getAlpha() != fill) fill = 0;
++        outline.setAlpha(modulateAlpha(fill) / 255.0f);
++        if (st.mShape == OVAL) {
++            outline.setOval(bounds);
++        } else if (st.mShape == RECTANGLE) {
++            // shortcut: per-corner radii cast the shadow of the plain rectangle
++            outline.setRoundRect(bounds, st.mRadiusArray != null ? 0
++                    : Math.max(0, Math.min(st.mRadius, Math.min(bounds.width(), bounds.height()) * 0.5f)));
++        } else {
++            outline.setEmpty();
++        }
++    }
++
+     @Override
+     public int getOpacity() {
+         // jbr [behaviour]: as Android 10, only a filled, square-cornered rectangle covers its bounds
+diff --git a/graphics/java/android/graphics/drawable/InsetDrawable.java b/graphics/java/android/graphics/drawable/InsetDrawable.java
+index c9d7a1d2..05e4bbb5 100644
+--- a/graphics/java/android/graphics/drawable/InsetDrawable.java
++++ b/graphics/java/android/graphics/drawable/InsetDrawable.java
+@@ -249,6 +249,12 @@ public class InsetDrawable extends DrawableWrapper implements Drawable.Callback
+         mInsetState.mDrawable.setColorFilter(cf);
+     }
+     
++    /** {@hide} jbr [AC185]: outline for elevation shadows, as Android 10. */
++    @Override
++    public void getOutline(android.graphics.Outline outline) {
++        mInsetState.mDrawable.getOutline(outline);
++    }
++
+     @Override
+     public int getOpacity() {
+         return mInsetState.mDrawable.getOpacity();
+diff --git a/graphics/java/android/graphics/drawable/LayerDrawable.java b/graphics/java/android/graphics/drawable/LayerDrawable.java
+index 31a84bca..e6862a98 100644
+--- a/graphics/java/android/graphics/drawable/LayerDrawable.java
++++ b/graphics/java/android/graphics/drawable/LayerDrawable.java
+@@ -445,6 +445,17 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+         mOpacityOverride = opacity;
+     }
+     
++    /** {@hide} jbr [AC185]: outline for elevation shadows, as Android 10. */
++    @Override
++    public void getOutline(android.graphics.Outline outline) {
++        for (int i = 0; i < mLayerState.mNum; i++) {
++            final ChildDrawable child = mLayerState.mChildren[i];
++            if (child.mId == 0x0102002e) continue;   // android.R.id.mask: only shapes the ripple
++            child.mDrawable.getOutline(outline);
++            if (!outline.isEmpty()) return;
++        }
++    }
++
+     @Override
+     public int getOpacity() {
+         if (mOpacityOverride != PixelFormat.UNKNOWN) {
+@@ -599,11 +610,21 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+     @Override
+     public Drawable mutate() {
+         if (!mMutated && super.mutate() == this) {
++            final ChildDrawable[] old = mLayerState.mChildren;
+             mLayerState = createConstantState(mLayerState, null);   // jbr: keeps subclasses (RippleDrawable) across mutate()
+             final ChildDrawable[] array = mLayerState.mChildren;
+             final int N = mLayerState.mNum;
+             for (int i = 0; i < N; i++) {
+-                array[i].mDrawable.mutate();
++                final Drawable d = array[i].mDrawable;
++                d.mutate();
++                // jbr [AC184]: the copies are new instances: keep what was already set on the layers, a view
++                // mutates to tint after it has given bounds, level and state.
++                final Drawable o = old[i].mDrawable;
++                d.setLayoutDirection(o.getLayoutDirection());
++                d.setBounds(o.getBounds());
++                d.setLevel(o.getLevel());
++                d.setState(o.getState());
++                d.setVisible(o.isVisible(), false);
+             }
+             mMutated = true;
+         }
+@@ -664,10 +685,13 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+                 for (int i = 0; i < N; i++) {
+                     final ChildDrawable r = mChildren[i] = new ChildDrawable();
+                     final ChildDrawable or = origChildDrawable[i];
+-                    if (res != null) {
+-                        r.mDrawable = or.mDrawable.getConstantState().newDrawable(res);
++                    final ConstantState cs = or.mDrawable.getConstantState();
++                    if (cs == null) {   // jbr [AC184]: an app's own drawable cannot be copied, keep it
++                        r.mDrawable = or.mDrawable;
++                    } else if (res != null) {
++                        r.mDrawable = cs.newDrawable(res);
+                     } else {
+-                        r.mDrawable = or.mDrawable.getConstantState().newDrawable();
++                        r.mDrawable = cs.newDrawable();
+                     }
+                     r.mDrawable.setCallback(owner);
+                     r.mInsetL = or.mInsetL;
+@@ -675,6 +699,11 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+                     r.mInsetR = or.mInsetR;
+                     r.mInsetB = or.mInsetB;
+                     r.mId = or.mId;
++                    r.mWidth = or.mWidth;   // jbr [AC184]: size, gravity and start/end insets survive the copy
++                    r.mHeight = or.mHeight;
++                    r.mGravity = or.mGravity;
++                    r.mInsetS = or.mInsetS;
++                    r.mInsetE = or.mInsetE;
+                 }
+ 
+                 mHaveOpacity = orig.mHaveOpacity;
+diff --git a/graphics/java/android/graphics/drawable/ShapeDrawable.java b/graphics/java/android/graphics/drawable/ShapeDrawable.java
+index 60ebe8f5..4b7dc11e 100644
+--- a/graphics/java/android/graphics/drawable/ShapeDrawable.java
++++ b/graphics/java/android/graphics/drawable/ShapeDrawable.java
+@@ -268,6 +268,15 @@ public class ShapeDrawable extends Drawable {
+         return mShapeState.mPaint.getColorFilter();
+     }
+     
++    /** {@hide} jbr [AC185]: outline for elevation shadows, as Android 10. */
++    @Override
++    public void getOutline(android.graphics.Outline outline) {
++        if (mShapeState.mShape != null) {
++            mShapeState.mShape.getOutline(outline);
++            outline.setAlpha(mShapeState.mPaint.getAlpha() / 255.0f);
++        }
++    }
++
+     @Override
+     public int getOpacity() {
+         if (mShapeState.mShape == null) {
+diff --git a/libs/hwui/DisplayListRenderer.cpp b/libs/hwui/DisplayListRenderer.cpp
+index 7a38b408..07032c4e 100644
+--- a/libs/hwui/DisplayListRenderer.cpp
++++ b/libs/hwui/DisplayListRenderer.cpp
+@@ -283,6 +283,7 @@ void DisplayList::init() {
+     mRight = 0;
+     mBottom = 0;
+     mClipChildren = true;
++    setShadow(0, 0, 0, 0, 0, 0, 0);   // jbr [AC185]
+     mAlpha = 1;
+     mMultipliedAlpha = 255;
+     mHasOverlappingRendering = true;
+@@ -781,7 +782,8 @@ void DisplayList::outputViewProperties(OpenGLRenderer& renderer, char* indent) {
+     }
+ }
+ 
+-void DisplayList::setViewProperties(OpenGLRenderer& renderer, uint32_t level) {
++status_t DisplayList::setViewProperties(OpenGLRenderer& renderer, uint32_t level) {
++    status_t status = DrawGlInfo::kStatusDone;   // jbr [AC185]
+ #if DEBUG_DISPLAY_LIST
+         uint32_t count = (level + 1) * 2;
+         char indent[count + 1];
+@@ -832,6 +834,11 @@ void DisplayList::setViewProperties(OpenGLRenderer& renderer, uint32_t level) {
+             renderer.concatMatrix(mTransformMatrix);
+         }
+     }
++    // jbr [AC185]: before the alpha layer and the self clip, so only the parent's clip applies
++    if (mShadowZ > 0) {
++        status = renderer.drawShadow(mShadowLeft, mShadowTop, mShadowRight, mShadowBottom,
++                mShadowRadius, mShadowZ, mShadowAlpha * mAlpha);
++    }
+     if (mAlpha < 1 && !mCaching) {
+         if (!mHasOverlappingRendering) {
+             DISPLAY_LIST_LOGD("%s%s %.2f", indent, "SetAlpha", mAlpha);
+@@ -857,6 +864,7 @@ void DisplayList::setViewProperties(OpenGLRenderer& renderer, uint32_t level) {
+         renderer.clipRect(0, 0, mRight - mLeft, mBottom - mTop,
+                 SkRegion::kIntersect_Op);
+     }
++    return status;
+ }
+ 
+ /**
+@@ -887,7 +895,7 @@ status_t DisplayList::replay(OpenGLRenderer& renderer, Rect& dirty, int32_t flag
+     int restoreTo = renderer.save(SkCanvas::kMatrix_SaveFlag | SkCanvas::kClip_SaveFlag);
+     DISPLAY_LIST_LOGD("%s%s %d %d", indent, "Save",
+             SkCanvas::kMatrix_SaveFlag | SkCanvas::kClip_SaveFlag, restoreTo);
+-    setViewProperties(renderer, level);
++    drawGlStatus |= setViewProperties(renderer, level);
+ 
+     if (renderer.quickRejectNoScissor(0, 0, mWidth, mHeight)) {
+         DISPLAY_LIST_LOGD("%s%s %d", (char*) indent, "RestoreToCount", restoreTo);
+diff --git a/libs/hwui/DisplayListRenderer.h b/libs/hwui/DisplayListRenderer.h
+index e42def5d..590f6eb0 100644
+--- a/libs/hwui/DisplayListRenderer.h
++++ b/libs/hwui/DisplayListRenderer.h
+@@ -124,7 +124,7 @@ public:
+ 
+     static const char* OP_NAMES[];
+ 
+-    void setViewProperties(OpenGLRenderer& renderer, uint32_t level);
++    status_t setViewProperties(OpenGLRenderer& renderer, uint32_t level);
+     void outputViewProperties(OpenGLRenderer& renderer, char* indent);
+ 
+     ANDROID_API size_t getSize();
+@@ -157,6 +157,22 @@ public:
+         mClipChildren = clipChildren;
+     }
+ 
++    // jbr [AC185]: shadow of the view's outline (view coordinates), drawn before the view; z <= 0: none
++    void setShadow(float left, float top, float right, float bottom, float radius, float z,
++            float alpha) {
++        mShadowLeft = left;
++        mShadowTop = top;
++        mShadowRight = right;
++        mShadowBottom = bottom;
++        mShadowRadius = radius;
++        mShadowZ = alpha > 0 ? z : 0;
++        mShadowAlpha = alpha;
++    }
++
++    bool hasShadow() const {
++        return mShadowZ > 0;
++    }
++
+     void setStaticMatrix(SkMatrix* matrix) {
+         delete mStaticMatrix;
+         mStaticMatrix = new SkMatrix(*matrix);
+@@ -510,6 +526,8 @@ private:
+ 
+     // View properties
+     bool mClipChildren;
++    float mShadowLeft, mShadowTop, mShadowRight, mShadowBottom;   // jbr [AC185]
++    float mShadowRadius, mShadowZ, mShadowAlpha;
+     float mAlpha;
+     int mMultipliedAlpha;
+     bool mHasOverlappingRendering;
+diff --git a/libs/hwui/OpenGLRenderer.cpp b/libs/hwui/OpenGLRenderer.cpp
+index bc307381..31272923 100644
+--- a/libs/hwui/OpenGLRenderer.cpp
++++ b/libs/hwui/OpenGLRenderer.cpp
+@@ -1601,7 +1601,7 @@ status_t OpenGLRenderer::drawDisplayList(DisplayList* displayList,
+ 
+     // All the usual checks and setup operations (quickReject, setupDraw, etc.)
+     // will be performed by the display list itself
+-    if (displayList && displayList->isRenderable()) {
++    if (displayList && (displayList->isRenderable() || displayList->hasShadow())) {   // jbr [AC185]
+         return displayList->replay(*this, dirty, flags, level);
+     }
+ 
+@@ -1990,6 +1990,86 @@ void OpenGLRenderer::drawConvexPath(const SkPath& path, SkPaint* paint) {
+     }
+ }
+ 
++/**
++ * jbr [AC185]: cheap stand-in for Android 10's ambient + spot shadows: one triangle strip with per-vertex
++ * alpha around a rounded rectangle (no texture, no cache, no allocation). Three loops: the outline
++ * (1px inside it, under the caster's anti-aliased edge), a middle one that bends the falloff, and the
++ * outer one at alpha 0. Light comes from the top of the screen, so reach and strength depend on where an
++ * edge faces on screen: about 0.4*z and alpha 0.04 at the top, 1.4*z and 0.22 at the bottom.
++ * shortcut: the area under the caster is not filled (only visible through translucent casters), and
++ * ellipses are drawn as pills.
++ */
++status_t OpenGLRenderer::drawShadow(float left, float top, float right, float bottom,
++        float radius, float z, float alpha) {
++    const float reach = z * 1.4f;
++    if (mSnapshot->isIgnored() ||
++            quickReject(left - reach, top - reach, right + reach, bottom + reach)) {
++        return DrawGlInfo::kStatusDone;
++    }
++
++    const int kSteps = 8;                       // segments per corner
++    const int kPoints = 4 * (kSteps + 1);
++    const int kLoop = 2 * (kPoints + 1);        // one closed strip between two loops
++    AlphaVertex vertices[2 * kLoop];
++    const float* m = mSnapshot->transform->data;
++    const float inset = radius < 1.0f ? radius : 1.0f;
++
++    for (int i = 0; i <= kPoints; i++) {
++        const int point = i % kPoints;
++        const int corner = point / (kSteps + 1);    // top left, top right, bottom right, bottom left
++        const float angle = (float) M_PI * (1.0f + 0.5f * corner +
++                0.5f * (point % (kSteps + 1)) / kSteps);
++        const float nx = cosf(angle);
++        const float ny = sinf(angle);
++        const float cx = (corner == 1 || corner == 2) ? right - radius : left + radius;
++        const float cy = corner >= 2 ? bottom - radius : top + radius;
++
++        // how much this edge faces down on screen: -1 (up) .. 1 (down), also for rotated views
++        const float sx = m[mat4::kScaleX] * nx + m[mat4::kSkewX] * ny;
++        const float sy = m[mat4::kSkewY] * nx + m[mat4::kScaleY] * ny;
++        const float length = sqrtf(sx * sx + sy * sy);
++        const float down = length > 0 ? sy / length : 0;
++
++        const float extent = z * (0.9f + 0.5f * down);
++        const float a = alpha * (0.13f + 0.09f * down);
++        const float inX = cx + nx * (radius - inset), inY = cy + ny * (radius - inset);
++        const float midX = cx + nx * (radius + extent * 0.4f), midY = cy + ny * (radius + extent * 0.4f);
++        const float outX = cx + nx * (radius + extent), outY = cy + ny * (radius + extent);
++
++        AlphaVertex::set(&vertices[2 * i], inX, inY, a);
++        AlphaVertex::set(&vertices[2 * i + 1], midX, midY, a * 0.4f);
++        AlphaVertex::set(&vertices[kLoop + 2 * i], midX, midY, a * 0.4f);
++        AlphaVertex::set(&vertices[kLoop + 2 * i + 1], outX, outY, 0);
++    }
++    // the two strips join through degenerate triangles: the first ends on the mid point the second starts at
++
++    setupDraw();
++    setupDrawNoTexture();
++    setupDrawAA();
++    setupDrawVertexShape();
++    setupDrawColor(0xff000000, (int) (255 * mSnapshot->alpha));
++    setupDrawBlending(true, SkXfermode::kSrcOver_Mode);
++    setupDrawProgram();
++    setupDrawModelViewIdentity();
++    setupDrawColorUniforms();
++
++    mCaches.unbindMeshBuffer();
++    mCaches.bindPositionVertexPointer(true, vertices, gAlphaVertexStride);
++    mCaches.resetTexCoordsVertexPointer();
++    mCaches.unbindIndicesBuffer();
++
++    int alphaSlot = mCaches.currentProgram->getAttrib("vtxAlpha");
++    glEnableVertexAttribArray(alphaSlot);
++    glVertexAttribPointer(alphaSlot, 1, GL_FLOAT, GL_FALSE, gAlphaVertexStride,
++            ((GLbyte*) vertices) + gVertexAlphaOffset);
++
++    dirtyLayer(left - reach, top - reach, right + reach, bottom + reach, *mSnapshot->transform);
++    glDrawArrays(GL_TRIANGLE_STRIP, 0, 2 * kLoop);
++    glDisableVertexAttribArray(alphaSlot);
++
++    return DrawGlInfo::kStatusDrew;
++}
++
+ /**
+  * We draw lines as quads (tristrips). Using GL_LINES can be difficult because the rasterization
+  * rules for those lines produces some unexpected results, and may vary between hardware devices.
+diff --git a/libs/hwui/OpenGLRenderer.h b/libs/hwui/OpenGLRenderer.h
+index c5e4c8e7..f0533909 100644
+--- a/libs/hwui/OpenGLRenderer.h
++++ b/libs/hwui/OpenGLRenderer.h
+@@ -166,6 +166,9 @@ public:
+     virtual bool clipRect(float left, float top, float right, float bottom, SkRegion::Op op);
+     virtual Rect* getClipRect();
+ 
++    // jbr [AC185]: elevation shadow of a rounded rectangle
++    status_t drawShadow(float left, float top, float right, float bottom, float radius,
++            float z, float alpha);
+     virtual status_t drawDisplayList(DisplayList* displayList, Rect& dirty, int32_t flags,
+             uint32_t level = 0);
+     virtual void outputDisplayList(DisplayList* displayList, uint32_t level = 0);
+-- 
+2.56.1
+

@@ -18,6 +18,9 @@
 package android.media;
 
 import java.io.Closeable;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 
 /**
@@ -59,4 +62,52 @@ public abstract class MediaDataSource implements Closeable {
      * @return the size of data source in bytes, or -1 if the size is unknown.
      */
     public abstract long getSize() throws IOException;
+
+    /**
+     * jbr [compat API 23]: the 4.2.2 media server cannot call back into the app, so the source is copied once into an
+     * temporary file that is removed once the player has opened it. shortcut: everything is read before playback starts and sources over 256 MB are
+     * refused; streaming needs a native IDataSource bridge.
+     * @hide
+     */
+    static FileInputStream jbrSpool(MediaDataSource source) throws IOException {
+        if (source == null) {
+            throw new IllegalArgumentException("dataSource is null");
+        }
+        final File file = File.createTempFile("mds", null);
+        boolean done = false;
+        try {
+            FileOutputStream out = new FileOutputStream(file);
+            try {
+                byte[] buffer = new byte[65536];
+                long size = source.getSize();
+                long position = 0;
+                int empty = 0;
+                while (size < 0 || position < size) {
+                    int n = source.readAt(position, buffer, 0,
+                            size < 0 ? buffer.length : (int) Math.min(buffer.length, size - position));
+                    if (n < 0 || (n == 0 && ++empty > 100)) {
+                        break;
+                    }
+                    out.write(buffer, 0, n);
+                    position += n;
+                    if (position > 256L << 20) {
+                        throw new IOException("MediaDataSource is too large to copy");
+                    }
+                }
+            } finally {
+                out.close();
+            }
+            // deleted on close(), not now: mediaserver's fstat of an already unlinked file fails with ENOENT on this phone
+            FileInputStream in = new FileInputStream(file) {
+                @Override
+                public void close() throws IOException {
+                    try { super.close(); } finally { file.delete(); }
+                }
+            };
+            done = true;
+            return in;
+        } finally {
+            if (!done) file.delete();
+        }
+    }
 }

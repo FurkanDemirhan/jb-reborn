@@ -22,6 +22,14 @@ public class MeasureUnit implements java.io.Serializable {
         mType = type; mSubtype = subtype; shortName = s; narrowName = n; wideOne = one; wideOther = other;
         sAll.put(type + "/" + subtype, this);
     }
+    /** @hide jbr: the TimeUnit view of a unit above; not listed again by getAvailable(). */
+    MeasureUnit(MeasureUnit u) {
+        mType = u.mType; mSubtype = u.mSubtype; shortName = u.shortName; narrowName = u.narrowName; wideOne = u.wideOne; wideOther = u.wideOther;
+    }
+    /** @hide subclass identity only (Currency); not listed by getAvailable(). */
+    MeasureUnit(String type, String subtype) {
+        mType = type; mSubtype = subtype; shortName = narrowName = wideOne = wideOther = " " + subtype;
+    }
     public String getType() { return mType; }
     public String getSubtype() { return mSubtype; }
     public static MeasureUnit forIdentifier(String id) { for (MeasureUnit u : sAll.values()) if (u.mSubtype.equals(id)) return u; return null; }
@@ -122,4 +130,54 @@ public class MeasureUnit implements java.io.Serializable {
     public static final MeasureUnit LUX = new MeasureUnit("light", "lux", " lx", " lx", " lux", " lux");
     public static final MeasureUnit NEWTON = new MeasureUnit("force", "newton", " N", " N", " newton", " newtons");
     public static final MeasureUnit CARAT = new MeasureUnit("mass", "carat", " CD", " CD", " carat", " carats");
+    public static final MeasureUnit CUBIC_METER = new MeasureUnit("volume", "cubic-meter", " m³", " m³", " cubic meter", " cubic meters");
+    public static final MeasureUnit MICROGRAM = new MeasureUnit("mass", "microgram", " µg", " µg", " microgram", " micrograms");
+    public static final MeasureUnit MICROMETER = new MeasureUnit("length", "micrometer", " µm", " µm", " micrometer", " micrometers");
+    public static final MeasureUnit ACRE_FOOT = new MeasureUnit("volume", "acre-foot", " ac ft", " ac ft", " acre-foot", " acre-feet");
+    public static final MeasureUnit ASTRONOMICAL_UNIT = new MeasureUnit("length", "astronomical-unit", " au", " au", " astronomical unit", " astronomical units");
+    public static final MeasureUnit BUSHEL = new MeasureUnit("volume", "bushel", " bu", " bu", " bushel", " bushels");
+    public static final MeasureUnit CENTILITER = new MeasureUnit("volume", "centiliter", " cL", " cL", " centiliter", " centiliters");
+    public static final MeasureUnit CENTURY = new MeasureUnit("duration", "century", " c", " c", " century", " centuries");
+    public static final MeasureUnit CUBIC_CENTIMETER = new MeasureUnit("volume", "cubic-centimeter", " cm³", " cm³", " cubic centimeter", " cubic centimeters");
+    public static final MeasureUnit CUBIC_FOOT = new MeasureUnit("volume", "cubic-foot", " ft³", " ft³", " cubic foot", " cubic feet");
+    public static final MeasureUnit CUBIC_INCH = new MeasureUnit("volume", "cubic-inch", " in³", " in³", " cubic inch", " cubic inches");
+    public static final MeasureUnit CUBIC_KILOMETER = new MeasureUnit("volume", "cubic-kilometer", " km³", " km³", " cubic kilometer", " cubic kilometers");
+    public static final MeasureUnit CUBIC_MILE = new MeasureUnit("volume", "cubic-mile", " mi³", " mi³", " cubic mile", " cubic miles");
+    public static final MeasureUnit CUBIC_YARD = new MeasureUnit("volume", "cubic-yard", " yd³", " yd³", " cubic yard", " cubic yards");
+    public static final MeasureUnit CUP_METRIC = new MeasureUnit("volume", "cup-metric", " mc", " mc", " metric cup", " metric cups");
+    public static final MeasureUnit DECILITER = new MeasureUnit("volume", "deciliter", " dL", " dL", " deciliter", " deciliters");
+    public static final MeasureUnit DECIMETER = new MeasureUnit("length", "decimeter", " dm", " dm", " decimeter", " decimeters");
+    public static final MeasureUnit FATHOM = new MeasureUnit("length", "fathom", " fth", " fth", " fathom", " fathoms");
+    public static final MeasureUnit FOODCALORIE = new MeasureUnit("energy", "foodcalorie", " Cal", " Cal", " Calorie", " Calories");
+    public static final MeasureUnit FURLONG = new MeasureUnit("length", "furlong", " fur", " fur", " furlong", " furlongs");
+    public static final MeasureUnit GALLON_IMPERIAL = new MeasureUnit("volume", "gallon-imperial", " gal Imp.", " gal Imp.", " Imp. gallon", " Imp. gallons");
+    public static final MeasureUnit GIGAWATT = new MeasureUnit("power", "gigawatt", " GW", " GW", " gigawatt", " gigawatts");
+    public static final MeasureUnit G_FORCE = new MeasureUnit("acceleration", "g-force", " G", " G", " g-force", " g-force");
+    public static final MeasureUnit HECTOLITER = new MeasureUnit("volume", "hectoliter", " hL", " hL", " hectoliter", " hectoliters");
+    public static final MeasureUnit KARAT = new MeasureUnit("proportion", "karat", " kt", " kt", " karat", " karats");
+    public static final MeasureUnit LIGHT_YEAR = new MeasureUnit("length", "light-year", " ly", " ly", " light year", " light years");
+    public static final MeasureUnit LITER_PER_100KILOMETERS = new MeasureUnit("consumption", "liter-per-100kilometers", " L/100km", " L/100km", " liter per 100 kilometers", " liters per 100 kilometers");
+    public static final MeasureUnit MEGALITER = new MeasureUnit("volume", "megaliter", " ML", " ML", " megaliter", " megaliters");
+    public static final MeasureUnit MEGAWATT = new MeasureUnit("power", "megawatt", " MW", " MW", " megawatt", " megawatts");
+    public static final MeasureUnit METER_PER_SECOND_SQUARED = new MeasureUnit("acceleration", "meter-per-second-squared", " m/s²", " m/s²", " meter per second squared", " meters per second squared");
+    public static final MeasureUnit METRIC_TON = TONNE;
+    public static final MeasureUnit MILE_PER_GALLON_IMPERIAL = new MeasureUnit("consumption", "mile-per-gallon-imperial", " mpg Imp.", " mpg Imp.", " mile per Imp. gallon", " miles per Imp. gallon");
+    public static final MeasureUnit MILE_SCANDINAVIAN = new MeasureUnit("length", "mile-scandinavian", " smi", " smi", " mile-scandinavian", " miles-scandinavian");
+    public static final MeasureUnit MILLIGRAM_PER_DECILITER = new MeasureUnit("concentr", "milligram-per-deciliter", " mg/dL", " mg/dL", " milligram per deciliter", " milligrams per deciliter");
+    public static final MeasureUnit MILLIMOLE_PER_LITER = new MeasureUnit("concentr", "millimole-per-liter", " mmol/L", " mmol/L", " millimole per liter", " millimoles per liter");
+    public static final MeasureUnit MILLIWATT = new MeasureUnit("power", "milliwatt", " mW", " mW", " milliwatt", " milliwatts");
+    public static final MeasureUnit NANOMETER = new MeasureUnit("length", "nanometer", " nm", " nm", " nanometer", " nanometers");
+    public static final MeasureUnit OUNCE_TROY = new MeasureUnit("mass", "ounce-troy", " oz t", " oz t", " troy ounce", " troy ounces");
+    public static final MeasureUnit PARSEC = new MeasureUnit("length", "parsec", " pc", " pc", " parsec", " parsecs");
+    public static final MeasureUnit PART_PER_MILLION = new MeasureUnit("concentr", "part-per-million", " ppm", " ppm", " part per million", " parts per million");
+    public static final MeasureUnit PICOMETER = new MeasureUnit("length", "picometer", " pm", " pm", " picometer", " picometers");
+    public static final MeasureUnit PINT = new MeasureUnit("volume", "pint", " pt", " pt", " pint", " pints");
+    public static final MeasureUnit PINT_METRIC = new MeasureUnit("volume", "pint-metric", " mpt", " mpt", " metric pint", " metric pints");
+    public static final MeasureUnit POINT = new MeasureUnit("length", "point", " pt", " pt", " point", " points");
+    public static final MeasureUnit QUART = new MeasureUnit("volume", "quart", " qt", " qt", " quart", " quarts");
+    public static final MeasureUnit SQUARE_CENTIMETER = new MeasureUnit("area", "square-centimeter", " cm²", " cm²", " square centimeter", " square centimeters");
+    public static final MeasureUnit SQUARE_INCH = new MeasureUnit("area", "square-inch", " in²", " in²", " square inch", " square inches");
+    public static final MeasureUnit SQUARE_YARD = new MeasureUnit("area", "square-yard", " yd²", " yd²", " square yard", " square yards");
+    public static final MeasureUnit TERABIT = new MeasureUnit("digital", "terabit", " Tb", " Tb", " terabit", " terabits");
+    public static final MeasureUnit TON = new MeasureUnit("mass", "ton", " tn", " tn", " ton", " tons");
 }

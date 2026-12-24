@@ -1,0 +1,136 @@
+From d22bab552d00db2af6f9404d2be3902204ece80c Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Thu, 24 Dec 2026 11:15:06 +0300
+Subject: [PATCH] Private DNS (strict, opt-in) and Bluetooth headset battery
+ (AC176, AC177)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Iea08ead74eb8b4768f9f72796fbfa8ae5e8fa07c
+---
+ .../bluetooth/btservice/AdapterService.java   | 34 ++++++++++++++++++
+ .../bluetooth/hfp/HeadsetStateMachine.java    | 36 +++++++++++++++++++
+ 2 files changed, 70 insertions(+)
+
+diff --git a/src/com/android/bluetooth/btservice/AdapterService.java b/src/com/android/bluetooth/btservice/AdapterService.java
+index 2fd6532..bc2b6ef 100755
+--- a/src/com/android/bluetooth/btservice/AdapterService.java
++++ b/src/com/android/bluetooth/btservice/AdapterService.java
+@@ -764,6 +764,17 @@ public class AdapterService extends Service {
+             return service.setRemoteAlias(device, name);
+         }
+ 
++        public int getBatteryLevel(BluetoothDevice device) {
++            if (!Utils.checkCaller()) {
++                Log.w(TAG,"getBatteryLevel(): not allowed for non-active user");
++                return -1;
++            }
++
++            AdapterService service = getService();
++            if (service == null) return -1;
++            return service.jbrGetBatteryLevel(device);
++        }
++
+         public int getRemoteClass(BluetoothDevice device) {
+             if (!Utils.checkCaller()) {
+                 Log.w(TAG,"getRemoteClass(): not allowed for non-active user");
+@@ -1206,6 +1217,29 @@ public class AdapterService extends Service {
+         return deviceProp.getAlias();
+     }
+ 
++    /** jbr [compat API 28]: headset battery in percent, from HeadsetStateMachine; absent means unknown. */
++    private final java.util.HashMap<BluetoothDevice, Integer> mJbrBattery =
++            new java.util.HashMap<BluetoothDevice, Integer>();
++
++    public void jbrSetBatteryLevel(BluetoothDevice device, int level) {
++        synchronized (mJbrBattery) {
++            final Integer old = level < 0 ? mJbrBattery.remove(device) : mJbrBattery.put(device, level);
++            if ((old == null ? -1 : old.intValue()) == level) return;
++        }
++        Intent intent = new Intent(BluetoothDevice.ACTION_BATTERY_LEVEL_CHANGED);
++        intent.putExtra(BluetoothDevice.EXTRA_DEVICE, device);
++        intent.putExtra(BluetoothDevice.EXTRA_BATTERY_LEVEL, level);
++        sendBroadcast(intent, BLUETOOTH_PERM);
++    }
++
++    int jbrGetBatteryLevel(BluetoothDevice device) {
++        enforceCallingOrSelfPermission(BLUETOOTH_PERM, "Need BLUETOOTH permission");
++        synchronized (mJbrBattery) {
++            final Integer level = mJbrBattery.get(device);
++            return level == null ? -1 : level.intValue();
++        }
++    }
++
+      boolean setRemoteAlias(BluetoothDevice device, String name) {
+         enforceCallingOrSelfPermission(BLUETOOTH_PERM, "Need BLUETOOTH permission");
+         DeviceProperties deviceProp = mRemoteDevices.getDeviceProperties(device);
+diff --git a/src/com/android/bluetooth/hfp/HeadsetStateMachine.java b/src/com/android/bluetooth/hfp/HeadsetStateMachine.java
+index d9b2b7d..2357cfc 100755
+--- a/src/com/android/bluetooth/hfp/HeadsetStateMachine.java
++++ b/src/com/android/bluetooth/hfp/HeadsetStateMachine.java
+@@ -54,6 +54,7 @@ import android.os.RemoteException;
+ import android.os.ServiceManager;
+ import android.os.PowerManager;
+ import android.os.PowerManager.WakeLock;
++import android.provider.Settings;
+ import android.telephony.PhoneNumberUtils;
+ import android.util.Log;
+ import com.android.bluetooth.Utils;
+@@ -1237,6 +1238,10 @@ final class HeadsetStateMachine extends StateMachine {
+     // This method does not check for error conditon (newState == prevState)
+     private void broadcastConnectionState(BluetoothDevice device, int newState, int prevState) {
+         log("Connection state " + device + ": " + prevState + "->" + newState);
++        if (newState == BluetoothProfile.STATE_DISCONNECTED) {   // jbr: the battery report is over
++            final AdapterService adapter = AdapterService.getAdapterService();
++            if (adapter != null) adapter.jbrSetBatteryLevel(device, -1);
++        }
+         if(prevState == BluetoothProfile.STATE_CONNECTED) {
+             // Headset is disconnecting, stop Virtual call if active.
+             terminateScoUsingVirtualVoiceCall();
+@@ -1730,6 +1735,34 @@ final class HeadsetStateMachine extends StateMachine {
+         }
+     }
+ 
++    private boolean jbrBatteryEnabled() {
++        return Settings.System.getInt(mService.getContentResolver(), "jbr_bt_battery", 0) == 1;
++    }
++
++    /**
++     * jbr [compat API 28]: a headset asks with XAPL whether it may report its battery, then does so with IPHONEACCEV.
++     * shortcut: BIEV is read if sent, but HF indicators are not offered (no BIND, no BRSF bit), so few headsets will;
++     * add them in bluedroid if one only speaks HFP 1.7.
++     */
++    private void jbrProcessBatteryAt(String atCommand) {
++        final int eq = atCommand.indexOf('=');
++        final String name = atCommand.substring(0, eq);
++        if ("+XAPL".equals(name)) {
++            atResponseStringNative("+XAPL=iPhone,2");    // 2: battery reporting only
++        }
++        final int level = BluetoothDevice.jbrBatteryFromAt(atCommand);
++        final AdapterService adapter = AdapterService.getAdapterService();
++        if (level >= 0 && adapter != null && mCurrentDevice != null) {
++            adapter.jbrSetBatteryLevel(mCurrentDevice, level);
++        }
++        // apps with their own battery display listen for Apple's two, as on Android
++        if (!"+BIEV".equals(name) && atCommand.length() <= 256) {
++            broadcastVendorSpecificEventIntent(name, BluetoothAssignedNumbers.APPLE, BluetoothHeadset.AT_CMD_TYPE_SET,
++                    generateArgs(atCommand.substring(eq + 1)), mCurrentDevice);
++        }
++        atResponseCodeNative(HeadsetHalConstants.AT_RESPONSE_OK, 0);
++    }
++
+     private void processUnknownAt(String atString) {
+         // TODO (BT)
+         log("processUnknownAt - atString = "+ atString);
+@@ -1743,6 +1776,9 @@ final class HeadsetStateMachine extends StateMachine {
+             processAtCpbr(atCommand.substring(5), commandType, mCurrentDevice);
+         else if (atCommand.startsWith("+XEVENT"))
+             processAtXevent(atCommand.substring(7));
++        else if ((atCommand.startsWith("+XAPL=") || atCommand.startsWith("+IPHONEACCEV=")
++                || atCommand.startsWith("+BIEV=")) && jbrBatteryEnabled())
++            jbrProcessBatteryAt(atCommand);
+         else
+             atResponseCodeNative(HeadsetHalConstants.AT_RESPONSE_ERROR, 0);
+     }
+-- 
+2.56.1
+

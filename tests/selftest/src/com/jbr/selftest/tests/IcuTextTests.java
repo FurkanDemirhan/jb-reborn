@@ -178,8 +178,8 @@ public class IcuTextTests {
 
     public void testDecomposition() {
         Collator c = Collator.getInstance(Locale.US);
-        c.setDecomposition(Collator.NO_DECOMPOSITION);
-        assertEquals("Collator.getDecomposition", Collator.NO_DECOMPOSITION, c.getDecomposition());
+        c.setDecomposition(16);   // ICU4J NO_DECOMPOSITION; a stale compile classpath would inline 0
+        assertEquals("Collator.getDecomposition", 16, c.getDecomposition());
     }
 
     public void testGetInstanceULocale() {

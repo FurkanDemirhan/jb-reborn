@@ -198,13 +198,24 @@ final class SamplesB {
         return b.getMethod("build").invoke(builder);
     }
 
-    /** an object for a functional interface: every method answers false, 0 or null */
+    /** the calls made to stubs by the probe call now running; a set, so call order and count do not matter */
+    static final ThreadLocal<java.util.Set<String>> CALLS = new ThreadLocal<java.util.Set<String>>() {
+        protected java.util.Set<String> initialValue() { return new java.util.concurrent.ConcurrentSkipListSet<String>(); }
+    };
+
+    /** an object for a functional interface: records the call and answers false, 0 or null (an Executor runs the task inline) */
     static Object stub(Class<?> iface) {
+        // bound here, on the probe thread: pool threads report to it too, and a task left over from an earlier call cannot pollute a later one
+        final java.util.Set<String> mine = CALLS.get();
         return Proxy.newProxyInstance(SamplesB.class.getClassLoader(), new Class<?>[] {iface}, new InvocationHandler() {
             public Object invoke(Object proxy, Method m, Object[] args) {
                 if (m.getName().equals("toString")) return "stub";
                 if (m.getName().equals("hashCode")) return 0;
                 if (m.getName().equals("equals")) return proxy == args[0];
+                StringBuilder call = new StringBuilder(m.getName()).append('(');
+                if (args != null) for (Object x : args) call.append(Probe.show(x, 1)).append(',');
+                mine.add(call.append(')').toString());
+                if (m.getName().equals("execute") && args != null && args.length == 1 && args[0] instanceof Runnable) ((Runnable) args[0]).run();
                 Class<?> r = m.getReturnType();
                 if (r == boolean.class) return false;
                 if (r == int.class) return 0;

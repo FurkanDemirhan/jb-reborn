@@ -1,0 +1,69 @@
+From 298f8f8c26db9a3571f5099dfdc2fbedf82364ba Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Wed, 23 Dec 2026 12:14:53 +0300
+Subject: [PATCH] jbr [AC144]: TXT records for mdnssd register and resolve
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I0e4481dcd3b603a43aea193f5f8c1b6ff42f1fdd
+---
+ MDnsSdListener.cpp | 23 +++++++++++++++++++++--
+ 1 file changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/MDnsSdListener.cpp b/MDnsSdListener.cpp
+index 52703df..d5f1ab4 100644
+--- a/MDnsSdListener.cpp
++++ b/MDnsSdListener.cpp
+@@ -14,6 +14,7 @@
+  * limitations under the License.
+  */
+ 
++#include <resolv.h>
+ #include <arpa/inet.h>
+ #include <dirent.h>
+ #include <errno.h>
+@@ -254,7 +255,16 @@ void MDnsSdListenerResolveCallback(DNSServiceRef sdRef, DNSServiceFlags flags, u
+     } else {
+         char *quotedFullName = SocketClient::quoteArg(fullname);
+         char *quotedHostTarget = SocketClient::quoteArg(hosttarget);
+-        asprintf(&msg, "%d %s %s %d %d", refNumber, quotedFullName, quotedHostTarget, port, txtLen);
++        // jbr [compat API 21]: the TXT record in base64; NsdService reads events of up to 4096 bytes
++        size_t encodedLen = 4 * ((txtLen + 2) / 3) + 1;
++        char *encoded = txtLen <= 2048 ? (char *) malloc(encodedLen) : NULL;
++        if (encoded == NULL || b64_ntop(txtRecord, txtLen, encoded, encodedLen) < 0) {
++            free(encoded);
++            encoded = strdup("");
++        }
++        asprintf(&msg, "%d %s %s %d %d \"%s\"", refNumber, quotedFullName, quotedHostTarget, port, txtLen,
++                encoded);
++        free(encoded);
+         free(quotedFullName);
+         free(quotedHostTarget);
+         context->mListener->sendBroadcast(ResponseCode::ServiceResolveSuccess, msg, false);
+@@ -415,7 +425,7 @@ int MDnsSdListener::Handler::runCommand(SocketClient *cli,
+     } else if (strcmp(cmd, "stop-discover") == 0) {
+         stop(cli, argc, argv, "discover");
+     } else if (strcmp(cmd, "register") == 0) {
+-        if (argc != 6) {
++        if (argc != 6 && argc != 7) {
+             cli->sendMsg(ResponseCode::CommandParameterError,
+                     "Invalid number of arguments to mdnssd register", false);
+             return 0;
+@@ -429,6 +439,15 @@ int MDnsSdListener::Handler::runCommand(SocketClient *cli,
+         char *host = NULL;          // will use default hostname
+         int textLen = 0;
+         void *textRecord = NULL;
++        u_char txt[1400];           // jbr [compat API 21]: base64 TXT record, NsdServiceInfo allows 1300 bytes
++        if (argc == 7) {
++            textLen = b64_pton(argv[6], txt, sizeof(txt));
++            if (textLen < 0) {
++                cli->sendMsg(ResponseCode::CommandParameterError, "Invalid TXT record", false);
++                return 0;
++            }
++            textRecord = txt;
++        }
+ 
+         serviceRegister(cli, requestId, interfaceName, serviceName,
+                 serviceType, domain, host, port, textLen, textRecord);
+-- 
+2.56.1
+

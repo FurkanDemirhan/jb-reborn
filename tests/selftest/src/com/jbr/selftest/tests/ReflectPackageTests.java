@@ -22,7 +22,7 @@ public class ReflectPackageTests {
     }
 
     public void testPackageToString() {
-        assertEquals("package toString", "package java.lang", javaLang().toString());
+        assertEquals("package toString", "package java.lang, Unknown, version 0.0", javaLang().toString());
     }
 
     public void testPackageHashCode() {

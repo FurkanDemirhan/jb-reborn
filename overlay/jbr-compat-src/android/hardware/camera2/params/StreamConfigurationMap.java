@@ -351,6 +351,16 @@ public final class StreamConfigurationMap {
         return false;
     }
 
+    /** jbr [API 23]: legacy sizes are never "high resolution": empty for a supported format, else null. */
+    public Size[] getHighResolutionOutputSizes(int format) {
+        return getOutputSizes(format) == null ? null : new Size[0];
+    }
+
+    /** jbr [API 23]: no input streams on a legacy device. */
+    public int[] getValidOutputFormatsForInput(int inputFormat) {
+        return new int[0];
+    }
+
     /**
      * Get a list of sizes compatible with {@code klass} to use as an output.
      *

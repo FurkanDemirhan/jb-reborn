@@ -6,22 +6,46 @@
 package android.service.autofill;
 
 import android.content.IntentSender;
+import android.os.RemoteException;
 
 /**
- * jbr [compat API 26]: API shape only. No save request is delivered on this ROM, so the callback
- * is never handed to an app and all methods do nothing.
+ * jbr [compat API 26]: answer of AutofillService.onSaveRequest.
  * @hide
  */
 public final class SaveCallback {
-    private SaveCallback() {
+    private final ISaveCallback mCallback;
+    private boolean mCalled;
+
+    SaveCallback(ISaveCallback callback) {
+        mCallback = callback;
     }
 
     public void onSuccess() {
+        onSuccess(null);
     }
 
     public void onSuccess(IntentSender intentSender) {
+        called();
+        try {
+            mCallback.onSuccess(intentSender);
+        } catch (RemoteException e) {
+            // the system is gone
+        }
     }
 
     public void onFailure(CharSequence message) {
+        called();
+        try {
+            mCallback.onFailure();
+        } catch (RemoteException e) {
+            // the system is gone
+        }
+    }
+
+    private void called() {
+        if (mCalled) {
+            throw new IllegalStateException("Already called");
+        }
+        mCalled = true;
     }
 }
