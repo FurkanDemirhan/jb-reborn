@@ -5,6 +5,9 @@
 # Do not run while another VM is using the same IMAGES_DIR: each shard works on its own APFS clone (artifacts/<dir>_sI).
 R=$(cd "$(dirname "$0")/.." && pwd); N=${1:-4}; TAG=${2:?tag}; SRC=${3:-$R/artifacts/qemu_art}
 export CORPUS_ADAPTIVE=${CORPUS_ADAPTIVE:-1}
+# a stale libart in the image gives ~100 false crashes (art58, art149): refuse it. qemu_arm (Dalvik) has no libart to compare
+case $(basename "$SRC") in qemu_art) docker run --rm --platform linux/amd64 -v "$R/artifacts:/a:ro" jbr-builder sh -c 'debugfs -R "dump /lib/libart.so /tmp/x" /a/qemu_art/system.raw.img >/dev/null 2>&1; cmp /tmp/x /a/art/arm/libart.so' \
+  || { echo "stale libart in $SRC: run scripts/art/inject-libart-qemu.sh first"; exit 1; };; esac
 # rebuild the corpus disk ONCE here: shards that each rebuild it race on the temp file (art26 lost shard 1)
 [ -f $R/artifacts/corpus-fat32.img ] && [ -z "$(find $R/corpus/apks -newer $R/artifacts/corpus-fat32.img | head -1)" ] || $R/scripts/corpus-disk.sh
 i=0

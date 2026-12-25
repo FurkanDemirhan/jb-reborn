@@ -1,0 +1,18 @@
+# record one module; _kind = static | shared | exe | sexe
+_m := $(_kind)/$(LOCAL_MODULE)
+MODULES += $(_m)
+$(_m).path := $(LOCAL_PATH)
+$(_m).src := $(filter %.c %.cpp %.cc %.S,$(filter-out $(LOCAL_SRC_FILES_EXCLUDE_arm64),$(LOCAL_SRC_FILES) $(LOCAL_SRC_FILES_arm64) $(LOCAL_SRC_FILES_64)))
+$(_m).inc := $(LOCAL_C_INCLUDES) $(LOCAL_C_INCLUDES_arm64)
+$(_m).cflags := $(LOCAL_CFLAGS) $(LOCAL_CFLAGS_arm64) $(LOCAL_CFLAGS_64)
+$(_m).conly := $(LOCAL_CONLYFLAGS)
+$(_m).cpp := $(LOCAL_CPPFLAGS) $(LOCAL_CPPFLAGS_arm64) $(LOCAL_RTTI_FLAG)
+$(_m).asm := $(LOCAL_ASFLAGS) $(LOCAL_ASFLAGS_arm64)
+$(_m).ld := $(LOCAL_LDFLAGS) $(LOCAL_LDFLAGS_arm64)
+# libcompiler_rt and libunwind are what clang builds need; with gcc, libgcc.a provides the builtins and the unwinder
+$(_m).whole := $(filter-out libcompiler_rt libunwind,$(LOCAL_WHOLE_STATIC_LIBRARIES) $(LOCAL_WHOLE_STATIC_LIBRARIES_arm64))
+$(_m).static := $(LOCAL_STATIC_LIBRARIES) $(LOCAL_STATIC_LIBRARIES_arm64)
+_sys := $(if $(filter none,$(LOCAL_SYSTEM_SHARED_LIBRARIES)),libc libstdc++ libm,$(LOCAL_SYSTEM_SHARED_LIBRARIES))
+$(_m).shared := $(sort $(LOCAL_SHARED_LIBRARIES) $(LOCAL_SHARED_LIBRARIES_arm64)) $(_sys)
+$(_m).nocrt := $(LOCAL_NO_CRT)
+$(_m).undef := $(LOCAL_ALLOW_UNDEFINED_SYMBOLS)
