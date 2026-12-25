@@ -1,0 +1,1028 @@
+From c18600fd444c0be66fe341c2c8e236f4b0bef94a Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 16:10:54 +0300
+Subject: [PATCH] jbr: JB-Reborn settings hub, status bar and lock screen of
+ the look "Ten" (AC227), behaviour fixes (AC228)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I07e43c3a0e2de255e68663ededd4ebe2e7f0b9bc
+---
+ .../keystore/KeyGenParameterSpec.java         |   8 +-
+ .../res/res/values/jbr_ten_system_strings.xml |   3 +
+ .../res/res/values/jbr_ten_system_symbols.xml |   5 +
+ media/java/android/media/MediaFormat.java     |   4 +-
+ .../src/com/android/systemui/JbrTenIcon.java  |  10 +-
+ .../systemui/statusbar/SignalClusterView.java |  19 +-
+ .../systemui/statusbar/phone/JbrTenBar.java   | 127 ++++++++
+ .../systemui/statusbar/phone/JbrTenRules.java |  34 ++
+ .../statusbar/phone/PhoneStatusBar.java       |   9 +-
+ .../systemui/statusbar/policy/Clock.java      |  40 +++
+ .../impl/keyguard/JbrTenUnlockRules.java      |  29 ++
+ .../impl/keyguard/JbrTenUnlockView.java       | 300 ++++++++++++++++++
+ .../impl/keyguard/KeyguardSelectorView.java   |  78 +++++
+ .../impl/keyguard/KeyguardStatusView.java     |  21 +-
+ .../KeyguardTransportControlView.java         |   5 +
+ .../server/am/ActivityManagerService.java     |   6 +-
+ 16 files changed, 681 insertions(+), 17 deletions(-)
+ create mode 100644 packages/SystemUI/src/com/android/systemui/statusbar/phone/JbrTenBar.java
+ create mode 100644 packages/SystemUI/src/com/android/systemui/statusbar/phone/JbrTenRules.java
+ create mode 100644 policy/src/com/android/internal/policy/impl/keyguard/JbrTenUnlockRules.java
+ create mode 100644 policy/src/com/android/internal/policy/impl/keyguard/JbrTenUnlockView.java
+
+diff --git a/core/java/android/security/keystore/KeyGenParameterSpec.java b/core/java/android/security/keystore/KeyGenParameterSpec.java
+index 1ebca311..b2ffda03 100644
+--- a/core/java/android/security/keystore/KeyGenParameterSpec.java
++++ b/core/java/android/security/keystore/KeyGenParameterSpec.java
+@@ -26,10 +26,12 @@ public final class KeyGenParameterSpec implements AlgorithmParameterSpec {
+     private final String[] mDigests, mEncryptionPaddings, mSignaturePaddings, mBlockModes;
+     private final boolean mRandomizedEncryptionRequired, mUserAuthenticationRequired, mInvalidatedByBiometricEnrollment, mIsStrongBoxBacked,
+             mUnlockedDeviceRequired, mUserPresenceRequired, mUserConfirmationRequired;
++    private final boolean mValidWhileOnBody;   // jbr [AC228]: stored and reported, as KeyProtection; not enforced
+     private final int mUserAuthenticationValidityDurationSeconds;
+     private final byte[] mAttestationChallenge;
+ 
+     private KeyGenParameterSpec(Builder b) {
++        mValidWhileOnBody = b.mValidWhileOnBody;
+         mKeystoreAlias = b.mKeystoreAlias; mPurposes = b.mPurposes; mKeySize = b.mKeySize; mSpec = b.mSpec;
+         // Android 10 defaults, used when the builder value is unset or null
+         mCertificateSubject = b.mCertificateSubject != null ? b.mCertificateSubject : new X500Principal("CN=fake");
+@@ -68,7 +70,7 @@ public final class KeyGenParameterSpec implements AlgorithmParameterSpec {
+     public boolean isUnlockedDeviceRequired() { return mUnlockedDeviceRequired; }
+     public boolean isUserPresenceRequired() { return mUserPresenceRequired; }
+     public boolean isUserConfirmationRequired() { return mUserConfirmationRequired; }
+-    public boolean isUserAuthenticationValidWhileOnBody() { return false; }
++    public boolean isUserAuthenticationValidWhileOnBody() { return mValidWhileOnBody; }
+     public byte[] getAttestationChallenge() { return mAttestationChallenge == null ? null : mAttestationChallenge.clone(); }
+ 
+     public static final class Builder {
+@@ -81,7 +83,7 @@ public final class KeyGenParameterSpec implements AlgorithmParameterSpec {
+         private Date mCertificateNotBefore, mCertificateNotAfter, mKeyValidityStart, mKeyValidityForOriginationEnd, mKeyValidityForConsumptionEnd;
+         private String[] mDigests, mEncryptionPaddings = new String[0], mSignaturePaddings = new String[0], mBlockModes = new String[0];
+         private boolean mRandomizedEncryptionRequired = true, mUserAuthenticationRequired, mInvalidatedByBiometricEnrollment = true, mIsStrongBoxBacked,
+-                mUnlockedDeviceRequired, mUserPresenceRequired, mUserConfirmationRequired;
++                mUnlockedDeviceRequired, mUserPresenceRequired, mUserConfirmationRequired, mValidWhileOnBody;
+         private int mUserAuthenticationValidityDurationSeconds = -1;
+         private byte[] mAttestationChallenge;
+ 
+@@ -111,7 +113,7 @@ public final class KeyGenParameterSpec implements AlgorithmParameterSpec {
+             mUserAuthenticationValidityDurationSeconds = seconds; return this;
+         }
+         public Builder setUserAuthenticationParameters(int timeout, int type) { mUserAuthenticationValidityDurationSeconds = timeout; return this; }
+-        public Builder setUserAuthenticationValidWhileOnBody(boolean remainsValid) { return this; }
++        public Builder setUserAuthenticationValidWhileOnBody(boolean remainsValid) { mValidWhileOnBody = remainsValid; return this; }
+         public Builder setInvalidatedByBiometricEnrollment(boolean invalidate) { mInvalidatedByBiometricEnrollment = invalidate; return this; }
+         public Builder setAttestationChallenge(byte[] challenge) { mAttestationChallenge = challenge; return this; }
+         public Builder setIsStrongBoxBacked(boolean backed) { mIsStrongBoxBacked = backed; return this; }
+diff --git a/core/res/res/values/jbr_ten_system_strings.xml b/core/res/res/values/jbr_ten_system_strings.xml
+index 9037fe7e..2b4b57ea 100644
+--- a/core/res/res/values/jbr_ten_system_strings.xml
++++ b/core/res/res/values/jbr_ten_system_strings.xml
+@@ -2,4 +2,7 @@
+ <!-- jbr [AC223]: the Ten volume popup -->
+ <resources>
+     <string name="jbr_ten_sound_settings">Sound settings</string>
++    <!-- jbr [AC227]: the Ten lock screen -->
++    <string name="jbr_ten_swipe_up">Swipe up to unlock</string>
++    <string name="jbr_ten_phone">Phone</string>
+ </resources>
+diff --git a/core/res/res/values/jbr_ten_system_symbols.xml b/core/res/res/values/jbr_ten_system_symbols.xml
+index ef0d090c..e1562d5f 100644
+--- a/core/res/res/values/jbr_ten_system_symbols.xml
++++ b/core/res/res/values/jbr_ten_system_symbols.xml
+@@ -2,4 +2,9 @@
+ <!-- jbr [AC223] -->
+ <resources>
+     <java-symbol type="string" name="jbr_ten_sound_settings" />
++    <!-- jbr [AC227] -->
++    <java-symbol type="string" name="jbr_ten_swipe_up" />
++    <java-symbol type="string" name="jbr_ten_phone" />
++    <java-symbol type="string" name="description_target_unlock" />
++    <java-symbol type="string" name="description_target_camera" />
+ </resources>
+diff --git a/media/java/android/media/MediaFormat.java b/media/java/android/media/MediaFormat.java
+index c6650bab..f4dbe5e7 100644
+--- a/media/java/android/media/MediaFormat.java
++++ b/media/java/android/media/MediaFormat.java
+@@ -382,7 +382,7 @@ public final class MediaFormat {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public java.util.Set<java.lang.String> getFeatures() { return java.util.Collections.emptySet(); }
++    public java.util.Set<java.lang.String> getFeatures() { java.util.HashSet<String> s = new java.util.HashSet<String>(); for (String k : mMap.keySet()) if (k.startsWith("feature-")) s.add(k.substring(8)); return java.util.Collections.unmodifiableSet(s); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -397,7 +397,7 @@ public final class MediaFormat {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public java.util.Set<java.lang.String> getKeys() { return java.util.Collections.unmodifiableSet(new java.util.HashSet<String>(mMap.keySet())); }
++    public java.util.Set<java.lang.String> getKeys() { java.util.HashSet<String> s = new java.util.HashSet<String>(); for (String k : mMap.keySet()) if (!k.startsWith("feature-")) s.add(k); return java.util.Collections.unmodifiableSet(s); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/packages/SystemUI/src/com/android/systemui/JbrTenIcon.java b/packages/SystemUI/src/com/android/systemui/JbrTenIcon.java
+index ad3867ed..d6ab3e34 100644
+--- a/packages/SystemUI/src/com/android/systemui/JbrTenIcon.java
++++ b/packages/SystemUI/src/com/android/systemui/JbrTenIcon.java
+@@ -14,7 +14,7 @@ import android.widget.ImageView;
+ /** jbr [AC223]: the status bar glyphs of the Ten look, drawn from paths on a 24 x 24 grid (own artwork, no bitmaps). */
+ public class JbrTenIcon extends Drawable {
+     private static final int WIFI = 0, SIGNAL = 1, BATTERY = 2, CHARGE = 3, BLUETOOTH = 4, SILENT = 5, VIBRATE = 6,
+-            ALARM = 7;
++            ALARM = 7, AIRPLANE = 8;
+     private static final int DIM = 0x55ffffff;
+ 
+     private final int mType;
+@@ -40,7 +40,9 @@ public class JbrTenIcon extends Drawable {
+         int type = -1;
+         int value = level;
+         final boolean wifi = name.startsWith("stat_sys_wifi_signal_");
+-        if (wifi || name.startsWith("stat_sys_signal_")) {
++        if (name.equals("stat_sys_signal_flightmode")) {   // jbr [AC227]: before the signal wedges
++            type = AIRPLANE;
++        } else if (wifi || name.startsWith("stat_sys_signal_")) {
+             final String rest = name.substring(wifi ? "stat_sys_wifi_signal_".length() : "stat_sys_signal_".length());
+             if (rest.startsWith("null")) {
+                 value = 0;
+@@ -115,6 +117,10 @@ public class JbrTenIcon extends Drawable {
+                     shape(canvas, 13, 6.5f, 8.5f, 14, 11.5f, 14, 11, 19.5f, 15.5f, 12, 12.5f, 12);
+                 }
+                 break;
++            case AIRPLANE:
++                shape(canvas, 12, 2, 13.5f, 3.5f, 13.5f, 9, 22, 14, 22, 16, 13.5f, 13.5f, 13.5f, 18.5f, 16, 20.5f,
++                        16, 22, 12, 21, 8, 22, 8, 20.5f, 10.5f, 18.5f, 10.5f, 13.5f, 2, 16, 2, 14, 10.5f, 9, 10.5f, 3.5f);
++                break;
+             case BLUETOOTH:
+                 stroke(p);
+                 line(canvas, 7, 7.5f, 17, 16.5f, 12, 21, 12, 3, 17, 7.5f, 7, 16.5f);
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/SignalClusterView.java b/packages/SystemUI/src/com/android/systemui/statusbar/SignalClusterView.java
+index 20fd0182..7ce4a357 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/SignalClusterView.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/SignalClusterView.java
+@@ -176,11 +176,22 @@ public class SignalClusterView
+         mMobileGroup.setVisibility(show ? View.VISIBLE : View.GONE);
+     }
+ 
++    private String mJbrHidden;   // jbr [AC227]: "icon_blacklist", set by the Ten status bar only
++
++    public void jbrHide(String slots) {
++        mJbrHidden = slots;
++        apply();
++    }
++
++    private boolean jbrHidden(String slot) {
++        return com.android.systemui.statusbar.phone.JbrTenRules.hidden(mJbrHidden, slot);
++    }
++
+     // Run after each indicator change.
+     private void apply() {
+         if (mWifiGroup == null || mJbrDemo) return;
+ 
+-        if (mWifiVisible) {
++        if (mWifiVisible && !jbrHidden("wifi")) {   // jbr [AC227]
+             mWifiGroup.setVisibility(View.VISIBLE);
+             if (!JbrTenIcon.set(mWifi, mWifiStrengthId)) mWifi.setImageResource(mWifiStrengthId);   // jbr [AC223]
+             // jbr [AC225]: Ten has no traffic arrows, as Android 10
+@@ -195,7 +206,7 @@ public class SignalClusterView
+                     (mWifiVisible ? "VISIBLE" : "GONE"),
+                     mWifiStrengthId, mWifiActivityId));
+ 
+-        if (mMobileVisible && !mIsAirplaneMode) {
++        if (mMobileVisible && !mIsAirplaneMode && !jbrHidden("mobile")) {
+             mMobileGroup.setVisibility(View.VISIBLE);
+             if (!JbrTenIcon.set(mMobile, mMobileStrengthId)) mMobile.setImageResource(mMobileStrengthId);   // jbr [AC223]
+             mMobileActivity.setImageResource(
+@@ -206,9 +217,9 @@ public class SignalClusterView
+             mMobileGroup.setVisibility(View.GONE);
+         }
+ 
+-        if (mIsAirplaneMode) {
++        if (mIsAirplaneMode && !jbrHidden("airplane")) {
+             mAirplane.setVisibility(View.VISIBLE);
+-            mAirplane.setImageResource(mAirplaneIconId);
++            if (!JbrTenIcon.set(mAirplane, mAirplaneIconId)) mAirplane.setImageResource(mAirplaneIconId);
+         } else {
+             mAirplane.setVisibility(View.GONE);
+         }
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/JbrTenBar.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/JbrTenBar.java
+new file mode 100644
+index 00000000..62cf5a84
+--- /dev/null
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/JbrTenBar.java
+@@ -0,0 +1,127 @@
++package com.android.systemui.statusbar.phone;
++
++import android.content.ContentResolver;
++import android.content.Context;
++import android.content.res.JbrTenStyle;
++import android.database.ContentObserver;
++import android.graphics.drawable.ShapeDrawable;
++import android.graphics.drawable.shapes.OvalShape;
++import android.os.Handler;
++import android.provider.Settings;
++import android.view.Gravity;
++import android.view.View;
++import android.view.ViewGroup;
++import android.widget.ImageView;
++import android.widget.LinearLayout;
++import android.widget.TextView;
++
++import com.android.systemui.R;
++import com.android.systemui.statusbar.SignalClusterView;
++import com.android.systemui.statusbar.policy.Clock;
++
++/**
++ * jbr [AC227]: the status bar in the order of Android 10: clock left, notification icons with a dot for the rest,
++ * system icons right. It only moves the Holo views, and only in the Ten look; Settings > JB-Reborn > Status bar.
++ */
++final class JbrTenBar extends ContentObserver {
++    private final ContentResolver mCr;
++    private final ViewGroup mContents, mNotifications, mSystem, mCluster;
++    private final Clock mClock;
++    private final TextView mPercent;
++    private final View mBattery;
++    private final SignalClusterView mSignals;
++    private int mClockPlace = JbrTenRules.CLOCK_RIGHT;   // where the layout file has it
++    private boolean mSystemHidden;
++
++    /** null with Holo: nothing is moved, watched or allocated. */
++    static JbrTenBar create(Context context, View bar, Handler handler) {
++        if (!JbrTenStyle.on()) return null;
++        try {
++            return new JbrTenBar(context, bar, handler);
++        } catch (RuntimeException e) {   // the Holo order rather than a status bar that crashes in a loop
++            android.util.Log.w("JbrTenBar", "Ten status bar not applied", e);
++            return null;
++        }
++    }
++
++    private JbrTenBar(Context context, View bar, Handler handler) {
++        super(handler);
++        mCr = context.getContentResolver();
++        mContents = (ViewGroup) bar.findViewById(R.id.status_bar_contents);
++        mNotifications = (ViewGroup) bar.findViewById(R.id.notification_icon_area);
++        mSystem = (ViewGroup) bar.findViewById(R.id.system_icon_area);
++        mCluster = (ViewGroup) bar.findViewById(R.id.signal_battery_cluster);
++        mClock = (Clock) bar.findViewById(R.id.clock);
++        mPercent = (TextView) bar.findViewById(R.id.jbr_battery_percent);
++        mBattery = bar.findViewById(R.id.battery);
++        mSignals = (SignalClusterView) bar.findViewById(R.id.signal_cluster);
++        mClock.setTextColor(0xffffffff);
++        mPercent.setTextColor(0xffffffff);
++        // percent before the battery, as Android 10
++        mCluster.removeView(mPercent);
++        mCluster.addView(mPercent, mCluster.indexOfChild(mBattery));
++        dot(context, bar);
++        for (String key : new String[] { "jbr_sb_clock", "jbr_sb_seconds", "jbr_sb_battery", "jbr_battery_percent" }) {
++            mCr.registerContentObserver(Settings.System.getUriFor(key), false, this);
++        }
++        mCr.registerContentObserver(Settings.Secure.getUriFor("icon_blacklist"), false, this);
++        onChange(false);
++    }
++
++    void destroy() {
++        mCr.unregisterContentObserver(this);
++    }
++
++    // the overflow sign: a dot after the icons. It keeps the width of one icon, IconMerger counts on that
++    private void dot(Context context, View bar) {
++        final ImageView more = (ImageView) bar.findViewById(R.id.moreIcon);
++        final View icons = bar.findViewById(R.id.notificationIcons);
++        final ShapeDrawable dot = new ShapeDrawable(new OvalShape());
++        dot.getPaint().setColor(0xffffffff);
++        dot.setIntrinsicWidth(JbrTenStyle.dp(context, 5));
++        dot.setIntrinsicHeight(JbrTenStyle.dp(context, 5));
++        more.setImageDrawable(dot);
++        more.setScaleType(ImageView.ScaleType.CENTER);
++        mNotifications.removeView(more);
++        mNotifications.addView(more);
++        icons.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1));
++    }
++
++    @Override
++    public void onChange(boolean selfChange) {
++        place(JbrTenRules.clock(Settings.System.getString(mCr, "jbr_sb_clock")));
++        mClock.jbrSeconds(Settings.System.getInt(mCr, "jbr_sb_seconds", 0) == 1);
++        final int battery = JbrTenRules.battery(Settings.System.getString(mCr, "jbr_sb_battery"),
++                Settings.System.getInt(mCr, "jbr_battery_percent", 0) == 1);
++        mPercent.setVisibility(battery == JbrTenRules.BATTERY_ICON ? View.GONE : View.VISIBLE);
++        mBattery.setVisibility(battery == JbrTenRules.BATTERY_PERCENT ? View.GONE : View.VISIBLE);
++        mSignals.jbrHide(Settings.Secure.getString(mCr, "icon_blacklist"));
++    }
++
++    private void place(int place) {
++        if (place == mClockPlace) return;
++        mClockPlace = place;
++        ((ViewGroup) mClock.getParent()).removeView(mClock);
++        final LinearLayout.LayoutParams system = (LinearLayout.LayoutParams) mSystem.getLayoutParams();
++        // centre: equal weight on both sides keeps the clock in the middle without overlap
++        system.width = place == JbrTenRules.CLOCK_CENTRE ? 0 : ViewGroup.LayoutParams.WRAP_CONTENT;
++        system.weight = place == JbrTenRules.CLOCK_CENTRE ? 1 : 0;
++        mSystem.setLayoutParams(system);
++        ((LinearLayout) mSystem).setGravity(place == JbrTenRules.CLOCK_CENTRE ? Gravity.RIGHT : Gravity.LEFT);
++        final int gap = JbrTenStyle.dp(mClock.getContext(), 6);
++        if (place == JbrTenRules.CLOCK_RIGHT) {
++            mClock.setPadding(gap, 0, 0, 0);
++            mSystem.addView(mClock);
++        } else {
++            mClock.setPadding(0, 0, place == JbrTenRules.CLOCK_LEFT ? gap : 0, 0);
++            mContents.addView(mClock, place == JbrTenRules.CLOCK_LEFT ? 0 : 1);
++        }
++        systemInfo(mSystemHidden);
++    }
++
++    /** DISABLE_SYSTEM_INFO hides the system icon area; a clock outside of it has to follow. */
++    void systemInfo(boolean hidden) {
++        mSystemHidden = hidden;
++        mClock.setAlpha(hidden && mClockPlace != JbrTenRules.CLOCK_RIGHT ? 0 : 1);
++    }
++}
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/JbrTenRules.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/JbrTenRules.java
+new file mode 100644
+index 00000000..a3ec5241
+--- /dev/null
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/JbrTenRules.java
+@@ -0,0 +1,34 @@
++package com.android.systemui.statusbar.phone;
++
++/** jbr [AC227]: the rules of the Ten status bar. Pure Java, so it is tested without a phone. */
++public final class JbrTenRules {
++    public static final int CLOCK_LEFT = 0, CLOCK_CENTRE = 1, CLOCK_RIGHT = 2;
++    public static final int BATTERY_ICON = 0, BATTERY_BOTH = 1, BATTERY_PERCENT = 2;
++
++    private JbrTenRules() {
++    }
++
++    /** Settings value of jbr_sb_clock; anything unknown is Android 10's place, the left. */
++    public static int clock(String stored) {
++        return "1".equals(stored) ? CLOCK_CENTRE : "2".equals(stored) ? CLOCK_RIGHT : CLOCK_LEFT;
++    }
++
++    /** jbr_sb_battery; never set: what the older "Battery percentage" switch says. */
++    public static int battery(String stored, boolean percentSwitch) {
++        if ("0".equals(stored)) return BATTERY_ICON;
++        if ("1".equals(stored)) return BATTERY_BOTH;
++        if ("2".equals(stored)) return BATTERY_PERCENT;
++        return percentSwitch ? BATTERY_BOTH : BATTERY_ICON;
++    }
++
++    /** Is the slot named in the comma list "icon_blacklist"? */
++    public static boolean hidden(String list, String slot) {
++        return list != null && ("," + list + ",").contains("," + slot + ",");
++    }
++
++    /** "h:mm aa" becomes "h:mm:ss aa". */
++    public static String withSeconds(String format) {
++        final int m = format.lastIndexOf('m');
++        return m < 0 ? format : format.substring(0, m + 1) + ":ss" + format.substring(m + 1);
++    }
++}
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java
+index ae1c6ede..13828780 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java
+@@ -600,10 +600,8 @@ public class PhoneStatusBar extends BaseStatusBar {
+             }
+         }
+         mJbrTen = JbrTenShade.create(context, this, mStatusBarWindow, mQS);   // jbr [AC223]: null with Holo
+-        if (android.content.res.JbrTenStyle.on()) {   // jbr [AC225]: white status bar clock instead of Holo blue
+-            final TextView clock = (TextView) mStatusBarView.findViewById(R.id.clock);
+-            if (clock != null) clock.setTextColor(0xffffffff);
+-        }
++        if (mJbrTenBar != null) mJbrTenBar.destroy();   // jbr [AC227]: the bar is inflated again
++        mJbrTenBar = JbrTenBar.create(context, mStatusBarView, mHandler);
+ 
+         mClingShown = ! (DEBUG_CLINGS 
+             || !Prefs.read(mContext).getBoolean(Prefs.SHOWN_QUICK_SETTINGS_HELP, false));
+@@ -856,6 +854,7 @@ public class PhoneStatusBar extends BaseStatusBar {
+         final TextView percent = (TextView) mStatusBarView.findViewById(R.id.jbr_battery_percent);
+         if (percent == null) return;
+         mBatteryController.addLabelView(percent);
++        if (android.content.res.JbrTenStyle.on()) return;   // jbr [AC227]: JbrTenBar shows it by the battery style
+         final Runnable refresh = new Runnable() {
+             public void run() {
+                 percent.setVisibility(Settings.System.getInt(mContext.getContentResolver(),
+@@ -874,6 +873,7 @@ public class PhoneStatusBar extends BaseStatusBar {
+     // jbr [compat API 21]: opt-in "quick settings from the shade": brightness slider + second pull down
+     private View mJbrBrightnessRow;
+     private JbrTenShade mJbrTen;   // jbr [AC223]
++    private JbrTenBar mJbrTenBar;   // jbr [AC227]: null with Holo
+     private BrightnessController mJbrBrightness;
+ 
+     private boolean jbrShadePulldown() {
+@@ -1413,6 +1413,7 @@ public class PhoneStatusBar extends BaseStatusBar {
+         Slog.d(TAG, flagdbg.toString());
+ 
+         if ((diff & StatusBarManager.DISABLE_SYSTEM_INFO) != 0) {
++            if (mJbrTenBar != null) mJbrTenBar.systemInfo((state & StatusBarManager.DISABLE_SYSTEM_INFO) != 0);
+             mSystemIconArea.animate().cancel();
+             if ((state & StatusBarManager.DISABLE_SYSTEM_INFO) != 0) {
+                 mSystemIconArea.animate()
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/policy/Clock.java b/packages/SystemUI/src/com/android/systemui/statusbar/policy/Clock.java
+index 55407230..21dce270 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/policy/Clock.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/policy/Clock.java
+@@ -103,6 +103,7 @@ public class Clock extends TextView {
+     @Override
+     protected void onDetachedFromWindow() {
+         super.onDetachedFromWindow();
++        jbrSeconds(false);   // jbr [AC227]
+         if (mAttached) {
+             getContext().unregisterReceiver(mIntentReceiver);
+             mAttached = false;
+@@ -130,6 +131,44 @@ public class Clock extends TextView {
+         }
+     };
+ 
++    // jbr [AC227]: seconds, asked for by the Ten status bar only; no work while the screen is off
++    private boolean mJbrSeconds;
++    private BroadcastReceiver mJbrScreen;
++
++    private final Runnable mJbrTick = new Runnable() {
++        public void run() {
++            if (mCalendar != null) updateClock();
++            jbrTick();
++        }
++    };
++
++    public void jbrSeconds(boolean on) {
++        if (on == mJbrSeconds) return;
++        mJbrSeconds = on;
++        if (on) {
++            mJbrScreen = new BroadcastReceiver() {
++                @Override
++                public void onReceive(Context context, Intent intent) {
++                    removeCallbacks(mJbrTick);
++                    if (Intent.ACTION_SCREEN_ON.equals(intent.getAction())) mJbrTick.run();
++                }
++            };
++            IntentFilter screen = new IntentFilter(Intent.ACTION_SCREEN_ON);
++            screen.addAction(Intent.ACTION_SCREEN_OFF);
++            getContext().registerReceiver(mJbrScreen, screen);
++        } else {
++            getContext().unregisterReceiver(mJbrScreen);
++        }
++        if (mCalendar != null) updateClock();
++        jbrTick();
++    }
++
++    private void jbrTick() {
++        removeCallbacks(mJbrTick);
++        android.os.PowerManager power = (android.os.PowerManager) getContext().getSystemService(Context.POWER_SERVICE);
++        if (mJbrSeconds && power.isScreenOn()) postDelayed(mJbrTick, 1000 - System.currentTimeMillis() % 1000);
++    }
++
+     private boolean mJbrDemo;
+ 
+     // jbr [compat API 23]: demo mode pins the shown time; hour < 0 ends it
+@@ -164,6 +203,7 @@ public class Clock extends TextView {
+ 
+         SimpleDateFormat sdf;
+         String format = context.getString(res);
++        if (mJbrSeconds) format = com.android.systemui.statusbar.phone.JbrTenRules.withSeconds(format);   // jbr [AC227]
+         if (!format.equals(mClockFormatString)) {
+             /*
+              * Search for an unquoted "a" in the format string, so we can
+diff --git a/policy/src/com/android/internal/policy/impl/keyguard/JbrTenUnlockRules.java b/policy/src/com/android/internal/policy/impl/keyguard/JbrTenUnlockRules.java
+new file mode 100644
+index 00000000..dff0e991
+--- /dev/null
++++ b/policy/src/com/android/internal/policy/impl/keyguard/JbrTenUnlockRules.java
+@@ -0,0 +1,29 @@
++package com.android.internal.policy.impl.keyguard;
++
++/** jbr [AC227]: what a finger movement on the Ten slide lock means. Pure Java, so it is tested without a phone. */
++final class JbrTenUnlockRules {
++    static final int NOTHING = 0, UNLOCK = 1, PHONE = 2, CAMERA = 3, HINT = 4;
++
++    private JbrTenUnlockRules() {
++    }
++
++    /**
++     * Distances in dp, the touch point relative to the unlock area of the given size. A swipe up unlocks; a swipe
++     * from a bottom corner inwards opens that corner's shortcut; with the screen reader a double tap (a tap here) does
++     * what is under it; else a tap only shows how to unlock.
++     */
++    static int decide(float downX, float downY, float upX, float upY, float width, float height,
++            boolean shortcuts, boolean screenReader) {
++        final float dx = upX - downX, rise = downY - upY;
++        final boolean low = downY > height - 144;
++        final int corner = !shortcuts || !low ? NOTHING : downX < 96 ? PHONE : downX > width - 96 ? CAMERA : NOTHING;
++        if (Math.abs(dx) < 16 && Math.abs(rise) < 16) {
++            if (!screenReader) return HINT;
++            return corner == NOTHING ? UNLOCK : corner;
++        }
++        final float inward = corner == PHONE ? dx : -dx;
++        if (corner != NOTHING && inward >= 48 && rise > -32 && inward + Math.max(rise, 0) >= 96) return corner;
++        if (rise >= 96 && rise > Math.abs(dx)) return UNLOCK;
++        return HINT;
++    }
++}
+diff --git a/policy/src/com/android/internal/policy/impl/keyguard/JbrTenUnlockView.java b/policy/src/com/android/internal/policy/impl/keyguard/JbrTenUnlockView.java
+new file mode 100644
+index 00000000..35fcaf19
+--- /dev/null
++++ b/policy/src/com/android/internal/policy/impl/keyguard/JbrTenUnlockView.java
+@@ -0,0 +1,300 @@
++package com.android.internal.policy.impl.keyguard;
++
++import android.animation.ObjectAnimator;
++import android.content.Context;
++import android.content.res.JbrTenStyle;
++import android.graphics.Canvas;
++import android.graphics.ColorFilter;
++import android.graphics.Paint;
++import android.graphics.Path;
++import android.graphics.PixelFormat;
++import android.graphics.RectF;
++import android.graphics.drawable.Drawable;
++import android.util.Log;
++import android.view.Gravity;
++import android.view.MotionEvent;
++import android.view.View;
++import android.view.accessibility.AccessibilityManager;
++import android.widget.FrameLayout;
++import android.widget.ImageView;
++import android.widget.LinearLayout;
++import android.widget.TextView;
++
++/**
++ * jbr [AC227]: the slide lock of the Ten look in place of the ring: a small lock, "Swipe up to unlock", and phone and
++ * camera in the bottom corners. Only shown where the ring was (no PIN, pattern or password screen).
++ */
++class JbrTenUnlockView extends FrameLayout {
++    private static final String TAG = "JbrTenUnlock";
++
++    interface Actions {
++        void userActivity();
++        void unlock();
++        void phone();
++        void camera();
++        /** something here went wrong: the ring comes back */
++        void failed(RuntimeException e);
++    }
++
++    private final Actions mActions;
++    private final boolean mShortcuts;
++    private final float mDp;
++    private final LinearLayout mColumn;
++    private final ImageView mPhone, mCamera;
++    private ObjectAnimator mNudge;
++    private float mDownX, mDownY;
++
++    JbrTenUnlockView(Context context, Actions actions, boolean shortcuts, boolean phone) {
++        super(context);
++        mActions = actions;
++        mShortcuts = shortcuts;
++        mDp = context.getResources().getDisplayMetrics().density;
++        setClickable(true);
++        setContentDescription(context.getString(com.android.internal.R.string.description_target_unlock));
++
++        mColumn = new LinearLayout(context);
++        mColumn.setOrientation(LinearLayout.VERTICAL);
++        mColumn.setGravity(Gravity.CENTER_HORIZONTAL);
++        final ImageView lock = new ImageView(context);
++        lock.setImageDrawable(new Glyph(Glyph.LOCK, mDp));
++        mColumn.addView(lock);
++        final TextView hint = new TextView(context);
++        hint.setText(com.android.internal.R.string.jbr_ten_swipe_up);
++        hint.setTextColor(0xffffffff);
++        hint.setTextSize(14);
++        hint.setPadding(0, px(4), 0, 0);
++        mColumn.addView(hint);
++        final LayoutParams middle = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT,
++                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
++        middle.bottomMargin = px(112);   // above the message line and the carrier
++        addView(mColumn, middle);
++
++        mPhone = corner(Glyph.PHONE, Gravity.BOTTOM | Gravity.LEFT,
++                context.getString(com.android.internal.R.string.jbr_ten_phone));
++        mCamera = corner(Glyph.CAMERA, Gravity.BOTTOM | Gravity.RIGHT,
++                context.getString(com.android.internal.R.string.description_target_camera));
++        mPhone.setVisibility(shortcuts && phone ? VISIBLE : GONE);
++        mCamera.setVisibility(GONE);   // until the selector says the camera is allowed
++        mPhone.setOnClickListener(new OnClickListener() {   // the screen reader's click
++            public void onClick(View v) {
++                run(JbrTenUnlockRules.PHONE);
++            }
++        });
++        mCamera.setOnClickListener(new OnClickListener() {
++            public void onClick(View v) {
++                run(JbrTenUnlockRules.CAMERA);
++            }
++        });
++        setOnClickListener(new OnClickListener() {
++            public void onClick(View v) {
++                run(JbrTenUnlockRules.UNLOCK);
++            }
++        });
++    }
++
++    private ImageView corner(int glyph, int gravity, String name) {
++        final ImageView v = new ImageView(getContext());
++        v.setImageDrawable(new Glyph(glyph, mDp));
++        v.setScaleType(ImageView.ScaleType.CENTER);
++        v.setContentDescription(name);
++        v.setFocusable(true);
++        final LayoutParams lp = new LayoutParams(px(56), px(56), gravity);
++        lp.setMargins(px(12), 0, px(12), px(48));
++        addView(v, lp);
++        return v;
++    }
++
++    private int px(int dp) {
++        return (int) (dp * mDp);
++    }
++
++    void setCamera(boolean allowed) {
++        mCamera.setVisibility(mShortcuts && allowed ? VISIBLE : GONE);
++    }
++
++    /** The light upward movement that shows where to swipe; a few times, then still. */
++    void nudge() {
++        stop();
++        mNudge = ObjectAnimator.ofFloat(mColumn, "translationY", 0, -px(12), 0);
++        mNudge.setDuration(900);
++        mNudge.setRepeatCount(2);
++        mNudge.start();
++    }
++
++    void stop() {
++        if (mNudge != null) mNudge.cancel();
++        mNudge = null;
++        mColumn.setTranslationY(0);
++        mColumn.setAlpha(1);
++    }
++
++    private boolean screenReader() {
++        final AccessibilityManager a =
++                (AccessibilityManager) getContext().getSystemService(Context.ACCESSIBILITY_SERVICE);
++        return a != null && a.isTouchExplorationEnabled();
++    }
++
++    /** Runs in system_server: a drawing or layout fault brings the ring back instead of a crash. */
++    private void failLater(final RuntimeException e) {
++        Log.w(TAG, "Ten lock screen failed, back to the ring", e);
++        post(new Runnable() {
++            public void run() {
++                mActions.failed(e);
++            }
++        });
++    }
++
++    @Override
++    protected void dispatchDraw(android.graphics.Canvas canvas) {
++        try {
++            super.dispatchDraw(canvas);
++        } catch (RuntimeException e) {
++            failLater(e);
++        }
++    }
++
++    @Override
++    protected void onLayout(boolean changed, int l, int t, int r, int b) {
++        try {
++            super.onLayout(changed, l, t, r, b);
++        } catch (RuntimeException e) {
++            failLater(e);
++        }
++    }
++
++    private void run(int what) {
++        try {
++            if (what == JbrTenUnlockRules.UNLOCK) {
++                mActions.unlock();
++            } else if (what == JbrTenUnlockRules.PHONE && mPhone.getVisibility() == VISIBLE) {
++                mActions.phone();
++            } else if (what == JbrTenUnlockRules.CAMERA && mCamera.getVisibility() == VISIBLE) {
++                mActions.camera();
++            } else if (what == JbrTenUnlockRules.HINT) {
++                nudge();
++            }
++        } catch (RuntimeException e) {
++            Log.w(TAG, "Ten lock screen failed, back to the ring", e);
++            mActions.failed(e);
++        }
++    }
++
++    // all touches are one gesture of this view; the corner pictures take clicks only from the screen reader
++    @Override
++    public boolean onInterceptTouchEvent(MotionEvent event) {
++        return true;
++    }
++
++    @Override
++    public boolean onTouchEvent(MotionEvent event) {
++        switch (event.getActionMasked()) {
++            case MotionEvent.ACTION_DOWN:
++                stop();
++                mDownX = event.getX();
++                mDownY = event.getY();
++                mActions.userActivity();
++                return true;
++            case MotionEvent.ACTION_MOVE:
++                final float up = Math.max(0, mDownY - event.getY());
++                mColumn.setTranslationY(-up / 2);
++                mColumn.setAlpha(1 - Math.min(0.7f, up / px(200)));
++                return true;
++            case MotionEvent.ACTION_UP:
++                stop();
++                run(JbrTenUnlockRules.decide(mDownX / mDp, mDownY / mDp, event.getX() / mDp, event.getY() / mDp,
++                        getWidth() / mDp, getHeight() / mDp, mShortcuts, screenReader()));
++                return true;
++            case MotionEvent.ACTION_CANCEL:
++                stop();
++                return true;
++            default:
++                return true;
++        }
++    }
++
++    /** Own line pictures on a 24 x 24 grid: lock, phone, camera (the last two on a dim round field). */
++    private static final class Glyph extends Drawable {
++        static final int LOCK = 0, PHONE = 1, CAMERA = 2;
++        private final int mKind;
++        private final int mSize;
++        private final Paint mPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
++        private final Path mPath = new Path();
++        private final RectF mRect = new RectF();
++
++        Glyph(int kind, float dp) {
++            mKind = kind;
++            mSize = (int) ((kind == LOCK ? 24 : 48) * dp);
++        }
++
++        @Override
++        public void draw(Canvas canvas) {
++            canvas.save();
++            canvas.translate(getBounds().left, getBounds().top);
++            canvas.scale(getBounds().width() / 24f, getBounds().height() / 24f);
++            final Paint p = mPaint;
++            p.setStrokeWidth(mKind == LOCK ? 2 : 1.2f);
++            p.setStrokeCap(Paint.Cap.ROUND);
++            p.setStrokeJoin(Paint.Join.ROUND);
++            if (mKind != LOCK) {
++                p.setStyle(Paint.Style.FILL);
++                p.setColor(0x66000000);
++                canvas.drawCircle(12, 12, 12, p);
++            }
++            p.setStyle(Paint.Style.STROKE);
++            p.setColor(0xffffffff);
++            if (mKind == LOCK) {
++                mRect.set(5, 10, 19, 21);
++                canvas.drawRoundRect(mRect, 2, 2, p);
++                mRect.set(8, 3, 16, 11);
++                canvas.drawArc(mRect, 180, 180, false, p);
++                canvas.drawLine(8, 7, 8, 10, p);
++                canvas.drawLine(16, 7, 16, 10, p);
++                canvas.drawPoint(12, 15.5f, p);
++            } else if (mKind == PHONE) {
++                mPath.rewind();
++                mPath.moveTo(8, 6);
++                mPath.lineTo(10, 6);
++                mPath.lineTo(11, 9.5f);
++                mPath.lineTo(9.5f, 10.5f);
++                mPath.quadTo(11, 13.5f, 13.5f, 14.5f);
++                mPath.lineTo(14.5f, 13);
++                mPath.lineTo(18, 14);
++                mPath.lineTo(18, 16);
++                mPath.quadTo(17.5f, 17.5f, 16, 17.5f);
++                mPath.quadTo(7, 17, 6.5f, 8);
++                mPath.quadTo(6.5f, 6, 8, 6);
++                mPath.close();
++                canvas.drawPath(mPath, p);
++            } else {
++                mRect.set(5.5f, 8.5f, 18.5f, 17.5f);
++                canvas.drawRoundRect(mRect, 1.5f, 1.5f, p);
++                canvas.drawLine(9.5f, 6.5f, 14.5f, 6.5f, p);
++                canvas.drawCircle(12, 13, 2.5f, p);
++            }
++            canvas.restore();
++        }
++
++        @Override
++        public int getIntrinsicWidth() {
++            return mSize;
++        }
++
++        @Override
++        public int getIntrinsicHeight() {
++            return mSize;
++        }
++
++        @Override
++        public void setAlpha(int alpha) {
++        }
++
++        @Override
++        public void setColorFilter(ColorFilter cf) {
++        }
++
++        @Override
++        public int getOpacity() {
++            return PixelFormat.TRANSLUCENT;
++        }
++    }
++}
+diff --git a/policy/src/com/android/internal/policy/impl/keyguard/KeyguardSelectorView.java b/policy/src/com/android/internal/policy/impl/keyguard/KeyguardSelectorView.java
+index 76cbbd57..8328308d 100644
+--- a/policy/src/com/android/internal/policy/impl/keyguard/KeyguardSelectorView.java
++++ b/policy/src/com/android/internal/policy/impl/keyguard/KeyguardSelectorView.java
+@@ -149,6 +149,7 @@ public class KeyguardSelectorView extends LinearLayout implements KeyguardSecuri
+         mGlowPadView = (GlowPadView) findViewById(R.id.glow_pad_view);
+         mGlowPadView.setOnTriggerListener(mOnTriggerListener);
+         updateTargets();
++        if (android.content.res.JbrTenStyle.on()) jbrTen();   // jbr [AC227]
+ 
+         mSecurityMessageDisplay = new KeyguardMessageArea.Helper(this);
+         View bouncerFrameView = findViewById(R.id.keyguard_selector_view_frame);
+@@ -163,8 +164,82 @@ public class KeyguardSelectorView extends LinearLayout implements KeyguardSecuri
+         return mGlowPadView.getTargetPosition(resId) != -1;
+     }
+ 
++    // jbr [AC227]: the Ten slide lock over the ring. The ring stays in the layout: anything wrong brings it back.
++    private JbrTenUnlockView mJbrTen;
++
++    private void jbrTen() {
++        try {
++            final android.view.ViewGroup parent = (android.view.ViewGroup) mGlowPadView.getParent();
++            final android.content.ContentResolver cr = mContext.getContentResolver();
++            final boolean shortcuts = Settings.System.getIntForUser(cr, "jbr_lock_shortcuts", 1,
++                    UserHandle.USER_CURRENT) == 1;
++            final boolean phone = new Intent(Intent.ACTION_DIAL).resolveActivity(mContext.getPackageManager()) != null
++                    && !KeyguardUpdateMonitor.getInstance(mContext).isSimLocked();
++            final JbrTenUnlockView view = new JbrTenUnlockView(mContext, mJbrActions, shortcuts, phone);
++            jbrMessageDown(parent);
++            parent.addView(view, parent.indexOfChild(mGlowPadView), new android.widget.FrameLayout.LayoutParams(
++                    LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
++            mJbrTen = view;
++            mGlowPadView.setVisibility(View.GONE);
++            view.setCamera(!mCameraDisabled);
++        } catch (RuntimeException e) {
++            jbrRing(e);
++        }
++    }
++
++    // charging text and owner info at the bottom, above the carrier line
++    private void jbrMessageDown(View parent) {
++        final View message = parent.findViewById(R.id.keyguard_message_area);
++        if (message != null && message.getLayoutParams() instanceof android.widget.FrameLayout.LayoutParams) {
++            final android.widget.FrameLayout.LayoutParams lp =
++                    (android.widget.FrameLayout.LayoutParams) message.getLayoutParams();
++            lp.gravity = android.view.Gravity.BOTTOM;
++            lp.bottomMargin = android.content.res.JbrTenStyle.dp(mContext, 56);
++            message.setLayoutParams(lp);
++        }
++    }
++
++    private void jbrRing(RuntimeException e) {
++        Log.w(TAG, "Ten lock screen not shown, the ring stays", e);
++        if (mJbrTen != null) {
++            mJbrTen.stop();
++            mJbrTen.setVisibility(View.GONE);
++            mJbrTen = null;
++        }
++        mGlowPadView.setVisibility(View.VISIBLE);
++    }
++
++    private final JbrTenUnlockView.Actions mJbrActions = new JbrTenUnlockView.Actions() {
++        public void userActivity() {
++            mCallback.userActivity(0);
++        }
++
++        public void unlock() {   // exactly what the ring's unlock target does
++            mCallback.userActivity(0);
++            mCallback.dismiss(false);
++        }
++
++        public void phone() {   // through the launcher of the keyguard: it asks for the lock first when there is one
++            mActivityLauncher.launchActivity(new Intent(Intent.ACTION_DIAL), false, true, null, null);
++            mCallback.userActivity(0);
++        }
++
++        public void camera() {   // the ring's camera path, unchanged
++            mActivityLauncher.launchCamera(null, null);
++            mCallback.userActivity(0);
++        }
++
++        public void failed(RuntimeException e) {
++            jbrRing(e);
++        }
++    };
++
+     @Override
+     public void showUsabilityHint() {
++        if (mJbrTen != null) {   // jbr [AC227]
++            mJbrTen.nudge();
++            return;
++        }
+         mGlowPadView.ping();
+     }
+ 
+@@ -229,6 +304,7 @@ public class KeyguardSelectorView extends LinearLayout implements KeyguardSecuri
+                 .ic_lockscreen_camera, !mCameraDisabled);
+         mGlowPadView.setEnableTarget(com.android.internal.R.drawable
+                 .ic_action_assist_generic, !mSearchDisabled);
++        if (mJbrTen != null) mJbrTen.setCamera(!mCameraDisabled);   // jbr [AC227]
+     }
+ 
+     void doTransition(View view, float to) {
+@@ -250,6 +326,7 @@ public class KeyguardSelectorView extends LinearLayout implements KeyguardSecuri
+     @Override
+     public void reset() {
+         mGlowPadView.reset(false);
++        if (mJbrTen != null) mJbrTen.stop();   // jbr [AC227]
+     }
+ 
+     @Override
+@@ -259,6 +336,7 @@ public class KeyguardSelectorView extends LinearLayout implements KeyguardSecuri
+ 
+     @Override
+     public void onPause() {
++        if (mJbrTen != null) mJbrTen.stop();   // jbr [AC227]
+         KeyguardUpdateMonitor.getInstance(getContext()).removeCallback(mInfoCallback);
+     }
+ 
+diff --git a/policy/src/com/android/internal/policy/impl/keyguard/KeyguardStatusView.java b/policy/src/com/android/internal/policy/impl/keyguard/KeyguardStatusView.java
+index 3eb35d35..edb35db5 100644
+--- a/policy/src/com/android/internal/policy/impl/keyguard/KeyguardStatusView.java
++++ b/policy/src/com/android/internal/policy/impl/keyguard/KeyguardStatusView.java
+@@ -92,6 +92,13 @@ public class KeyguardStatusView extends GridLayout {
+ 
+         // Use custom font in mDateView
+         mDateView.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
++        if (android.content.res.JbrTenStyle.on()) {   // jbr [AC227]
++            try {
++                jbrTen();
++            } catch (RuntimeException e) {   // this runs in system_server: the Holo clock rather than a crash
++                Slog.w(TAG, "Ten clock not applied", e);
++            }
++        }
+ 
+         // Required to get Marquee to work.
+         final View marqueeViews[] = { mDateView, mAlarmStatusView };
+@@ -105,6 +112,18 @@ public class KeyguardStatusView extends GridLayout {
+         refresh();
+     }
+ 
++    // jbr [AC227]: large thin clock in the upper part, plain date under it
++    private void jbrTen() {
++        final boolean small = android.provider.Settings.System.getIntForUser(mContext.getContentResolver(),
++                "jbr_lock_clock_size", 0, android.os.UserHandle.USER_CURRENT) == 1;
++        final TextView time = (TextView) findViewById(R.id.clock_text);
++        if (time != null) time.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, small ? 48 : 80);
++        mDateView.setTypeface(Typeface.SANS_SERIF, Typeface.NORMAL);
++        mDateView.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 16);
++        setPadding(getPaddingLeft(), android.content.res.JbrTenStyle.dp(mContext, 16), getPaddingRight(),
++                getPaddingBottom());
++    }
++
+     protected void refresh() {
+         mClockView.updateTime();
+         refreshDate();
+@@ -145,7 +164,7 @@ public class KeyguardStatusView extends GridLayout {
+ 
+     private void maybeSetUpperCaseText(TextView textView, CharSequence text) {
+         if (KeyguardViewManager.USE_UPPER_CASE
+-                && textView.getId() != R.id.owner_info) { // currently only required for date view
++                && textView.getId() != R.id.owner_info && !android.content.res.JbrTenStyle.on()) {   // jbr [AC227] // currently only required for date view
+             textView.setText(text != null ? text.toString().toUpperCase() : null);
+         } else {
+             textView.setText(text);
+diff --git a/policy/src/com/android/internal/policy/impl/keyguard/KeyguardTransportControlView.java b/policy/src/com/android/internal/policy/impl/keyguard/KeyguardTransportControlView.java
+index 0c9e4c24..5813adc7 100644
+--- a/policy/src/com/android/internal/policy/impl/keyguard/KeyguardTransportControlView.java
++++ b/policy/src/com/android/internal/policy/impl/keyguard/KeyguardTransportControlView.java
+@@ -236,6 +236,11 @@ public class KeyguardTransportControlView extends FrameLayout implements OnClick
+         mTrackTitle = (TextView) findViewById(R.id.title);
+         mTrackTitle.setSelected(true); // enable marquee
+         mAlbumArt = (ImageView) findViewById(R.id.albumart);
++        if (android.content.res.JbrTenStyle.on()) {   // jbr [AC227]: one flat card around cover and buttons
++            setBackground(android.content.res.JbrTenStyle.round(mContext, 0xff202124, 16));
++            final int edge = android.content.res.JbrTenStyle.dp(mContext, 8);
++            setPadding(edge, edge, edge, edge);
++        }
+         mBtnPrev = (ImageView) findViewById(R.id.btn_prev);
+         mBtnPlay = (ImageView) findViewById(R.id.btn_play);
+         mBtnNext = (ImageView) findViewById(R.id.btn_next);
+diff --git a/services/java/com/android/server/am/ActivityManagerService.java b/services/java/com/android/server/am/ActivityManagerService.java
+index fdc0572e..78a6a192 100644
+--- a/services/java/com/android/server/am/ActivityManagerService.java
++++ b/services/java/com/android/server/am/ActivityManagerService.java
+@@ -4478,7 +4478,11 @@ public final class ActivityManagerService extends ActivityManagerNative
+                 mHandler.sendMessageDelayed(nmsg, POWER_CHECK_DELAY);
+                 // Tell anyone interested that we are done booting!
+                 SystemProperties.set("sys.boot_completed", "1");
+-                SystemProperties.set("sys.jbr_look_starts", "0");   // jbr [AC222]: the look started fine
++                mHandler.postDelayed(new Runnable() {   // jbr [AC222] [AC227]: one minute without a crash: the look is fine
++                    public void run() {
++                        SystemProperties.set("sys.jbr_look_starts", "0");
++                    }
++                }, 60000);
+                 SystemProperties.set("dev.bootcomplete", "1");
+                 for (int i=0; i<mStartedUsers.size(); i++) {
+                     UserStartedState uss = mStartedUsers.valueAt(i);
+-- 
+2.56.1
+

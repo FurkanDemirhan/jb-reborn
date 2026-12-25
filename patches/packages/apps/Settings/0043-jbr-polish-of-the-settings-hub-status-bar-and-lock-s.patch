@@ -1,0 +1,522 @@
+From 90dbc5b68e667ab896f04884380b87988e40c722 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 17:08:04 +0300
+Subject: [PATCH] jbr: polish of the settings hub, status bar and lock screen
+ of Ten (AC229)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I01028229fe0bf8ec514a68feff73918c583b8dd4
+---
+ res/drawable/ic_jbr_mark.xml                  |   6 +
+ res/layout/jbr_switch_widget.xml              |  10 ++
+ res/values/jbr_ten_strings.xml                |   4 +-
+ src/com/android/settings/JbrFeaturePrefs.java |  39 +++++-
+ src/com/android/settings/JbrGlyph.java        | 120 ++++++++++++++++++
+ src/com/android/settings/JbrPages.java        |  15 ++-
+ src/com/android/settings/JbrSearch.java       |   1 +
+ src/com/android/settings/JbrSettings.java     |  89 +++++--------
+ src/com/android/settings/JbrTenUi.java        |  15 ++-
+ 9 files changed, 227 insertions(+), 72 deletions(-)
+ create mode 100644 res/drawable/ic_jbr_mark.xml
+ create mode 100644 res/layout/jbr_switch_widget.xml
+ create mode 100644 src/com/android/settings/JbrGlyph.java
+
+diff --git a/res/drawable/ic_jbr_mark.xml b/res/drawable/ic_jbr_mark.xml
+new file mode 100644
+index 0000000..b923082
+--- /dev/null
++++ b/res/drawable/ic_jbr_mark.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- jbr [AC229]: names the JB-Reborn row of the start page; JbrTenUi.roundIcon draws the mark (JbrGlyph) -->
++<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
++    <solid android:color="#ff1a73e8" />
++    <size android:width="40dp" android:height="40dp" />
++</shape>
+diff --git a/res/layout/jbr_switch_widget.xml b/res/layout/jbr_switch_widget.xml
+new file mode 100644
+index 0000000..0600ca5
+--- /dev/null
++++ b/res/layout/jbr_switch_widget.xml
+@@ -0,0 +1,10 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- jbr [AC229]: the switch in place of the check box (Ten look). Not clickable: the row is, as before. -->
++<Switch xmlns:android="http://schemas.android.com/apk/res/android"
++    android:id="@android:id/checkbox"
++    android:layout_width="wrap_content"
++    android:layout_height="wrap_content"
++    android:layout_gravity="center"
++    android:background="@null"
++    android:clickable="false"
++    android:focusable="false" />
+diff --git a/res/values/jbr_ten_strings.xml b/res/values/jbr_ten_strings.xml
+index 87a990a..8ee6a0e 100644
+--- a/res/values/jbr_ten_strings.xml
++++ b/res/values/jbr_ten_strings.xml
+@@ -6,7 +6,9 @@
+     <string name="jbr_ten_system">System</string>
+     <string name="jbr_ten_sum_network">Wi\u2011Fi, data usage, hotspot</string>
+     <string name="jbr_ten_sum_accounts">Your accounts, add account</string>
+-    <string name="jbr_ten_sum_system">Languages, date and time, JB-Reborn</string>
++    <string name="jbr_ten_sum_system">Languages, date and time, developer</string>
++    <!-- jbr [AC229] -->
++    <string name="jbr_ten_sum_jbr">Look, status bar, lock screen and more</string>
+     <string name="jbr_ten_sum_bluetooth">Connected devices, pairing</string>
+     <string name="jbr_ten_sum_apps">App info, permissions, defaults</string>
+     <string name="jbr_ten_sum_battery">Usage and power saving</string>
+diff --git a/src/com/android/settings/JbrFeaturePrefs.java b/src/com/android/settings/JbrFeaturePrefs.java
+index 533fbb6..2ec5142 100644
+--- a/src/com/android/settings/JbrFeaturePrefs.java
++++ b/src/com/android/settings/JbrFeaturePrefs.java
+@@ -39,7 +39,9 @@ import android.util.DisplayMetrics;
+ import android.view.Display;
+ import android.view.Gravity;
+ import android.view.IWindowManager;
++import android.view.View;
+ import android.widget.EditText;
++import android.widget.TextView;
+ import android.widget.Toast;
+ 
+ import com.android.internal.net.JbrPrivateDns;
+@@ -118,6 +120,7 @@ final class JbrFeaturePrefs {
+             if (item.ten && !ten || item.holo && ten) {
+                 p.setEnabled(false);
+                 if (item.ten) p.setSummary("Only in the Ten look (see Look).");
++                else if (item.holoWhy != null) p.setSummary(item.holoWhy);
+             }
+         }
+     }
+@@ -163,8 +166,23 @@ final class JbrFeaturePrefs {
+         return special(item);
+     }
+ 
++    // jbr [AC229]: every on/off row: a switch in the Ten look, and a long title takes a second line
++    private static final class Toggle extends CheckBoxPreference {
++        Toggle(Context c) {
++            super(c);
++            if (JbrTenUi.on()) setWidgetLayoutResource(R.layout.jbr_switch_widget);
++        }
++
++        @Override
++        protected void onBindView(View view) {
++            super.onBindView(view);
++            final TextView title = (TextView) view.findViewById(android.R.id.title);
++            if (title != null) title.setSingleLine(false);
++        }
++    }
++
+     private CheckBoxPreference toggle(final JbrPages.Item item, final Store store) {
+-        final CheckBoxPreference p = new CheckBoxPreference(mActivity);
++        final CheckBoxPreference p = new Toggle(mActivity);
+         p.setTitle(item.title);
+         p.setSummary(item.summary);
+         p.setOnPreferenceChangeListener(new Preference.OnPreferenceChangeListener() {
+@@ -288,6 +306,14 @@ final class JbrFeaturePrefs {
+         if (key.equals("icon_blacklist")) return statusBarIcons(item);
+         if (key.equals("jbr_qs_tiles")) return qsTiles(item);
+         if (key.equals("qs_order")) return link(item, new Intent(mActivity, JbrQsOrder.class));
++        if (key.equals("qs_edit_ten")) {   // jbr [AC229]: the edit page of the Ten panel; no such row with Holo
++            return !JbrTenUi.on() ? null : action(item, new Runnable() {
++                public void run() {
++                    mActivity.sendBroadcast(new Intent("com.android.systemui.action.JBR_EDIT_TILES")
++                            .setPackage("com.android.systemui"));
++                }
++            });
++        }
+         if (key.equals("app_tiles")) return screenOfSystemUi(item, "com.android.systemui.statusbar.phone.JbrTileChooser");
+         if (key.equals("volume_shortcut")) return screenOfSystemUi(item, "com.android.systemui.JbrShortcutChooser");
+         if (key.equals("jbr_lockscreen_notifications")) {   // jbr [r12]
+@@ -357,9 +383,14 @@ final class JbrFeaturePrefs {
+             if (!"1".equals(SystemProperties.get("ro.adb.secure", "0"))) return null;
+             return action(item, new Runnable() { public void run() { revokeAdbKeys(); } });
+         }
+-        if (key.equals("about_version")) {
+-            return info(item, android.os.Build.DISPLAY + "\n" + java.text.DateFormat.getDateInstance()
+-                    .format(new java.util.Date(android.os.Build.TIME)));
++        if (key.equals("about_version")) {   // jbr [AC229]
++            return info(item, JbrSettings.release() + "\nBuilt " + JbrSettings.buildDate() + "\nKernel "
++                    + System.getProperty("os.version"));
++        }
++        if (key.equals("about_source")) {   // jbr [AC229]: plain text on a phone without a browser
++            final Intent web = new Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/FurkanDemirhan/jb-reborn"));
++            return mActivity.getPackageManager().resolveActivity(web, 0) == null ? info(item, item.summary)
++                    : link(item, web);
+         }
+         if (key.equals("about_licences")) return link(item, new Intent("android.settings.LICENSE"));
+         if (key.equals("about_aosp")) {
+diff --git a/src/com/android/settings/JbrGlyph.java b/src/com/android/settings/JbrGlyph.java
+new file mode 100644
+index 0000000..fb753c1
+--- /dev/null
++++ b/src/com/android/settings/JbrGlyph.java
+@@ -0,0 +1,120 @@
++package com.android.settings;
++
++import android.graphics.Canvas;
++import android.graphics.ColorFilter;
++import android.graphics.Matrix;
++import android.graphics.Paint;
++import android.graphics.Path;
++import android.graphics.PixelFormat;
++import android.graphics.drawable.Drawable;
++
++/**
++ * jbr [AC229]: own simple pictures of the JB-Reborn hub: the mark (48 x 48, with its blue field) and white glyphs on a
++ * 24 x 24 grid. Drawn in pixels: hardware drawing would stretch small textures of a scaled canvas.
++ */
++final class JbrGlyph extends Drawable {
++    static final int MARK = 0, STATUS_BAR = 1, QUICK_SETTINGS = 2, NOTIFICATIONS = 3, GESTURES = 4;
++
++    private final int mKind;
++    private final int mSize;
++    private final Paint mPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
++    private final Path mPath = new Path();
++    private final Matrix mScale = new Matrix();
++
++    /** size: the intrinsic width and height in px */
++    JbrGlyph(int kind, int size) {
++        mKind = kind;
++        mSize = size;
++    }
++
++    @Override
++    public void draw(Canvas canvas) {
++        final float k = Math.min(getBounds().width(), getBounds().height()) / (mKind == MARK ? 48f : 24f);
++        mScale.setScale(k, k);
++        canvas.save();
++        canvas.translate(getBounds().left, getBounds().top);
++        final Paint p = mPaint;
++        p.setColor(0xffffffff);
++        p.setStrokeCap(Paint.Cap.ROUND);
++        p.setStrokeJoin(Paint.Join.ROUND);
++        p.setStrokeWidth((mKind == MARK ? 5 : 2) * k);
++        if (mKind == MARK) {
++            p.setStyle(Paint.Style.FILL);
++            p.setColor(0xff1a73e8);
++            canvas.drawCircle(24 * k, 24 * k, 24 * k, p);
++            p.setStyle(Paint.Style.STROKE);
++            for (int i = 0; i < 2; i++) {
++                p.setColor(i == 0 ? 0xffffffff : 0x99ffffff);
++                mPath.rewind();
++                mPath.moveTo(13, 23 + i * 11);
++                mPath.lineTo(24, 13 + i * 11);
++                mPath.lineTo(35, 23 + i * 11);
++                path(canvas);
++            }
++        } else if (mKind == STATUS_BAR) {   // a screen with its top strip filled
++            p.setStyle(Paint.Style.STROKE);
++            canvas.drawRect(4 * k, 4 * k, 20 * k, 20 * k, p);
++            p.setStyle(Paint.Style.FILL);
++            canvas.drawRect(4 * k, 4 * k, 20 * k, 9 * k, p);
++        } else if (mKind == QUICK_SETTINGS) {   // four round tiles, one off
++            p.setStyle(Paint.Style.FILL);
++            canvas.drawCircle(7.5f * k, 7.5f * k, 3.8f * k, p);
++            canvas.drawCircle(16.5f * k, 7.5f * k, 3.8f * k, p);
++            canvas.drawCircle(7.5f * k, 16.5f * k, 3.8f * k, p);
++            p.setStyle(Paint.Style.STROKE);
++            canvas.drawCircle(16.5f * k, 16.5f * k, 2.8f * k, p);
++        } else if (mKind == NOTIFICATIONS) {   // a bell
++            p.setStyle(Paint.Style.FILL);
++            mPath.rewind();
++            mPath.moveTo(4, 18);
++            mPath.lineTo(6.5f, 15.5f);
++            mPath.lineTo(6.5f, 10);
++            mPath.cubicTo(6.5f, 2.5f, 17.5f, 2.5f, 17.5f, 10);
++            mPath.lineTo(17.5f, 15.5f);
++            mPath.lineTo(20, 18);
++            mPath.close();
++            path(canvas);
++            canvas.drawCircle(12 * k, 20.5f * k, 1.8f * k, p);
++        } else {   // gestures: a finger's touch and the way it goes up
++            p.setStyle(Paint.Style.FILL);
++            canvas.drawCircle(12 * k, 18 * k, 3.5f * k, p);
++            p.setStyle(Paint.Style.STROKE);
++            mPath.rewind();
++            mPath.moveTo(12, 11);
++            mPath.lineTo(12, 3);
++            mPath.moveTo(7.5f, 7.5f);
++            mPath.lineTo(12, 3);
++            mPath.lineTo(16.5f, 7.5f);
++            path(canvas);
++        }
++        canvas.restore();
++    }
++
++    private void path(Canvas canvas) {
++        mPath.transform(mScale);
++        canvas.drawPath(mPath, mPaint);
++    }
++
++    @Override
++    public int getIntrinsicWidth() {
++        return mSize;
++    }
++
++    @Override
++    public int getIntrinsicHeight() {
++        return mSize;
++    }
++
++    @Override
++    public void setAlpha(int alpha) {
++    }
++
++    @Override
++    public void setColorFilter(ColorFilter cf) {
++    }
++
++    @Override
++    public int getOpacity() {
++        return PixelFormat.TRANSLUCENT;
++    }
++}
+diff --git a/src/com/android/settings/JbrPages.java b/src/com/android/settings/JbrPages.java
+index 5de26f7..4e65fc3 100644
+--- a/src/com/android/settings/JbrPages.java
++++ b/src/com/android/settings/JbrPages.java
+@@ -30,6 +30,7 @@ final class JbrPages {
+         String warn;      // asked before the switch turns on
+         boolean ten;      // greyed out in the Holo look
+         boolean holo;     // greyed out in the Ten look
++        String holoWhy;   // jbr [AC229]: the summary then
+ 
+         private Item(String page, String section, int kind, String key, String title, String summary) {
+             this.page = page;
+@@ -45,6 +46,7 @@ final class JbrPages {
+         Item warn(String text) { warn = text; return this; }
+         Item ten() { ten = true; return this; }
+         Item holo() { holo = true; return this; }
++        Item holo(String why) { holoWhy = why; return holo(); }
+     }
+ 
+     private static final List<Item> ITEMS = new ArrayList<Item>();
+@@ -106,12 +108,16 @@ final class JbrPages {
+ 
+         page("qs");
+         section("Tiles");
+-        x("jbr_qs_tiles", "Choose tiles", "Not set: the standard panel.");
+-        x("qs_order", "Tile order", "Move the chosen tiles.");
+-        s("jbr_qs_edit", "Edit button", "Drag tiles to reorder, tap to add or remove. Extra tiles get more pages.");
++        final String edit = "Ten look: use Edit tiles.";   // jbr [AC229]
++        x("qs_edit_ten", "Edit tiles", "Add, remove and move the tiles of the panel.");
++        x("jbr_qs_tiles", "Choose tiles", "Not set: the standard panel.").holo(edit);
++        x("qs_order", "Tile order", "Move the chosen tiles.").holo(edit);
++        s("jbr_qs_edit", "Edit button", "Drag tiles to reorder, tap to add or remove. Extra tiles get more pages.")
++                .holo(edit);
+         x("app_tiles", "App tiles", "Tiles that installed apps offer.");
+         section("Panel");
+-        s("jbr_shade_pulldown", "Quick Settings from the shade", "Brightness slider; pull down again for the tiles.");
++        s("jbr_shade_pulldown", "Quick Settings from the shade", "Brightness slider; pull down again for the tiles.")
++                .holo("The Ten panel always does this.");
+         s("jbr_qs_panel", "Connect from Quick Settings", "Wi\u2011Fi and Bluetooth tiles show a list.");
+ 
+         page("lockscreen");
+@@ -242,6 +248,7 @@ final class JbrPages {
+ 
+         page("about");
+         x("about_version", "ROM version", null);
++        x("about_source", "Source code", "github.com/FurkanDemirhan/jb-reborn");
+         x("about_licences", "Open source licences", null);
+         x("about_aosp", "Android Open Source Project", "source.android.com");
+         x("about_credits", "Credits", "Built on AOSP 4.2.2 with parts of later Android (Apache 2.0).");
+diff --git a/src/com/android/settings/JbrSearch.java b/src/com/android/settings/JbrSearch.java
+index 86f1060..36ff523 100644
+--- a/src/com/android/settings/JbrSearch.java
++++ b/src/com/android/settings/JbrSearch.java
+@@ -179,6 +179,7 @@ public class JbrSearch extends ListActivity implements SearchView.OnQueryTextLis
+             page.putExtra(PreferenceActivity.EXTRA_SHOW_FRAGMENT_ARGUMENTS, args);
+             put(index, JbrPages.TITLES[i], JbrPages.SUMMARIES[i], "JB-Reborn", page);
+             for (JbrPages.Item item : JbrPages.items(JbrPages.IDS[i])) {
++                if (item.key.equals("qs_edit_ten") && !JbrTenUi.on()) continue;   // jbr [AC229]: no such row
+                 put(index, item.title, item.summary == null ? "" : item.summary,
+                         "JB-Reborn: " + JbrPages.TITLES[i], page);
+             }
+diff --git a/src/com/android/settings/JbrSettings.java b/src/com/android/settings/JbrSettings.java
+index 924aab0..03f64f4 100644
+--- a/src/com/android/settings/JbrSettings.java
++++ b/src/com/android/settings/JbrSettings.java
+@@ -11,13 +11,8 @@ import android.app.Activity;
+ import android.app.AlertDialog;
+ import android.content.Context;
+ import android.content.DialogInterface;
+-import android.graphics.Canvas;
+-import android.graphics.ColorFilter;
+-import android.graphics.Paint;
+-import android.graphics.Path;
+-import android.graphics.PixelFormat;
+-import android.graphics.drawable.Drawable;
+ import android.os.Build;
++import android.os.SystemProperties;
+ import android.os.Bundle;
+ import android.preference.Preference;
+ import android.preference.PreferenceFragment;
+@@ -48,10 +43,10 @@ public class JbrSettings extends PreferenceFragment {
+     static final String[] QS_LABELS = { "User", "Brightness", "Clock", "Settings", "Wi-Fi", "Mobile data", "Auto-rotate",
+             "Battery", "Battery saver", "Airplane mode", "Flashlight", "Do not disturb", "Bluetooth", "Alarm", "Location", "Wireless display", "Input method", "Bug report",
+             "Night Light", "Invert colors", "Hotspot", "Data saver" };
+-    // same order as JbrPages.IDS
+-    private static final int[] ICONS = { R.drawable.ic_settings_display, R.drawable.ic_settings_cell_standby,
+-            R.drawable.ic_settings_development, R.drawable.ic_settings_security, R.drawable.ic_settings_sync,
+-            R.drawable.ic_settings_dock, R.drawable.ic_settings_sound, R.drawable.ic_settings_applications,
++    // same order as JbrPages.IDS; jbr [AC229]: a negative value is an own glyph (-kind of JbrGlyph)
++    private static final int[] ICONS = { R.drawable.ic_settings_display, -JbrGlyph.STATUS_BAR,
++            -JbrGlyph.QUICK_SETTINGS, R.drawable.ic_settings_security, -JbrGlyph.NOTIFICATIONS,
++            -JbrGlyph.GESTURES, R.drawable.ic_settings_sound, R.drawable.ic_settings_applications,
+             R.drawable.ic_settings_location, R.drawable.ic_settings_battery, R.drawable.ic_settings_backup,
+             R.drawable.ic_settings_about };
+     private static final int[] COLORS = { 0xffb06000, 0xff1a73e8, 0xff12805c, 0xff0b8043, 0xffd01884, 0xff9334e6,
+@@ -86,7 +81,8 @@ public class JbrSettings extends PreferenceFragment {
+         final Preference p = JbrTenUi.on() ? new Card(c) : new Preference(c);
+         p.setTitle(JbrPages.TITLES[i]);
+         p.setSummary(JbrPages.SUMMARIES[i]);
+-        p.setIcon(JbrTenUi.roundIcon(c, ICONS[i], COLORS[i]));
++        p.setIcon(ICONS[i] < 0 ? JbrTenUi.roundIcon(c, new JbrGlyph(-ICONS[i], 0), COLORS[i])
++                : JbrTenUi.roundIcon(c, ICONS[i], COLORS[i]));
+         p.setFragment(JbrSettings.class.getName());
+         p.getExtras().putString(ARG_PAGE, JbrPages.IDS[i]);
+         p.setPersistent(false);
+@@ -103,7 +99,10 @@ public class JbrSettings extends PreferenceFragment {
+     @Override
+     public void onResume() {
+         super.onResume();
+-        if (mPrefs == null) return;
++        if (mPrefs == null) {
++            getActivity().setTitle("JB-Reborn");   // jbr [AC229]: not "Settings"
++            return;
++        }
+         getActivity().setTitle(JbrPages.TITLES[JbrPages.indexOf(mPage)]);   // single pane drops the card's title
+         mPrefs.refresh();
+     }
+@@ -130,6 +129,18 @@ public class JbrSettings extends PreferenceFragment {
+         return true;
+     }
+ 
++    // jbr [AC229]: written into build.prop when the image is made (build-device-image.sh); without them the old facts
++    static String release() {
++        final String version = SystemProperties.get("ro.jbr.version");
++        return version.length() == 0 ? "JB-Reborn" : "JB-Reborn " + version;
++    }
++
++    static String buildDate() {
++        final String date = SystemProperties.get("ro.jbr.build.date");
++        return date.length() > 0 ? date
++                : java.text.DateFormat.getDateInstance().format(new java.util.Date(Build.TIME));
++    }
++
+     /** A topic of the hub as a rounded card (Ten look; Holo uses the plain list row). */
+     private static final class Card extends Preference {
+         Card(Context c) {
+@@ -155,55 +166,13 @@ public class JbrSettings extends PreferenceFragment {
+ 
+         @Override
+         protected void onBindView(View view) {
+-            ((ImageView) view.findViewById(R.id.jbr_hub_mark)).setImageDrawable(new Mark());
+-            ((TextView) view.findViewById(R.id.jbr_hub_name)).setText("JB-Reborn");
+-            ((TextView) view.findViewById(R.id.jbr_hub_version)).setText("Version " + Build.DISPLAY);
+-            ((TextView) view.findViewById(R.id.jbr_hub_base)).setText("Built " + java.text.DateFormat.getDateInstance()
+-                    .format(new java.util.Date(Build.TIME)) + " \u00b7 Android " + Build.VERSION.RELEASE + " base");
++            final int size = (int) (64 * getContext().getResources().getDisplayMetrics().density);
++            ((ImageView) view.findViewById(R.id.jbr_hub_mark)).setImageDrawable(new JbrGlyph(JbrGlyph.MARK, size));
++            ((TextView) view.findViewById(R.id.jbr_hub_name)).setText(release());
++            ((TextView) view.findViewById(R.id.jbr_hub_version)).setText("Built " + buildDate()
++                    + " \u00b7 Android " + Build.VERSION.RELEASE + " base");
++            ((TextView) view.findViewById(R.id.jbr_hub_base)).setText("Kernel " + System.getProperty("os.version"));
+             ((TextView) view.findViewById(R.id.jbr_hub_apps)).setText("Runs many apps made for Android 10");
+         }
+     }
+-
+-    /** The JB-Reborn mark: a round blue field, two rising chevrons. */
+-    private static final class Mark extends Drawable {
+-        private final Paint mPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+-        private final Path mPath = new Path();
+-
+-        @Override
+-        public void draw(Canvas canvas) {
+-            final float s = Math.min(getBounds().width(), getBounds().height()) / 48f;
+-            canvas.save();
+-            canvas.translate(getBounds().left, getBounds().top);
+-            canvas.scale(s, s);
+-            mPaint.setStyle(Paint.Style.FILL);
+-            mPaint.setColor(0xff1a73e8);
+-            canvas.drawCircle(24, 24, 24, mPaint);
+-            mPaint.setStyle(Paint.Style.STROKE);
+-            mPaint.setStrokeWidth(5);
+-            mPaint.setStrokeCap(Paint.Cap.ROUND);
+-            mPaint.setStrokeJoin(Paint.Join.ROUND);
+-            for (int i = 0; i < 2; i++) {
+-                mPaint.setColor(i == 0 ? 0xffffffff : 0x99ffffff);
+-                mPath.reset();
+-                mPath.moveTo(13, 23 + i * 11);
+-                mPath.lineTo(24, 13 + i * 11);
+-                mPath.lineTo(35, 23 + i * 11);
+-                canvas.drawPath(mPath, mPaint);
+-            }
+-            canvas.restore();
+-        }
+-
+-        @Override
+-        public void setAlpha(int alpha) {
+-        }
+-
+-        @Override
+-        public void setColorFilter(ColorFilter cf) {
+-        }
+-
+-        @Override
+-        public int getOpacity() {
+-            return PixelFormat.TRANSLUCENT;
+-        }
+-    }
+ }
+diff --git a/src/com/android/settings/JbrTenUi.java b/src/com/android/settings/JbrTenUi.java
+index cc5ecb1..ae2c69d 100644
+--- a/src/com/android/settings/JbrTenUi.java
++++ b/src/com/android/settings/JbrTenUi.java
+@@ -56,11 +56,11 @@ public final class JbrTenUi {
+         new Row(R.id.security_settings, -1, 0xff0b8043, R.string.jbr_ten_sum_security),
+         new Row(R.id.account_add, ACCOUNTS, 0xffd01884, 0),
+         new Row(R.id.accessibility_settings, -1, 0xff7b1fa2, R.string.jbr_ten_sum_accessibility),
++        new Row(R.id.jbr_settings, -1, 0xff1a73e8, R.string.jbr_ten_sum_jbr),   // jbr [AC229]: its own row
+         new Row(R.id.language_settings, SYSTEM, 0xff5f6368, 0),
+         new Row(R.id.date_time_settings, SYSTEM, 0xff5f6368, 0),
+         new Row(R.id.user_settings, SYSTEM, 0xff5f6368, 0),
+         new Row(R.id.manufacturer_settings, SYSTEM, 0xff5f6368, 0),
+-        new Row(R.id.jbr_settings, SYSTEM, 0xff5f6368, 0),
+         new Row(R.id.development_settings, SYSTEM, 0xff5f6368, 0),
+         new Row(R.id.about_settings, -1, 0xff5f6368, R.string.jbr_ten_sum_about),
+     };
+@@ -97,13 +97,21 @@ public final class JbrTenUi {
+     }
+ 
+     static Drawable roundIcon(Context c, int iconRes, int color) {
++        // jbr [AC229]: the JB-Reborn mark brings its own field
++        if (iconRes == R.drawable.ic_jbr_mark) {
++            return new JbrGlyph(JbrGlyph.MARK, (int) (40 * c.getResources().getDisplayMetrics().density));
++        }
++        final Drawable glyph = c.getResources().getDrawable(iconRes).mutate();
++        glyph.setColorFilter(0xffffffff, PorterDuff.Mode.SRC_IN);
++        return roundIcon(c, glyph, color);
++    }
++
++    static Drawable roundIcon(Context c, Drawable glyph, int color) {
+         final float dp = c.getResources().getDisplayMetrics().density;
+         final ShapeDrawable circle = new ShapeDrawable(new OvalShape());
+         circle.getPaint().setColor(color);
+         circle.setIntrinsicWidth((int) (40 * dp));
+         circle.setIntrinsicHeight((int) (40 * dp));
+-        final Drawable glyph = c.getResources().getDrawable(iconRes).mutate();
+-        glyph.setColorFilter(0xffffffff, PorterDuff.Mode.SRC_IN);
+         final LayerDrawable d = new LayerDrawable(new Drawable[] { circle, glyph });
+         final int inset = (int) (8 * dp);
+         d.setLayerInset(1, inset, inset, inset, inset);
+@@ -162,6 +170,7 @@ public final class JbrTenUi {
+                     e.fragment = h.fragment;
+                     e.fragmentArguments = h.fragmentArguments;
+                     e.intent = h.intent;
++                    if (r.id == R.id.jbr_settings) e.iconRes = R.drawable.ic_jbr_mark;   // jbr [AC229]
+                     headers.add(e);
+                 }
+             } else if (!done[r.group]) {
+-- 
+2.56.1
+

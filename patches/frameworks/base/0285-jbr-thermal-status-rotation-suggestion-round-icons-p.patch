@@ -1,0 +1,1001 @@
+From 4974df7c461570d7c4c188c0e71ee8562756c423 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 15:51:19 +0300
+Subject: [PATCH] jbr: thermal status, rotation suggestion, round icons,
+ pointer icons, wallpaper hints (AC226)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ia67fec09a253043f861e917d096a90566f2c65ce
+---
+ core/java/android/app/WallpaperColors.java    |  42 ++-
+ .../android/content/pm/PackageItemInfo.java   |  11 +
+ .../android/content/pm/PackageParser.java     |   8 +
+ .../android/hardware/input/IInputManager.aidl |   4 +
+ .../android/hardware/input/InputManager.java  |  13 +
+ core/java/android/os/PowerManager.java        | 144 +++++++++--
+ core/java/android/view/ViewRootImpl.java      |  59 +++++
+ core/res/res/values/attrs_manifest.xml        |   6 +
+ core/res/res/values/public.xml                |   4 +-
+ .../SystemUI/res/values/jbr_ten_strings.xml   |   3 +
+ packages/SystemUI/res/values/strings.xml      |   2 +
+ .../android/systemui/JbrRotateSuggest.java    | 241 ++++++++++++++++++
+ .../com/android/systemui/SystemUIService.java |   1 +
+ .../statusbar/phone/JbrTenTileSet.java        |   9 +-
+ .../policy/impl/PhoneWindowManager.java       |   5 +-
+ .../server/input/InputManagerService.java     |   6 +
+ ...droid_server_input_InputManagerService.cpp |  47 ++++
+ 17 files changed, 579 insertions(+), 26 deletions(-)
+ create mode 100644 packages/SystemUI/src/com/android/systemui/JbrRotateSuggest.java
+
+diff --git a/core/java/android/app/WallpaperColors.java b/core/java/android/app/WallpaperColors.java
+index 6fa79ad5..7e316ac2 100644
+--- a/core/java/android/app/WallpaperColors.java
++++ b/core/java/android/app/WallpaperColors.java
+@@ -11,6 +11,11 @@ public final class WallpaperColors implements android.os.Parcelable {
+         public android.app.WallpaperColors createFromParcel(android.os.Parcel in) { return new WallpaperColors(in); }
+         public android.app.WallpaperColors[] newArray(int size) { return new android.app.WallpaperColors[size]; }
+     };
++    /** jbr [AC226]: the wallpaper is bright enough for dark text. */
++    public static final int HINT_SUPPORTS_DARK_TEXT = 1;
++    /** jbr [AC226]: the wallpaper is dark enough for a dark theme. */
++    public static final int HINT_SUPPORTS_DARK_THEME = 2;
++    private int mHints;
+     private android.graphics.Color mPrimary;
+     private android.graphics.Color mSecondary;
+     private android.graphics.Color mTertiary;
+@@ -18,13 +23,14 @@ public final class WallpaperColors implements android.os.Parcelable {
+         mPrimary = readColor(p0);
+         mSecondary = readColor(p0);
+         mTertiary = readColor(p0);
++        mHints = p0.readInt();
+     }
+     public WallpaperColors(android.graphics.Color p0, android.graphics.Color p1, android.graphics.Color p2) { mPrimary = p0; mSecondary = p1; mTertiary = p2; }
+     public int describeContents() { return 0; }
+     /**
+      * The three most common colours of the image, most common first.
+      * shortcut: a 4-bit-per-channel histogram, not Android 10's k-means palette (no colour
+-     * clustering or hints); port com.android.internal.graphics.palette if an app needs equal colours.
++     * clustering); port com.android.internal.graphics.palette if an app needs equal colours.
+      */
+     public static android.app.WallpaperColors fromBitmap(android.graphics.Bitmap bitmap) {
+         if (bitmap == null || bitmap.isRecycled() || bitmap.getWidth() <= 0 || bitmap.getHeight() <= 0) {
+@@ -65,8 +71,39 @@ public final class WallpaperColors implements android.os.Parcelable {
+             buckets[best] = null;
+         }
+         // a fully transparent image has no colours
+-        return top[0] == null ? null : new WallpaperColors(top[0], top[1], top[2]);
++        if (top[0] == null) return null;
++        final WallpaperColors colors = new WallpaperColors(top[0], top[1], top[2]);
++        colors.mHints = jbrHints(pixels);
++        return colors;
++    }
++    /**
++     * jbr [AC226]: Android 10's calculateDarkHints: dark text needs a mean HSL lightness above 0.75 and less than
++     * 2.5 % of pixels with a contrast of 6 or less against black; a dark theme suits a mean below 0.25.
++     *
++     * @hide
++     */
++    public static int jbrHints(int[] argb) {
++        final float[] linear = new float[256];
++        for (int i = 0; i < 256; i++) {
++            final double c = i / 255.0;
++            linear[i] = (float) (c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
++        }
++        double lightness = 0;
++        int dark = 0;
++        for (int pixel : argb) {
++            final int r = (pixel >> 16) & 0xff, g = (pixel >> 8) & 0xff, b = pixel & 0xff;
++            lightness += (Math.max(r, Math.max(g, b)) + Math.min(r, Math.min(g, b))) / 510.0;
++            final float luminance = 0.2126f * linear[r] + 0.7152f * linear[g] + 0.0722f * linear[b];
++            if ((luminance + 0.05f) / 0.05f <= 6 && (pixel >>> 24) != 0) dark++;
++        }
++        final double mean = lightness / argb.length;
++        int hints = 0;
++        if (mean > 0.75 && dark < (int) (argb.length * 0.025f)) hints |= HINT_SUPPORTS_DARK_TEXT;
++        if (mean < 0.25) hints |= HINT_SUPPORTS_DARK_THEME;
++        return hints;
+     }
++    /** jbr [AC226]: HINT_ flags, computed by {@link #fromBitmap}. */
++    public int getColorHints() { return mHints; }
+     public static android.app.WallpaperColors fromDrawable(android.graphics.drawable.Drawable drawable) {
+         if (drawable == null) {
+             return null;
+@@ -97,6 +134,7 @@ public final class WallpaperColors implements android.os.Parcelable {
+         writeColor(p0, mPrimary);
+         writeColor(p0, mSecondary);
+         writeColor(p0, mTertiary);
++        p0.writeInt(mHints);
+     }
+     private static android.graphics.Color readColor(android.os.Parcel in) {
+         return in.readInt() != 0 ? android.graphics.Color.valueOf(in.readInt()) : null;
+diff --git a/core/java/android/content/pm/PackageItemInfo.java b/core/java/android/content/pm/PackageItemInfo.java
+index b18e7565..fa9ded47 100644
+--- a/core/java/android/content/pm/PackageItemInfo.java
++++ b/core/java/android/content/pm/PackageItemInfo.java
+@@ -73,6 +73,14 @@ public class PackageItemInfo {
+      * combination. From the "logo" attribute or, if not set, 0. 
+      */
+     public int logo;
++
++    /**
++     * jbr [AC226]: the manifest's android:roundIcon, 0 if it has none. Only the launcher of the Ten look uses it;
++     * {@link #icon} is unchanged everywhere.
++     *
++     * @hide
++     */
++    public int roundIconRes;
+     
+     /**
+      * Additional meta-data associated with this component.  This field
+@@ -93,6 +101,7 @@ public class PackageItemInfo {
+         if (nonLocalizedLabel != null) nonLocalizedLabel = nonLocalizedLabel.toString().trim();
+         icon = orig.icon;
+         logo = orig.logo;
++        roundIconRes = orig.roundIconRes;
+         metaData = orig.metaData;
+     }
+ 
+@@ -242,6 +251,7 @@ public class PackageItemInfo {
+         TextUtils.writeToParcel(nonLocalizedLabel, dest, parcelableFlags);
+         dest.writeInt(icon);
+         dest.writeInt(logo);
++        dest.writeInt(roundIconRes);
+         dest.writeBundle(metaData);
+     }
+     
+@@ -253,6 +263,7 @@ public class PackageItemInfo {
+                 = TextUtils.CHAR_SEQUENCE_CREATOR.createFromParcel(source);
+         icon = source.readInt();
+         logo = source.readInt();
++        roundIconRes = source.readInt();
+         metaData = source.readBundle();
+     }
+ 
+diff --git a/core/java/android/content/pm/PackageParser.java b/core/java/android/content/pm/PackageParser.java
+index ba6b4555..4d7393c6 100644
+--- a/core/java/android/content/pm/PackageParser.java
++++ b/core/java/android/content/pm/PackageParser.java
+@@ -1880,6 +1880,8 @@ public class PackageParser {
+                 com.android.internal.R.styleable.AndroidManifestApplication_icon, 0);
+         ai.logo = sa.getResourceId(
+                 com.android.internal.R.styleable.AndroidManifestApplication_logo, 0);
++        ai.roundIconRes = sa.getResourceId(   // jbr [AC226]
++                com.android.internal.R.styleable.AndroidManifestApplication_roundIcon, 0);
+         ai.theme = sa.getResourceId(
+                 com.android.internal.R.styleable.AndroidManifestApplication_theme, 0);
+         ai.descriptionRes = sa.getResourceId(
+@@ -2253,6 +2255,9 @@ public class PackageParser {
+             return null;
+         }
+ 
++        a.info.roundIconRes = sa.getResourceId(   // jbr [AC226]
++                com.android.internal.R.styleable.AndroidManifestActivity_roundIcon, 0);
++
+         boolean setExported = sa.hasValue(
+                 com.android.internal.R.styleable.AndroidManifestActivity_exported);
+         if (setExported) {
+@@ -2558,6 +2563,9 @@ public class PackageParser {
+             return null;
+         }
+ 
++        a.info.roundIconRes = sa.getResourceId(   // jbr [AC226]
++                com.android.internal.R.styleable.AndroidManifestActivityAlias_roundIcon, 0);
++
+         final boolean setExported = sa.hasValue(
+                 com.android.internal.R.styleable.AndroidManifestActivityAlias_exported);
+         if (setExported) {
+diff --git a/core/java/android/hardware/input/IInputManager.aidl b/core/java/android/hardware/input/IInputManager.aidl
+index 9b6f82a0..175750a0 100644
+--- a/core/java/android/hardware/input/IInputManager.aidl
++++ b/core/java/android/hardware/input/IInputManager.aidl
+@@ -21,6 +21,7 @@ import android.hardware.input.IInputDevicesChangedListener;
+ import android.os.IBinder;
+ import android.view.InputDevice;
+ import android.view.InputEvent;
++import android.view.PointerIcon;
+ 
+ /** @hide */
+ interface IInputManager {
+@@ -56,4 +57,7 @@ interface IInputManager {
+     // Input device vibrator control.
+     void vibrate(int deviceId, in long[] pattern, int repeat, IBinder token);
+     void cancelVibrate(int deviceId, IBinder token);
++
++    // jbr [AC226]: the mouse pointer's picture, null = the system arrow.
++    void setPointerIcon(in PointerIcon icon);
+ }
+diff --git a/core/java/android/hardware/input/InputManager.java b/core/java/android/hardware/input/InputManager.java
+index fbe1d21f..463b3d5a 100755
+--- a/core/java/android/hardware/input/InputManager.java
++++ b/core/java/android/hardware/input/InputManager.java
+@@ -562,6 +562,19 @@ public final class InputManager {
+         }
+     }
+ 
++    /**
++     * jbr [AC226]: changes the mouse pointer until the next call; null restores the system arrow.
++     *
++     * @hide
++     */
++    public void setPointerIcon(android.view.PointerIcon icon) {
++        try {
++            mIm.setPointerIcon(icon);
++        } catch (RemoteException ex) {
++            Log.w(TAG, "Could not set the pointer icon.", ex);
++        }
++    }
++
+     /**
+      * Queries the framework about whether any physical keys exist on the
+      * any keyboard attached to the device that are capable of producing the given
+diff --git a/core/java/android/os/PowerManager.java b/core/java/android/os/PowerManager.java
+index 2049bd32..784de505 100644
+--- a/core/java/android/os/PowerManager.java
++++ b/core/java/android/os/PowerManager.java
+@@ -933,37 +933,146 @@ public final class PowerManager {
+      * @hide
+      */
+     public static final String ACTION_POWER_SAVE_MODE_CHANGED = "android.os.action.POWER_SAVE_MODE_CHANGED";
+-    // jbr-stubgen begin
++    // jbr [AC226]: Android 10 thermal status from the SoC sensor (kernel pxa988_thermal: 2.5 C steps, 80 C is its lowest
++    // reading; the kernel reacts at 85, 95 and 105 C and powers off at 110 C). Read only when asked; polled only
++    // while this process has a listener.
++    private static final int[] JBR_THERMAL_FROM = { 82500, 87500, 92500, 100000, 105000 };   // LIGHT .. EMERGENCY
++    private static final long JBR_THERMAL_POLL_MS = 10000;
++    private static final java.util.HashMap<OnThermalStatusChangedListener, java.util.concurrent.Executor>
++            sThermalListeners = new java.util.HashMap<OnThermalStatusChangedListener, java.util.concurrent.Executor>();
++    private static android.os.Handler sThermalHandler;   // guarded by sThermalListeners, null = not polling
++    private static String sThermalFile;                  // "" = no sensor
++    private static volatile int sThermalStatus;
++
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * The status for a temperature; from MODERATE up a level is only left one sensor step below its threshold.
+      * @hide
+      */
+-    // no thermal HAL: a new listener hears the only status there is, NONE
+-    public void addThermalStatusListener(final android.os.PowerManager.OnThermalStatusChangedListener p0) {
+-        if (p0 == null) return;
+-        new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
++    public static int jbrThermalStatus(int milliC, int previous) {
++        int status = 0;
++        for (int i = 0; i < JBR_THERMAL_FROM.length; i++) {
++            if (milliC >= JBR_THERMAL_FROM[i] - (i > 0 && i < previous ? 2500 : 0)) status = i + 1;
++        }
++        return status;
++    }
++
++    private static String jbrReadLine(String path) {
++        try {
++            final java.io.FileInputStream in = new java.io.FileInputStream(path);
++            try {
++                final byte[] buffer = new byte[32];
++                final int n = in.read(buffer);
++                return n > 0 ? new String(buffer, 0, n).trim() : "";
++            } finally {
++                in.close();
++            }
++        } catch (java.io.IOException e) {
++            return "";
++        }
++    }
++
++    private static int jbrReadThermalStatus() {
++        String file = sThermalFile;
++        if (file == null) {
++            file = "";
++            for (int i = 0; i < 4 && file.length() == 0; i++) {
++                final String zone = "/sys/class/thermal/thermal_zone" + i;
++                if ("pxa988-thermal".equals(jbrReadLine(zone + "/type"))) file = zone + "/temp";
++            }
++            sThermalFile = file;
++        }
++        if (file.length() == 0) return 0;
++        try {
++            sThermalStatus = jbrThermalStatus(Integer.parseInt(jbrReadLine(file)), sThermalStatus);
++        } catch (NumberFormatException e) {
++            // a failed reading: keep the last status
++        }
++        return sThermalStatus;
++    }
++
++    private static void jbrTellThermal(java.util.concurrent.Executor executor,
++            final OnThermalStatusChangedListener listener, final int status) {
++        executor.execute(new Runnable() {
+             public void run() {
+-                p0.onThermalStatusChanged(0);
++                listener.onThermalStatusChanged(status);
+             }
+         });
+     }
++
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [AC226]: implemented.
++     * @hide
++     */
++    public void addThermalStatusListener(android.os.PowerManager.OnThermalStatusChangedListener p0) {
++        if (p0 == null) return;
++        final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
++        addThermalStatusListener(new java.util.concurrent.Executor() {
++            public void execute(Runnable r) {
++                main.post(r);
++            }
++        }, p0);
++    }
++    /**
++     * jbr [AC226]: implemented. The new listener hears the current status at once, then each change.
+      * @hide
+      */
+-    public void addThermalStatusListener(java.util.concurrent.Executor p0, final android.os.PowerManager.OnThermalStatusChangedListener p1) {
++    public void addThermalStatusListener(java.util.concurrent.Executor p0, android.os.PowerManager.OnThermalStatusChangedListener p1) {
+         if (p0 == null || p1 == null) return;
+-        p0.execute(new Runnable() {
+-            public void run() {
+-                p1.onThermalStatusChanged(0);
++        final int status = jbrReadThermalStatus();
++        synchronized (sThermalListeners) {
++            if (sThermalListeners.containsKey(p1)) return;
++            sThermalListeners.put(p1, p0);
++            if (sThermalHandler == null) {
++                final android.os.HandlerThread thread = new android.os.HandlerThread("jbr-thermal");
++                thread.start();
++                final android.os.Handler handler = new android.os.Handler(thread.getLooper());
++                sThermalHandler = handler;
++                handler.postDelayed(new Runnable() {
++                    private int mLast = status;
++
++                    public void run() {
++                        final int now = jbrReadThermalStatus();
++                        java.util.Map<OnThermalStatusChangedListener, java.util.concurrent.Executor> tell = null;
++                        synchronized (sThermalListeners) {
++                            if (sThermalHandler != handler) return;
++                            if (now != mLast) {
++                                mLast = now;
++                                // a copy: a same-thread executor may remove its listener while being told
++                                tell = new java.util.HashMap<OnThermalStatusChangedListener,
++                                        java.util.concurrent.Executor>(sThermalListeners);
++                            }
++                            handler.postDelayed(this, JBR_THERMAL_POLL_MS);
++                        }
++                        if (tell == null) return;
++                        for (java.util.Map.Entry<OnThermalStatusChangedListener, java.util.concurrent.Executor> e
++                                : tell.entrySet()) {
++                            jbrTellThermal(e.getValue(), e.getKey(), now);
++                        }
++                    }
++                }, JBR_THERMAL_POLL_MS);
+             }
+-        });
++        }
++        jbrTellThermal(p0, p1, status);
+     }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [AC226]: implemented.
+      * @hide
+      */
+-    public int getCurrentThermalStatus() { return 0; }
++    public int getCurrentThermalStatus() { return jbrReadThermalStatus(); }
++    /**
++     * jbr [AC226]: implemented.
++     * @hide
++     */
++    public void removeThermalStatusListener(android.os.PowerManager.OnThermalStatusChangedListener p0) {
++        synchronized (sThermalListeners) {
++            sThermalListeners.remove(p0);
++            if (sThermalListeners.isEmpty() && sThermalHandler != null) {
++                sThermalHandler.getLooper().quit();
++                sThermalHandler = null;
++            }
++        }
++    }
++    // jbr-stubgen begin
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -984,10 +1093,5 @@ public final class PowerManager {
+      * @hide
+      */
+     public boolean isSustainedPerformanceModeSupported() { return false; }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public void removeThermalStatusListener(android.os.PowerManager.OnThermalStatusChangedListener p0) {  }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/view/ViewRootImpl.java b/core/java/android/view/ViewRootImpl.java
+index 3cb57774..0227013f 100644
+--- a/core/java/android/view/ViewRootImpl.java
++++ b/core/java/android/view/ViewRootImpl.java
+@@ -37,6 +37,7 @@ import android.graphics.PorterDuff;
+ import android.graphics.Rect;
+ import android.graphics.Region;
+ import android.graphics.drawable.Drawable;
++import android.hardware.input.InputManager;
+ import android.media.AudioManager;
+ import android.os.Binder;
+ import android.os.Bundle;
+@@ -2786,6 +2787,7 @@ public final class ViewRootImpl implements ViewParent,
+     }
+ 
+     void dispatchDetachedFromWindow() {
++        jbrSetPointerIcon(null);   // jbr [AC226]
+         if (mView != null && mView.mAttachInfo != null) {
+             if (mAttachInfo.mHardwareRenderer != null &&
+                     mAttachInfo.mHardwareRenderer.isEnabled()) {
+@@ -3053,6 +3055,7 @@ public final class ViewRootImpl implements ViewParent,
+                 if (mAdded) {
+                     boolean hasWindowFocus = msg.arg1 != 0;
+                     mAttachInfo.mHasWindowFocus = hasWindowFocus;
++                    if (!hasWindowFocus) jbrSetPointerIcon(null);   // jbr [AC226]
+ 
+                     profileRendering(hasWindowFocus);
+ 
+@@ -3343,6 +3346,48 @@ public final class ViewRootImpl implements ViewParent,
+         }
+     }
+ 
++    /** jbr [AC226]: false when the window has no cluster to go to. */
++    private boolean jbrClusterNavigation(int direction) {
++        final View focused = mView.findFocus();
++        final View cluster = (focused != null ? focused : mView).keyboardNavigationClusterSearch(null, direction);
++        if (cluster == null || !cluster.requestFocus(View.FOCUS_DOWN)) return false;
++        playSoundEffect(SoundEffectConstants.getContantForFocusDirection(direction));
++        return true;
++    }
++
++    // jbr [AC226]: what this window last asked the mouse pointer to look like; null = the system arrow
++    private PointerIcon mJbrPointerIcon;
++
++    /**
++     * The icon of the view under the mouse, deepest first.
++     * shortcut: a view's rotation and scale are ignored in the hit test.
++     */
++    private PointerIcon jbrResolvePointerIcon(View v, float x, float y, MotionEvent event) {
++        if (v instanceof ViewGroup) {
++            final ViewGroup group = (ViewGroup) v;
++            for (int i = group.getChildCount() - 1; i >= 0; i--) {
++                final View child = group.getChildAt(i);
++                final float cx = x + group.getScrollX() - child.getLeft() - child.getTranslationX();
++                final float cy = y + group.getScrollY() - child.getTop() - child.getTranslationY();
++                if (child.getVisibility() != View.VISIBLE || cx < 0 || cy < 0
++                        || cx >= child.getWidth() || cy >= child.getHeight()) {
++                    continue;
++                }
++                final PointerIcon icon = jbrResolvePointerIcon(child, cx, cy, event);
++                if (icon != null) return icon;
++                break;
++            }
++        }
++        return v.onResolvePointerIcon(event, 0);
++    }
++
++    private void jbrSetPointerIcon(PointerIcon icon) {
++        // without setPointerIcon() in the app both are null: no call
++        if (icon == null ? mJbrPointerIcon == null : icon.equals(mJbrPointerIcon)) return;
++        mJbrPointerIcon = icon;
++        InputManager.getInstance().setPointerIcon(icon);
++    }
++
+     private void deliverPointerEvent(QueuedInputEvent q) {
+         final MotionEvent event = (MotionEvent)q.mEvent;
+         final boolean isTouchEvent = event.isTouchEvent();
+@@ -3385,6 +3430,11 @@ public final class ViewRootImpl implements ViewParent,
+             mLastTouchPoint.y = event.getRawY();
+         }
+ 
++        if ((event.getSource() & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE) {   // jbr [AC226]
++            jbrSetPointerIcon(action == MotionEvent.ACTION_HOVER_EXIT ? null
++                    : jbrResolvePointerIcon(mView, event.getX(), event.getY(), event));
++        }
++
+         // Dispatch touch to view hierarchy.
+         boolean handled = mView.dispatchPointerEvent(event);
+         if (MEASURE_LATENCY) {
+@@ -3895,6 +3945,15 @@ public final class ViewRootImpl implements ViewParent,
+             return;
+         }
+ 
++        // jbr [AC226]: Android 8's Meta+Tab between keyboard navigation clusters; nothing happens in apps without them
++        if (event.getAction() == KeyEvent.ACTION_DOWN && event.getKeyCode() == KeyEvent.KEYCODE_TAB
++                && KeyEvent.metaStateHasModifiers(event.getMetaState() & ~KeyEvent.META_SHIFT_MASK,
++                        KeyEvent.META_META_ON)
++                && jbrClusterNavigation(event.isShiftPressed() ? View.FOCUS_BACKWARD : View.FOCUS_FORWARD)) {
++            finishInputEvent(q, true);
++            return;
++        }
++
+         // Handle automatic focus changes.
+         if (event.getAction() == KeyEvent.ACTION_DOWN) {
+             int direction = 0;
+diff --git a/core/res/res/values/attrs_manifest.xml b/core/res/res/values/attrs_manifest.xml
+index d899e9dc..53cfeab4 100644
+--- a/core/res/res/values/attrs_manifest.xml
++++ b/core/res/res/values/attrs_manifest.xml
+@@ -62,6 +62,9 @@
+          a reference to a Drawable resource containing the image definition. -->
+     <attr name="icon" format="reference" />
+ 
++    <!-- jbr [AC226]: a circular version of the icon (Android 7.1). -->
++    <attr name="roundIcon" format="reference" />
++
+     <!-- A Drawable resource providing an extended graphical logo for its
+          associated item. Use with the application tag (to supply a default
+          logo for all application components), or with the activity, receiver,
+@@ -832,6 +835,7 @@
+         <attr name="theme" />
+         <attr name="label" />
+         <attr name="icon" />
++        <attr name="roundIcon" />
+         <attr name="logo" />
+         <attr name="description" />
+         <attr name="permission" />
+@@ -1364,6 +1368,7 @@
+         <attr name="label" />
+         <attr name="description" />
+         <attr name="icon" />
++        <attr name="roundIcon" />
+         <attr name="logo" />
+         <attr name="launchMode" />
+         <attr name="screenOrientation" />
+@@ -1427,6 +1432,7 @@
+         <attr name="label" />
+         <attr name="description" />
+         <attr name="icon" />
++        <attr name="roundIcon" />
+         <attr name="logo" />
+         <attr name="permission" />
+         <!-- Specify whether the activity-alias is enabled or not (that is, can be instantiated by the system).
+diff --git a/core/res/res/values/public.xml b/core/res/res/values/public.xml
+index 8a65bce1..884ad107 100644
+--- a/core/res/res/values/public.xml
++++ b/core/res/res/values/public.xml
+@@ -2517,7 +2517,6 @@
+   <public-padding type="attr" name="jbr_attr_pub_529" start="0x01010529" end="0x01010529" />
+   <public-padding type="attr" name="jbr_attr_pub_52a" start="0x0101052a" end="0x0101052a" />
+   <public-padding type="attr" name="jbr_attr_pub_52b" start="0x0101052b" end="0x0101052b" />
+-  <public-padding type="attr" name="jbr_attr_pub_52c" start="0x0101052c" end="0x0101052c" />
+   <public type="attr" name="contextUri" id="0x0101052d" />
+   <public type="attr" name="contextDescription" id="0x0101052e" />
+   <public type="attr" name="showMetadataInPreview" id="0x0101052f" />
+@@ -2753,4 +2752,7 @@
+   <public-padding type="attr" name="jbr_attr_gap_5fe" start="0x010105fe" end="0x010105fe" />
+   <public-padding type="attr" name="jbr_attr_gap_5ff" start="0x010105ff" end="0x010105ff" />
+   <!-- jbr-public-ids end -->
++
++  <!-- jbr [AC226]: Android 7.1; outside the generated block so that scripts/res-public-ids.py keeps it -->
++  <public type="attr" name="roundIcon" id="0x0101052c" />
+ </resources>
+diff --git a/packages/SystemUI/res/values/jbr_ten_strings.xml b/packages/SystemUI/res/values/jbr_ten_strings.xml
+index 77498387..feb9a125 100644
+--- a/packages/SystemUI/res/values/jbr_ten_strings.xml
++++ b/packages/SystemUI/res/values/jbr_ten_strings.xml
+@@ -18,4 +18,7 @@
+     <string name="jbr_ten_position">%1$s, position %2$d</string>
+     <string name="jbr_ten_not_added">%1$s, not added</string>
+     <string name="jbr_ten_selected">%1$s selected. Tap its new place.</string>
++    <!-- jbr [AC226]: names of tiles which show no text while inactive -->
++    <string name="jbr_ten_alarm">Alarm</string>
++    <string name="jbr_ten_input_method">Input method</string>
+ </resources>
+diff --git a/packages/SystemUI/res/values/strings.xml b/packages/SystemUI/res/values/strings.xml
+index e1016cd3..8cbc5038 100644
+--- a/packages/SystemUI/res/values/strings.xml
++++ b/packages/SystemUI/res/values/strings.xml
+@@ -595,4 +595,6 @@
+     <string name="jbr_usb_drive_safe">You can unplug the drive now.</string>
+     <string name="jbr_usb_drive_unreadable">Damaged or unsupported drive (FAT32 only).</string>
+     <string name="jbr_usb_drive_bad_removal">Unplugged without unmounting. Files may be damaged.</string>
++    <!-- jbr [AC226]: description of the floating button that rotates the screen once. -->
++    <string name="jbr_rotate_screen">Rotate screen</string>
+ </resources>
+diff --git a/packages/SystemUI/src/com/android/systemui/JbrRotateSuggest.java b/packages/SystemUI/src/com/android/systemui/JbrRotateSuggest.java
+new file mode 100644
+index 00000000..7d569ceb
+--- /dev/null
++++ b/packages/SystemUI/src/com/android/systemui/JbrRotateSuggest.java
+@@ -0,0 +1,241 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package com.android.systemui;
++
++import android.app.ActivityManager;
++import android.app.KeyguardManager;
++import android.content.BroadcastReceiver;
++import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
++import android.content.pm.ActivityInfo;
++import android.content.pm.PackageManager;
++import android.content.res.Configuration;
++import android.content.res.JbrLook;
++import android.database.ContentObserver;
++import android.graphics.Canvas;
++import android.graphics.Paint;
++import android.graphics.Path;
++import android.graphics.PixelFormat;
++import android.graphics.RectF;
++import android.os.Handler;
++import android.os.PowerManager;
++import android.os.RemoteException;
++import android.os.UserHandle;
++import android.provider.Settings;
++import android.util.Log;
++import android.view.Gravity;
++import android.view.OrientationEventListener;
++import android.view.Surface;
++import android.view.View;
++import android.view.WindowManager;
++import android.view.WindowManagerGlobal;
++
++import java.util.List;
++
++/**
++ * jbr [AC226]: Android 9's rotation suggestion, for a phone without a navigation bar: with auto-rotate off, turning the
++ * phone shows a small round button at the screen edge; a tap rotates once (the lock stays). Settings.System
++ * jbr_rotate_suggest, default on only in the Ten look. The accelerometer is read only while the switch is on,
++ * auto-rotate is off and the screen is on.
++ * shortcut: only the manifest says whether the front app fixes its orientation; one that does so at run time still
++ * gets the button and does not rotate.
++ */
++public class JbrRotateSuggest extends SystemUI {
++    private static final String TAG = "JbrRotateSuggest";
++    private static final String KEY = "jbr_rotate_suggest";
++    private static final long STEADY_MS = 600;
++    private static final long SHOWN_MS = 8000;
++
++    private Handler mHandler;
++    private OrientationEventListener mSensor;
++    private View mButton;
++    private int mProposed = -1;
++
++    private final Runnable mShow = new Runnable() {
++        public void run() {
++            try {
++                show();
++            } catch (RuntimeException e) {   // never take SystemUI down over this
++                Log.w(TAG, "cannot show the button", e);
++            }
++        }
++    };
++
++    private final Runnable mHide = new Runnable() {
++        public void run() {
++            hide();
++        }
++    };
++
++    @Override
++    public void start() {
++        mHandler = new Handler();
++        final ContentObserver observer = new ContentObserver(mHandler) {
++            @Override
++            public void onChange(boolean selfChange) {
++                update();
++            }
++        };
++        mContext.getContentResolver().registerContentObserver(Settings.System.getUriFor(KEY), false, observer,
++                UserHandle.USER_ALL);
++        mContext.getContentResolver().registerContentObserver(
++                Settings.System.getUriFor(Settings.System.ACCELEROMETER_ROTATION), false, observer, UserHandle.USER_ALL);
++        final IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_ON);
++        filter.addAction(Intent.ACTION_SCREEN_OFF);
++        filter.addAction(Intent.ACTION_USER_SWITCHED);
++        mContext.registerReceiver(new BroadcastReceiver() {
++            @Override
++            public void onReceive(Context context, Intent intent) {
++                update();
++            }
++        }, filter);
++        update();
++    }
++
++    @Override
++    protected void onConfigurationChanged(Configuration newConfig) {
++        if (mHandler != null) hide();
++    }
++
++    private boolean wanted() {
++        return Settings.System.getIntForUser(mContext.getContentResolver(), KEY,
++                        JbrLook.current() == JbrLook.HOLO ? 0 : 1, UserHandle.USER_CURRENT) == 1
++                && Settings.System.getIntForUser(mContext.getContentResolver(),
++                        Settings.System.ACCELEROMETER_ROTATION, 0, UserHandle.USER_CURRENT) == 0
++                && ((PowerManager) mContext.getSystemService(Context.POWER_SERVICE)).isScreenOn();
++    }
++
++    private void update() {
++        if (wanted()) {
++            if (mSensor != null) return;
++            mSensor = new OrientationEventListener(mContext) {
++                @Override
++                public void onOrientationChanged(int degrees) {
++                    turned(degrees);
++                }
++            };
++            mSensor.enable();
++        } else {
++            if (mSensor != null) mSensor.disable();
++            mSensor = null;
++            mProposed = -1;
++            hide();
++        }
++    }
++
++    /** The display rotation for a device angle; -1 when flat, upside down or between two positions. */
++    static int rotationFor(int degrees) {
++        if (degrees < 0) return -1;
++        if (degrees <= 30 || degrees >= 330) return Surface.ROTATION_0;
++        if (degrees >= 60 && degrees <= 120) return Surface.ROTATION_270;
++        if (degrees >= 240 && degrees <= 300) return Surface.ROTATION_90;
++        return -1;
++    }
++
++    private void turned(int degrees) {
++        final int rotation = rotationFor(degrees);
++        if (rotation < 0 || rotation == mProposed) return;
++        mProposed = rotation;
++        mHandler.removeCallbacks(mShow);
++        mHandler.postDelayed(mShow, STEADY_MS);
++    }
++
++    private int displayRotation() {
++        return ((WindowManager) mContext.getSystemService(Context.WINDOW_SERVICE)).getDefaultDisplay().getRotation();
++    }
++
++    private boolean frontAppFixesOrientation() {
++        final List<ActivityManager.RunningTaskInfo> tasks =
++                ((ActivityManager) mContext.getSystemService(Context.ACTIVITY_SERVICE)).getRunningTasks(1);
++        if (tasks == null || tasks.isEmpty() || tasks.get(0).topActivity == null) return true;
++        try {
++            final int o = mContext.getPackageManager().getActivityInfo(tasks.get(0).topActivity, 0).screenOrientation;
++            return o != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED && o != ActivityInfo.SCREEN_ORIENTATION_USER
++                    && o != ActivityInfo.SCREEN_ORIENTATION_BEHIND;
++        } catch (PackageManager.NameNotFoundException e) {
++            return false;
++        }
++    }
++
++    private void show() {
++        if (mSensor == null || mProposed < 0 || mProposed == displayRotation()
++                || ((KeyguardManager) mContext.getSystemService(Context.KEYGUARD_SERVICE)).isKeyguardLocked()
++                || frontAppFixesOrientation()) {
++            hide();
++            return;
++        }
++        if (mButton == null) {
++            final float dp = mContext.getResources().getDisplayMetrics().density;
++            final View button = new Glyph(mContext, dp);
++            button.setContentDescription(mContext.getString(R.string.jbr_rotate_screen));
++            button.setOnClickListener(new View.OnClickListener() {
++                public void onClick(View v) {
++                    final int rotation = mProposed;
++                    hide();
++                    try {
++                        if (rotation >= 0) WindowManagerGlobal.getWindowManagerService().freezeRotation(rotation);
++                    } catch (RemoteException e) {
++                        Log.w(TAG, "cannot rotate", e);
++                    }
++                }
++            });
++            final WindowManager.LayoutParams p = new WindowManager.LayoutParams((int) (48 * dp), (int) (48 * dp),
++                    WindowManager.LayoutParams.TYPE_SYSTEM_ALERT, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
++                    PixelFormat.TRANSLUCENT);
++            p.gravity = Gravity.BOTTOM | Gravity.RIGHT;
++            p.x = (int) (12 * dp);
++            p.y = (int) (32 * dp);   // above the gesture bar
++            p.setTitle("JbrRotateSuggest");
++            ((WindowManager) mContext.getSystemService(Context.WINDOW_SERVICE)).addView(button, p);
++            mButton = button;
++        }
++        mHandler.removeCallbacks(mHide);
++        mHandler.postDelayed(mHide, SHOWN_MS);
++    }
++
++    private void hide() {
++        mHandler.removeCallbacks(mHide);
++        if (mButton == null) return;
++        ((WindowManager) mContext.getSystemService(Context.WINDOW_SERVICE)).removeView(mButton);
++        mButton = null;
++    }
++
++    /** A dark circle with a phone and a turning arrow, drawn here so that no picture is loaded. */
++    private static final class Glyph extends View {
++        private final Paint mCircle = new Paint(Paint.ANTI_ALIAS_FLAG);
++        private final Paint mLine = new Paint(Paint.ANTI_ALIAS_FLAG);
++        private final Path mHead = new Path();
++        private final RectF mArc;
++        private final RectF mPhone;
++        private final float mDp;
++
++        Glyph(Context context, float dp) {
++            super(context);
++            mDp = dp;
++            mCircle.setColor(0xe6303134);
++            mLine.setColor(0xffffffff);
++            mLine.setStyle(Paint.Style.STROKE);
++            mLine.setStrokeWidth(2 * dp);
++            mArc = new RectF(12 * dp, 12 * dp, 36 * dp, 36 * dp);
++            mPhone = new RectF(20 * dp, 18 * dp, 28 * dp, 30 * dp);
++            // at the end of the arc (the top), pointing right
++            mHead.moveTo(22 * dp, 8.5f * dp);
++            mHead.lineTo(26 * dp, 12 * dp);
++            mHead.lineTo(22 * dp, 15.5f * dp);
++        }
++
++        @Override
++        protected void onDraw(Canvas canvas) {
++            canvas.drawCircle(24 * mDp, 24 * mDp, 24 * mDp, mCircle);
++            canvas.drawArc(mArc, 0, 270, false, mLine);
++            canvas.drawPath(mHead, mLine);
++            canvas.drawRoundRect(mPhone, mDp, mDp, mLine);
++        }
++    }
++}
+diff --git a/packages/SystemUI/src/com/android/systemui/SystemUIService.java b/packages/SystemUI/src/com/android/systemui/SystemUIService.java
+index 2bccc65a..9cb9d30b 100644
+--- a/packages/SystemUI/src/com/android/systemui/SystemUIService.java
++++ b/packages/SystemUI/src/com/android/systemui/SystemUIService.java
+@@ -50,6 +50,7 @@ public class SystemUIService extends Service {
+             com.android.systemui.JbrSchedule.class,
+             com.android.systemui.JbrLockNotifications.class,   // jbr [r12]
+             com.android.systemui.JbrDownloadCleaner.class,   // jbr [AC212]
++            com.android.systemui.JbrRotateSuggest.class,   // jbr [AC226]
+         };
+ 
+     /**
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/JbrTenTileSet.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/JbrTenTileSet.java
+index b53a6f85..d8ab1bff 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/JbrTenTileSet.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/JbrTenTileSet.java
+@@ -282,7 +282,7 @@ class JbrTenTileSet {
+             if (image != null) icon = image.getDrawable();
+         }
+         final TextView text = top != null ? top : (TextView) find(tile, TextView.class);
+-        item.label = text == null || text.getText().length() == 0 ? id : text.getText();
++        item.label = text == null || text.getText().length() == 0 ? idleName(id) : text.getText();
+         item.icon = white(icon);
+         item.on = tile.jbrIsOn();
+         item.click = tap(tile);
+@@ -290,6 +290,13 @@ class JbrTenTileSet {
+         return item;
+     }
+ 
++    /** jbr [AC226]: the alarm and input method tiles have no text while there is nothing to show. */
++    private CharSequence idleName(String id) {
++        if ("alarm".equals(id)) return mContext.getString(R.string.jbr_ten_alarm);
++        if ("ime".equals(id)) return mContext.getString(R.string.jbr_ten_input_method);
++        return id;
++    }
++
+     /** The first visible-or-not child of that class which has something to show. */
+     private static View find(View v, Class<?> type) {
+         if (type.isInstance(v)) {
+diff --git a/policy/src/com/android/internal/policy/impl/PhoneWindowManager.java b/policy/src/com/android/internal/policy/impl/PhoneWindowManager.java
+index 31b99ee0..482d8a60 100755
+--- a/policy/src/com/android/internal/policy/impl/PhoneWindowManager.java
++++ b/policy/src/com/android/internal/policy/impl/PhoneWindowManager.java
+@@ -2424,8 +2424,9 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+             if (mRecentAppsDialogHeldModifiers == 0 && !keyguardOn) {
+                 final int shiftlessModifiers = event.getModifiers() & ~KeyEvent.META_SHIFT_MASK;
+                 if (KeyEvent.metaStateHasModifiers(shiftlessModifiers, KeyEvent.META_ALT_ON)
+-                        || KeyEvent.metaStateHasModifiers(
+-                                shiftlessModifiers, KeyEvent.META_META_ON)) {
++                        || (android.content.res.JbrLook.current() == android.content.res.JbrLook.HOLO
++                                // jbr [AC226]: in Ten, Meta-TAB goes to the app (Android 8 keyboard clusters)
++                                && KeyEvent.metaStateHasModifiers(shiftlessModifiers, KeyEvent.META_META_ON))) {
+                     mRecentAppsDialogHeldModifiers = shiftlessModifiers;
+                     showOrHideRecentAppsDialog(RECENT_APPS_BEHAVIOR_EXIT_TOUCH_MODE_AND_SHOW);
+                     return -1;
+diff --git a/services/java/com/android/server/input/InputManagerService.java b/services/java/com/android/server/input/InputManagerService.java
+index 5e4907e6..5d412247 100644
+--- a/services/java/com/android/server/input/InputManagerService.java
++++ b/services/java/com/android/server/input/InputManagerService.java
+@@ -179,6 +179,7 @@ public class InputManagerService extends IInputManager.Stub
+             InputChannel fromChannel, InputChannel toChannel);
+     private static native void nativeSetPointerSpeed(int ptr, int speed);
+     private static native void nativeSetShowTouches(int ptr, boolean enabled);
++    private static native void nativeSetPointerIcon(int ptr, android.view.PointerIcon icon);   // jbr [AC226]
+     private static native void nativeVibrate(int ptr, int deviceId, long[] pattern,
+             int repeat, int token);
+     private static native void nativeCancelVibrate(int ptr, int deviceId, int token);
+@@ -1077,6 +1078,11 @@ public class InputManagerService extends IInputManager.Stub
+         return nativeTransferTouchFocus(mPtr, fromChannel, toChannel);
+     }
+ 
++    /** jbr [AC226]: Android 7.0 pointer icons; no permission, as on Android. */
++    public void setPointerIcon(android.view.PointerIcon icon) {
++        nativeSetPointerIcon(mPtr, icon);
++    }
++
+     @Override // Binder call
+     public void tryPointerSpeed(int speed) {
+         if (!checkCallingPermission(android.Manifest.permission.SET_POINTER_SPEED,
+diff --git a/services/jni/com_android_server_input_InputManagerService.cpp b/services/jni/com_android_server_input_InputManagerService.cpp
+index a97becfd..b5bb4142 100644
+--- a/services/jni/com_android_server_input_InputManagerService.cpp
++++ b/services/jni/com_android_server_input_InputManagerService.cpp
+@@ -175,6 +175,7 @@ public:
+     void setInputDispatchMode(bool enabled, bool frozen);
+     void setSystemUiVisibility(int32_t visibility);
+     void setPointerSpeed(int32_t speed);
++    void setPointerIcon(jobject iconObj);   // jbr [AC226]
+     void setShowTouches(bool enabled);
+ 
+     /* --- InputReaderPolicyInterface implementation --- */
+@@ -617,6 +618,46 @@ bool NativeInputManager::isKeyRepeatEnabled() {
+     return isScreenOn();
+ }
+ 
++// jbr [AC226]: an app's pointer icon; null or one that cannot be loaded gives the system arrow again
++void NativeInputManager::setPointerIcon(jobject iconObj) {
++    sp<PointerController> controller;
++    { // acquire lock
++        AutoMutex _l(mLock);
++        controller = mLocked.pointerController.promote();
++    } // release lock
++    if (controller == NULL) {
++        return;   // no mouse
++    }
++
++    JNIEnv* env = jniEnv();
++    PointerIcon pointerIcon;
++    status_t status = UNKNOWN_ERROR;
++    if (iconObj) {
++        status = android_view_PointerIcon_load(env, iconObj, mContextObj, &pointerIcon);
++        if (!status && !pointerIcon.isNullIcon()
++                && (pointerIcon.bitmap.width() <= 0 || pointerIcon.bitmap.width() > 256
++                        || pointerIcon.bitmap.height() > 256)) {
++            status = BAD_VALUE;
++        }
++    }
++    if (status) {
++        jobject defaultObj = env->CallObjectMethod(mServiceObj, gServiceClassInfo.getPointerIcon);
++        if (checkAndClearExceptionFromCallback(env, "getPointerIcon")) {
++            return;
++        }
++        status = android_view_PointerIcon_load(env, defaultObj, mContextObj, &pointerIcon);
++        env->DeleteLocalRef(defaultObj);
++        if (status) {
++            return;
++        }
++    }
++    if (pointerIcon.isNullIcon()) {
++        controller->setPointerIcon(SpriteIcon());
++    } else {
++        controller->setPointerIcon(SpriteIcon(pointerIcon.bitmap, pointerIcon.hotSpotX, pointerIcon.hotSpotY));
++    }
++}
++
+ void NativeInputManager::setInputWindows(JNIEnv* env, jobjectArray windowHandleObjArray) {
+     Vector<sp<InputWindowHandle> > windowHandles;
+ 
+@@ -1212,6 +1253,10 @@ static void nativeSetPointerSpeed(JNIEnv* env,
+     im->setPointerSpeed(speed);
+ }
+ 
++static void nativeSetPointerIcon(JNIEnv* env, jclass clazz, jint ptr, jobject iconObj) {   // jbr [AC226]
++    reinterpret_cast<NativeInputManager*>(ptr)->setPointerIcon(iconObj);
++}
++
+ static void nativeSetShowTouches(JNIEnv* env,
+         jclass clazz, jint ptr, jboolean enabled) {
+     NativeInputManager* im = reinterpret_cast<NativeInputManager*>(ptr);
+@@ -1322,6 +1367,8 @@ static JNINativeMethod gInputManagerMethods[] = {
+             (void*) nativeTransferTouchFocus },
+     { "nativeSetPointerSpeed", "(II)V",
+             (void*) nativeSetPointerSpeed },
++    { "nativeSetPointerIcon", "(ILandroid/view/PointerIcon;)V",
++            (void*) nativeSetPointerIcon },
+     { "nativeSetShowTouches", "(IZ)V",
+             (void*) nativeSetShowTouches },
+     { "nativeVibrate", "(II[JII)V",
+-- 
+2.56.1
+

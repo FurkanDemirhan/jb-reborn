@@ -26,10 +26,12 @@ public final class KeyGenParameterSpec implements AlgorithmParameterSpec {
     private final String[] mDigests, mEncryptionPaddings, mSignaturePaddings, mBlockModes;
     private final boolean mRandomizedEncryptionRequired, mUserAuthenticationRequired, mInvalidatedByBiometricEnrollment, mIsStrongBoxBacked,
             mUnlockedDeviceRequired, mUserPresenceRequired, mUserConfirmationRequired;
+    private final boolean mValidWhileOnBody;   // jbr [AC228]: stored and reported, as KeyProtection; not enforced
     private final int mUserAuthenticationValidityDurationSeconds;
     private final byte[] mAttestationChallenge;
 
     private KeyGenParameterSpec(Builder b) {
+        mValidWhileOnBody = b.mValidWhileOnBody;
         mKeystoreAlias = b.mKeystoreAlias; mPurposes = b.mPurposes; mKeySize = b.mKeySize; mSpec = b.mSpec;
         // Android 10 defaults, used when the builder value is unset or null
         mCertificateSubject = b.mCertificateSubject != null ? b.mCertificateSubject : new X500Principal("CN=fake");
@@ -68,7 +70,7 @@ public final class KeyGenParameterSpec implements AlgorithmParameterSpec {
     public boolean isUnlockedDeviceRequired() { return mUnlockedDeviceRequired; }
     public boolean isUserPresenceRequired() { return mUserPresenceRequired; }
     public boolean isUserConfirmationRequired() { return mUserConfirmationRequired; }
-    public boolean isUserAuthenticationValidWhileOnBody() { return false; }
+    public boolean isUserAuthenticationValidWhileOnBody() { return mValidWhileOnBody; }
     public byte[] getAttestationChallenge() { return mAttestationChallenge == null ? null : mAttestationChallenge.clone(); }
 
     public static final class Builder {
@@ -81,7 +83,7 @@ public final class KeyGenParameterSpec implements AlgorithmParameterSpec {
         private Date mCertificateNotBefore, mCertificateNotAfter, mKeyValidityStart, mKeyValidityForOriginationEnd, mKeyValidityForConsumptionEnd;
         private String[] mDigests, mEncryptionPaddings = new String[0], mSignaturePaddings = new String[0], mBlockModes = new String[0];
         private boolean mRandomizedEncryptionRequired = true, mUserAuthenticationRequired, mInvalidatedByBiometricEnrollment = true, mIsStrongBoxBacked,
-                mUnlockedDeviceRequired, mUserPresenceRequired, mUserConfirmationRequired;
+                mUnlockedDeviceRequired, mUserPresenceRequired, mUserConfirmationRequired, mValidWhileOnBody;
         private int mUserAuthenticationValidityDurationSeconds = -1;
         private byte[] mAttestationChallenge;
 
@@ -111,7 +113,7 @@ public final class KeyGenParameterSpec implements AlgorithmParameterSpec {
             mUserAuthenticationValidityDurationSeconds = seconds; return this;
         }
         public Builder setUserAuthenticationParameters(int timeout, int type) { mUserAuthenticationValidityDurationSeconds = timeout; return this; }
-        public Builder setUserAuthenticationValidWhileOnBody(boolean remainsValid) { return this; }
+        public Builder setUserAuthenticationValidWhileOnBody(boolean remainsValid) { mValidWhileOnBody = remainsValid; return this; }
         public Builder setInvalidatedByBiometricEnrollment(boolean invalidate) { mInvalidatedByBiometricEnrollment = invalidate; return this; }
         public Builder setAttestationChallenge(byte[] challenge) { mAttestationChallenge = challenge; return this; }
         public Builder setIsStrongBoxBacked(boolean backed) { mIsStrongBoxBacked = backed; return this; }

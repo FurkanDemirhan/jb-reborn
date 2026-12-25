@@ -1,0 +1,194 @@
+From 2caae3e7cee66a0e738f314de7d2be0f0488051e Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 16:11:02 +0300
+Subject: [PATCH] jbr: emulator OpenGL bridge usable from QEMU over TCP (GVM)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I0e9c1bdf3322df951b8be4cda66dd89ee75ab486
+---
+ .../shared/OpenglCodecCommon/TcpStream.cpp    |  2 +
+ .../system/OpenglSystemCommon/Android.mk      |  3 +-
+ .../OpenglSystemCommon/HostConnection.cpp     |  5 +-
+ tools/emulator/opengl/system/egl/egl.cpp      |  7 ++-
+ .../emulator/opengl/system/gralloc/Android.mk |  3 +-
+ .../opengl/system/gralloc/gralloc.cpp         | 47 +++++++++++++++++++
+ .../renderControl_enc/renderControl_enc.cpp   |  3 +-
+ 7 files changed, 64 insertions(+), 6 deletions(-)
+
+diff --git a/tools/emulator/opengl/shared/OpenglCodecCommon/TcpStream.cpp b/tools/emulator/opengl/shared/OpenglCodecCommon/TcpStream.cpp
+index 4da2cec..557e00e 100644
+--- a/tools/emulator/opengl/shared/OpenglCodecCommon/TcpStream.cpp
++++ b/tools/emulator/opengl/shared/OpenglCodecCommon/TcpStream.cpp
+@@ -87,5 +87,7 @@ int TcpStream::connect(const char* hostname, unsigned short port)
+ {
+     m_sock = socket_network_client(hostname, port, SOCK_STREAM);
+     if (!valid()) return -1;
++    int one = 1;  // jbr [GVM]: request/response traffic stalls behind Nagle + delayed ACK
++    setsockopt(m_sock, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
+     return 0;
+ }
+diff --git a/tools/emulator/opengl/system/OpenglSystemCommon/Android.mk b/tools/emulator/opengl/system/OpenglSystemCommon/Android.mk
+index 6198748..5dda606 100644
+--- a/tools/emulator/opengl/system/OpenglSystemCommon/Android.mk
++++ b/tools/emulator/opengl/system/OpenglSystemCommon/Android.mk
+@@ -1,7 +1,8 @@
+ LOCAL_PATH := $(call my-dir)
+ 
+ $(call emugl-begin-shared-library,libOpenglSystemCommon)
+-$(call emugl-import,libGLESv1_enc libGLESv2_enc lib_renderControl_enc)
++# jbr [GVM]: the codec library for TcpStream (HostConnection picks TCP at run time)
++$(call emugl-import,libGLESv1_enc libGLESv2_enc lib_renderControl_enc libOpenglCodecCommon)
+ 
+ LOCAL_SRC_FILES := \
+     HostConnection.cpp \
+diff --git a/tools/emulator/opengl/system/OpenglSystemCommon/HostConnection.cpp b/tools/emulator/opengl/system/OpenglSystemCommon/HostConnection.cpp
+index 940f5ae..6b7359b 100644
+--- a/tools/emulator/opengl/system/OpenglSystemCommon/HostConnection.cpp
++++ b/tools/emulator/opengl/system/OpenglSystemCommon/HostConnection.cpp
+@@ -18,6 +18,7 @@
+ #include "QemuPipeStream.h"
+ #include "ThreadInfo.h"
+ #include <cutils/log.h>
++#include <unistd.h>
+ #include "GLEncoder.h"
+ #include "GL2Encoder.h"
+ 
+@@ -45,8 +46,8 @@ HostConnection::~HostConnection()
+ 
+ HostConnection *HostConnection::get()
+ {
+-    /* TODO: Make this configurable with a system property */
+-    const int useQemuPipe = USE_QEMU_PIPE;
++    // jbr: the pipe exists only in the Android emulator; plain QEMU reaches the host renderer by TCP
++    const int useQemuPipe = USE_QEMU_PIPE && access("/dev/qemu_pipe", F_OK) == 0;
+ 
+     // Get thread info
+     EGLThreadInfo *tinfo = getEGLThreadInfo();
+diff --git a/tools/emulator/opengl/system/egl/egl.cpp b/tools/emulator/opengl/system/egl/egl.cpp
+index da89c4d..0aaf315 100644
+--- a/tools/emulator/opengl/system/egl/egl.cpp
++++ b/tools/emulator/opengl/system/egl/egl.cpp
+@@ -410,6 +410,11 @@ static const char *getGLString(int glEnum)
+         return NULL;
+     }
+ 
++    // jbr [GVM]: the old driver returned NULL here; Skia (Flutter) gives up without it
++    if (glEnum == 0x8B8C /* GL_SHADING_LANGUAGE_VERSION */) {
++        return tInfo->currentContext->version == 2 ? "OpenGL ES GLSL ES 1.00" : NULL;
++    }
++
+     const char** strPtr = NULL;
+ 
+ #define GL_VENDOR                         0x1F00
+@@ -650,7 +655,7 @@ EGLSurface eglCreatePbufferSurface(EGLDisplay dpy, EGLConfig config, const EGLin
+     int32_t h = 0;
+     EGLint texFormat = EGL_NO_TEXTURE;
+     EGLint texTarget = EGL_NO_TEXTURE;
+-    while (attrib_list[0]) {
++    while (attrib_list && attrib_list[0] != EGL_NONE) {  // jbr: EGL_NONE is not 0, the old loop ran past the list
+         switch (attrib_list[0]) {
+             case EGL_WIDTH:
+                 w = attrib_list[1];
+diff --git a/tools/emulator/opengl/system/gralloc/Android.mk b/tools/emulator/opengl/system/gralloc/Android.mk
+index 8705602..101534f 100644
+--- a/tools/emulator/opengl/system/gralloc/Android.mk
++++ b/tools/emulator/opengl/system/gralloc/Android.mk
+@@ -2,7 +2,8 @@ ifneq (false,$(BUILD_EMULATOR_OPENGL_DRIVER))
+ 
+ LOCAL_PATH := $(call my-dir)
+ 
+-$(call emugl-begin-shared-library,gralloc.goldfish)
++# jbr [GVM]: the QEMU harness loads it only with ro.board.platform=hostgl (device/jbr/qemu_arm/init.jbrgl.host.rc)
++$(call emugl-begin-shared-library,gralloc.$(if $(filter jbr_qemu_arm,$(TARGET_PRODUCT)),hostgl,goldfish))
+ $(call emugl-import,libGLESv1_enc lib_renderControl_enc libOpenglSystemCommon)
+ $(call emugl-set-shared-library-subpath,hw)
+ 
+diff --git a/tools/emulator/opengl/system/gralloc/gralloc.cpp b/tools/emulator/opengl/system/gralloc/gralloc.cpp
+index ac20d49..1348804 100644
+--- a/tools/emulator/opengl/system/gralloc/gralloc.cpp
++++ b/tools/emulator/opengl/system/gralloc/gralloc.cpp
+@@ -21,6 +21,9 @@
+ # include <sys/user.h>
+ #endif
+ #include <cutils/ashmem.h>
++#include <fcntl.h>
++#include <linux/fb.h>
++#include <sys/ioctl.h>
+ #include <unistd.h>
+ #include <errno.h>
+ #include <dlfcn.h>
+@@ -428,6 +431,49 @@ static int fb_compositionComplete(struct framebuffer_device_t* dev)
+     return 0;
+ }
+ 
++//
++// jbr: plain QEMU has no host window: show the posted color buffer on the guest framebuffer (shortcut: one full-frame
++// read back per post over TCP; remove it when screenshots through SurfaceFlinger are enough)
++//
++static void jbr_show(renderControl_encoder_context_t *rcEnc, uint32_t hostHandle)
++{
++    static int fd = -2;
++    static struct fb_var_screeninfo var;
++    static struct fb_fix_screeninfo fix;
++    static uint8_t *map;
++    static uint32_t *tmp;
++    if (fd == -2) {
++        char off[PROPERTY_VALUE_MAX];
++        property_get("persist.jbr.gl.nofb", off, "0");
++        fd = atoi(off) ? -1 : open("/dev/graphics/fb0", O_RDWR);
++        if (fd < 0 || ioctl(fd, FBIOGET_FSCREENINFO, &fix) || ioctl(fd, FBIOGET_VSCREENINFO, &var)) {
++            fd = -1;
++            return;
++        }
++        var.activate = FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE;  // PL111 shows nothing until a mode is set
++        ioctl(fd, FBIOPUT_VSCREENINFO, &var);
++        map = (uint8_t *)mmap(0, fix.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++        tmp = (uint32_t *)malloc(var.xres * var.yres * 4);
++        if (map == MAP_FAILED || !tmp) fd = -1;
++        ALOGD("jbr_show: fb %d %ux%u %u bpp", fd, var.xres, var.yres, var.bits_per_pixel);
++    }
++    if (fd < 0) return;
++    int bytes = var.bits_per_pixel / 8;
++    rcEnc->rcReadColorBuffer(rcEnc, hostHandle, 0, 0, var.xres, var.yres,
++            bytes == 2 ? GL_RGB : GL_RGBA, bytes == 2 ? GL_UNSIGNED_SHORT_5_6_5 : GL_UNSIGNED_BYTE, tmp);
++    for (uint32_t y = 0; y < var.yres; y++) {
++        uint8_t *d = map + (var.yoffset + y) * fix.line_length;
++        const uint8_t *s = (const uint8_t *)tmp + y * var.xres * bytes;
++        if (bytes == 2) {
++            memcpy(d, s, var.xres * 2);
++        } else {
++            for (uint32_t x = 0; x < var.xres; x++, s += 4) {
++                ((uint32_t *)d)[x] = (s[0] << var.red.offset) | (s[1] << var.green.offset) | (s[2] << var.blue.offset) | 0xff000000;
++            }
++        }
++    }
++}
++
+ //
+ // Framebuffer device functions
+ //
+@@ -454,6 +500,7 @@ static int fb_post(struct framebuffer_device_t* dev, buffer_handle_t buffer)
+     // send post request to host
+     rcEnc->rcFBPost(rcEnc, cb->hostHandle);
+     hostCon->flush();
++    jbr_show(rcEnc, cb->hostHandle);
+ 
+     return 0;
+ }
+diff --git a/tools/emulator/opengl/system/renderControl_enc/renderControl_enc.cpp b/tools/emulator/opengl/system/renderControl_enc/renderControl_enc.cpp
+index 94e256a..14901a5 100644
+--- a/tools/emulator/opengl/system/renderControl_enc/renderControl_enc.cpp
++++ b/tools/emulator/opengl/system/renderControl_enc/renderControl_enc.cpp
+@@ -458,7 +458,8 @@ void rcReadColorBuffer_enc(void *self , uint32_t colorbuffer, GLint x, GLint y,
+ 
+ 	const unsigned int __size_pixels =  (((glUtilsPixelBitSize(format, type) * width) >> 3) * height);
+ 	 unsigned char *ptr;
+-	 const size_t packetSize = 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + __size_pixels + 1*4;
++	 // jbr: an out parameter is not sent; emugen counted its bytes into the request (3 MB of junk per frame)
++	 const size_t packetSize = 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 1*4;
+ 	ptr = stream->alloc(packetSize);
+ 	int tmp = OP_rcReadColorBuffer;memcpy(ptr, &tmp, 4); ptr += 4;
+ 	memcpy(ptr, &packetSize, 4);  ptr += 4;
+-- 
+2.56.1
+

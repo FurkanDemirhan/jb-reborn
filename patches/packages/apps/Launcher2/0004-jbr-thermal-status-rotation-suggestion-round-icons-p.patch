@@ -1,0 +1,217 @@
+From 2322a2d410c5d6dbf369b4b7ad6aeaeeb540defa Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 15:51:20 +0300
+Subject: [PATCH] jbr: thermal status, rotation suggestion, round icons,
+ pointer icons, wallpaper hints (AC226)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ia287bc11585e7cc0b999b1468d635d60d5b520c7
+---
+ src/com/android/launcher2/BubbleTextView.java | 19 +++++
+ src/com/android/launcher2/IconCache.java      | 19 ++++-
+ src/com/android/launcher2/JbrTen.java         | 69 +++++++++++++++++++
+ src/com/android/launcher2/Launcher.java       |  4 ++
+ 4 files changed, 110 insertions(+), 1 deletion(-)
+
+diff --git a/src/com/android/launcher2/BubbleTextView.java b/src/com/android/launcher2/BubbleTextView.java
+index 8926935..8f62ff2 100644
+--- a/src/com/android/launcher2/BubbleTextView.java
++++ b/src/com/android/launcher2/BubbleTextView.java
+@@ -327,6 +327,25 @@ public class BubbleTextView extends TextView {
+     protected void onAttachedToWindow() {
+         super.onAttachedToWindow();
+         if (mBackground != null) mBackground.setCallback(this);
++        if (JbrTen.on()) jbrWallpaperText();   // jbr [AC226]
++    }
++
++    private int mJbrLightText;
++
++    /** jbr [AC226]: on the home screen only, dark labels when the wallpaper is bright enough for them. */
++    void jbrWallpaperText() {
++        for (android.view.ViewParent p = getParent(); p != null; p = p.getParent()) {
++            if (!(p instanceof Workspace)) continue;
++            if (JbrTen.darkText() && !mJbrPlainText) {
++                mJbrLightText = getCurrentTextColor();
++                jbrPlainText(0xde000000);
++            } else if (!JbrTen.darkText() && mJbrLightText != 0) {   // only undo our own change
++                mJbrPlainText = false;
++                setTextColor(mJbrLightText);
++                mJbrLightText = 0;
++            }
++            return;
++        }
+     }
+ 
+     @Override
+diff --git a/src/com/android/launcher2/IconCache.java b/src/com/android/launcher2/IconCache.java
+index 3d2e771..14394dd 100644
+--- a/src/com/android/launcher2/IconCache.java
++++ b/src/com/android/launcher2/IconCache.java
+@@ -116,6 +116,21 @@ public class IconCache {
+         return getFullResDefaultActivityIcon();
+     }
+ 
++    /** jbr [AC226]: the app's android:roundIcon, null if it has none or it cannot be loaded. */
++    private Drawable getRoundIcon(ActivityInfo info) {
++        // as Android: an activity with its own icon does not take the application's round one
++        final int id = info.roundIconRes != 0 ? info.roundIconRes
++                : info.icon == 0 ? info.applicationInfo.roundIconRes : 0;
++        if (id == 0) return null;
++        try {
++            return mPackageManager.getResourcesForApplication(info.applicationInfo).getDrawableForDensity(id, mIconDpi);
++        } catch (PackageManager.NameNotFoundException e) {
++            return null;
++        } catch (Resources.NotFoundException e) {
++            return null;
++        }
++    }
++
+     private Bitmap makeDefaultIcon() {
+         Drawable d = getFullResDefaultActivityIcon();
+         Bitmap b = Bitmap.createBitmap(Math.max(d.getIntrinsicWidth(), 1),
+@@ -211,7 +226,9 @@ public class IconCache {
+             }
+ 
+             // jbr [AC224]: Ten look: made round once, here; Holo as before
+-            entry.icon = JbrTen.on() ? JbrTen.appIcon(getFullResIcon(info), mContext)
++            final Drawable round = JbrTen.on() ? getRoundIcon(info.activityInfo) : null;   // jbr [AC226]
++            entry.icon = round != null ? JbrTen.ownRoundIcon(round, mContext)
++                    : JbrTen.on() ? JbrTen.appIcon(getFullResIcon(info), mContext)
+                     : Utilities.createIconBitmap(getFullResIcon(info), mContext);
+         }
+         return entry;
+diff --git a/src/com/android/launcher2/JbrTen.java b/src/com/android/launcher2/JbrTen.java
+index a43abbd..8e8c75b 100644
+--- a/src/com/android/launcher2/JbrTen.java
++++ b/src/com/android/launcher2/JbrTen.java
+@@ -1,6 +1,11 @@
+ package com.android.launcher2;
+ 
++import android.app.WallpaperColors;
++import android.app.WallpaperManager;
++import android.content.BroadcastReceiver;
+ import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
+ import android.content.res.JbrLook;
+ import android.content.res.JbrTenStyle;
+ import android.graphics.Bitmap;
+@@ -13,8 +18,11 @@ import android.graphics.RectF;
+ import android.graphics.Shader;
+ import android.graphics.drawable.AdaptiveIconDrawable;
+ import android.graphics.drawable.Drawable;
++import android.os.AsyncTask;
+ import android.provider.Settings;
++import android.util.Log;
+ import android.view.View;
++import android.view.ViewGroup;
+ import android.widget.ImageView;
+ 
+ import com.android.launcher.R;
+@@ -39,6 +47,59 @@ final class JbrTen {
+         return JbrLook.current() != JbrLook.HOLO;
+     }
+ 
++    private static boolean sDarkText;   // UI thread
++
++    static boolean darkText() {
++        return sDarkText;
++    }
++
++    /** jbr [AC226]: follow the wallpaper with the home screen's label colour. The caller unregisters the receiver. */
++    static BroadcastReceiver watchWallpaper(final Launcher l) {
++        final BroadcastReceiver receiver = new BroadcastReceiver() {
++            @Override
++            public void onReceive(Context context, Intent intent) {
++                readWallpaper(l);
++            }
++        };
++        l.registerReceiver(receiver, new IntentFilter(Intent.ACTION_WALLPAPER_CHANGED));
++        readWallpaper(l);
++        return receiver;
++    }
++
++    private static void readWallpaper(final Launcher l) {
++        new AsyncTask<Void, Void, Boolean>() {
++            @Override
++            protected Boolean doInBackground(Void... none) {
++                try {
++                    final WallpaperColors colors = WallpaperManager.getInstance(l)
++                            .getWallpaperColors(WallpaperManager.FLAG_SYSTEM);
++                    return colors != null && (colors.getColorHints() & WallpaperColors.HINT_SUPPORTS_DARK_TEXT) != 0;
++                } catch (RuntimeException e) {
++                    Log.w("JbrTen", "cannot read the wallpaper's colours", e);
++                } catch (OutOfMemoryError e) {
++                    Log.w("JbrTen", "wallpaper too large", e);
++                }
++                return false;
++            }
++
++            @Override
++            protected void onPostExecute(Boolean dark) {
++                if (dark == sDarkText) return;
++                sDarkText = dark;
++                labels(l.findViewById(R.id.workspace));
++            }
++        }.execute();
++    }
++
++    private static void labels(View v) {
++        if (v instanceof BubbleTextView) {
++            ((BubbleTextView) v).jbrWallpaperText();
++        } else if (v instanceof ViewGroup) {
++            final ViewGroup group = (ViewGroup) v;
++            for (int i = 0; i < group.getChildCount(); i++) labels(group.getChildAt(i));
++        }
++    }
++
+     static boolean light() {
+         return JbrLook.current() == JbrLook.TEN_LIGHT;
+     }
+@@ -71,6 +132,14 @@ final class JbrTen {
+         return out;
+     }
+ 
++    /** jbr [AC226]: a roundIcon is a circle already; only an adaptive one still needs the mask. */
++    static Bitmap ownRoundIcon(Drawable d, Context c) {
++        if (d instanceof AdaptiveIconDrawable) return appIcon(d, c);
++        final Bitmap out = Utilities.createIconBitmap(d, c);
++        remember(out);
++        return out;
++    }
++
+     private static void drawLayer(Drawable layer, Canvas canvas, int from, int to) {
+         if (layer == null) return;
+         layer.setBounds(from, from, to, to);
+diff --git a/src/com/android/launcher2/Launcher.java b/src/com/android/launcher2/Launcher.java
+index eecd770..8c3b95d 100644
+--- a/src/com/android/launcher2/Launcher.java
++++ b/src/com/android/launcher2/Launcher.java
+@@ -340,6 +340,8 @@ public final class Launcher extends Activity
+         return Log.isLoggable(propertyName, Log.VERBOSE);
+     }
+ 
++    private android.content.BroadcastReceiver mJbrWallpaper;   // jbr [AC226]: Ten only
++
+     @Override
+     protected void onCreate(Bundle savedInstanceState) {
+         if (DEBUG_STRICT_MODE) {
+@@ -460,6 +462,7 @@ public final class Launcher extends Activity
+             updateAppMarketIcon(sAppMarketIcon[coi]);
+         }
+         JbrTen.searchBar(this);   // jbr [AC224]: after the search app's own icons were applied
++        if (JbrTen.on()) mJbrWallpaper = JbrTen.watchWallpaper(this);   // jbr [AC226]
+         if (mSearchDropTargetBar != null) {
+             mSearchDropTargetBar.onSearchPackagesChanged(searchVisible, voiceVisible);
+         }
+@@ -1514,6 +1517,7 @@ public final class Launcher extends Activity
+     @Override
+     public void onDestroy() {
+         super.onDestroy();
++        if (mJbrWallpaper != null) unregisterReceiver(mJbrWallpaper);   // jbr [AC226]
+ 
+         // Remove all pending runnables
+         mHandler.removeMessages(ADVANCE_MSG);
+-- 
+2.56.1
+

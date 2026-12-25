@@ -1,0 +1,19 @@
+#!/bin/sh
+# Host GPU renderer for the QEMU harness (container gvm-glhost, port 127.0.0.1:22468). Start it BEFORE the VM, and
+# restart it when a VM was killed. Boot the VM with androidboot.jbr_gl=host.
+# usage: scripts/gvm-glhost [llvmpipe|zink DIR_WITH_libvulkan_vrooom.so_AND_icd.json | stop]
+R=$(cd "$(dirname "$0")/.." && pwd); N=gvm-glhost
+docker rm -f $N >/dev/null 2>&1; [ "$1" = stop ] && exit 0
+if ! docker image inspect gvm-glhost >/dev/null 2>&1; then   # bookworm: Mesa 22.3 still has OpenGL ES 1 (Debian trixie's 25.0 refused it)
+  printf 'FROM debian:bookworm-slim\nRUN apt-get update && apt-get install -y --no-install-recommends g++ libegl1 libgles1 libgles2 libegl-mesa0 libgl1-mesa-dri libegl-dev libgles-dev libx11-dev mesa-vulkan-drivers libvulkan1 libwayland-client0 libxcb-shm0\n' \
+    | docker build --platform linux/arm64 -t gvm-glhost - || exit 1
+fi
+V=; [ "$1" = zink ] && V="-v $2:/gvm/vr:ro"
+docker run -d --name $N --platform linux/arm64 -p 127.0.0.1:22468:22468 -e XDG_RUNTIME_DIR=/tmp \
+  -v "$R/scripts/gvm:/gvm:ro" $V -v "$R/aosp-art/sdk/emulator/opengl:/src/sdk/emulator/opengl:ro" \
+  -v "$R/aosp-art/system/core/include:/inc-core:ro" -v "$R/aosp-art/frameworks/native/include:/inc-native:ro" \
+  gvm-glhost sh -c "sh /gvm/build.sh && exec sh /gvm/run.sh 1024 768 $1" >/dev/null || exit 1
+until docker logs $N 2>&1 | grep -q 'jbr-glhost 1024x768'; do
+  docker ps -q -f name=$N | grep -q . || { docker logs $N; exit 1; }; sleep 2
+done
+docker logs $N 2>&1 | tail -1

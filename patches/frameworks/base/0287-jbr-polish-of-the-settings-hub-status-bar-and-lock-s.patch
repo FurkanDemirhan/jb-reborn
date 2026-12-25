@@ -1,0 +1,300 @@
+From 46b8eeb24e5f4eac4d1aa774906450c414ab05ab Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 17:08:03 +0300
+Subject: [PATCH] jbr: polish of the settings hub, status bar and lock screen
+ of Ten (AC229)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ib99a28ce1c6b72ba361bd177ca04b6010ac78443
+---
+ .../systemui/JbrLockNotifications.java        |  5 ++-
+ .../statusbar/phone/PhoneStatusBar.java       | 17 ++++++++
+ .../impl/keyguard/JbrTenUnlockRules.java      | 12 ++++++
+ .../impl/keyguard/JbrTenUnlockView.java       | 31 ++++++++-------
+ .../impl/keyguard/KeyguardSelectorView.java   | 27 ++++++++++++-
+ .../impl/keyguard/KeyguardStatusView.java     | 39 ++++++++++++++++++-
+ 6 files changed, 114 insertions(+), 17 deletions(-)
+
+diff --git a/packages/SystemUI/src/com/android/systemui/JbrLockNotifications.java b/packages/SystemUI/src/com/android/systemui/JbrLockNotifications.java
+index 71fc366b..4b52f4b9 100644
+--- a/packages/SystemUI/src/com/android/systemui/JbrLockNotifications.java
++++ b/packages/SystemUI/src/com/android/systemui/JbrLockNotifications.java
+@@ -163,7 +163,10 @@ public class JbrLockNotifications extends SystemUI {
+                         | (secure ? WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE : 0),
+                 PixelFormat.TRANSLUCENT);
+         lp.gravity = Gravity.TOP;
+-        lp.y = mContext.getResources().getDisplayMetrics().heightPixels * 45 / 100;   // under the clock
++        // jbr [AC229]: the Ten slide lock leaves the clock more room; the card ends above its small lock
++        final int percent = !secure && android.content.res.JbrTenStyle.on() && mContext.getResources()
++                .getConfiguration().orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT ? 48 : 45;
++        lp.y = mContext.getResources().getDisplayMetrics().heightPixels * percent / 100;   // under the clock
+         lp.setTitle("JbrLockNotifications");
+         ((WindowManager) mContext.getSystemService(Context.WINDOW_SERVICE)).addView(card, lp);
+         mCard = card;
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java
+index 13828780..2413cf2d 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java
+@@ -627,6 +627,10 @@ public class PhoneStatusBar extends BaseStatusBar {
+         filter.addAction(Intent.ACTION_SCREEN_OFF);
+         filter.addAction(Intent.ACTION_SCREEN_ON);
+         context.registerReceiver(mBroadcastReceiver, filter);
++        if (mJbrTen != null) {   // jbr [AC229]: "Edit tiles" in Settings; system senders only
++            context.registerReceiver(mJbrEditTiles, new IntentFilter("com.android.systemui.action.JBR_EDIT_TILES"),
++                    "android.permission.STATUS_BAR_SERVICE", null);
++        }
+ 
+         // listen for USER_SETUP_COMPLETE setting (per-user)
+         resetUserSetupObserver();
+@@ -873,6 +877,19 @@ public class PhoneStatusBar extends BaseStatusBar {
+     // jbr [compat API 21]: opt-in "quick settings from the shade": brightness slider + second pull down
+     private View mJbrBrightnessRow;
+     private JbrTenShade mJbrTen;   // jbr [AC223]
++
++    private final BroadcastReceiver mJbrEditTiles = new BroadcastReceiver() {   // jbr [AC229]
++        @Override
++        public void onReceive(Context context, Intent intent) {
++            if (jbrTenSheet() == null) return;
++            animateExpandSettingsPanel();
++            mHandler.postDelayed(new Runnable() {   // after the panel has its height
++                public void run() {
++                    if (mExpandedVisible && jbrTenSheet() != null) jbrTenSheet().edit();
++                }
++            }, 500);
++        }
++    };
+     private JbrTenBar mJbrTenBar;   // jbr [AC227]: null with Holo
+     private BrightnessController mJbrBrightness;
+ 
+diff --git a/policy/src/com/android/internal/policy/impl/keyguard/JbrTenUnlockRules.java b/policy/src/com/android/internal/policy/impl/keyguard/JbrTenUnlockRules.java
+index dff0e991..98a0d2ef 100644
+--- a/policy/src/com/android/internal/policy/impl/keyguard/JbrTenUnlockRules.java
++++ b/policy/src/com/android/internal/policy/impl/keyguard/JbrTenUnlockRules.java
+@@ -4,9 +4,21 @@ package com.android.internal.policy.impl.keyguard;
+ final class JbrTenUnlockRules {
+     static final int NOTHING = 0, UNLOCK = 1, PHONE = 2, CAMERA = 3, HINT = 4;
+ 
++    static final int HEIGHT_DP = 258;   // jbr [AC229]: lock, hint, corners and the message line
++
+     private JbrTenUnlockRules() {
+     }
+ 
++    /**
++     * jbr [AC229]: {top padding, clock text size} so that clock and date fit into the given height. All in px;
++     * rest is the height under the clock, ratio the clock's line height per text size.
++     */
++    static int[] fitClock(int height, int rest, float ratio, int wantedSize, int wantedTop) {
++        final int top = Math.max(0, Math.min(wantedTop, height - rest - (int) Math.ceil(wantedSize * ratio) - 2));
++        final int size = Math.max(1, Math.min(wantedSize, (int) ((height - top - rest - 2) / ratio)));
++        return new int[] {top, size};
++    }
++
+     /**
+      * Distances in dp, the touch point relative to the unlock area of the given size. A swipe up unlocks; a swipe
+      * from a bottom corner inwards opens that corner's shortcut; with the screen reader a double tap (a tap here) does
+diff --git a/policy/src/com/android/internal/policy/impl/keyguard/JbrTenUnlockView.java b/policy/src/com/android/internal/policy/impl/keyguard/JbrTenUnlockView.java
+index 35fcaf19..41e527c1 100644
+--- a/policy/src/com/android/internal/policy/impl/keyguard/JbrTenUnlockView.java
++++ b/policy/src/com/android/internal/policy/impl/keyguard/JbrTenUnlockView.java
+@@ -5,6 +5,7 @@ import android.content.Context;
+ import android.content.res.JbrTenStyle;
+ import android.graphics.Canvas;
+ import android.graphics.ColorFilter;
++import android.graphics.Matrix;
+ import android.graphics.Paint;
+ import android.graphics.Path;
+ import android.graphics.PixelFormat;
+@@ -219,6 +220,7 @@ class JbrTenUnlockView extends FrameLayout {
+         private final int mSize;
+         private final Paint mPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+         private final Path mPath = new Path();
++        private final Matrix mScale = new Matrix();
+         private final RectF mRect = new RectF();
+ 
+         Glyph(int kind, float dp) {
+@@ -228,28 +230,29 @@ class JbrTenUnlockView extends FrameLayout {
+ 
+         @Override
+         public void draw(Canvas canvas) {
++            // jbr [AC229]: all in pixels; hardware drawing would stretch small textures of a scaled canvas
++            final float k = getBounds().width() / 24f;
+             canvas.save();
+             canvas.translate(getBounds().left, getBounds().top);
+-            canvas.scale(getBounds().width() / 24f, getBounds().height() / 24f);
+             final Paint p = mPaint;
+-            p.setStrokeWidth(mKind == LOCK ? 2 : 1.2f);
++            p.setStrokeWidth((mKind == LOCK ? 2 : 1.33f) * k);
+             p.setStrokeCap(Paint.Cap.ROUND);
+             p.setStrokeJoin(Paint.Join.ROUND);
+             if (mKind != LOCK) {
+                 p.setStyle(Paint.Style.FILL);
+                 p.setColor(0x66000000);
+-                canvas.drawCircle(12, 12, 12, p);
++                canvas.drawCircle(12 * k, 12 * k, 12 * k, p);
+             }
+             p.setStyle(Paint.Style.STROKE);
+             p.setColor(0xffffffff);
+             if (mKind == LOCK) {
+-                mRect.set(5, 10, 19, 21);
+-                canvas.drawRoundRect(mRect, 2, 2, p);
+-                mRect.set(8, 3, 16, 11);
++                mRect.set(5 * k, 10 * k, 19 * k, 21 * k);
++                canvas.drawRoundRect(mRect, 2 * k, 2 * k, p);
++                mRect.set(8 * k, 3 * k, 16 * k, 11 * k);
+                 canvas.drawArc(mRect, 180, 180, false, p);
+-                canvas.drawLine(8, 7, 8, 10, p);
+-                canvas.drawLine(16, 7, 16, 10, p);
+-                canvas.drawPoint(12, 15.5f, p);
++                canvas.drawLine(8 * k, 7 * k, 8 * k, 10 * k, p);
++                canvas.drawLine(16 * k, 7 * k, 16 * k, 10 * k, p);
++                canvas.drawPoint(12 * k, 15.5f * k, p);
+             } else if (mKind == PHONE) {
+                 mPath.rewind();
+                 mPath.moveTo(8, 6);
+@@ -264,12 +267,14 @@ class JbrTenUnlockView extends FrameLayout {
+                 mPath.quadTo(7, 17, 6.5f, 8);
+                 mPath.quadTo(6.5f, 6, 8, 6);
+                 mPath.close();
++                mScale.setScale(k, k);
++                mPath.transform(mScale);
+                 canvas.drawPath(mPath, p);
+             } else {
+-                mRect.set(5.5f, 8.5f, 18.5f, 17.5f);
+-                canvas.drawRoundRect(mRect, 1.5f, 1.5f, p);
+-                canvas.drawLine(9.5f, 6.5f, 14.5f, 6.5f, p);
+-                canvas.drawCircle(12, 13, 2.5f, p);
++                mRect.set(5.5f * k, 8.5f * k, 18.5f * k, 17.5f * k);
++                canvas.drawRoundRect(mRect, 1.5f * k, 1.5f * k, p);
++                canvas.drawLine(9.5f * k, 6.5f * k, 14.5f * k, 6.5f * k, p);
++                canvas.drawCircle(12 * k, 13 * k, 2.5f * k, p);
+             }
+             canvas.restore();
+         }
+diff --git a/policy/src/com/android/internal/policy/impl/keyguard/KeyguardSelectorView.java b/policy/src/com/android/internal/policy/impl/keyguard/KeyguardSelectorView.java
+index 8328308d..a30d8bc9 100644
+--- a/policy/src/com/android/internal/policy/impl/keyguard/KeyguardSelectorView.java
++++ b/policy/src/com/android/internal/policy/impl/keyguard/KeyguardSelectorView.java
+@@ -181,7 +181,12 @@ public class KeyguardSelectorView extends LinearLayout implements KeyguardSecuri
+                     LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+             mJbrTen = view;
+             mGlowPadView.setVisibility(View.GONE);
+-            view.setCamera(!mCameraDisabled);
++            view.setCamera(!mJbrCameraOff);
++            // jbr [AC229]: the slide lock needs little height, clock and notification cards get the rest.
++            // Portrait without PIN, pattern or password only.
++            mJbrMaxHeight = !mLockPatternUtils.isSecure() && getResources().getConfiguration().orientation
++                    == android.content.res.Configuration.ORIENTATION_PORTRAIT
++                    ? android.content.res.JbrTenStyle.dp(mContext, JbrTenUnlockRules.HEIGHT_DP) : 0;
+         } catch (RuntimeException e) {
+             jbrRing(e);
+         }
+@@ -196,6 +201,7 @@ public class KeyguardSelectorView extends LinearLayout implements KeyguardSecuri
+             lp.gravity = android.view.Gravity.BOTTOM;
+             lp.bottomMargin = android.content.res.JbrTenStyle.dp(mContext, 56);
+             message.setLayoutParams(lp);
++            message.setClickable(false);   // jbr [AC229]: swipes start on this line too
+         }
+     }
+ 
+@@ -206,9 +212,23 @@ public class KeyguardSelectorView extends LinearLayout implements KeyguardSecuri
+             mJbrTen.setVisibility(View.GONE);
+             mJbrTen = null;
+         }
++        mJbrMaxHeight = 0;   // jbr [AC229]: the ring needs its full height
++        requestLayout();
+         mGlowPadView.setVisibility(View.VISIBLE);
+     }
+ 
++    private int mJbrMaxHeight;   // jbr [AC229]: 0 = the stock height
++    private boolean mJbrCameraOff;
++
++    @Override
++    protected void onMeasure(int widthSpec, int heightSpec) {
++        if (mJbrMaxHeight > 0) {
++            heightSpec = MeasureSpec.makeMeasureSpec(
++                    Math.min(MeasureSpec.getSize(heightSpec), mJbrMaxHeight), MeasureSpec.EXACTLY);
++        }
++        super.onMeasure(widthSpec, heightSpec);
++    }
++
+     private final JbrTenUnlockView.Actions mJbrActions = new JbrTenUnlockView.Actions() {
+         public void userActivity() {
+             mCallback.userActivity(0);
+@@ -275,6 +295,9 @@ public class KeyguardSelectorView extends LinearLayout implements KeyguardSecuri
+                 || !currentUserSetup;
+         mSearchDisabled = disabledBySimState || !searchActionAvailable || !searchTargetPresent
+                 || !currentUserSetup;
++        // jbr [AC229]: the Ten corner has no ring target to look for; every other reason stays, and lockdown
++        mJbrCameraOff = cameraDisabledByAdmin || disabledBySimState || !currentUserSetup
++                || monitor.jbrIsLockdown(currentUserHandle);
+         updateResources();
+     }
+ 
+@@ -304,7 +327,7 @@ public class KeyguardSelectorView extends LinearLayout implements KeyguardSecuri
+                 .ic_lockscreen_camera, !mCameraDisabled);
+         mGlowPadView.setEnableTarget(com.android.internal.R.drawable
+                 .ic_action_assist_generic, !mSearchDisabled);
+-        if (mJbrTen != null) mJbrTen.setCamera(!mCameraDisabled);   // jbr [AC227]
++        if (mJbrTen != null) mJbrTen.setCamera(!mJbrCameraOff);   // jbr [AC227] [AC229]
+     }
+ 
+     void doTransition(View view, float to) {
+diff --git a/policy/src/com/android/internal/policy/impl/keyguard/KeyguardStatusView.java b/policy/src/com/android/internal/policy/impl/keyguard/KeyguardStatusView.java
+index edb35db5..2a927356 100644
+--- a/policy/src/com/android/internal/policy/impl/keyguard/KeyguardStatusView.java
++++ b/policy/src/com/android/internal/policy/impl/keyguard/KeyguardStatusView.java
+@@ -117,13 +117,50 @@ public class KeyguardStatusView extends GridLayout {
+         final boolean small = android.provider.Settings.System.getIntForUser(mContext.getContentResolver(),
+                 "jbr_lock_clock_size", 0, android.os.UserHandle.USER_CURRENT) == 1;
+         final TextView time = (TextView) findViewById(R.id.clock_text);
+-        if (time != null) time.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, small ? 48 : 80);
++        if (time != null) {
++            time.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, small ? 48 : 80);
++            mJbrTime = time;   // jbr [AC229]
++            mJbrClockSize = (int) time.getTextSize();
++        }
+         mDateView.setTypeface(Typeface.SANS_SERIF, Typeface.NORMAL);
+         mDateView.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 16);
+         setPadding(getPaddingLeft(), android.content.res.JbrTenStyle.dp(mContext, 16), getPaddingRight(),
+                 getPaddingBottom());
+     }
+ 
++    // jbr [AC229]: above PIN, pattern and password the widget is low: clock and top space shrink, nothing is cut
++    private TextView mJbrTime;
++    private int mJbrClockSize;
++
++    @Override
++    protected void onMeasure(int widthSpec, int heightSpec) {
++        if (mJbrTime != null && MeasureSpec.getMode(heightSpec) != MeasureSpec.UNSPECIFIED
++                && MeasureSpec.getSize(heightSpec) > 0) {
++            try {
++                jbrFit(MeasureSpec.getSize(heightSpec));
++            } catch (RuntimeException e) {   // system_server
++                Slog.w(TAG, "Ten clock not fitted", e);
++                mJbrTime = null;
++            }
++        }
++        super.onMeasure(widthSpec, heightSpec);
++    }
++
++    private void jbrFit(int height) {
++        final View area = (View) mDateView.getParent().getParent();   // @layout/keyguard_status_area
++        area.measure(MeasureSpec.UNSPECIFIED, MeasureSpec.UNSPECIFIED);
++        final int rest = area.getMeasuredHeight()
++                + ((android.view.ViewGroup.MarginLayoutParams) area.getLayoutParams()).topMargin;
++        final android.graphics.Paint.FontMetricsInt font = mJbrTime.getPaint().getFontMetricsInt();
++        final int[] fit = JbrTenUnlockRules.fitClock(height - getPaddingBottom(), rest,
++                (font.descent - font.ascent) / mJbrTime.getTextSize(), mJbrClockSize,
++                android.content.res.JbrTenStyle.dp(mContext, 16));
++        if (getPaddingTop() != fit[0]) {
++            setPadding(getPaddingLeft(), fit[0], getPaddingRight(), getPaddingBottom());
++        }
++        mJbrTime.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, fit[1]);
++    }
++
+     protected void refresh() {
+         mClockView.updateTime();
+         refreshDate();
+-- 
+2.56.1
+

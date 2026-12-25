@@ -66,7 +66,10 @@ public class Probe {
             if (i < from) continue;
             String[] t = line.split("\t");
             emit("B\t" + i);
-            try { probe(i, t[0], t[1], t[2]); } catch (Throwable e) { emit("R\t" + i + "\t" + t[1] + "\tPROBE-ERROR " + e.getClass().getSimpleName()); }
+            java.util.Locale.setDefault(java.util.Locale.US);   // an earlier member may have changed it
+            try { probe(i, t[0], t[1], t[2]); }
+            catch (OutOfMemoryError e) { Runtime.getRuntime().halt(9); }   // the heap stays full: api-diff.py restarts at the next member
+            catch (Throwable e) { emit("R\t" + i + "\t" + t[1] + "\tPROBE-ERROR " + e.getClass().getSimpleName()); }
         }
         emit("END");
         System.exit(0);

@@ -1,0 +1,328 @@
+From 9eee4e8754e315d238b55594259a177f760d848c Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 16:11:02 +0300
+Subject: [PATCH] jbr: emulator OpenGL bridge usable from QEMU over TCP (GVM)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: If7e8bd727ee5bf079bbed6e8c57b090d304553e8
+---
+ .../host/libs/libOpenglRender/ColorBuffer.cpp | 90 +++++--------------
+ .../host/libs/libOpenglRender/ColorBuffer.h   |  1 +
+ .../host/libs/libOpenglRender/FBConfig.cpp    | 13 ++-
+ .../host/libs/libOpenglRender/FrameBuffer.cpp | 13 ++-
+ .../host/libs/libOpenglRender/FrameBuffer.h   |  1 +
+ .../libs/libOpenglRender/RenderControl.cpp    | 35 +++++++-
+ .../shared/OpenglCodecCommon/TcpStream.cpp    |  6 +-
+ .../shared/OpenglOsUtils/osDynLibrary.cpp     |  8 +-
+ 8 files changed, 93 insertions(+), 74 deletions(-)
+
+diff --git a/emulator/opengl/host/libs/libOpenglRender/ColorBuffer.cpp b/emulator/opengl/host/libs/libOpenglRender/ColorBuffer.cpp
+index 567a9f2..1f430cf 100644
+--- a/emulator/opengl/host/libs/libOpenglRender/ColorBuffer.cpp
++++ b/emulator/opengl/host/libs/libOpenglRender/ColorBuffer.cpp
+@@ -173,81 +173,37 @@ bool ColorBuffer::blitFromCurrentReadBuffer()
+         return false;
+     }
+ 
+-    //
+-    // Create a temporary texture inside the current context
+-    // from the blit_texture EGLImage and copy the pixels
+-    // from the current read buffer to that texture
+-    //
+-    GLuint tmpTex;
+-    GLint currTexBind;
++    // jbr: copy through client memory. The stock EGLImage round trip (temporary texture + quad) leaves the
++    // color buffer black on Mesa; llvmpipe works in client memory anyway, so this costs two copies.
++    // Rows are flipped: a color buffer keeps the top row first, glReadPixels returns the bottom row first.
++    unsigned int *img = new unsigned int[m_width * m_height * 2];
++    unsigned int *top = img + m_width * m_height;
+     if (tInfo->currContext->isGL2()) {
+-        s_gl2.glGetIntegerv(GL_TEXTURE_BINDING_2D, &currTexBind);
+-        s_gl2.glGenTextures(1,&tmpTex);
+-        s_gl2.glBindTexture(GL_TEXTURE_2D, tmpTex);
+-        s_gl2.glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, m_blitEGLImage);
+-        s_gl2.glCopyTexImage2D(GL_TEXTURE_2D, 0, m_internalFormat,
+-                               0, 0, m_width, m_height, 0);
++        s_gl2.glReadPixels(0, 0, m_width, m_height, GL_RGBA, GL_UNSIGNED_BYTE, img);
++    } else {
++        s_gl.glReadPixels(0, 0, m_width, m_height, GL_RGBA, GL_UNSIGNED_BYTE, img);
+     }
+-    else {
+-        s_gl.glGetIntegerv(GL_TEXTURE_BINDING_2D, &currTexBind);
+-        s_gl.glGenTextures(1,&tmpTex);
+-        s_gl.glBindTexture(GL_TEXTURE_2D, tmpTex);
+-        s_gl.glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, m_blitEGLImage);
+-        s_gl.glCopyTexImage2D(GL_TEXTURE_2D, 0, m_internalFormat,
+-                              0, 0, m_width, m_height, 0);
++    for (GLuint y = 0; y < m_height; y++) {
++        memcpy(top + y * m_width, img + (m_height - 1 - y) * m_width, m_width * 4);
+     }
+-
+-
+-    //
+-    // Now bind the frame buffer context and blit from
+-    // m_blitTex into m_tex
+-    //
+     FrameBuffer *fb = FrameBuffer::getFB();
+     if (fb->bind_locked()) {
+-
+-        //
+-        // bind FBO object which has this colorbuffer as render target
+-        //
+-        if (bind_fbo()) {
+-
+-            //
+-            // save current viewport and match it to the current
+-            // colorbuffer size
+-            //
+-            GLint vport[4];
+-            s_gl.glGetIntegerv(GL_VIEWPORT, vport);
+-            s_gl.glViewport(0, 0, m_width, m_height);
+-
+-            // render m_blitTex
+-            s_gl.glBindTexture(GL_TEXTURE_2D, m_blitTex);
+-            s_gl.glEnable(GL_TEXTURE_2D);
+-            s_gl.glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+-            drawTexQuad(!m_warYInvertBug);
+-
+-            // unbind the fbo
+-            s_gl.glBindFramebufferOES(GL_FRAMEBUFFER_OES, 0);
+-
+-            // restrore previous viewport
+-            s_gl.glViewport(vport[0], vport[1], vport[2], vport[3]);
++        GLint bound;
++        s_gl.glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
++        s_gl.glBindTexture(GL_TEXTURE_2D, m_tex);
++        if (m_internalFormat == GL_RGB) {
++            unsigned char *d = (unsigned char *)img;
++            for (unsigned int i = 0; i < m_width * m_height; i++) memcpy(d + i * 3, top + i, 3);
++            s_gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++            s_gl.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, m_width, m_height, GL_RGB, GL_UNSIGNED_BYTE, d);
++        } else {
++            s_gl.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, m_width, m_height, GL_RGBA, GL_UNSIGNED_BYTE, top);
+         }
+-
+-        // unbind from the FrameBuffer context
++        s_gl.glBindTexture(GL_TEXTURE_2D, bound);
++        s_gl.glFlush();
+         fb->unbind_locked();
+     }
+-
+-    //
+-    // delete the temporary texture and restore the texture binding
+-    // inside the current context
+-    //
+-    if (tInfo->currContext->isGL2()) {
+-        s_gl2.glDeleteTextures(1, &tmpTex);
+-        s_gl2.glBindTexture(GL_TEXTURE_2D, currTexBind);
+-    }
+-    else {
+-        s_gl.glDeleteTextures(1, &tmpTex);
+-        s_gl.glBindTexture(GL_TEXTURE_2D, currTexBind);
+-    }
+-
++    delete [] img;
+     return true;
+ }
+ 
+diff --git a/emulator/opengl/host/libs/libOpenglRender/ColorBuffer.h b/emulator/opengl/host/libs/libOpenglRender/ColorBuffer.h
+index d481891..4242124 100644
+--- a/emulator/opengl/host/libs/libOpenglRender/ColorBuffer.h
++++ b/emulator/opengl/host/libs/libOpenglRender/ColorBuffer.h
+@@ -38,6 +38,7 @@ public:
+     bool bindToRenderbuffer();
+     bool blitFromCurrentReadBuffer();
+     void readback(unsigned char* img);
++    bool hasSize(int w, int h) const { return (int)m_width == w && (int)m_height == h; }
+ 
+ private:
+     ColorBuffer();
+diff --git a/emulator/opengl/host/libs/libOpenglRender/FBConfig.cpp b/emulator/opengl/host/libs/libOpenglRender/FBConfig.cpp
+index 089f1da..0d3e86b 100644
+--- a/emulator/opengl/host/libs/libOpenglRender/FBConfig.cpp
++++ b/emulator/opengl/host/libs/libOpenglRender/FBConfig.cpp
+@@ -91,7 +91,8 @@ InitConfigStatus FBConfig::initConfigList(FrameBuffer *fb)
+     // configs we do not want to support.
+     //
+     int j = 0;
+-    s_fbConfigs = new FBConfig*[nConfigs];
++    s_fbConfigs = new FBConfig*[nConfigs + 1];
++    j = 1;  // jbr: the guest uses the index as EGLConfig and 0 reads as NULL (Flutter rejects it): slot 0 is a copy, never chosen
+     for (int i=0; i<nConfigs; i++) {
+ 
+         //
+@@ -112,10 +113,16 @@ InitConfigStatus FBConfig::initConfigList(FrameBuffer *fb)
+         s_egl.eglGetConfigAttrib(dpy, configs[i], EGL_BLUE_SIZE, &blueSize);
+         s_egl.eglGetConfigAttrib(dpy, configs[i], EGL_GREEN_SIZE, &greenSize);
+         if (redSize==0 || greenSize==0 || blueSize==0) continue;
++        // jbr: Mesa also lists 10-bit and float configs, which sort first and have no Android pixel format
++        EGLint alphaSize;
++        s_egl.eglGetConfigAttrib(dpy, configs[i], EGL_ALPHA_SIZE, &alphaSize);
++        if (!((redSize==8 && greenSize==8 && blueSize==8 && (alphaSize==0 || alphaSize==8)) ||
++              (redSize==5 && greenSize==6 && blueSize==5 && alphaSize==0))) continue;
+ 
+         s_fbConfigs[j++] = new FBConfig(dpy, configs[i]);
+     }
+-    s_numConfigs = j;
++    if (j > 1) s_fbConfigs[0] = new FBConfig(dpy, s_fbConfigs[1]->getEGLConfig());
++    s_numConfigs = j > 1 ? j : 0;
+ 
+     delete[] configs;
+ 
+@@ -215,7 +222,7 @@ int FBConfig::chooseConfig(FrameBuffer *fb, EGLint * attribs, uint32_t * configs
+         if ((configs != NULL) && (configs_size > 0) && (nVerifiedCfgs >= configs_size)) break; //We have enouhgt configs
+         int sCfgId;
+         s_egl.eglGetConfigAttrib(dpy, matchedConfigs[matchedIdx], EGL_CONFIG_ID, &sCfgId);
+-        for (int fbIdx=0; fbIdx<s_numConfigs; fbIdx++) {
++        for (int fbIdx=1; fbIdx<s_numConfigs; fbIdx++) {
+             int dCfgId = s_fbConfigs[fbIdx]->m_attribValues[4]; //CONFIG_ID
+             if (sCfgId == dCfgId) {
+                 //This config matches the requested attributes and filtered into fbConfigs, so we're happy with it
+diff --git a/emulator/opengl/host/libs/libOpenglRender/FrameBuffer.cpp b/emulator/opengl/host/libs/libOpenglRender/FrameBuffer.cpp
+index d41b9a5..42800df 100644
+--- a/emulator/opengl/host/libs/libOpenglRender/FrameBuffer.cpp
++++ b/emulator/opengl/host/libs/libOpenglRender/FrameBuffer.cpp
+@@ -178,7 +178,7 @@ bool FrameBuffer::initialize(int width, int height)
+         EGL_RED_SIZE, 1,
+         EGL_GREEN_SIZE, 1,
+         EGL_BLUE_SIZE, 1,
+-        EGL_SURFACE_TYPE, EGL_WINDOW_BIT | EGL_PBUFFER_BIT,
++        EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,  // jbr: headless (surfaceless) backend
+         EGL_NONE
+     };
+ #endif
+@@ -622,6 +622,17 @@ bool FrameBuffer::updateColorBuffer(HandleType p_colorbuffer,
+     return true;
+ }
+ 
++bool FrameBuffer::readColorBuffer(HandleType p_colorbuffer, int width, int height, void *pixels)
++{
++    android::Mutex::Autolock mutex(m_lock);
++    ColorBufferMap::iterator c( m_colorbuffers.find(p_colorbuffer) );
++    if (c == m_colorbuffers.end() || !(*c).second.cb->hasSize(width, height)) {
++        return false;
++    }
++    (*c).second.cb->readback((unsigned char *)pixels);
++    return true;
++}
++
+ bool FrameBuffer::bindColorBufferToTexture(HandleType p_colorbuffer)
+ {
+     android::Mutex::Autolock mutex(m_lock);
+diff --git a/emulator/opengl/host/libs/libOpenglRender/FrameBuffer.h b/emulator/opengl/host/libs/libOpenglRender/FrameBuffer.h
+index de0b71c..db95657 100644
+--- a/emulator/opengl/host/libs/libOpenglRender/FrameBuffer.h
++++ b/emulator/opengl/host/libs/libOpenglRender/FrameBuffer.h
+@@ -80,6 +80,7 @@ public:
+     bool  flushWindowSurfaceColorBuffer(HandleType p_surface);
+     bool  bindColorBufferToTexture(HandleType p_colorbuffer);
+     bool  bindColorBufferToRenderbuffer(HandleType p_colorbuffer);
++    bool readColorBuffer(HandleType p_colorbuffer, int width, int height, void *pixels);
+     bool updateColorBuffer(HandleType p_colorbuffer,
+                            int x, int y, int width, int height,
+                            GLenum format, GLenum type, void *pixels);
+diff --git a/emulator/opengl/host/libs/libOpenglRender/RenderControl.cpp b/emulator/opengl/host/libs/libOpenglRender/RenderControl.cpp
+index 6b8f8fd..d95ff0b 100644
+--- a/emulator/opengl/host/libs/libOpenglRender/RenderControl.cpp
++++ b/emulator/opengl/host/libs/libOpenglRender/RenderControl.cpp
+@@ -13,6 +13,7 @@
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
++#include <string>
+ #include "renderControl_dec.h"
+ #include "FrameBuffer.h"
+ #include "FBConfig.h"
+@@ -84,6 +85,23 @@ static EGLint rcGetGLString(EGLenum name, void* buffer, EGLint bufferSize)
+         return 0;
+     }
+ 
++    // jbr: the wire protocol carries core ES 1.1/2.0 only. Name no extension with entry points or vertex/pixel types of
++    // its own (VAO, mapbuffer, 3D textures ...): apps and our ES 3.0 layer would call what nobody transports.
++    std::string kept;
++    if (name == GL_EXTENSIONS) {
++        static const char *ok = " GL_OES_depth24 GL_OES_depth32 GL_OES_depth_texture GL_OES_element_index_uint GL_OES_fbo_render_mipmap"
++            " GL_OES_rgb8_rgba8 GL_OES_standard_derivatives GL_OES_stencil8 GL_OES_texture_npot GL_OES_packed_depth_stencil GL_OES_EGL_image"
++            " GL_OES_EGL_image_external GL_OES_compressed_ETC1_RGB8_texture GL_EXT_texture_format_BGRA8888 GL_EXT_read_format_bgra"
++            " GL_OES_framebuffer_object GL_OES_point_sprite GL_OES_point_size_array GL_OES_texture_cube_map GL_OES_blend_func_separate"
++            " GL_OES_blend_equation_separate GL_OES_blend_subtract GL_OES_texture_env_crossbar GL_OES_texture_mirrored_repeat"
++            " GL_OES_compressed_paletted_texture GL_OES_draw_texture GL_EXT_blend_minmax ";
++        const std::string all = std::string(str) + " ";
++        for (size_t a = 0, b; (b = all.find(' ', a)) != std::string::npos; a = b + 1) {
++            if (b > a && std::string(ok).find(" " + all.substr(a, b - a) + " ") != std::string::npos) kept += all.substr(a, b - a) + " ";
++        }
++        str = kept.c_str();
++    }
++
+     int len = strlen(str) + 1;
+     if (!buffer || len > bufferSize) {
+         return -len;
+@@ -313,7 +331,22 @@ static void rcReadColorBuffer(uint32_t colorBuffer,
+                               GLint width, GLint height,
+                               GLenum format, GLenum type, void* pixels)
+ {
+-   // XXX: TBD - should be implemented
++    // jbr: the guest gralloc reads the posted frame back to show it on its own framebuffer (full-size RGBA only)
++    FrameBuffer *fb = FrameBuffer::getFB();
++    if (getenv("JBR_GL_DEBUG")) printf("read cb %u %dx%d fmt %x type %x\n", colorBuffer, width, height, format, type);
++    if (fb && !x && !y && format == GL_RGBA && type == GL_UNSIGNED_BYTE) {
++        fb->readColorBuffer(colorBuffer, width, height, pixels);
++    } else if (fb && !x && !y && format == GL_RGB && type == GL_UNSIGNED_SHORT_5_6_5) {
++        // packed here: half the bytes on the wire, and the host is much faster at it than the emulated guest
++        uint32_t *rgba = new uint32_t[width * height];
++        if (fb->readColorBuffer(colorBuffer, width, height, rgba)) {
++            const uint8_t *s = (const uint8_t *)rgba;
++            uint16_t *d = (uint16_t *)pixels;
++            if (getenv("JBR_GL_DEBUG")) { unsigned long n = 0; for (int i = 0; i < width * height; i++) n += (rgba[i] & 0xffffff) != 0; printf("read cb ok, %lu non-black\n", n); }
++            for (int i = 0; i < width * height; i++, s += 4) d[i] = ((s[0] >> 3) << 11) | ((s[1] >> 2) << 5) | (s[2] >> 3);
++        }
++        delete [] rgba;
++    }
+ }
+ 
+ static int rcUpdateColorBuffer(uint32_t colorBuffer,
+diff --git a/emulator/opengl/shared/OpenglCodecCommon/TcpStream.cpp b/emulator/opengl/shared/OpenglCodecCommon/TcpStream.cpp
+index 8a6e56e..b321901 100644
+--- a/emulator/opengl/shared/OpenglCodecCommon/TcpStream.cpp
++++ b/emulator/opengl/shared/OpenglCodecCommon/TcpStream.cpp
+@@ -51,7 +51,9 @@ TcpStream::TcpStream(int sock, size_t bufSize) :
+ 
+ int TcpStream::listen(char addrstr[MAX_ADDRSTR_LEN])
+ {
+-    m_sock = socket_loopback_server(0, SOCK_STREAM);
++    // jbr: fixed port on all container interfaces (docker publishes it to 127.0.0.1 only)
++    const char *jbrPort = getenv("JBR_GL_PORT");
++    m_sock = socket_inaddr_any_server(jbrPort ? atoi(jbrPort) : 22468, SOCK_STREAM);
+     if (!valid())
+         return int(ERR_INVALID_SOCKET);
+ 
+@@ -102,5 +104,7 @@ int TcpStream::connect(const char* hostname, unsigned short port)
+ {
+     m_sock = socket_network_client(hostname, port, SOCK_STREAM);
+     if (!valid()) return -1;
++    int one = 1;  // jbr: request/response traffic stalls behind Nagle + delayed ACK
++    setsockopt(m_sock, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
+     return 0;
+ }
+diff --git a/emulator/opengl/shared/OpenglOsUtils/osDynLibrary.cpp b/emulator/opengl/shared/OpenglOsUtils/osDynLibrary.cpp
+index e8e6ab7..de361d3 100644
+--- a/emulator/opengl/shared/OpenglOsUtils/osDynLibrary.cpp
++++ b/emulator/opengl/shared/OpenglOsUtils/osDynLibrary.cpp
+@@ -72,7 +72,13 @@ dynFuncPtr dynLibrary::findSymbol(const char *p_symName)
+ #ifdef _WIN32
+     return (dynFuncPtr) GetProcAddress(m_lib, p_symName);
+ #else // !WIN32
+-    return (dynFuncPtr) dlsym(m_lib, p_symName);
++    dynFuncPtr f = (dynFuncPtr) dlsym(m_lib, p_symName);
++    if (!f) {  // jbr: with libglvnd the OES extension entry points are only reachable through eglGetProcAddress
++        typedef void *(*GetProc)(const char *);
++        static GetProc get = (GetProc) dlsym(dlopen("libEGL.so.1", RTLD_NOW), "eglGetProcAddress");
++        if (get) f = (dynFuncPtr) get(p_symName);
++    }
++    return f;
+ #endif
+ }
+ 
+-- 
+2.56.1
+

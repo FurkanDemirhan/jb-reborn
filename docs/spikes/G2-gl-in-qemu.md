@@ -32,9 +32,11 @@ guest app / SurfaceFlinger -> libEGL -> `libEGL_emulation`, `libGLESv*_emulation
 3. `glGetString(GL_SHADING_LANGUAGE_VERSION)` returned NULL (Skia).
 4. `rcReadColorBuffer` was an empty stub on the host; its encoder also sent the 3 MB output size as junk.
 5. No `TCP_NODELAY` on the client socket: window test 0.6 fps before, 12.9 after (with fix 4).
-6. Mesa: the EGLImage blit (window surface -> color buffer) leaves black frames; replaced by a read-back copy.
-7. libglvnd hides OES entry points from `dlsym` (host crash); Mesa 10-bit/float configs have no Android pixel format.
-8. Debian trixie (Mesa 25.0) fails to create ES 1 contexts; bookworm (22.3) works. SurfaceFlinger needs ES 1.
+6. emugen reads `GLsizeiptr`/`GLintptr` (32 bits on the wire) as 64 bits on a 64-bit host: every VBO call failed.
+   This is why Flutter first drew only its background (fixed in `scripts/gvm/build.sh`).
+7. Mesa: the EGLImage blit (window surface -> color buffer) leaves black frames; replaced by a read-back copy.
+8. libglvnd hides OES entry points from `dlsym` (host crash); Mesa 10-bit/float configs have no Android pixel format.
+9. Debian trixie (Mesa 25.0) fails to create ES 1 contexts; bookworm (22.3) works. SurfaceFlinger needs ES 1.
 
 ## VROOOM + Zink
 
@@ -51,8 +53,37 @@ Keep llvmpipe. Zink adds nothing while the host has no GPU.
 
 ## Measured through the bridge (llvmpipe)
 
-RESULTS
+| Test (guest, `scripts/gvm/gltest.cpp`) | Result |
+|---|---|
+| ES 2 pbuffer, client arrays + VBO/index buffer, `glReadPixels` | pass, 390-600 fps |
+| Window through SurfaceFlinger, on host GL | pass, 10-14 fps (limit: read-back + TCP) |
+| ES 3.0 layer (G1), `#version 300 es` shaders | pass, 317 fps |
+| Option off (`androidboot.jbr_gl` absent/other) | boots with the software renderer as before |
+
+| Corpus app | Result in host mode |
+|---|---|
+| com.vitabytes.meteoweathergr (Flutter) | draws its full UI |
+| info.tangential.cone (Flutter) | draws (app bar; empty list) |
+| fm.helio (JUCE) | draws the sequencer |
+| org.mattvchandler.a2050 | draws, playable screen |
+| org.xolatgames.dima.defense, io.github.necrashter.natural_revenge (libGDX) | get an ES 2.0 context, then die on `MediaPlayer.prepare` (no audio in QEMU); drawing not seen |
+| cube.run (libGDX) | app's own "libGDX requires API level 19" gate, not GL |
+| ch.abertschi.waterme.water_me (Flutter) | Dart "no camera" error, then SIGSEGV in the raster thread; cause not found |
 
 ## Open
 
-OPEN
+- `screendump` of the QEMU window stays black in host mode although SurfaceFlinger's picture is right (`screencap` shows it);
+  the framebuffer mirror needs debugging. `corpus-run.py` judges screenshots by `screendump`, so fix this or use `screencap` first.
+- No full corpus run: apps that pass today on the software renderer may behave differently in host mode. Run both modes and compare.
+- water_me crash; libGDX drawing unproven; rotation, video and multi-window not tried.
+- Parallel shards: one renderer serves all VMs on one port, never tried with more than one VM; all shards share the display size 1024x768.
+- Image sources built by hand (arm gcc 4.6, `srv/guest.sh` in artifacts/scratch/gvm), not yet by the AOSP build.
+
+## Start (after the patch is merged and the qemu_arm image is built)
+
+```sh
+scripts/gvm-glhost                       # container, listens on 127.0.0.1:22468
+QEMU_APPEND=androidboot.jbr_gl=host QEMU_IMAGES=$PWD/artifacts/qemu_art scripts/qemu-run headless
+# guest, for ES 3 apps as on the phone:  setprop persist.sys.jbr.gles3 1; setprop persist.sys.jbr.gles3.apps0 <pkg,...>
+scripts/gvm-glhost stop
+```

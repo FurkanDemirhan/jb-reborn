@@ -39,3 +39,9 @@ PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.bluetooth_le.xml:system/etc/permissions/android.hardware.bluetooth_le.xml
 PRODUCT_PACKAGES += libbt-vendor JbrBleTest
 endif
+
+# jbr [GVM]: optional host GPU rendering for the harness (off unless androidboot.jbr_gl=host)
+PRODUCT_COPY_FILES += \
+    device/jbr/qemu_arm/init.jbrgl.host.rc:root/init.jbrgl.host.rc \
+    device/jbr/qemu_arm/egl.cfg.host:root/egl.cfg.host
+PRODUCT_PACKAGES += libEGL_emulation libGLESv1_CM_emulation libGLESv2_emulation gralloc.hostgl

@@ -1,6 +1,165 @@
+From 8a73d1319b8ee173cb612ca33fc3f71157c942ed Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 16:22:08 +0300
+Subject: [PATCH 15/15] ion: lend most of the 80 MB carveout to apps through
+ CMA
+
+The camera and video heap reserved 80 MB all the time. Now 24 MB stay fixed and 56 MB are a CMA area: apps use the
+pages until the camera, a video or the JPEG encoder needs a large buffer. MemTotal grows from 851 to 907 MB.
+
+CONFIG_ION_CARVEOUT_CMA=y (default) and CONFIG_ION_CARVEOUT_FIXED_MB=24; command line: ioncma=0 or ioncma_fixed=80M.
+Tested on a GT-I8200Q: 1,200 of 1,200 large allocations with full memory (at most 339 ms), photos, suspend and resume.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ arch/arm/mach-mmp/pxa988.c          |   5 +-
+ arch/arm/mm/dma-mapping.c           |   8 +-
+ drivers/base/dma-contiguous.c       |  34 +++-
+ drivers/gpu/ion/Kconfig             |  15 ++
+ drivers/gpu/ion/ion_carveout_heap.c | 246 ++++++++++++++++++++++++++++
+ include/linux/dma-contiguous.h      |   3 +
+ include/linux/ion.h                 |   5 +
+ mm/compaction.c                     |   7 +
+ mm/ksm.c                            |   6 +
+ mm/page_alloc.c                     |  13 ++
+ 10 files changed, 331 insertions(+), 11 deletions(-)
+
+diff --git a/arch/arm/mach-mmp/pxa988.c b/arch/arm/mach-mmp/pxa988.c
+index fabcf310..8cd9e2f4 100644
+--- a/arch/arm/mach-mmp/pxa988.c
++++ b/arch/arm/mach-mmp/pxa988.c
+@@ -715,8 +715,9 @@ static void __init pxa988_reserve_pmmem(void)
+ #ifdef CONFIG_ION
+ static void __init pxa988_reserve_ion(void)
+ {
+-	BUG_ON(memblock_reserve(ion_data.heaps[0].base,
+-		ion_data.heaps[0].size));
++	/* jbr [AC219] */
++	ion_carveout_reserve(&device_ion.dev, ion_data.heaps[0].base,
++		ion_data.heaps[0].size);
+ 
+ 	pr_info("ION carveout memory: 0x%08x@0x%08x\n",
+ 		(u32)ion_data.heaps[0].size, (u32)ion_data.heaps[0].base);
+diff --git a/arch/arm/mm/dma-mapping.c b/arch/arm/mm/dma-mapping.c
+index 3df2ea15..7e0aedeb 100644
+--- a/arch/arm/mm/dma-mapping.c
++++ b/arch/arm/mm/dma-mapping.c
+@@ -164,7 +164,7 @@ static int __init consistent_init(void)
+ 	unsigned long base = consistent_base;
+ 	unsigned long num_ptes = (CONSISTENT_END - base) >> PMD_SHIFT;
+ 
+-	if (cma_available)
++	if (cma_dma_default)	/* jbr [AC219] */
+ 		return 0;
+ 
+ 	consistent_pte = kmalloc(num_ptes * sizeof(pte_t), GFP_KERNEL);
+@@ -239,7 +239,7 @@ static int __init coherent_init(void)
+ 	struct page *page;
+ 	void *ptr;
+ 
+-	if (cma_available)
++	if (cma_dma_default)
+ 		ptr = __alloc_from_contiguous(NULL, size, prot, &page);
+ 	else
+ 		ptr = __alloc_remap_buffer(NULL, size, GFP_KERNEL | GFP_DMA,
+@@ -596,7 +596,7 @@ static void *__dma_alloc(struct device *dev, size_t size, dma_addr_t *handle,
+ 		addr = __alloc_simple_buffer(dev, size, gfp, &page);
+ 	else if (!(gfp & __GFP_WAIT))
+ 		addr = __alloc_from_pool(dev, size, &page, caller);
+-	else if (!cma_available)
++	else if (!cma_dma_default)
+ 		addr = __alloc_remap_buffer(dev, size, gfp, prot, &page,
+ 			caller);
+ 	else
+@@ -687,7 +687,7 @@ void dma_free_coherent(struct device *dev, size_t size, void *cpu_addr, dma_addr
+ 		__dma_free_buffer(page, size);
+ 	} else if (__free_from_pool(cpu_addr, size)) {
+ 			return;
+-	} else if (!cma_available) {
++	} else if (!cma_dma_default) {
+ 		__dma_free_remap(cpu_addr, size);
+ 		__dma_free_buffer(page, size);
+ 	} else {
+diff --git a/drivers/base/dma-contiguous.c b/drivers/base/dma-contiguous.c
+index 42d38af9..96801f81 100644
+--- a/drivers/base/dma-contiguous.c
++++ b/drivers/base/dma-contiguous.c
+@@ -45,6 +45,8 @@ struct cma {
+ struct cma *dma_contiguous_default_area;
+ 
+ int cma_available;
++int cma_dma_default;		/* jbr [AC219] */
++static struct cma *cma_private;	/* jbr [AC219]: for /proc/cmainfo without a default area */
+ 
+ #ifdef CONFIG_CMA_SIZE_MBYTES
+ #define CMA_SIZE_MBYTES CONFIG_CMA_SIZE_MBYTES
+@@ -213,6 +215,11 @@ static int cma_info_show(struct seq_file *s, void *unused)
+ 	int i, total = 0, order, order_max = 0;
+ 	struct page *pg;
+ 
++	if (!cma)
++		cma = cma_private;
++	if (!cma)
++		return 0;
++
+ 	seq_printf(s, "CMA Region: pfn(%lx:%lx) phy(%08x:%08x)\n",
+ 		cma->base_pfn, cma->base_pfn + cma->count - 1,
+ 		__pfn_to_phys(cma->base_pfn),
+@@ -310,8 +317,19 @@ static int __init cma_init_reserved_areas(void)
+ 		struct cma *cma;
+ 		cma = cma_create_area(PFN_DOWN(r->start),
+ 				      r->size >> PAGE_SHIFT);
+-		if (!IS_ERR(cma))
+-			dev_set_cma_area(r->dev, cma);
++		if (IS_ERR(cma)) {
++			pr_err("area at %08lx not activated (%ld)\n",
++			       (unsigned long)r->start, PTR_ERR(cma));
++		} else if (r->dev) {
++			/*
++			 * jbr [AC219]: not dev_set_cma_area(), which would also
++			 * make the first private area the default one
++			 */
++			r->dev->cma_area = cma;
++			cma_private = cma;
++		} else {
++			dev_set_cma_area(NULL, cma);
++		}
+ 	}
+ 
+ 	proc_create("cmainfo", S_IRUGO, NULL, &cma_info_fops);
+@@ -396,6 +414,8 @@ int __init dma_declare_contiguous(struct device *dev, unsigned long size,
+ 	dma_contiguous_early_fixup(base, size);
+ 
+ 	cma_available = 1;
++	if (!dev)
++		cma_dma_default = 1;
+ 	return 0;
+ err:
+ 	pr_err("CMA: failed to reserve %ld MiB\n", size / SZ_1M);
+@@ -487,11 +507,15 @@ struct page *dma_alloc_from_contiguous(struct device *dev, int count,
+ 		pr_debug("%s(): memory range at %p (%lx, %lx) is busy,"\
+ 			" retrying\n", __func__, pfn_to_page(pfn),
+ 			pfn, pfn + count);
+-		/* try again with a bit different memory target */
+-		start = pageno + mask + 1;
++		/*
++		 * jbr [AC219]: go on at the next isolation block; one-page
++		 * steps take seconds when one page of the range is pinned
++		 */
++		start = ALIGN(pageno + 1, pageblock_nr_pages);
+ 	}
+ 
+-	if (!page)
++	/* jbr [AC219]: an owner of a private area logs its failures itself */
++	if (!page && !(dev && dev->cma_area))
+ 		cma_bitmap_show(dev);
+ 
+ 	mutex_unlock(&cma_mutex);
+diff --git a/drivers/gpu/ion/Kconfig b/drivers/gpu/ion/Kconfig
+index d20f125a..ac08c3f0 100644
 --- a/drivers/gpu/ion/Kconfig
 +++ b/drivers/gpu/ion/Kconfig
-@@ -17,3 +17,18 @@
+@@ -17,3 +17,18 @@ config ION_PXA
         default y
         help
           Choose this option to enable ION on PXA.
@@ -19,6 +178,8 @@
 +	int "MiB of the carveout that stay reserved"
 +	depends on ION_CARVEOUT_CMA
 +	default 24
+diff --git a/drivers/gpu/ion/ion_carveout_heap.c b/drivers/gpu/ion/ion_carveout_heap.c
+index 45e02d00..f8adc571 100644
 --- a/drivers/gpu/ion/ion_carveout_heap.c
 +++ b/drivers/gpu/ion/ion_carveout_heap.c
 @@ -25,8 +25,16 @@
@@ -38,7 +199,7 @@
  #include <asm/mach/map.h>
  
  #define ION_FLAG_CMA	(1 << 16)
-@@ -35,7 +43,188 @@
+@@ -35,8 +43,189 @@ struct ion_carveout_heap {
  	struct ion_heap heap;
  	struct gen_pool *pool;
  	ion_phys_addr_t base;
@@ -46,8 +207,8 @@
 +	struct device *cma_dev;
 +	unsigned long cma_pages;
 +	atomic_long_t cma_used;
-+};
-+
+ };
+ 
 +#ifdef CONFIG_ION_CARVEOUT_CMA
 +/*
 + * jbr [AC219]: the carveout is [fixed pool][CMA area]. The pool is used first,
@@ -192,7 +353,7 @@
 +	struct device *dev;
 +	struct page *page;
 +	int count;
- };
++};
 +
 +static void ion_cma_late_free(struct work_struct *work)
 +{
@@ -224,10 +385,11 @@
 +	schedule_delayed_work(&l->work, msecs_to_jiffies(500));
 +}
 +#endif
- 
++
  ion_phys_addr_t ion_carveout_allocate(struct ion_heap *heap,
  				      unsigned long size,
-@@ -78,6 +267,29 @@
+ 				      unsigned long align)
+@@ -78,6 +267,29 @@ static int ion_carveout_heap_allocate(struct ion_heap *heap,
  	struct page *page;
  	unsigned int alignfix = get_order(size);
  
@@ -257,11 +419,10 @@
  	buffer->priv_phys = ion_carveout_allocate(heap, size, align);
  	if (buffer->priv_phys != ION_CARVEOUT_ALLOCATE_FAIL) {
  		buffer->flags &= ~ION_FLAG_CMA;
-@@ -102,6 +314,17 @@
- static void ion_carveout_heap_free(struct ion_buffer *buffer)
+@@ -103,6 +315,17 @@ static void ion_carveout_heap_free(struct ion_buffer *buffer)
  {
  	struct ion_heap *heap = buffer->heap;
-+
+ 
 +#ifdef CONFIG_ION_CARVEOUT_CMA
 +	struct ion_carveout_heap *h =
 +		container_of(heap, struct ion_carveout_heap, heap);
@@ -272,10 +433,11 @@
 +		return;
 +	}
 +#endif
- 
++
  	if (buffer->flags & ION_FLAG_CMA)
  		dma_release_from_contiguous(NULL,
-@@ -221,6 +444,12 @@
+ 			phys_to_page(buffer->priv_phys),
+@@ -221,6 +444,12 @@ static int ion_carveout_heap_debug_show(struct ion_heap *heap,
  	struct ion_carveout_heap *carveout_heap =
  		container_of(heap, struct ion_carveout_heap, heap);
  
@@ -288,7 +450,7 @@
  	seq_printf(s, "\ncarveout heap free list, avail: %u\n",
  		gen_pool_avail(carveout_heap->pool));
  
-@@ -245,6 +474,23 @@
+@@ -245,6 +474,23 @@ struct ion_heap *ion_carveout_heap_create(struct ion_platform_heap *heap_data)
  		return ERR_PTR(-ENOMEM);
  	}
  	carveout_heap->base = heap_data->base;
@@ -312,9 +474,32 @@
  	gen_pool_add(carveout_heap->pool, carveout_heap->base, heap_data->size,
  		     -1);
  	carveout_heap->heap.ops = &carveout_heap_ops;
+diff --git a/include/linux/dma-contiguous.h b/include/linux/dma-contiguous.h
+index 70796ea2..855fb3d3 100644
+--- a/include/linux/dma-contiguous.h
++++ b/include/linux/dma-contiguous.h
+@@ -67,6 +67,8 @@ struct device;
+ 
+ extern struct cma *dma_contiguous_default_area;
+ extern int cma_available;
++/* jbr [AC219]: set only by a default area; dma_alloc_coherent looks at this */
++extern int cma_dma_default;
+ 
+ void dma_contiguous_reserve(phys_addr_t addr_limit);
+ int dma_declare_contiguous(struct device *dev, unsigned long size,
+@@ -83,6 +85,7 @@ bool dma_release_from_contiguous(struct device *dev, struct page *pages,
+ 
+ static inline void dma_contiguous_reserve(phys_addr_t limit) { }
+ #define cma_available (0)
++#define cma_dma_default (0)
+ 
+ static inline
+ int dma_declare_contiguous(struct device *dev, unsigned long size,
+diff --git a/include/linux/ion.h b/include/linux/ion.h
+index a0fd39b6..ffe22009 100644
 --- a/include/linux/ion.h
 +++ b/include/linux/ion.h
-@@ -111,6 +111,11 @@
+@@ -111,6 +111,11 @@ struct ion_platform_data {
   */
  void ion_reserve(struct ion_platform_data *data);
  
@@ -326,153 +511,46 @@
  /**
   * ion_client_create() -  allocate a client and returns it
   * @dev:	the global ion device
---- a/include/linux/dma-contiguous.h
-+++ b/include/linux/dma-contiguous.h
-@@ -67,6 +67,8 @@
+diff --git a/mm/compaction.c b/mm/compaction.c
+index 89bc66aa..f46d3b35 100644
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -372,6 +372,13 @@ static bool suitable_migration_target(struct page *page)
+ 	if (migratetype == MIGRATE_ISOLATE || migratetype == MIGRATE_RESERVE)
+ 		return false;
  
- extern struct cma *dma_contiguous_default_area;
- extern int cma_available;
-+/* jbr [AC219]: set only by a default area; dma_alloc_coherent looks at this */
-+extern int cma_dma_default;
- 
- void dma_contiguous_reserve(phys_addr_t addr_limit);
- int dma_declare_contiguous(struct device *dev, unsigned long size,
-@@ -83,6 +85,7 @@
- 
- static inline void dma_contiguous_reserve(phys_addr_t limit) { }
- #define cma_available (0)
-+#define cma_dma_default (0)
- 
- static inline
- int dma_declare_contiguous(struct device *dev, unsigned long size,
---- a/arch/arm/mach-mmp/pxa988.c
-+++ b/arch/arm/mach-mmp/pxa988.c
-@@ -715,8 +715,9 @@
- #ifdef CONFIG_ION
- static void __init pxa988_reserve_ion(void)
- {
--	BUG_ON(memblock_reserve(ion_data.heaps[0].base,
--		ion_data.heaps[0].size));
-+	/* jbr [AC219] */
-+	ion_carveout_reserve(&device_ion.dev, ion_data.heaps[0].base,
-+		ion_data.heaps[0].size);
- 
- 	pr_info("ION carveout memory: 0x%08x@0x%08x\n",
- 		(u32)ion_data.heaps[0].size, (u32)ion_data.heaps[0].base);
---- a/arch/arm/mm/dma-mapping.c
-+++ b/arch/arm/mm/dma-mapping.c
-@@ -164,7 +164,7 @@
- 	unsigned long base = consistent_base;
- 	unsigned long num_ptes = (CONSISTENT_END - base) >> PMD_SHIFT;
- 
--	if (cma_available)
-+	if (cma_dma_default)	/* jbr [AC219] */
- 		return 0;
- 
- 	consistent_pte = kmalloc(num_ptes * sizeof(pte_t), GFP_KERNEL);
-@@ -239,7 +239,7 @@
- 	struct page *page;
- 	void *ptr;
- 
--	if (cma_available)
-+	if (cma_dma_default)
- 		ptr = __alloc_from_contiguous(NULL, size, prot, &page);
- 	else
- 		ptr = __alloc_remap_buffer(NULL, size, GFP_KERNEL | GFP_DMA,
-@@ -596,7 +596,7 @@
- 		addr = __alloc_simple_buffer(dev, size, gfp, &page);
- 	else if (!(gfp & __GFP_WAIT))
- 		addr = __alloc_from_pool(dev, size, &page, caller);
--	else if (!cma_available)
-+	else if (!cma_dma_default)
- 		addr = __alloc_remap_buffer(dev, size, gfp, prot, &page,
- 			caller);
- 	else
-@@ -687,7 +687,7 @@
- 		__dma_free_buffer(page, size);
- 	} else if (__free_from_pool(cpu_addr, size)) {
- 			return;
--	} else if (!cma_available) {
-+	} else if (!cma_dma_default) {
- 		__dma_free_remap(cpu_addr, size);
- 		__dma_free_buffer(page, size);
- 	} else {
---- a/drivers/base/dma-contiguous.c
-+++ b/drivers/base/dma-contiguous.c
-@@ -45,6 +45,8 @@
- struct cma *dma_contiguous_default_area;
- 
- int cma_available;
-+int cma_dma_default;		/* jbr [AC219] */
-+static struct cma *cma_private;	/* jbr [AC219]: for /proc/cmainfo without a default area */
- 
- #ifdef CONFIG_CMA_SIZE_MBYTES
- #define CMA_SIZE_MBYTES CONFIG_CMA_SIZE_MBYTES
-@@ -212,6 +214,11 @@
- 	int nr_per_order[32];
- 	int i, total = 0, order, order_max = 0;
- 	struct page *pg;
++	/*
++	 * jbr [AC219]: compaction moves any page; file pages with buffers
++	 * would end up in CMA, which only anonymous memory may use here
++	 */
++	if (is_migrate_cma(migratetype))
++		return false;
 +
-+	if (!cma)
-+		cma = cma_private;
-+	if (!cma)
-+		return 0;
+ 	/* If the page is a large free page, then allow migration */
+ 	if (PageBuddy(page) && page_order(page) >= pageblock_order)
+ 		return true;
+diff --git a/mm/ksm.c b/mm/ksm.c
+index 7e44f232..b942d9fe 100644
+--- a/mm/ksm.c
++++ b/mm/ksm.c
+@@ -870,6 +870,12 @@ static int try_to_merge_one_page(struct vm_area_struct *vma,
+ 	BUG_ON(PageTransCompound(page));
+ 	if (!PageAnon(page))
+ 		goto out;
++	/*
++	 * jbr [AC219]: 3.4 cannot migrate KSM pages, so a page in a CMA area
++	 * never becomes one (it may still be merged into one, and freed)
++	 */
++	if (!kpage && is_migrate_cma(get_pageblock_migratetype(page)))
++		goto out;
  
- 	seq_printf(s, "CMA Region: pfn(%lx:%lx) phy(%08x:%08x)\n",
- 		cma->base_pfn, cma->base_pfn + cma->count - 1,
-@@ -310,8 +317,19 @@
- 		struct cma *cma;
- 		cma = cma_create_area(PFN_DOWN(r->start),
- 				      r->size >> PAGE_SHIFT);
--		if (!IS_ERR(cma))
--			dev_set_cma_area(r->dev, cma);
-+		if (IS_ERR(cma)) {
-+			pr_err("area at %08lx not activated (%ld)\n",
-+			       (unsigned long)r->start, PTR_ERR(cma));
-+		} else if (r->dev) {
-+			/*
-+			 * jbr [AC219]: not dev_set_cma_area(), which would also
-+			 * make the first private area the default one
-+			 */
-+			r->dev->cma_area = cma;
-+			cma_private = cma;
-+		} else {
-+			dev_set_cma_area(NULL, cma);
-+		}
- 	}
- 
- 	proc_create("cmainfo", S_IRUGO, NULL, &cma_info_fops);
-@@ -396,6 +414,8 @@
- 	dma_contiguous_early_fixup(base, size);
- 
- 	cma_available = 1;
-+	if (!dev)
-+		cma_dma_default = 1;
- 	return 0;
- err:
- 	pr_err("CMA: failed to reserve %ld MiB\n", size / SZ_1M);
-@@ -487,11 +507,15 @@
- 		pr_debug("%s(): memory range at %p (%lx, %lx) is busy,"\
- 			" retrying\n", __func__, pfn_to_page(pfn),
- 			pfn, pfn + count);
--		/* try again with a bit different memory target */
--		start = pageno + mask + 1;
-+		/*
-+		 * jbr [AC219]: go on at the next isolation block; one-page
-+		 * steps take seconds when one page of the range is pinned
-+		 */
-+		start = ALIGN(pageno + 1, pageblock_nr_pages);
- 	}
- 
--	if (!page)
-+	/* jbr [AC219]: an owner of a private area logs its failures itself */
-+	if (!page && !(dev && dev->cma_area))
- 		cma_bitmap_show(dev);
- 
- 	mutex_unlock(&cma_mutex);
+ 	/*
+ 	 * We need the page lock to read a stable PageSwapCache in
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index 7667dea0..4c76c18f 100644
 --- a/mm/page_alloc.c
 +++ b/mm/page_alloc.c
-@@ -700,6 +700,19 @@
+@@ -700,6 +700,19 @@ static void free_pcppages_bulk(struct zone *zone, int count,
  			/* must delete as __free_one_page list manipulates */
  			list_del(&page->lru);
  			mt = get_freepage_migratetype(page);
@@ -492,34 +570,6 @@
  			/* MIGRATE_MOVABLE list may include MIGRATE_RESERVEs */
  			__free_one_page(page, zone, 0, mt);
  			trace_mm_page_pcpu_drain(page, 0, mt);
---- a/mm/compaction.c
-+++ b/mm/compaction.c
-@@ -372,6 +372,13 @@
- 	if (migratetype == MIGRATE_ISOLATE || migratetype == MIGRATE_RESERVE)
- 		return false;
- 
-+	/*
-+	 * jbr [AC219]: compaction moves any page; file pages with buffers
-+	 * would end up in CMA, which only anonymous memory may use here
-+	 */
-+	if (is_migrate_cma(migratetype))
-+		return false;
-+
- 	/* If the page is a large free page, then allow migration */
- 	if (PageBuddy(page) && page_order(page) >= pageblock_order)
- 		return true;
---- a/mm/ksm.c
-+++ b/mm/ksm.c
-@@ -869,6 +869,12 @@
- 		goto out;
- 	BUG_ON(PageTransCompound(page));
- 	if (!PageAnon(page))
-+		goto out;
-+	/*
-+	 * jbr [AC219]: 3.4 cannot migrate KSM pages, so a page in a CMA area
-+	 * never becomes one (it may still be merged into one, and freed)
-+	 */
-+	if (!kpage && is_migrate_cma(get_pageblock_migratetype(page)))
- 		goto out;
- 
- 	/*
+-- 
+2.56.1
+
