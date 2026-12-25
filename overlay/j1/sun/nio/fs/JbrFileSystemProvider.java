@@ -28,8 +28,7 @@ import java.util.concurrent.TimeUnit;
  * jbr [J1c]: the default ("file") FileSystemProvider of java.nio.file on Dalvik 4.2, written over java.io.File and
  * RandomAccessFile (the OpenJDK provider needs libopenjdk JNI). Covers what apps and AndroidX use: paths, streams, byte
  * channels, create/delete/copy/move (rename = atomic on one filesystem), directory streams, basic attributes, temp files.
- * Not supported: POSIX/ACL attribute views beyond "basic", watch services, file stores,
- * AsynchronousFileChannel.
+ * Not supported: POSIX/ACL attribute views beyond "basic", watch services, file stores.
  */
 public final class JbrFileSystemProvider extends FileSystemProvider {
     final JbrFileSystem fs = new JbrFileSystem(this);
@@ -72,6 +71,14 @@ public final class JbrFileSystemProvider extends FileSystemProvider {
             public boolean isOpen() { return ch.isOpen(); }
             public void close() throws IOException { ch.close(); if (deleteOnClose) target.delete(); }
         };
+    }
+
+    // jbr [AC221]: core.jar's AsynchronousFileChannel.open is the real (thread pool) implementation
+    @Override
+    public java.nio.channels.AsynchronousFileChannel newAsynchronousFileChannel(Path path, Set<? extends OpenOption> options,
+            java.util.concurrent.ExecutorService executor, FileAttribute<?>... attrs) throws IOException {
+        file(path);
+        return java.nio.channels.AsynchronousFileChannel.open(path, options, executor, attrs);
     }
 
     // jbr [AC196]: FileChannel.open(Path, Set, attrs) is already real in core.jar

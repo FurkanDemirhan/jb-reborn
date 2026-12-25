@@ -54,6 +54,8 @@ public class Probe {
                 HINTS.put(t[0] + "\t" + t[1], t[2]);
             }
         }
+        // jbr [AC221]: zygote preloads Typeface; without it Android 10 measures text with no default font and dies natively
+        try { Class.forName("android.graphics.Typeface"); } catch (Throwable ignored) { }
         try {   // the system context: lets builders and views that need one be tested
             Class<?> at = Class.forName("android.app.ActivityThread");
             context = at.getMethod("getSystemContext").invoke(at.getMethod("systemMain").invoke(null));
@@ -221,6 +223,13 @@ public class Probe {
 
     static boolean simple(Class<?> t) { return t.isPrimitive() || t.isEnum() || t == String.class || t == CharSequence.class || t == int[].class || t == String[].class; }
 
+    /** jbr [AC221]: what a state dump may read: value types that print the same on both systems */
+    static boolean readable(Class<?> t) {
+        return simple(t) || t == long[].class || t == float[].class || t == Integer.class || t == Long.class || t == Boolean.class
+                || t == List.class || t == Set.class
+                || t.getName().matches("android\\.graphics\\.(Rect|RectF|Point|PointF)|android\\.net\\.Uri|android\\.content\\.ComponentName");
+    }
+
     static void fill(Class<?> c, Object self) {
         Method[] ms = c.getMethods();
         Arrays.sort(ms, BY_SIGNATURE);
@@ -261,11 +270,11 @@ public class Probe {
             for (Method g : self.getClass().getMethods()) {
                 String n = g.getName();
                 if (g.getParameterTypes().length != 0 || Modifier.isStatic(g.getModifiers()) || g.isBridge() || g.getReturnType() == void.class
-                        || !simple(g.getReturnType()) || !n.matches("(get|is|has)[A-Z].*|length|size") || VOLATILE.matcher(n).find()) continue;
+                        || !readable(g.getReturnType()) || !n.matches("(get|is|has)[A-Z].*|length|size") || VOLATILE.matcher(n).find()) continue;
                 try { out.add(n + "=" + show(g.invoke(self), 0)); } catch (Throwable e) { out.add(n + "=!"); }
             }
             for (Field f : self.getClass().getFields())
-                if (!Modifier.isStatic(f.getModifiers()) && simple(f.getType()) && !VOLATILE.matcher(f.getName()).find())
+                if (!Modifier.isStatic(f.getModifiers()) && readable(f.getType()) && !VOLATILE.matcher(f.getName()).find())
                     try { out.add("." + f.getName() + "=" + show(f.get(self), 0)); } catch (Throwable ignored) { }
         }
         for (int i = 0; i < args.length; i++) {
@@ -334,6 +343,8 @@ public class Probe {
         if (n.equals("java.util.Base64$Encoder")) return Class.forName("java.util.Base64").getMethod("getEncoder").invoke(null);
         if (n.equals("java.util.Base64$Decoder")) return Class.forName("java.util.Base64").getMethod("getDecoder").invoke(null);
         if (n.equals("java.lang.reflect.Executable")) return String.class.getMethod("indexOf", int.class);
+        Object ours = SamplesD.sample(t);
+        if (ours != null) return ours;
         Object x = SamplesA.sample(t);
         if (x == null) x = SamplesB.sample(t);
         return x != null ? x : SamplesC.sample(t);

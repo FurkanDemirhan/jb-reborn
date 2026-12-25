@@ -1,0 +1,2723 @@
+From ab00e4064622ddeed44b2768c6269fc04de15130 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 12:30:54 +0300
+Subject: [PATCH] jbr: partial features finished (AC220), last API placeholders
+ (AC221)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I07b5b97421dcbf141766462f87f74938bcb70107
+---
+ Android.mk                                    |   1 +
+ core/java/android/app/ActivityManager.java    |   2 +-
+ core/java/android/app/Notification.java       |  18 +-
+ .../java/android/app/NotificationManager.java |   1 +
+ core/java/android/app/WallpaperManager.java   |  13 +-
+ core/java/android/content/SyncManager.java    |  18 ++
+ core/java/android/content/SyncRequest.java    |   3 +-
+ .../IInputMethodWrapper.java                  |   2 +
+ core/java/android/media/RemoteController.java | 101 +++++++-
+ .../android/media/session/MediaSession.java   |  13 +
+ .../os/health/SystemHealthManager.java        |  23 +-
+ .../NotificationListenerService.java          | 126 ++++++++--
+ core/java/android/text/style/BulletSpan.java  |   3 +-
+ core/java/android/view/KeyEvent.java          |   3 +-
+ .../view/accessibility/CaptioningManager.java |  33 ++-
+ .../view/inputmethod/InputContentInfo.aidl    |   6 +
+ core/java/android/webkit/JniUtil.java         |  15 +-
+ core/java/android/webkit/WebView.java         |   8 +-
+ .../webkit/WebViewDatabaseClassic.java        |   9 +-
+ core/java/android/widget/JbrSubtitles.java    | 238 ++++++++++++++++++
+ core/java/android/widget/VideoView.java       |  43 +++-
+ .../view/IInputConnectionWrapper.java         |  29 +++
+ .../android/internal/view/IInputContext.aidl  |   5 +
+ .../internal/view/InputConnectionWrapper.java |  35 ++-
+ core/res/res/values/styles_jbr_public.xml     |  24 +-
+ graphics/java/android/graphics/Typeface.java  |  13 +-
+ media/java/android/media/AudioManager.java    |  20 +-
+ media/java/android/media/AudioService.java    |  26 +-
+ .../android/media/IRemoteControlClient.aidl   |   4 +
+ media/java/android/media/MediaPlayer.java     |  16 +-
+ .../android/media/RemoteControlClient.java    |  65 ++++-
+ .../systemui/statusbar/BaseStatusBar.java     |  13 +-
+ .../systemui/statusbar/JbrRanking.java        | 144 +++++++++++
+ .../systemui/statusbar/NotificationData.java  |  31 ++-
+ .../statusbar/phone/PhoneStatusBar.java       |   7 +
+ .../server/JbrNotificationListeners.java      |  61 ++++-
+ .../server/NotificationManagerService.java    | 188 +++++++++++---
+ .../java/com/android/server/WifiService.java  |  54 ++++
+ .../android/telephony/TelephonyManager.java   |   4 +-
+ wifi/java/android/net/wifi/IWifiManager.aidl  |   3 +
+ .../android/net/wifi/WifiConfiguration.java   |   6 +-
+ wifi/java/android/net/wifi/WifiManager.java   |  50 +++-
+ 42 files changed, 1331 insertions(+), 146 deletions(-)
+ create mode 100644 core/java/android/view/inputmethod/InputContentInfo.aidl
+ create mode 100644 core/java/android/widget/JbrSubtitles.java
+ create mode 100644 packages/SystemUI/src/com/android/systemui/statusbar/JbrRanking.java
+
+diff --git a/Android.mk b/Android.mk
+index b3f426a6..5599f332 100644
+--- a/Android.mk
++++ b/Android.mk
+@@ -309,6 +309,7 @@ $(jbr_fw_int)/noproguard.classes-with-local.dex: $(jbr_fw_int)/noproguard.classe
+ 	$(hide) cp $< $(dir $@)jbrsplit/fw.jar
+ 	$(hide) cd $(dir $@)jbrsplit && zip -q -d fw.jar -@ < $(abspath $(jbr_compat_list)); true
+ 	$(hide) cd $(dir $@)jbrsplit && zip -q -d fw.jar 'android/animation/Animator$$AnimatorListener.class'; true   # jbr [A86]: Java 8 version lives in framework-compat
++	$(hide) cd $(dir $@)jbrsplit && zip -q -d fw.jar 'android/content/ServiceConnection.class'; true   # jbr [AC221]: same
+ 	$(hide) $(DX) -JXms16M -JXmx2048M --dex --output=$@ --core-library $(dir $@)jbrsplit/fw.jar
+ 
+ # Make sure that R.java and Manifest.java are built before we build
+diff --git a/core/java/android/app/ActivityManager.java b/core/java/android/app/ActivityManager.java
+index b7014347..2add2461 100644
+--- a/core/java/android/app/ActivityManager.java
++++ b/core/java/android/app/ActivityManager.java
+@@ -2276,7 +2276,7 @@ public class ActivityManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int addAppTask(android.app.Activity p0, android.content.Intent p1, android.app.ActivityManager.TaskDescription p2, android.graphics.Bitmap p3) { return 0; }
++    public int addAppTask(android.app.Activity p0, android.content.Intent p1, android.app.ActivityManager.TaskDescription p2, android.graphics.Bitmap p3) { return -1; /* jbr [AC221]: INVALID_TASK_ID, Android 10's "not added"; 0 looked like a task */ }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/app/Notification.java b/core/java/android/app/Notification.java
+index ffb1ce07..bc53cb45 100644
+--- a/core/java/android/app/Notification.java
++++ b/core/java/android/app/Notification.java
+@@ -2233,15 +2233,25 @@ public class Notification implements Parcelable
+         return this;
+     }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [AC220]: listeners and the ranking read the people from the extras.
+      * @hide
+      */
+-    public android.app.Notification.Builder addPerson(String p0) { return this; }
++    public android.app.Notification.Builder addPerson(String p0) {
++        return p0 == null ? this : addPerson(new android.app.Person.Builder().setUri(p0).build());
++    }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [AC220]
+      * @hide
+      */
+-    public android.app.Notification.Builder addPerson(android.app.Person p0) { return this; }
++    public android.app.Notification.Builder addPerson(android.app.Person p0) {
++        if (p0 == null) return this;
++        if (mExtras == null) mExtras = new Bundle();
++        java.util.ArrayList<android.app.Person> people = mExtras.getParcelableArrayList(EXTRA_PEOPLE_LIST);
++        if (people == null) people = new java.util.ArrayList<android.app.Person>();
++        people.add(p0);
++        mExtras.putParcelableArrayList(EXTRA_PEOPLE_LIST, people);
++        return this;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/app/NotificationManager.java b/core/java/android/app/NotificationManager.java
+index 2deb048b..a46caad2 100644
+--- a/core/java/android/app/NotificationManager.java
++++ b/core/java/android/app/NotificationManager.java
+@@ -257,6 +257,7 @@ public class NotificationManager
+     /** @hide */ public static final int JBR_CHANNEL_LIST = 6;
+     /** @hide */ public static final int JBR_CHANNEL_SET_IMPORTANCE = 7;
+     /** @hide jbr [AC209]: NotificationListenerService.requestRebind */ public static final int JBR_LISTENER_REBIND = 8;
++    /** @hide jbr [AC220]: NotificationListenerService.getNotificationChannels */ public static final int JBR_LISTENER_CHANNELS = 9;
+     /** @hide Priority categories of Do not disturb until the user changes them (Settings.Global jbr_zen_categories). */
+     public static final int JBR_ZEN_DEFAULT = 1 | 2 | 4 | 8 | 32 | 64;   // reminders, events, messages, calls, alarms, media
+ 
+diff --git a/core/java/android/app/WallpaperManager.java b/core/java/android/app/WallpaperManager.java
+index 33c609ee..37d0042d 100644
+--- a/core/java/android/app/WallpaperManager.java
++++ b/core/java/android/app/WallpaperManager.java
+@@ -1018,7 +1018,18 @@ public class WallpaperManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.content.Intent getCropAndSetWallpaperIntent(android.net.Uri p0) { return null; }
++    public android.content.Intent getCropAndSetWallpaperIntent(android.net.Uri p0) {
++        // jbr [AC221]: the home app's own crop-and-set activity, as Android 10 looks it up first; none: null as before
++        if (p0 == null || !"content".equals(p0.getScheme())) return null;
++        android.content.pm.PackageManager pm = mContext.getPackageManager();
++        android.content.pm.ResolveInfo home = pm.resolveActivity(new android.content.Intent(android.content.Intent.ACTION_MAIN)
++                .addCategory(android.content.Intent.CATEGORY_HOME), android.content.pm.PackageManager.MATCH_DEFAULT_ONLY);
++        if (home == null) return null;
++        android.content.Intent crop = new android.content.Intent("android.service.wallpaper.CROP_AND_SET_WALLPAPER", p0)
++                .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
++                .setPackage(home.activityInfo.packageName);
++        return pm.queryIntentActivities(crop, 0).isEmpty() ? null : crop;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/content/SyncManager.java b/core/java/android/content/SyncManager.java
+index 8e1320c8..bd091c55 100644
+--- a/core/java/android/content/SyncManager.java
++++ b/core/java/android/content/SyncManager.java
+@@ -305,6 +305,12 @@ public class SyncManager {
+         }
+     };
+ 
++    // jbr [AC220]
++    private boolean jbrCharging() {
++        final Intent battery = mContext.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
++        return battery != null && battery.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) != 0;
++    }
++
+     private boolean readDataConnectionState() {
+         NetworkInfo networkInfo = getConnectivityManager().getActiveNetworkInfo();
+         return (networkInfo != null) && networkInfo.isConnected();
+@@ -392,6 +398,12 @@ public class SyncManager {
+ 
+         IntentFilter intentFilter = new IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION);
+         context.registerReceiver(mConnectivityIntentReceiver, intentFilter);
++        // jbr [AC220]: pending syncs that wait for the charger
++        context.registerReceiver(new BroadcastReceiver() {
++            public void onReceive(Context c, Intent intent) {
++                sendCheckAlarmsMessage();
++            }
++        }, new IntentFilter(Intent.ACTION_POWER_CONNECTED));
+ 
+         if (!factoryTest) {
+             intentFilter = new IntentFilter(Intent.ACTION_BOOT_COMPLETED);
+@@ -2055,6 +2067,12 @@ public class SyncManager {
+                         continue;
+                     }
+ 
++                    // jbr [AC220]: SyncRequest.setDisallowMetered / setRequiresCharging; stays pending until it may run
++                    if (op.extras.getBoolean("allow_metered", false) && getConnectivityManager().isActiveNetworkMetered()
++                            || op.extras.getBoolean("require_charging", false) && !jbrCharging()) {
++                        continue;
++                    }
++
+                     operations.add(op);
+                 }
+                 for (Integer user : removedUsers) {
+diff --git a/core/java/android/content/SyncRequest.java b/core/java/android/content/SyncRequest.java
+index c4cecb24..82d97068 100644
+--- a/core/java/android/content/SyncRequest.java
++++ b/core/java/android/content/SyncRequest.java
+@@ -22,7 +22,8 @@ import android.os.Parcel;
+ 
+ /**
+  * A sync request, carried out by {@link ContentResolver#requestSync(SyncRequest)}.
+- * shortcut: the flex time of a periodic sync is ignored (4.2.2 SyncManager has none).
++ * jbr [AC220]: SyncManager holds a sync back for setDisallowMetered and setRequiresCharging. The flex time of a periodic
++ * sync is not used: it runs at the end of the period, which lies in every flex window.
+  * @hide
+  */
+ public class SyncRequest implements android.os.Parcelable {
+diff --git a/core/java/android/inputmethodservice/IInputMethodWrapper.java b/core/java/android/inputmethodservice/IInputMethodWrapper.java
+index 5275314b..581b1ac9 100644
+--- a/core/java/android/inputmethodservice/IInputMethodWrapper.java
++++ b/core/java/android/inputmethodservice/IInputMethodWrapper.java
+@@ -157,6 +157,7 @@ class IInputMethodWrapper extends IInputMethod.Stub
+                         ? new InputConnectionWrapper(inputContext) : null;
+                 EditorInfo info = (EditorInfo)args.arg2;
+                 info.makeCompatible(mTargetSdkVersion);
++                if (ic != null) ((InputConnectionWrapper) ic).jbrSetPackage(info.packageName);   // jbr [AC220]
+                 inputMethod.startInput(ic, info);
+                 args.recycle();
+                 return;
+@@ -168,6 +169,7 @@ class IInputMethodWrapper extends IInputMethod.Stub
+                         ? new InputConnectionWrapper(inputContext) : null;
+                 EditorInfo info = (EditorInfo)args.arg2;
+                 info.makeCompatible(mTargetSdkVersion);
++                if (ic != null) ((InputConnectionWrapper) ic).jbrSetPackage(info.packageName);   // jbr [AC220]
+                 inputMethod.restartInput(ic, info);
+                 args.recycle();
+                 return;
+diff --git a/core/java/android/media/RemoteController.java b/core/java/android/media/RemoteController.java
+index 5bd4ec01..ac8776ce 100644
+--- a/core/java/android/media/RemoteController.java
++++ b/core/java/android/media/RemoteController.java
+@@ -23,7 +23,10 @@ import android.content.Intent;
+ import android.graphics.Bitmap;
+ import android.os.Bundle;
+ import android.os.Handler;
++import android.os.IBinder;
+ import android.os.Looper;
++import android.os.RemoteException;
++import android.os.SystemClock;
+ import android.util.Log;
+ import android.view.KeyEvent;
+ 
+@@ -32,7 +35,7 @@ import java.lang.ref.WeakReference;
+ /**
+  * jbr [compat API 19]: shows and controls what other apps are playing (RemoteControlClient), over the 4.2
+  * IRemoteControlDisplay interface. Needs notification access, see AudioManager.registerRemoteController().
+- * That interface carries no playback position, so there is no scrubbing.
++ * jbr [AC220]: position, seeking and the user rating come as the "jbr." extras RemoteControlClient puts in the metadata.
+  * @hide
+  */
+ public final class RemoteController {
+@@ -45,10 +48,12 @@ public final class RemoteController {
+     private final OnClientUpdateListener mListener;
+     private final Display mDisplay;
+ 
+-    // handler thread only
+-    private int mGeneration;
+-    private Bundle mMetadata = new Bundle();
++    // written on the handler thread only
++    private volatile int mGeneration;
++    private volatile Bundle mMetadata = new Bundle();
+     private Bitmap mArtwork;
++    private volatile int mState;   // jbr [AC220]
++    private long mStateTime;
+ 
+     private final Object mLock = new Object();
+     private PendingIntent mClientIntent;
+@@ -140,16 +145,56 @@ public final class RemoteController {
+         }
+     }
+ 
++    /** jbr [AC220]: false if the player publishes no position or takes no seeking. */
+     public boolean seekTo(long timeMs) throws IllegalArgumentException {
+-        return false;   // 4.2 players cannot be asked to seek
++        if (timeMs < 0) throw new IllegalArgumentException("illegal negative time value");
++        final IRemoteControlClient client = jbrClient("jbr.seek");
++        if (client == null) return false;
++        try {
++            client.seekTo(mGeneration, timeMs);
++            return true;
++        } catch (RemoteException e) {
++            Log.w(TAG, "the player is gone", e);
++            return false;
++        }
+     }
+ 
++    /** jbr [AC220]: players push their position themselves, so both modes need no work here. */
+     public boolean setSynchronizationMode(int sync) throws IllegalArgumentException {
+-        return sync == POSITION_SYNCHRONIZATION_NONE;
++        if (sync != POSITION_SYNCHRONIZATION_NONE && sync != POSITION_SYNCHRONIZATION_CHECK) {
++            throw new IllegalArgumentException("Unknown synchronization mode " + sync);
++        }
++        return true;
+     }
+ 
+     public long getEstimatedMediaPosition() {
+-        return -1;   // unknown: 4.2 players publish no position
++        return jbrPosition(mMetadata, mState);
++    }
++
++    private IRemoteControlClient jbrClient(String key) {
++        final IBinder binder = mMetadata.getBinder(key);
++        return binder == null ? null : IRemoteControlClient.Stub.asInterface(binder);
++    }
++
++    // -1: unknown
++    private static long jbrPosition(Bundle metadata, int state) {
++        final long position = metadata.getLong("jbr.position", -1);
++        if (position < 0) return -1;
++        final boolean moving = state == RemoteControlClient.PLAYSTATE_PLAYING
++                || state == RemoteControlClient.PLAYSTATE_FAST_FORWARDING
++                || state == RemoteControlClient.PLAYSTATE_REWINDING;
++        return RemoteControlClient.jbrPosition(position,
++                SystemClock.elapsedRealtime() - metadata.getLong("jbr.position_time"),
++                metadata.getFloat("jbr.speed"), moving,
++                metadata.getLong(String.valueOf(MediaMetadataRetriever.METADATA_KEY_DURATION), -1));
++    }
++
++    private void onState(int state, long stateChangeTimeMs) {
++        final long position = jbrPosition(mMetadata, mState);   // where the old state got to
++        mState = state;
++        mStateTime = stateChangeTimeMs;
++        if (position < 0) mListener.onClientPlaybackStateUpdate(state);
++        else mListener.onClientPlaybackStateUpdate(state, stateChangeTimeMs, position, mMetadata.getFloat("jbr.speed"));
+     }
+ 
+     /** The metadata last received, to read with getString() / getLong() / getBitmap(). */
+@@ -157,23 +202,46 @@ public final class RemoteController {
+         return new MetadataEditor(mMetadata, mArtwork);
+     }
+ 
+-    /** Read access to the current metadata. Editing (ratings) is not supported by 4.2 players. */
++    /** The current metadata; the user rating can be set if the player takes it. */
+     public class MetadataEditor extends MediaMetadataEditor {
+         private final Bundle mValues;
+         private final Bitmap mBitmap;
+ 
++        private Rating mRating;   // jbr [AC220]: put by the app, sent by apply()
++
+         MetadataEditor(Bundle values, Bitmap bitmap) {
+             mValues = values;
+             mBitmap = bitmap;
+         }
+ 
++        @Override
++        int[] editableKeys() {
++            return mValues.getBinder("jbr.rating") != null ? new int[] { RATING_KEY_BY_USER } : new int[0];
++        }
++
++        @Override
++        public synchronized MediaMetadataEditor putObject(int key, Object value) throws IllegalArgumentException {
++            if (key == RATING_KEY_BY_USER && value instanceof Rating) mRating = (Rating) value;
++            return this;
++        }
++
+         @Override
+         Object editorValue(int key) {
+             return key == BITMAP_KEY_ARTWORK ? mBitmap : mValues.get(String.valueOf(key));
+         }
+ 
+         @Override
+-        public void apply() {
++        public synchronized void apply() {
++            final IRemoteControlClient client = jbrClient("jbr.rating");
++            if (mRating == null || client == null) return;
++            final Bundle value = new Bundle();
++            value.putParcelable("v", mRating);
++            try {
++                client.updateMetadata(mGeneration, RATING_KEY_BY_USER, value);
++            } catch (RemoteException e) {
++                Log.w(TAG, "the player is gone", e);
++            }
++            mRating = null;
+         }
+     }
+ 
+@@ -194,6 +262,7 @@ public final class RemoteController {
+         }
+         mMetadata = new Bundle();
+         mArtwork = null;
++        mState = 0;
+         mListener.onClientChange(clearing);
+     }
+ 
+@@ -203,11 +272,19 @@ public final class RemoteController {
+         synchronized (mLock) {
+             wanted = mArtworkWidth > 0;
+         }
+-        if (metadata != null) mMetadata = metadata;
++        boolean moved = false;
++        if (metadata != null) {
++            moved = metadata.getLong("jbr.position_time") != mMetadata.getLong("jbr.position_time");
++            mMetadata = metadata;
++        }
+         if (artwork != null && wanted) mArtwork = artwork;
+         if (metadata != null || (artwork != null && wanted)) {
+             mListener.onClientMetadataUpdate(editMetadata());
+         }
++        final long position = moved ? jbrPosition(mMetadata, mState) : -1;   // jbr [AC220]
++        if (position >= 0) {
++            mListener.onClientPlaybackStateUpdate(mState, mStateTime, position, mMetadata.getFloat("jbr.speed"));
++        }
+     }
+ 
+     // the service holds this binder: it must not keep the controller (and its Context) alive
+@@ -229,12 +306,12 @@ public final class RemoteController {
+             });
+         }
+ 
+-        public void setPlaybackState(final int generation, final int state, long stateChangeTimeMs) {
++        public void setPlaybackState(final int generation, final int state, final long stateChangeTimeMs) {
+             mHandler.post(new Runnable() {
+                 public void run() {
+                     RemoteController controller = mController.get();
+                     if (controller != null && generation == controller.mGeneration) {
+-                        controller.mListener.onClientPlaybackStateUpdate(state);
++                        controller.onState(state, stateChangeTimeMs);
+                     }
+                 }
+             });
+diff --git a/core/java/android/media/session/MediaSession.java b/core/java/android/media/session/MediaSession.java
+index 8699b6cd..5a917261 100644
+--- a/core/java/android/media/session/MediaSession.java
++++ b/core/java/android/media/session/MediaSession.java
+@@ -321,6 +321,19 @@ public final class MediaSession {
+                 android.graphics.Bitmap art = md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
+                 if (art == null) art = md.getBitmap(MediaMetadata.METADATA_KEY_ART);
+                 if (art != null) ed.putBitmap(android.media.RemoteControlClient.MetadataEditor.BITMAP_KEY_ARTWORK, art);
++                // jbr [AC220]: a session with a rating type takes ratings from a RemoteController
++                if (ratingType() != Rating.RATING_NONE) {
++                    ed.addEditableKey(android.media.MediaMetadataEditor.RATING_KEY_BY_USER);
++                    final Rating rating = md.getRating(MediaMetadata.METADATA_KEY_USER_RATING);
++                    if (rating != null) ed.putObject(android.media.MediaMetadataEditor.RATING_KEY_BY_USER, rating);
++                    mRcc.setMetadataUpdateListener(new android.media.RemoteControlClient.OnMetadataUpdateListener() {
++                        public void onMetadataUpdate(int key, final Object value) {
++                            dispatch(new CallbackCall() {
++                                public void run(Callback cb) { cb.onSetRating((Rating) value); }
++                            });
++                        }
++                    });
++                }
+                 ed.apply();
+             }
+         } catch (RuntimeException e) {
+diff --git a/core/java/android/os/health/SystemHealthManager.java b/core/java/android/os/health/SystemHealthManager.java
+index 12eefd6b..5976fe08 100644
+--- a/core/java/android/os/health/SystemHealthManager.java
++++ b/core/java/android/os/health/SystemHealthManager.java
+@@ -7,7 +7,24 @@ package android.os.health;
+  * @hide
+  */
+ public class SystemHealthManager {
+-    public android.os.health.HealthStats takeMyUidSnapshot() { return null; }
+-    public android.os.health.HealthStats takeUidSnapshot(int p0) { return null; }
+-    public android.os.health.HealthStats[] takeUidSnapshots(int[] p0) { return new android.os.health.HealthStats[p0 == null ? 0 : p0.length]; }
++    public android.os.health.HealthStats takeMyUidSnapshot() { return empty(); }
++    public android.os.health.HealthStats takeUidSnapshot(int p0) { return empty(); }
++    public android.os.health.HealthStats[] takeUidSnapshots(int[] p0) {
++        android.os.health.HealthStats[] stats = new android.os.health.HealthStats[p0 == null ? 0 : p0.length];
++        for (int i = 0; i < stats.length; i++) stats[i] = empty();
++        return stats;
++    }
++
++    // jbr [AC221]: no batterystats snapshot service: a snapshot with nothing recorded (every has*() false), not null
++    private static android.os.health.HealthStats empty() {
++        android.os.Parcel parcel = android.os.Parcel.obtain();
++        try {
++            parcel.writeString("UidHealthStats");
++            for (int i = 0; i < 5; i++) parcel.writeInt(0);   // timers, measurements, stats, timer maps, measurement maps
++            parcel.setDataPosition(0);
++            return new android.os.health.HealthStats(parcel);
++        } finally {
++            parcel.recycle();
++        }
++    }
+ }
+diff --git a/core/java/android/service/notification/NotificationListenerService.java b/core/java/android/service/notification/NotificationListenerService.java
+index c0856ce0..9d56ec23 100644
+--- a/core/java/android/service/notification/NotificationListenerService.java
++++ b/core/java/android/service/notification/NotificationListenerService.java
+@@ -4,7 +4,7 @@ package android.service.notification;
+ 
+ /**
+  * jbr: Android 4.3 notification access; the system end is services JbrNotificationListeners (Messenger protocol below).
+- * Ranking is derived here from each notification's priority; snoozing, hints and channel lists keep default behaviour.
++ * The system sends each notification with its channel and whether Do not disturb silences it.
+  * @hide
+  */
+ public abstract class NotificationListenerService extends android.app.Service {
+@@ -49,7 +49,18 @@ public abstract class NotificationListenerService extends android.app.Service {
+     public static final int JBR_UNBIND = 3, JBR_HINTS = 4, JBR_SNOOZE = 5;
+     /** @hide jbr [AC209] */
+     public static final int JBR_HINTS_CHANGED = 4, JBR_DISCONNECTED = 5;
++    /** @hide jbr [AC220] system to listener */
++    public static final int JBR_FILTER = 6, JBR_SNOOZED = 7, JBR_CHANNEL = 8;
++    /** @hide jbr [AC220] listener to system */
++    public static final int JBR_SET_FILTER = 6;
+     private int mJbrHints;   // what all listeners together ask for
++    private int mJbrFilter;   // jbr [AC220]: 0 until the system told it
++    // jbr [AC220]: by key, only for active notifications
++    private final java.util.HashMap<String, android.app.NotificationChannel> mJbrChannels =
++            new java.util.HashMap<String, android.app.NotificationChannel>();
++    private final java.util.HashSet<String> mJbrFiltered = new java.util.HashSet<String>();
++    private final java.util.LinkedHashMap<String, android.service.notification.StatusBarNotification> mJbrSnoozed =
++            new java.util.LinkedHashMap<String, android.service.notification.StatusBarNotification>();
+ 
+     private final java.util.LinkedHashMap<String, android.service.notification.StatusBarNotification> mActive =
+             new java.util.LinkedHashMap<String, android.service.notification.StatusBarNotification>();
+@@ -74,14 +85,52 @@ public abstract class NotificationListenerService extends android.app.Service {
+         }
+         android.os.Bundle data = m.getData();
+         data.setClassLoader(android.service.notification.StatusBarNotification.class.getClassLoader());
++        if (m.what == JBR_FILTER) {   // jbr [AC220]
++            final boolean first = mJbrFilter == 0;
++            final boolean changed = mJbrFilter != m.arg1;
++            mJbrFilter = m.arg1;
++            mJbrFiltered.clear();
++            java.util.ArrayList<String> keys = data.getStringArrayList("filtered");
++            if (keys != null) mJbrFiltered.addAll(keys);
++            if (first) return;
++            if (changed) onInterruptionFilterChanged(mJbrFilter);
++            onNotificationRankingUpdate(getCurrentRanking());
++            return;
++        }
++        if (m.what == JBR_CHANNEL) {
++            String pkg = data.getString("pkg");
++            android.os.Parcelable what = data.getParcelable("what");
++            if (what instanceof android.app.NotificationChannel) {
++                onNotificationChannelModified(pkg, android.os.Process.myUserHandle(),
++                        (android.app.NotificationChannel) what, m.arg1);
++            } else if (what instanceof android.app.NotificationChannelGroup) {
++                onNotificationChannelGroupModified(pkg, android.os.Process.myUserHandle(),
++                        (android.app.NotificationChannelGroup) what, m.arg1);
++            }
++            return;
++        }
+         android.service.notification.StatusBarNotification n = data.getParcelable("n");
+         if (n == null) return;
+         if (m.what == JBR_POSTED) {
+-            mActive.put(n.getKey(), n);
++            final String key = n.getKey();
++            mActive.put(key, n);
++            mJbrSnoozed.remove(key);
++            android.app.NotificationChannel channel = data.getParcelable("channel");
++            if (channel != null) mJbrChannels.put(key, channel);
++            else mJbrChannels.remove(key);
++            if (data.getBoolean("filtered")) mJbrFiltered.add(key);
++            else mJbrFiltered.remove(key);
+             if (m.arg1 == 0) onNotificationPosted(n, getCurrentRanking());
+         } else if (m.what == JBR_REMOVED) {
+-            mActive.remove(n.getKey());
+-            onNotificationRemoved(n, getCurrentRanking(), REASON_CANCEL);
++            final String key = n.getKey();
++            mActive.remove(key);
++            mJbrChannels.remove(key);
++            mJbrFiltered.remove(key);
++            if (m.arg1 == REASON_SNOOZED) mJbrSnoozed.put(key, n);
++            else mJbrSnoozed.remove(key);
++            onNotificationRemoved(n, getCurrentRanking(), m.arg1);
++        } else if (m.what == JBR_SNOOZED) {
++            mJbrSnoozed.put(n.getKey(), n);
+         }
+     }
+ 
+@@ -121,6 +170,7 @@ public abstract class NotificationListenerService extends android.app.Service {
+         return found.toArray(new android.service.notification.StatusBarNotification[found.size()]);
+     }
+     public int getCurrentInterruptionFilter() {   // jbr [compat API 21]: the same answer NotificationManager gives
++        if (mJbrFilter != 0) return mJbrFilter;   // jbr [AC220]
+         android.app.NotificationManager nm = (android.app.NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+         return nm != null ? nm.getCurrentInterruptionFilter() : 0;
+     }
+@@ -139,22 +189,47 @@ public abstract class NotificationListenerService extends android.app.Service {
+         });
+         String[] keys = new String[sorted.size()];
+         int[] importance = new int[keys.length];
+-        String[] channels = new String[keys.length];
++        android.app.NotificationChannel[] channels = new android.app.NotificationChannel[keys.length];
++        boolean[] filtered = new boolean[keys.length];
+         for (int i = 0; i < keys.length; i++) {
+             keys[i] = sorted.get(i).getKey();
+             importance[i] = jbrImportance(sorted.get(i));
+-            channels[i] = sorted.get(i).getNotification().getChannelId();
++            channels[i] = mJbrChannels.get(keys[i]);   // jbr [AC220]: the app's real channel
++            filtered[i] = mJbrFiltered.contains(keys[i]);
+         }
+-        return new RankingMap(keys, importance, channels);
++        return new RankingMap(keys, importance, channels, filtered);
+     }
+ 
+     private static int jbrImportance(android.service.notification.StatusBarNotification n) {
+         // priority -2..2 -> IMPORTANCE_MIN(1)..HIGH(4)
+         return Math.max(1, Math.min(4, n.getNotification().priority + 3));
+     }
+-    public java.util.List<android.app.NotificationChannelGroup> getNotificationChannelGroups(String p0, android.os.UserHandle p1) { return java.util.Collections.emptyList(); }
+-    public java.util.List<android.app.NotificationChannel> getNotificationChannels(String p0, android.os.UserHandle p1) { return java.util.Collections.emptyList(); }
+-    public android.service.notification.StatusBarNotification[] getSnoozedNotifications() { return new android.service.notification.StatusBarNotification[0]; }
++    // jbr [AC220]: channels and groups of an app, for a package the user gave notification access
++    public java.util.List<android.app.NotificationChannelGroup> getNotificationChannelGroups(String p0, android.os.UserHandle p1) {
++        return jbrList(p0, "groups");
++    }
++    public java.util.List<android.app.NotificationChannel> getNotificationChannels(String p0, android.os.UserHandle p1) {
++        return jbrList(p0, "channels");
++    }
++    private <T extends android.os.Parcelable> java.util.List<T> jbrList(String target, String what) {
++        android.os.Bundle arg = new android.os.Bundle();
++        arg.putString("target", target);
++        try {
++            android.os.Bundle out = android.app.INotificationManager.Stub
++                    .asInterface(android.os.ServiceManager.getService("notification"))
++                    .jbrChannels(getPackageName(), android.os.UserHandle.myUserId(),
++                            android.app.NotificationManager.JBR_LISTENER_CHANNELS, arg);
++            out.setClassLoader(android.app.NotificationChannel.class.getClassLoader());
++            java.util.ArrayList<T> list = out.getParcelableArrayList(what);
++            if (list != null) return list;
++        } catch (android.os.RemoteException e) {
++            android.util.Log.w("NotificationListener", "system is gone", e);
++        }
++        return new java.util.ArrayList<T>();
++    }
++    public android.service.notification.StatusBarNotification[] getSnoozedNotifications() {
++        return mJbrSnoozed.values().toArray(new android.service.notification.StatusBarNotification[mJbrSnoozed.size()]);
++    }
+     public android.os.IBinder onBind(android.content.Intent p0) {
+         if (p0 == null || !SERVICE_INTERFACE.equals(p0.getAction())) return null;
+         if (mMessenger == null) {
+@@ -178,7 +253,7 @@ public abstract class NotificationListenerService extends android.app.Service {
+     public void onNotificationRemoved(android.service.notification.StatusBarNotification p0, android.service.notification.NotificationListenerService.RankingMap p1) { onNotificationRemoved(p0); }
+     public void onNotificationRemoved(android.service.notification.StatusBarNotification p0, android.service.notification.NotificationListenerService.RankingMap p1, int p2) { onNotificationRemoved(p0, p1); }
+     public void onSilentStatusBarIconsVisibilityChanged(boolean p0) {  }
+-    public void requestInterruptionFilter(int p0) {  }
++    public void requestInterruptionFilter(int p0) { jbrSend(JBR_SET_FILTER, null, null, p0); }   // jbr [AC220]
+     public void requestListenerHints(int p0) { jbrSend(JBR_HINTS, null, null, p0); }   // jbr [AC209]
+     public static void requestRebind(android.content.ComponentName p0) {
+         // jbr [AC209]: undoes requestUnbind(); only for the caller's own package
+@@ -214,7 +289,7 @@ public abstract class NotificationListenerService extends android.app.Service {
+     public void updateNotificationChannel(String p0, android.os.UserHandle p1, android.app.NotificationChannel p2) {  }
+     /**
+      * jbr [compat API 24]: filled by RankingMap.getRanking; the constants are what a device without
+-     * do-not-disturb, bubbles, suspension or a notification assistant reports.
++     * bubbles, suspension or a notification assistant reports.
+      * @hide
+      */
+     public static class Ranking {
+@@ -225,6 +300,7 @@ public abstract class NotificationListenerService extends android.app.Service {
+         private int mRank = -1;
+         private int mImportance = -1000;   // IMPORTANCE_UNSPECIFIED
+         private android.app.NotificationChannel mChannel;
++        private boolean mMatches = true;
+         public Ranking() { }
+         public boolean canBubble() { return false; }
+         public boolean canShowBadge() { return mKey != null; }
+@@ -243,24 +319,28 @@ public abstract class NotificationListenerService extends android.app.Service {
+         public java.util.List<android.app.Notification.Action> getSmartActions() {
+             return java.util.Collections.emptyList();
+         }
+-        public boolean matchesInterruptionFilter() { return true; }   // jbr: no do-not-disturb, nothing is filtered
++        public boolean matchesInterruptionFilter() { return mMatches; }   // jbr [AC220]
+     }
+     /**
+-     * jbr [compat stub]. @hide
++     * jbr [compat API 24]. @hide
+      */
+     public static class RankingMap implements android.os.Parcelable {
+         public static final android.os.Parcelable.Creator<android.service.notification.NotificationListenerService.RankingMap> CREATOR =
+                 new android.os.Parcelable.Creator<android.service.notification.NotificationListenerService.RankingMap>() {
+             public android.service.notification.NotificationListenerService.RankingMap createFromParcel(android.os.Parcel in) {
+-                return new RankingMap(in.createStringArray(), in.createIntArray(), in.createStringArray());
++                return new RankingMap(in.createStringArray(), in.createIntArray(),
++                        in.createTypedArray(android.app.NotificationChannel.CREATOR), in.createBooleanArray());
+             }
+             public android.service.notification.NotificationListenerService.RankingMap[] newArray(int size) { return new android.service.notification.NotificationListenerService.RankingMap[size]; }
+         };
+         private final String[] mKeys;
+         private final int[] mImportance;
+-        private final String[] mChannels;
+-        public RankingMap() { this(new String[0], new int[0], new String[0]); }
+-        RankingMap(String[] keys, int[] importance, String[] channels) { mKeys = keys; mImportance = importance; mChannels = channels; }
++        private final android.app.NotificationChannel[] mChannels;
++        private final boolean[] mFiltered;
++        public RankingMap() { this(new String[0], new int[0], new android.app.NotificationChannel[0], new boolean[0]); }
++        RankingMap(String[] keys, int[] importance, android.app.NotificationChannel[] channels, boolean[] filtered) {
++            mKeys = keys; mImportance = importance; mChannels = channels; mFiltered = filtered;
++        }
+         public int describeContents() { return 0; }
+         public String[] getOrderedKeys() { return mKeys.clone(); }
+         public boolean getRanking(String p0, android.service.notification.NotificationListenerService.Ranking p1) {
+@@ -269,10 +349,9 @@ public abstract class NotificationListenerService extends android.app.Service {
+                 p1.mKey = mKeys[i];
+                 p1.mRank = i;
+                 p1.mImportance = mImportance[i];
+-                // the app's channel names stay in its own process: the id and importance are real, the name is the id
+-                String id = mChannels[i] != null ? mChannels[i] : "miscellaneous";
+-                p1.mChannel = new android.app.NotificationChannel(id,
+-                        "miscellaneous".equals(id) ? "Uncategorized" : id, mImportance[i]);
++                p1.mMatches = !mFiltered[i];
++                p1.mChannel = mChannels[i] != null ? mChannels[i]
++                        : new android.app.NotificationChannel("miscellaneous", "Uncategorized", mImportance[i]);
+                 return true;
+             }
+             return false;
+@@ -280,7 +359,8 @@ public abstract class NotificationListenerService extends android.app.Service {
+         public void writeToParcel(android.os.Parcel p0, int p1) {
+             p0.writeStringArray(mKeys);
+             p0.writeIntArray(mImportance);
+-            p0.writeStringArray(mChannels);
++            p0.writeTypedArray(mChannels, p1);
++            p0.writeBooleanArray(mFiltered);
+         }
+     }
+ }
+diff --git a/core/java/android/text/style/BulletSpan.java b/core/java/android/text/style/BulletSpan.java
+index 476a0587..77de95c8 100644
+--- a/core/java/android/text/style/BulletSpan.java
++++ b/core/java/android/text/style/BulletSpan.java
+@@ -35,7 +35,8 @@ public class BulletSpan implements LeadingMarginSpan, ParcelableSpan {
+     public int getColor() { return mColor; }
+ 
+     private static final int BULLET_RADIUS = 3;
+-    private int mBulletRadius = BULLET_RADIUS;
++    // jbr [AC221]: Android 9 draws radius 4 (leading margin 2*r+gap); apps targeting older releases keep 4.2's 3
++    private int mBulletRadius = android.util.UtilConfig.sTargetSdk >= 28 ? 4 : BULLET_RADIUS;
+     private Path mBulletPath = null;
+     public static final int STANDARD_GAP_WIDTH = 2;
+ 
+diff --git a/core/java/android/view/KeyEvent.java b/core/java/android/view/KeyEvent.java
+index c2a3e581..69e18a20 100755
+--- a/core/java/android/view/KeyEvent.java
++++ b/core/java/android/view/KeyEvent.java
+@@ -1245,7 +1245,8 @@ public class KeyEvent extends InputEvent implements Parcelable {
+      * Returns the maximum keycode.
+      */
+     public static int getMaxKeyCode() {
+-        return LAST_KEYCODE;
++        // jbr [AC221]: apps targeting 29 index tables with API 29 keycodes; 288 is Android 10's KEYCODE_PROFILE_SWITCH
++        return android.util.UtilConfig.sTargetSdk >= 29 ? 288 : LAST_KEYCODE;
+     }
+ 
+     /**
+diff --git a/core/java/android/view/accessibility/CaptioningManager.java b/core/java/android/view/accessibility/CaptioningManager.java
+index 2e736777..e3e1619a 100644
+--- a/core/java/android/view/accessibility/CaptioningManager.java
++++ b/core/java/android/view/accessibility/CaptioningManager.java
+@@ -15,7 +15,6 @@ import java.util.Locale;
+ /**
+  * jbr [compat API 19]: the caption preferences of the user, read from the Android 10 Settings.Secure keys. Apps draw the
+  * captions; Settings &gt; JB-Reborn &gt; Captions writes the keys.
+- * shortcut: preset styles only, no custom colours or typeface; add them when an app or a user asks.
+  * @hide
+  */
+ public class CaptioningManager {
+@@ -23,6 +22,15 @@ public class CaptioningManager {
+     public static final String KEY_LOCALE = "accessibility_captioning_locale";
+     public static final String KEY_PRESET = "accessibility_captioning_preset";
+     public static final String KEY_FONT_SCALE = "accessibility_captioning_font_scale";
++    /** jbr [AC220]: the parts of the custom style (KEY_PRESET -1), Android 10 key names. @hide */
++    public static final String KEY_FOREGROUND = "accessibility_captioning_foreground_color",
++            KEY_BACKGROUND = "accessibility_captioning_background_color",
++            KEY_WINDOW = "accessibility_captioning_window_color",
++            KEY_EDGE_TYPE = "accessibility_captioning_edge_type",
++            KEY_EDGE_COLOR = "accessibility_captioning_edge_color",
++            KEY_TYPEFACE = "accessibility_captioning_typeface";
++    private static final String[] KEYS = { KEY_ENABLED, KEY_LOCALE, KEY_PRESET, KEY_FONT_SCALE, KEY_FOREGROUND,
++            KEY_BACKGROUND, KEY_WINDOW, KEY_EDGE_TYPE, KEY_EDGE_COLOR, KEY_TYPEFACE };
+ 
+     private final ContentResolver mResolver;
+     private final ArrayList<CaptioningChangeListener> mListeners = new ArrayList<CaptioningChangeListener>();
+@@ -38,7 +46,18 @@ public class CaptioningManager {
+ 
+     public Locale getLocale() { return jbrLocale(Settings.Secure.getString(mResolver, KEY_LOCALE)); }
+ 
+-    public CaptionStyle getUserStyle() { return jbrStyle(Settings.Secure.getInt(mResolver, KEY_PRESET, 0)); }
++    public CaptionStyle getUserStyle() {
++        final int preset = Settings.Secure.getInt(mResolver, KEY_PRESET, 0);
++        if (preset != -1) return jbrStyle(preset);
++        // jbr [AC220]: the custom style, Android 10 defaults
++        final CaptionStyle s = style(Settings.Secure.getInt(mResolver, KEY_FOREGROUND, 0xFFFFFFFF),
++                Settings.Secure.getInt(mResolver, KEY_BACKGROUND, 0xFF000000));
++        s.windowColor = Settings.Secure.getInt(mResolver, KEY_WINDOW, 0x000000FF);
++        s.edgeType = Settings.Secure.getInt(mResolver, KEY_EDGE_TYPE, CaptionStyle.EDGE_TYPE_NONE);
++        s.edgeColor = Settings.Secure.getInt(mResolver, KEY_EDGE_COLOR, 0xFF000000);
++        s.jbrTypeface = Settings.Secure.getString(mResolver, KEY_TYPEFACE);
++        return s;
++    }
+ 
+     /** "tr", "en_US" or "en-US" as Settings stores it; null for none. @hide */
+     public static Locale jbrLocale(String stored) {
+@@ -80,7 +99,7 @@ public class CaptioningManager {
+                     changed(uri.getLastPathSegment());
+                 }
+             };
+-            for (String key : new String[] { KEY_ENABLED, KEY_LOCALE, KEY_PRESET, KEY_FONT_SCALE }) {
++            for (String key : KEYS) {
+                 mResolver.registerContentObserver(Settings.Secure.getUriFor(key), false, mObserver);
+             }
+         }
+@@ -98,7 +117,7 @@ public class CaptioningManager {
+             if (KEY_ENABLED.equals(key)) l.onEnabledChanged(isEnabled());
+             else if (KEY_LOCALE.equals(key)) l.onLocaleChanged(getLocale());
+             else if (KEY_FONT_SCALE.equals(key)) l.onFontScaleChanged(getFontScale());
+-            else if (KEY_PRESET.equals(key)) l.onUserStyleChanged(getUserStyle());
++            else l.onUserStyleChanged(getUserStyle());
+         }
+     }
+ 
+@@ -123,7 +142,11 @@ public class CaptioningManager {
+             DEFAULT.foregroundColor = 0xFFFFFFFF; DEFAULT.backgroundColor = 0xFF000000; DEFAULT.edgeType = EDGE_TYPE_NONE;
+             DEFAULT.edgeColor = 0xFF000000; DEFAULT.windowColor = 0x000000FF;
+         }
+-        public android.graphics.Typeface getTypeface() { return null; }
++        String jbrTypeface;   // jbr [AC220]: family name of the custom style
++        public android.graphics.Typeface getTypeface() {
++            return jbrTypeface == null || jbrTypeface.length() == 0 ? null
++                    : android.graphics.Typeface.create(jbrTypeface, android.graphics.Typeface.NORMAL);
++        }
+         public boolean hasBackgroundColor() { return hasColor(backgroundColor); }
+         public boolean hasEdgeColor() { return hasColor(edgeColor); }
+         public boolean hasEdgeType() { return edgeType != EDGE_TYPE_UNSPECIFIED; }
+diff --git a/core/java/android/view/inputmethod/InputContentInfo.aidl b/core/java/android/view/inputmethod/InputContentInfo.aidl
+new file mode 100644
+index 00000000..850f50ba
+--- /dev/null
++++ b/core/java/android/view/inputmethod/InputContentInfo.aidl
+@@ -0,0 +1,6 @@
++/* Licensed under the Apache License, Version 2.0. */
++
++package android.view.inputmethod;
++
++/** jbr [AC220] */
++parcelable InputContentInfo;
+diff --git a/core/java/android/webkit/JniUtil.java b/core/java/android/webkit/JniUtil.java
+index 01a81c42..fab431e0 100644
+--- a/core/java/android/webkit/JniUtil.java
++++ b/core/java/android/webkit/JniUtil.java
+@@ -53,6 +53,17 @@ class JniUtil {
+         sContext = context.getApplicationContext();
+     }
+ 
++    // jbr [AC221]: WebView.setDataDirectorySuffix
++    private static String suffixed(String directory) {
++        String suffix = WebView.sDataDirectorySuffix;
++        if (suffix == null) {
++            return directory;
++        }
++        File dir = new File(directory, "webview_" + suffix);
++        dir.mkdirs();
++        return dir.getAbsolutePath();
++    }
++
+     protected static synchronized Context getContext() {
+         return sContext;
+     }
+@@ -65,7 +76,7 @@ class JniUtil {
+         checkInitialized();
+ 
+         if (sDatabaseDirectory == null) {
+-            sDatabaseDirectory = sContext.getDatabasePath("dummy").getParent();
++            sDatabaseDirectory = suffixed(sContext.getDatabasePath("dummy").getParent());
+         }
+ 
+         return sDatabaseDirectory;
+@@ -83,7 +94,7 @@ class JniUtil {
+             if (cacheDir == null) {
+                 sCacheDirectory = "";
+             } else {
+-                sCacheDirectory = cacheDir.getAbsolutePath();
++                sCacheDirectory = suffixed(cacheDir.getAbsolutePath());
+             }
+         }
+ 
+diff --git a/core/java/android/webkit/WebView.java b/core/java/android/webkit/WebView.java
+index 2f2b855a..6cc5b1ba 100644
+--- a/core/java/android/webkit/WebView.java
++++ b/core/java/android/webkit/WebView.java
+@@ -2302,6 +2302,9 @@ public class WebView extends AbsoluteLayout
+         return mProvider.createPrintDocumentAdapter(documentName);
+     }
+ 
++    /** @hide jbr [AC221]: see setDataDirectorySuffix */
++    static volatile String sDataDirectorySuffix;
++
+     // jbr-stubgen begin
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+@@ -2400,7 +2403,10 @@ public class WebView extends AbsoluteLayout
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static void setDataDirectorySuffix(String p0) {  }
++    public static void setDataDirectorySuffix(String p0) {
++        // jbr [AC221]: keeps this process's cookies, HTTP cache and webview.db apart; a bad or late call is ignored, not thrown
++        if (p0 != null && p0.indexOf(java.io.File.separatorChar) < 0) sDataDirectorySuffix = p0;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/webkit/WebViewDatabaseClassic.java b/core/java/android/webkit/WebViewDatabaseClassic.java
+index 03b85e71..7b3c5f2c 100644
+--- a/core/java/android/webkit/WebViewDatabaseClassic.java
++++ b/core/java/android/webkit/WebViewDatabaseClassic.java
+@@ -137,12 +137,15 @@ final class WebViewDatabaseClassic extends WebViewDatabase {
+     }
+ 
+     private void initDatabase(Context context) {
++        // jbr [AC221]: one webview.db per data directory suffix
++        final String databaseFile = WebView.sDataDirectorySuffix == null
++                ? DATABASE_FILE : "webview_" + WebView.sDataDirectorySuffix + ".db";
+         try {
+-            sDatabase = context.openOrCreateDatabase(DATABASE_FILE, 0, null);
++            sDatabase = context.openOrCreateDatabase(databaseFile, 0, null);
+         } catch (SQLiteException e) {
+             // try again by deleting the old db and create a new one
+-            if (context.deleteDatabase(DATABASE_FILE)) {
+-                sDatabase = context.openOrCreateDatabase(DATABASE_FILE, 0,
++            if (context.deleteDatabase(databaseFile)) {
++                sDatabase = context.openOrCreateDatabase(databaseFile, 0,
+                         null);
+             }
+         }
+diff --git a/core/java/android/widget/JbrSubtitles.java b/core/java/android/widget/JbrSubtitles.java
+new file mode 100644
+index 00000000..1ae7c46d
+--- /dev/null
++++ b/core/java/android/widget/JbrSubtitles.java
+@@ -0,0 +1,238 @@
++/* Licensed under the Apache License, Version 2.0. */
++
++package android.widget;
++
++import android.graphics.Canvas;
++import android.graphics.Paint;
++import android.graphics.Typeface;
++import android.media.MediaFormat;
++import android.media.MediaPlayer;
++import android.os.Handler;
++import android.os.Looper;
++import android.text.Layout;
++import android.text.StaticLayout;
++import android.text.TextPaint;
++import android.util.Log;
++import android.view.View;
++import android.view.accessibility.CaptioningManager;
++
++import java.io.BufferedReader;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.InputStreamReader;
++import java.util.ArrayList;
++import java.util.Locale;
++
++/**
++ * jbr [AC220]: WebVTT and SubRip captions of VideoView.addSubtitleSource, drawn over the video in the user's caption
++ * style; shown only while captions are on. shortcut: no cue positions, regions or inline styles.
++ */
++final class JbrSubtitles implements Runnable {
++    private static final int MAX_CHARS = 1 << 20;
++    private static final int MAX_CUES = 10000;
++
++    static final class Track {
++        String language;
++        ArrayList<long[]> times;   // start, end in ms
++        ArrayList<String> texts;
++        boolean bound;   // belongs to the player that is open
++    }
++
++    private final VideoView mView;
++    private final Handler mHandler = new Handler(Looper.getMainLooper());
++    private final ArrayList<Track> mTracks = new ArrayList<Track>();
++    private final TextPaint mPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
++    private final Paint mFill = new Paint();
++    private CaptioningManager mCaptions;
++    private String mText;
++    private int mGeneration;   // tracks of a player that was closed are not added any more
++
++    JbrSubtitles(VideoView view) {
++        mView = view;
++    }
++
++    static boolean supports(MediaFormat format) {
++        if (format == null || !format.containsKey(MediaFormat.KEY_MIME)) return false;
++        final String mime = format.getString(MediaFormat.KEY_MIME);
++        return "text/vtt".equalsIgnoreCase(mime) || "application/x-subrip".equalsIgnoreCase(mime);
++    }
++
++    /** Reads on a thread of its own; the stream may be a network one. */
++    void add(final InputStream in, MediaFormat format) {
++        final String language = format.containsKey("language" /* MediaFormat.KEY_LANGUAGE */)
++                ? format.getString("language" /* MediaFormat.KEY_LANGUAGE */) : null;
++        final int generation = mGeneration;
++        new Thread("subtitles") {
++            @Override
++            public void run() {
++                try {
++                    final StringBuilder all = new StringBuilder();
++                    final BufferedReader reader = new BufferedReader(new InputStreamReader(in, "UTF-8"));
++                    final char[] buffer = new char[4096];
++                    for (int n; all.length() < MAX_CHARS && (n = reader.read(buffer)) > 0;) all.append(buffer, 0, n);
++                    final Track track = parse(all.toString());
++                    track.language = language;
++                    mHandler.post(new Runnable() {
++                        public void run() {
++                            if (generation != mGeneration) return;
++                            mTracks.add(track);
++                            refresh();
++                        }
++                    });
++                } catch (IOException e) {
++                    Log.w("VideoView", "cannot read the subtitles", e);
++                }
++            }
++        }.start();
++    }
++
++    /** openVideo(): tracks of the previous video leave, those added before the first one stay. */
++    void newPlayer() {
++        for (int i = mTracks.size() - 1; i >= 0; i--) {
++            if (mTracks.get(i).bound) mTracks.remove(i);
++            else mTracks.get(i).bound = true;
++        }
++        refresh();
++    }
++
++    void clear() {
++        mGeneration++;
++        mTracks.clear();
++        mHandler.removeCallbacks(this);
++        setText(null);
++    }
++
++    void refresh() {
++        mHandler.removeCallbacks(this);
++        mHandler.post(this);
++    }
++
++    public void run() {
++        mHandler.removeCallbacks(this);
++        if (mTracks.isEmpty() || mView.getWindowToken() == null) return;   // draw() starts it again
++        if (mCaptions == null) mCaptions = new CaptioningManager(mView.getContext());
++        final MediaPlayer player = mView.jbrPlayer();
++        String text = null;
++        long next = 500;
++        if (player != null && mCaptions.isEnabled()) {
++            final int position = mView.getCurrentPosition();
++            final Track track = pick();
++            final StringBuilder shown = new StringBuilder();
++            for (int i = 0; i < track.times.size(); i++) {
++                final long[] time = track.times.get(i);
++                if (position >= time[0] && position < time[1]) {
++                    if (shown.length() > 0) shown.append('\n');
++                    shown.append(track.texts.get(i));
++                    next = Math.min(next, time[1] - position);
++                } else if (time[0] > position) {
++                    next = Math.min(next, time[0] - position);
++                }
++            }
++            if (shown.length() > 0) text = shown.toString();
++        }
++        setText(text);
++        mHandler.postDelayed(this, Math.max(30, next));
++    }
++
++    private void setText(String text) {
++        if (text == null ? mText == null : text.equals(mText)) return;
++        mText = text;
++        mView.invalidate();
++    }
++
++    private Track pick() {
++        Locale wanted = mCaptions.getLocale();
++        if (wanted == null) wanted = Locale.getDefault();
++        final String language = new Locale(wanted.getLanguage()).getLanguage();
++        for (Track t : mTracks) {
++            if (t.language != null && t.language.length() > 0
++                    && new Locale(t.language.split("[_-]")[0]).getLanguage().equals(language)) {
++                return t;
++            }
++        }
++        return mTracks.get(0);
++    }
++
++    void draw(Canvas canvas, int width, int height) {
++        if (mText == null || width <= 0 || height <= 0) return;
++        final CaptioningManager.CaptionStyle style = mCaptions.getUserStyle();
++        final int text = style.hasForegroundColor() ? style.foregroundColor : 0xFFFFFFFF;
++        final int background = style.hasBackgroundColor() ? style.backgroundColor : 0xFF000000;
++        final int window = style.hasWindowColor() ? style.windowColor : 0;
++        final int edge = style.hasEdgeColor() ? style.edgeColor : 0xFF000000;
++        final float scale = Math.max(0.25f, Math.min(4f, mCaptions.getFontScale()));
++        mPaint.setTextSize(Math.max(8f, height * 0.0533f * scale));
++        final Typeface face = style.getTypeface();
++        mPaint.setTypeface(face);
++        final StaticLayout layout = new StaticLayout(mText, mPaint, Math.max(1, width - width / 10),
++                Layout.Alignment.ALIGN_CENTER, 1f, 0f, false);
++        final float pad = mPaint.getTextSize() / 6;
++        canvas.save();
++        canvas.translate(width / 20, Math.max(0, height - height / 16 - layout.getHeight()));
++        if ((window >>> 24) != 0) {
++            mFill.setColor(window);
++            canvas.drawRect(-pad, -pad, layout.getWidth() + pad, layout.getHeight() + pad, mFill);
++        }
++        mFill.setColor(background);
++        for (int i = 0; i < layout.getLineCount(); i++) {
++            canvas.drawRect(layout.getLineLeft(i) - pad, layout.getLineTop(i), layout.getLineRight(i) + pad,
++                    layout.getLineBottom(i), mFill);
++        }
++        mPaint.setColor(edge);
++        final float offset = Math.max(1f, mPaint.getTextSize() / 16);
++        if (style.edgeType == CaptioningManager.CaptionStyle.EDGE_TYPE_OUTLINE) {
++            mPaint.setStyle(Paint.Style.STROKE);
++            mPaint.setStrokeWidth(offset);
++            layout.draw(canvas);
++        } else if (style.edgeType > CaptioningManager.CaptionStyle.EDGE_TYPE_OUTLINE) {
++            final float shift = style.edgeType == CaptioningManager.CaptionStyle.EDGE_TYPE_RAISED ? -offset : offset;
++            canvas.translate(shift, shift);
++            layout.draw(canvas);
++            canvas.translate(-shift, -shift);
++        }
++        mPaint.setStyle(Paint.Style.FILL);
++        mPaint.setColor(text);
++        layout.draw(canvas);
++        canvas.restore();
++    }
++
++    /** WebVTT and SubRip: blocks with a "start --> end" line, then the text up to an empty line. */
++    static Track parse(String source) {
++        final Track track = new Track();
++        track.times = new ArrayList<long[]>();
++        track.texts = new ArrayList<String>();
++        final String[] lines = source.split("\r\n|\r|\n");
++        for (int i = 0; i < lines.length && track.times.size() < MAX_CUES; i++) {
++            final int arrow = lines[i].indexOf("-->");
++            if (arrow < 0) continue;
++            final long start = time(lines[i].substring(0, arrow));
++            String rest = lines[i].substring(arrow + 3).trim();
++            final int space = rest.indexOf(' ');
++            if (space > 0) rest = rest.substring(0, space);   // cue settings
++            final long end = time(rest);
++            final StringBuilder text = new StringBuilder();
++            while (i + 1 < lines.length && lines[i + 1].trim().length() > 0 && lines[i + 1].indexOf("-->") < 0) {
++                if (text.length() > 0) text.append('\n');
++                text.append(lines[++i]);
++            }
++            if (start < 0 || end <= start || text.length() == 0) continue;
++            track.times.add(new long[] { start, end });
++            track.texts.add(text.toString().replaceAll("<[^>\n]*>", "").replace("&lt;", "<").replace("&gt;", ">")
++                    .replace("&nbsp;", " ").replace("&amp;", "&"));
++        }
++        return track;
++    }
++
++    /** "01:02:03.456", "02:03.456" or "00:00:01,500" in ms; -1 if it is none. */
++    private static long time(String s) {
++        final String[] parts = s.trim().replace(',', '.').split(":");
++        if (parts.length < 2 || parts.length > 3) return -1;
++        try {
++            long seconds = 0;
++            for (int i = 0; i < parts.length - 1; i++) seconds = seconds * 60 + Integer.parseInt(parts[i]);
++            return Math.round((seconds * 60 + Double.parseDouble(parts[parts.length - 1])) * 1000);
++        } catch (NumberFormatException e) {
++            return -1;
++        }
++    }
++}
+diff --git a/core/java/android/widget/VideoView.java b/core/java/android/widget/VideoView.java
+index d4a2b6cc..9c6db2c2 100644
+--- a/core/java/android/widget/VideoView.java
++++ b/core/java/android/widget/VideoView.java
+@@ -21,6 +21,7 @@ import android.content.Context;
+ import android.content.DialogInterface;
+ import android.content.Intent;
+ import android.content.res.Resources;
++import android.graphics.Canvas;
+ import android.media.AudioManager;
+ import android.media.MediaPlayer;
+ import android.media.Metadata;
+@@ -212,6 +213,7 @@ public class VideoView extends SurfaceView implements MediaPlayerControl {
+             mMediaPlayer = null;
+             mCurrentState = STATE_IDLE;
+             mTargetState  = STATE_IDLE;
++            if (mJbrSubtitles != null) mJbrSubtitles.clear();   // jbr [AC220]
+         }
+     }
+ 
+@@ -231,6 +233,7 @@ public class VideoView extends SurfaceView implements MediaPlayerControl {
+         release(false);
+         try {
+             mMediaPlayer = new MediaPlayer();
++            if (mJbrSubtitles != null) mJbrSubtitles.newPlayer();   // jbr [AC220]
+             mMediaPlayer.setOnPreparedListener(mPreparedListener);
+             mMediaPlayer.setOnVideoSizeChangedListener(mSizeChangedListener);
+             mMediaPlayer.setOnCompletionListener(mCompletionListener);
+@@ -521,6 +524,7 @@ public class VideoView extends SurfaceView implements MediaPlayerControl {
+             mMediaPlayer = null;
+             mCurrentState = STATE_IDLE;
+             if (cleartargetstate) {
++                if (mJbrSubtitles != null) mJbrSubtitles.clear();   // jbr [AC220]
+                 mTargetState  = STATE_IDLE;
+             }
+         }
+@@ -721,17 +725,44 @@ public class VideoView extends SurfaceView implements MediaPlayerControl {
+ 
+ 
+ 
+-    // jbr-stubgen begin
++    private JbrSubtitles mJbrSubtitles;   // jbr [AC220]
++
++    /**
++     * jbr [AC220]: WebVTT and SubRip captions, shown while the user has captions on.
++     * @hide
++     */
++    public void addSubtitleSource(java.io.InputStream is, android.media.MediaFormat format) {
++        if (is == null || !JbrSubtitles.supports(format)) {
++            if (mOnInfoListener != null) {
++                mOnInfoListener.onInfo(mMediaPlayer, 901 /* MEDIA_INFO_UNSUPPORTED_SUBTITLE */, 0);
++            }
++            return;
++        }
++        if (mJbrSubtitles == null) {
++            mJbrSubtitles = new JbrSubtitles(this);
++            setWillNotDraw(false);   // SurfaceView.draw() still opens the hole for the video
++        }
++        mJbrSubtitles.add(is, format);
++        invalidate();
++    }
++
++    MediaPlayer jbrPlayer() {
++        return isInPlaybackState() ? mMediaPlayer : null;
++    }
++
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void addSubtitleSource(java.io.InputStream p0, android.media.MediaFormat p1) {
+-        // no subtitle renderer on this platform: report it the way Android 10 does for an unsupported format
+-        if (mOnInfoListener != null) {
+-            mOnInfoListener.onInfo(mMediaPlayer, 901 /* MEDIA_INFO_UNSUPPORTED_SUBTITLE */, 0);
++    @Override
++    public void draw(Canvas canvas) {
++        super.draw(canvas);
++        if (mJbrSubtitles != null) {   // jbr [AC220]
++            mJbrSubtitles.draw(canvas, getWidth(), getHeight());
++            mJbrSubtitles.refresh();
+         }
+     }
++
++    // jbr-stubgen begin
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/com/android/internal/view/IInputConnectionWrapper.java b/core/java/com/android/internal/view/IInputConnectionWrapper.java
+index 4c4b60a4..418b41f1 100644
+--- a/core/java/com/android/internal/view/IInputConnectionWrapper.java
++++ b/core/java/com/android/internal/view/IInputConnectionWrapper.java
+@@ -55,6 +55,7 @@ public class IInputConnectionWrapper extends IInputContext.Stub {
+     private static final int DO_PERFORM_PRIVATE_COMMAND = 120;
+     private static final int DO_CLEAR_META_KEY_STATES = 130;
+     private static final int DO_REQUEST_CURSOR_UPDATES = 140; // jbr [compat API 21]
++    private static final int DO_COMMIT_CONTENT = 150; // jbr [AC220]
+ 
+     private WeakReference<InputConnection> mInputConnection;
+ 
+@@ -179,6 +180,13 @@ public class IInputConnectionWrapper extends IInputContext.Stub {
+                 callback));
+     }
+ 
++    // jbr [AC220]
++    public void commitContent(android.view.inputmethod.InputContentInfo content, int flags, Bundle opts, int seq,
++            IInputContextCallback callback) {
++        dispatchMessage(mH.obtainMessage(DO_COMMIT_CONTENT, flags, seq,
++                new Object[] { content, opts, callback }));
++    }
++
+     public void performPrivateCommand(String action, Bundle data) {
+         dispatchMessage(obtainMessageOO(DO_PERFORM_PRIVATE_COMMAND, action, data));
+     }
+@@ -402,6 +410,27 @@ public class IInputConnectionWrapper extends IInputContext.Stub {
+                 }
+                 return;
+             }
++            case DO_COMMIT_CONTENT: { // jbr [AC220]
++                final Object[] args = (Object[]) msg.obj;
++                InputConnection ic = mInputConnection.get();
++                boolean result = false;
++                if (ic == null || !isActive()) {
++                    Log.w(TAG, "commitContent on inactive InputConnection");
++                } else if (args[0] != null) {
++                    try {
++                        result = ic.commitContent((android.view.inputmethod.InputContentInfo) args[0], msg.arg1,
++                                (Bundle) args[1]);
++                    } catch (AbstractMethodError e) {
++                        // an InputConnection written before API 25
++                    }
++                }
++                try {
++                    ((IInputContextCallback) args[2]).setRequestUpdateCursorAnchorInfoResult(result, msg.arg2);
++                } catch (RemoteException e) {
++                    Log.w(TAG, "Got RemoteException calling commitContent's callback", e);
++                }
++                return;
++            }
+             case DO_CLEAR_META_KEY_STATES: {
+                 InputConnection ic = mInputConnection.get();
+                 if (ic == null || !isActive()) {
+diff --git a/core/java/com/android/internal/view/IInputContext.aidl b/core/java/com/android/internal/view/IInputContext.aidl
+index d5843e02..10efd848 100644
+--- a/core/java/com/android/internal/view/IInputContext.aidl
++++ b/core/java/com/android/internal/view/IInputContext.aidl
+@@ -21,6 +21,7 @@ import android.view.KeyEvent;
+ import android.view.inputmethod.CompletionInfo;
+ import android.view.inputmethod.CorrectionInfo;
+ import android.view.inputmethod.ExtractedTextRequest;
++import android.view.inputmethod.InputContentInfo;
+ 
+ import com.android.internal.view.IInputContextCallback;
+ 
+@@ -77,4 +78,8 @@ import com.android.internal.view.IInputContextCallback;
+     void requestUpdateCursorAnchorInfo(int cursorUpdateMode, int seq,
+             IInputContextCallback callback);
+ 
++    // jbr [AC220]: API 25; the result comes back through setRequestUpdateCursorAnchorInfoResult
++    void commitContent(in InputContentInfo content, int flags, in Bundle opts, int seq,
++            IInputContextCallback callback);
++
+ }
+diff --git a/core/java/com/android/internal/view/InputConnectionWrapper.java b/core/java/com/android/internal/view/InputConnectionWrapper.java
+index 6c270773..402b2e3f 100644
+--- a/core/java/com/android/internal/view/InputConnectionWrapper.java
++++ b/core/java/com/android/internal/view/InputConnectionWrapper.java
+@@ -188,6 +188,13 @@ public class InputConnectionWrapper implements InputConnection {
+         }
+     }
+ 
++    private String mJbrPackage;   // jbr [AC220]: the editor's package (EditorInfo)
++
++    /** jbr [AC220] */
++    public void jbrSetPackage(String packageName) {
++        mJbrPackage = packageName;
++    }
++
+     public InputConnectionWrapper(IInputContext inputContext) {
+         mIInputContext = inputContext;
+     }
+@@ -432,7 +439,33 @@ public class InputConnectionWrapper implements InputConnection {
+     public boolean deleteSurroundingTextInCodePoints(int beforeLength, int afterLength) {
+         return deleteSurroundingText(beforeLength, afterLength);
+     }
+-    public boolean commitContent(android.view.inputmethod.InputContentInfo inputContentInfo, int flags, Bundle opts) { return false; }
++    public boolean commitContent(android.view.inputmethod.InputContentInfo inputContentInfo, int flags, Bundle opts) {
++        // jbr [AC220]: API 25. This runs in the keyboard's process, so the read grant is the keyboard's own.
++        if (inputContentInfo == null) return false;
++        boolean result = false;
++        try {
++            if ((flags & 1 /* INPUT_CONTENT_GRANT_READ_URI_PERMISSION */) != 0) {
++                if (mJbrPackage == null) return false;
++                android.app.ActivityThread.currentApplication().grantUriPermission(mJbrPackage,
++                        inputContentInfo.getContentUri(), android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
++            }
++            InputContextCallback callback = InputContextCallback.getInstance();
++            mIInputContext.commitContent(inputContentInfo, flags, opts, callback.mSeq, callback);
++            synchronized (callback) {
++                callback.waitForResultLocked();
++                if (callback.mHaveValue) {
++                    result = callback.mCursorUpdatesResult;
++                }
++            }
++            callback.dispose();
++        } catch (RemoteException e) {
++            return false;
++        } catch (RuntimeException e) {
++            android.util.Log.w("InputConnectionWrapper", "commitContent", e);   // a URI that cannot be granted
++            return false;
++        }
++        return result;
++    }
+ 
+     public boolean reportFullscreenMode(boolean enabled) {
+         try {
+diff --git a/core/res/res/values/styles_jbr_public.xml b/core/res/res/values/styles_jbr_public.xml
+index 623aedb7..c3b9dddf 100644
+--- a/core/res/res/values/styles_jbr_public.xml
++++ b/core/res/res/values/styles_jbr_public.xml
+@@ -5,10 +5,18 @@
+     <style name="Theme.Holo.Light.NoActionBar.Overscan" parent="Theme.Holo.Light.NoActionBar" />
+     <style name="Theme.DeviceDefault.NoActionBar.Overscan" parent="Theme.DeviceDefault.NoActionBar" />
+     <style name="Theme.DeviceDefault.Light.NoActionBar.Overscan" parent="Theme.DeviceDefault.Light.NoActionBar" />
+-    <style name="Theme.Holo.NoActionBar.TranslucentDecor" parent="Theme.Holo.NoActionBar" />
+-    <style name="Theme.Holo.Light.NoActionBar.TranslucentDecor" parent="Theme.Holo.Light.NoActionBar" />
+-    <style name="Theme.DeviceDefault.NoActionBar.TranslucentDecor" parent="Theme.DeviceDefault.NoActionBar" />
+-    <style name="Theme.DeviceDefault.Light.NoActionBar.TranslucentDecor" parent="Theme.DeviceDefault.Light.NoActionBar" />
++    <style name="Theme.Holo.NoActionBar.TranslucentDecor" parent="Theme.Holo.NoActionBar">
++        <item name="android:windowTranslucentStatus">true</item><!-- jbr [AC220]: opt-in jbr_translucent_bars -->
++    </style>
++    <style name="Theme.Holo.Light.NoActionBar.TranslucentDecor" parent="Theme.Holo.Light.NoActionBar">
++        <item name="android:windowTranslucentStatus">true</item><!-- jbr [AC220]: opt-in jbr_translucent_bars -->
++    </style>
++    <style name="Theme.DeviceDefault.NoActionBar.TranslucentDecor" parent="Theme.DeviceDefault.NoActionBar">
++        <item name="android:windowTranslucentStatus">true</item><!-- jbr [AC220]: opt-in jbr_translucent_bars -->
++    </style>
++    <style name="Theme.DeviceDefault.Light.NoActionBar.TranslucentDecor" parent="Theme.DeviceDefault.Light.NoActionBar">
++        <item name="android:windowTranslucentStatus">true</item><!-- jbr [AC220]: opt-in jbr_translucent_bars -->
++    </style>
+     <style name="Widget.FastScroll" parent="Widget" />
+     <style name="Widget.StackView" parent="Widget" />
+     <style name="Widget.Toolbar" parent="Widget" />
+@@ -84,7 +92,9 @@
+     <style name="Theme.Material.NoActionBar" parent="Theme.Holo.NoActionBar" />
+     <style name="Theme.Material.NoActionBar.Fullscreen" parent="Theme.Holo.NoActionBar.Fullscreen" />
+     <style name="Theme.Material.NoActionBar.Overscan" parent="Theme.Holo.NoActionBar" />
+-    <style name="Theme.Material.NoActionBar.TranslucentDecor" parent="Theme.Holo.NoActionBar" />
++    <style name="Theme.Material.NoActionBar.TranslucentDecor" parent="Theme.Holo.NoActionBar">
++        <item name="android:windowTranslucentStatus">true</item><!-- jbr [AC220]: opt-in jbr_translucent_bars -->
++    </style>
+     <style name="Theme.Material.Panel" parent="Theme.Holo.Panel" />
+     <style name="Theme.Material.Settings" parent="Theme.Holo" />
+     <style name="Theme.Material.Voice" parent="Theme.Holo" />
+@@ -103,7 +113,9 @@
+     <style name="Theme.Material.Light.NoActionBar" parent="Theme.Holo.Light.NoActionBar" />
+     <style name="Theme.Material.Light.NoActionBar.Fullscreen" parent="Theme.Holo.Light.NoActionBar.Fullscreen" />
+     <style name="Theme.Material.Light.NoActionBar.Overscan" parent="Theme.Holo.Light.NoActionBar" />
+-    <style name="Theme.Material.Light.NoActionBar.TranslucentDecor" parent="Theme.Holo.Light.NoActionBar" />
++    <style name="Theme.Material.Light.NoActionBar.TranslucentDecor" parent="Theme.Holo.Light.NoActionBar">
++        <item name="android:windowTranslucentStatus">true</item><!-- jbr [AC220]: opt-in jbr_translucent_bars -->
++    </style>
+     <style name="Theme.Material.Light.Panel" parent="Theme.Holo.Light.Panel" />
+     <style name="Theme.Material.Light.Voice" parent="Theme.Holo.Light" />
+     <style name="ThemeOverlay" parent="" />
+diff --git a/graphics/java/android/graphics/Typeface.java b/graphics/java/android/graphics/Typeface.java
+index 63b80c84..a3f2f588 100644
+--- a/graphics/java/android/graphics/Typeface.java
++++ b/graphics/java/android/graphics/Typeface.java
+@@ -359,7 +359,7 @@ public class Typeface {
+      * @hide
+      */
+     public static final class Builder {
+-        private java.io.File mFile; private String mPath; private android.content.res.AssetManager mAssets; private int mWeight = -1; private boolean mItalic;
++        private java.io.File mFile; private String mPath; private android.content.res.AssetManager mAssets; private int mWeight = -1; private boolean mItalic; private String mFallback;
+         public Builder(java.io.File file) { mFile = file; }
+         public Builder(java.io.FileDescriptor fd) { mFile = new java.io.File("/proc/self/fd/" + jbrFdNumber(fd)); }
+         public Builder(String path) { mPath = path; }
+@@ -371,12 +371,17 @@ public class Typeface {
+         public android.graphics.Typeface build() {
+             try {
+                 Typeface base = mAssets != null ? createFromAsset(mAssets, mPath) : mFile != null ? createFromFile(mFile) : createFromFile(mPath);
+-                if (base == null) return null;
++                if (base == null) return fallback();
+                 int style = (mWeight >= 600 ? BOLD : NORMAL) | (mItalic ? ITALIC : NORMAL);
+                 return (mWeight < 0 && !mItalic) ? base : create(base, style);
+-            } catch (RuntimeException e) { return null; }
++            } catch (RuntimeException e) { return fallback(); }
+         }
+-        public android.graphics.Typeface.Builder setFallback(String p0) { return this; }
++        // jbr [AC221]: a font that cannot be loaded gives the fallback family, as Android 10; no fallback: null
++        private android.graphics.Typeface fallback() {
++            if (mFallback == null) return null;
++            return Typeface.create(mFallback, (mWeight >= 600 ? BOLD : NORMAL) | (mItalic ? ITALIC : NORMAL));
++        }
++        public android.graphics.Typeface.Builder setFallback(String p0) { mFallback = p0; return this; }
+         public android.graphics.Typeface.Builder setFontVariationSettings(String p0) { return this; }
+         public android.graphics.Typeface.Builder setFontVariationSettings(android.graphics.fonts.FontVariationAxis[] p0) { return this; }
+         public android.graphics.Typeface.Builder setItalic(boolean p0) { mItalic = p0; return this; }
+diff --git a/media/java/android/media/AudioManager.java b/media/java/android/media/AudioManager.java
+index 40e4fa52..60b2e910 100644
+--- a/media/java/android/media/AudioManager.java
++++ b/media/java/android/media/AudioManager.java
+@@ -1945,6 +1945,15 @@ public class AudioManager {
+      *  @return {@link #AUDIOFOCUS_REQUEST_FAILED} or {@link #AUDIOFOCUS_REQUEST_GRANTED}
+      */
+     public int requestAudioFocus(OnAudioFocusChangeListener l, int streamType, int durationHint) {
++        return jbrRequestFocus(l, streamType, durationHint, false);
++    }
++
++    /** @hide jbr [AC220]: API 26, a request made during a call is granted when the call ends */
++    public static final int AUDIOFOCUS_REQUEST_DELAYED = 2;
++    /** @hide jbr [AC220]: added to the duration hint on its way to AudioService */
++    public static final int JBR_AUDIOFOCUS_DELAYABLE = 0x100;
++
++    private int jbrRequestFocus(OnAudioFocusChangeListener l, int streamType, int durationHint, boolean delayable) {
+         int status = AUDIOFOCUS_REQUEST_FAILED;
+         if ((durationHint < AUDIOFOCUS_GAIN) || (durationHint > AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK))
+         {
+@@ -1955,7 +1964,8 @@ public class AudioManager {
+         //TODO protect request by permission check?
+         IAudioService service = getService();
+         try {
+-            status = service.requestAudioFocus(streamType, durationHint, mICallBack,
++            status = service.requestAudioFocus(streamType,
++                    delayable ? durationHint | JBR_AUDIOFOCUS_DELAYABLE : durationHint, mICallBack,
+                     mAudioFocusDispatcher, getIdForAudioFocusListener(l),
+                     mContext.getPackageName() /* package name */);
+         } catch (RemoteException e) {
+@@ -3019,7 +3029,13 @@ public class AudioManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int requestAudioFocus(android.media.AudioFocusRequest p0) { int g = p0.getFocusGain() == 4 ? AUDIOFOCUS_GAIN_TRANSIENT : p0.getFocusGain(); return requestAudioFocus(p0.getOnAudioFocusChangeListener(), AudioAttributes.toLegacyStreamType(p0.getAudioAttributes()), g);   /* GAIN_TRANSIENT_EXCLUSIVE (API 19) -> GAIN_TRANSIENT */ }
++    public int requestAudioFocus(android.media.AudioFocusRequest p0) {
++        int g = p0.getFocusGain() == 4 ? AUDIOFOCUS_GAIN_TRANSIENT : p0.getFocusGain();   // GAIN_TRANSIENT_EXCLUSIVE (API 19)
++        final OnAudioFocusChangeListener l = p0.getOnAudioFocusChangeListener();
++        final int stream = AudioAttributes.toLegacyStreamType(p0.getAudioAttributes());
++        // jbr [AC220]: delayed focus gain during a call, API 26
++        return jbrRequestFocus(l, stream, g, p0.acceptsDelayedFocusGain() && l != null);
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/media/java/android/media/AudioService.java b/media/java/android/media/AudioService.java
+index daafb363..69029edd 100644
+--- a/media/java/android/media/AudioService.java
++++ b/media/java/android/media/AudioService.java
+@@ -2524,6 +2524,8 @@ public class AudioService extends IAudioService.Stub implements OnFinished {
+                     if (DEBUG_VOL)
+                         Log.v(TAG, "getActiveStreamType: Forcing STREAM_MUSIC stream active");
+                     return AudioSystem.STREAM_MUSIC;
++                } else if (Settings.System.getInt(mContentResolver, "jbr_volume_keys_media", 0) == 1) {
++                    return AudioSystem.STREAM_MUSIC;   // jbr [AC220]: Android 9, opt-in
+                 } else {
+                     if (DEBUG_VOL)
+                         Log.v(TAG, "getActiveStreamType: Forcing STREAM_RING b/c default");
+@@ -4291,8 +4293,13 @@ public class AudioService extends IAudioService.Stub implements OnFinished {
+             return AudioManager.AUDIOFOCUS_REQUEST_FAILED;
+         }
+ 
++        // jbr [AC220]: AudioFocusRequest.setAcceptsDelayedFocusGain travels as a bit of the hint
++        final boolean delayable = (focusChangeHint & AudioManager.JBR_AUDIOFOCUS_DELAYABLE) != 0;
++        focusChangeHint &= ~AudioManager.JBR_AUDIOFOCUS_DELAYABLE;
++
+         synchronized(mAudioFocusLock) {
+-            if (!canReassignAudioFocus()) {
++            final boolean locked = !canReassignAudioFocus();   // a call holds the focus
++            if (locked && !delayable) {
+                 return AudioManager.AUDIOFOCUS_REQUEST_FAILED;
+             }
+ 
+@@ -4308,6 +4315,23 @@ public class AudioService extends IAudioService.Stub implements OnFinished {
+                 return AudioManager.AUDIOFOCUS_REQUEST_FAILED;
+             }
+ 
++            if (locked) {
++                // wait right below the call: its end gives this client AUDIOFOCUS_GAIN
++                removeFocusStackEntry(clientId, false /* signal */);
++                final int below = mFocusStack.size() - 1;
++                if (below > 0 && mFocusStack.get(below - 1).mFocusDispatcher != null) {
++                    final FocusStackEntry previous = mFocusStack.get(below - 1);
++                    try {
++                        previous.mFocusDispatcher.dispatchAudioFocusChange(-1 * focusChangeHint, previous.mClientId);
++                    } catch (RemoteException e) {
++                        Log.e(TAG, " Failure to signal loss of focus due to "+ e);
++                    }
++                }
++                mFocusStack.add(below, new FocusStackEntry(mainStreamType, focusChangeHint, fd, cb,
++                        clientId, afdh, callingPackageName, Binder.getCallingUid()));
++                return AudioManager.AUDIOFOCUS_REQUEST_DELAYED;
++            }
++
+             if (!mFocusStack.empty() && mFocusStack.peek().mClientId.equals(clientId)) {
+                 // if focus is already owned by this client and the reason for acquiring the focus
+                 // hasn't changed, don't do anything
+diff --git a/media/java/android/media/IRemoteControlClient.aidl b/media/java/android/media/IRemoteControlClient.aidl
+index a70887d6..bf18b386 100644
+--- a/media/java/android/media/IRemoteControlClient.aidl
++++ b/media/java/android/media/IRemoteControlClient.aidl
+@@ -16,6 +16,7 @@
+ package android.media;
+ 
+ import android.graphics.Bitmap;
++import android.os.Bundle;
+ import android.media.IRemoteControlDisplay;
+ 
+ /**
+@@ -51,4 +52,7 @@ oneway interface IRemoteControlClient
+ 
+     void   plugRemoteControlDisplay(IRemoteControlDisplay rcd);
+     void unplugRemoteControlDisplay(IRemoteControlDisplay rcd);
++
++    /** jbr [AC220]: the user changed an editable metadata value (the rating) on a display */
++    void updateMetadata(int generationId, int key, in Bundle value);
+ }
+\ No newline at end of file
+diff --git a/media/java/android/media/MediaPlayer.java b/media/java/android/media/MediaPlayer.java
+index ca712ae1..e44bc409 100644
+--- a/media/java/android/media/MediaPlayer.java
++++ b/media/java/android/media/MediaPlayer.java
+@@ -2620,7 +2620,7 @@ public class MediaPlayer implements AudioRouting
+      * jbr [compat stub]. @hide
+      */
+     public static final class NoDrmSchemeException extends android.media.MediaDrmException {
+-        public NoDrmSchemeException(String p0) { super((String) null); }
++        public NoDrmSchemeException(String p0) { super(p0); }
+     }
+     /**
+      * jbr [compat stub]. @hide
+@@ -2735,12 +2735,12 @@ public class MediaPlayer implements AudioRouting
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public String getDrmPropertyString(String p0) throws android.media.MediaPlayer.NoDrmSchemeException { return ""; }
++    public String getDrmPropertyString(String p0) throws android.media.MediaPlayer.NoDrmSchemeException { throw new android.media.MediaPlayer.NoDrmSchemeException("getDrmPropertyString: Has to prepareDrm() first."); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.media.MediaDrm.KeyRequest getKeyRequest(byte[] p0, byte[] p1, String p2, int p3, java.util.Map<java.lang.String,java.lang.String> p4) throws android.media.MediaPlayer.NoDrmSchemeException { return null; }
++    public android.media.MediaDrm.KeyRequest getKeyRequest(byte[] p0, byte[] p1, String p2, int p3, java.util.Map<java.lang.String,java.lang.String> p4) throws android.media.MediaPlayer.NoDrmSchemeException { throw new android.media.MediaPlayer.NoDrmSchemeException("getKeyRequest: Has to set a DRM scheme first."); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -2803,22 +2803,22 @@ public class MediaPlayer implements AudioRouting
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void prepareDrm(java.util.UUID p0) throws android.media.MediaPlayer.ProvisioningNetworkErrorException, android.media.MediaPlayer.ProvisioningServerErrorException, android.media.ResourceBusyException, android.media.UnsupportedSchemeException {  }
++    public void prepareDrm(java.util.UUID p0) throws android.media.MediaPlayer.ProvisioningNetworkErrorException, android.media.MediaPlayer.ProvisioningServerErrorException, android.media.ResourceBusyException, android.media.UnsupportedSchemeException { throw new IllegalStateException("prepareDrm(): Wrong usage: The player must be prepared and DRM info be retrieved before this call."); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public byte[] provideKeyResponse(byte[] p0, byte[] p1) throws android.media.DeniedByServerException, android.media.MediaPlayer.NoDrmSchemeException { return new byte[0]; }
++    public byte[] provideKeyResponse(byte[] p0, byte[] p1) throws android.media.DeniedByServerException, android.media.MediaPlayer.NoDrmSchemeException { throw new android.media.MediaPlayer.NoDrmSchemeException("getKeyRequest: Has to set a DRM scheme first."); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void releaseDrm() throws android.media.MediaPlayer.NoDrmSchemeException {  }
++    public void releaseDrm() throws android.media.MediaPlayer.NoDrmSchemeException { throw new android.media.MediaPlayer.NoDrmSchemeException("releaseDrm: No active DRM scheme to release."); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void restoreKeys(byte[] p0) throws android.media.MediaPlayer.NoDrmSchemeException {  }
++    public void restoreKeys(byte[] p0) throws android.media.MediaPlayer.NoDrmSchemeException { throw new android.media.MediaPlayer.NoDrmSchemeException("restoreKeys: Has to set a DRM scheme first."); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -2903,7 +2903,7 @@ public class MediaPlayer implements AudioRouting
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setDrmPropertyString(String p0, String p1) throws android.media.MediaPlayer.NoDrmSchemeException {  }
++    public void setDrmPropertyString(String p0, String p1) throws android.media.MediaPlayer.NoDrmSchemeException { throw new android.media.MediaPlayer.NoDrmSchemeException("setDrmPropertyString: Has to prepareDrm() first."); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/media/java/android/media/RemoteControlClient.java b/media/java/android/media/RemoteControlClient.java
+index 292c7fcb..645fa93e 100644
+--- a/media/java/android/media/RemoteControlClient.java
++++ b/media/java/android/media/RemoteControlClient.java
+@@ -548,8 +548,15 @@ public class RemoteControlClient
+          * Clears all the metadata that has been set since the MetadataEditor instance was
+          *     created with {@link RemoteControlClient#editMetadata(boolean)}.
+          */
+-        /** jbr [C95]: API 19 putObject dispatches on the value type (String/Long/Integer/Bitmap); other types are ignored (no rating path on this ROM). */
++        /** jbr [C95, AC220]: API 19 putObject dispatches on the value type (String/Long/Integer/Bitmap/Rating). */
+         public synchronized MetadataEditor putObject(int key, Object value) throws IllegalArgumentException {
++            if (value instanceof Rating && (key == RATING_KEY_BY_USER || key == RATING_KEY_BY_OTHERS)) {
++                if (!mApplied) {
++                    mEditorMetadata.putParcelable(String.valueOf(key), (Rating) value);
++                    mMetadataChanged = true;
++                }
++                return this;
++            }
+             if (value instanceof String) return putString(key, (String) value);
+             if (value instanceof Long) return putLong(key, ((Long) value).longValue());
+             if (value instanceof Integer) return putLong(key, ((Integer) value).longValue());
+@@ -578,6 +585,12 @@ public class RemoteControlClient
+                 return;
+             }
+             synchronized(mCacheLock) {
++                // jbr [AC220]: whether displays may set the user's rating
++                final boolean editable = mEditableKeys.contains(RATING_KEY_BY_USER);
++                if (editable != mJbrRatingEditable) {
++                    mJbrRatingEditable = editable;
++                    mMetadataChanged = true;
++                }
+                 // assign the edited data
+                 mMetadata = new Bundle(mEditorMetadata);
+                 if ((mArtwork != null) && (!mArtwork.equals(mEditorArtwork))) {
+@@ -721,12 +734,16 @@ public class RemoteControlClient
+     }
+ 
+     private Bundle jbrDisplayMetadata_syncCacheLock() {
+-        if (mJbrPosition < 0) return mMetadata;
++        final boolean rating = mJbrRatingEditable && mJbrMetadataListener != null;
++        if (mJbrPosition < 0 && !rating) return mMetadata;
+         Bundle b = new Bundle(mMetadata);
+-        b.putLong("jbr.position", mJbrPosition);
+-        b.putLong("jbr.position_time", mJbrPositionTime);
+-        b.putFloat("jbr.speed", mJbrSpeed);
+-        if (mJbrSeekListener != null) b.putBinder("jbr.seek", mIRCC.asBinder());
++        if (mJbrPosition >= 0) {
++            b.putLong("jbr.position", mJbrPosition);
++            b.putLong("jbr.position_time", mJbrPositionTime);
++            b.putFloat("jbr.speed", mJbrSpeed);
++            if (mJbrSeekListener != null) b.putBinder("jbr.seek", mIRCC.asBinder());
++        }
++        if (rating) b.putBinder("jbr.rating", mIRCC.asBinder());   // jbr [AC220]
+         return b;
+     }
+ 
+@@ -1006,6 +1023,19 @@ public class RemoteControlClient
+             }
+         }
+ 
++        public void updateMetadata(int generationId, int key, Bundle value) {   // jbr [AC220]
++            OnMetadataUpdateListener listener;
++            synchronized(mCacheLock) {
++                listener = generationId == mInternalClientGenId && mJbrRatingEditable ? mJbrMetadataListener : null;
++            }
++            if (listener == null || mEventHandler == null || value == null
++                    || key != MetadataEditor.RATING_KEY_BY_USER) return;
++            final Object rating = value.getParcelable("v");
++            if (rating instanceof Rating) {
++                mEventHandler.sendMessage(mEventHandler.obtainMessage(MSG_JBR_RATING, new Object[] { listener, rating }));
++            }
++        }
++
+         public void setCurrentClientGenerationId(int clientGeneration) {
+             // only post messages, we can't block here
+             if (mEventHandler != null) {
+@@ -1070,6 +1100,7 @@ public class RemoteControlClient
+     private final static int MSG_PLUG_DISPLAY = 7;
+     private final static int MSG_UNPLUG_DISPLAY = 8;
+     private final static int MSG_JBR_SEEK = 9;
++    private final static int MSG_JBR_RATING = 10;
+ 
+     private class EventHandler extends Handler {
+         public EventHandler(RemoteControlClient rcc, Looper looper) {
+@@ -1116,6 +1147,11 @@ public class RemoteControlClient
+                     ((OnPlaybackPositionUpdateListener) seek[0]).onPlaybackPositionUpdate((Long) seek[1]);
+                     break;
+                 }
++                case MSG_JBR_RATING: {
++                    Object[] rating = (Object[]) msg.obj;
++                    ((OnMetadataUpdateListener) rating[0]).onMetadataUpdate(MetadataEditor.RATING_KEY_BY_USER, rating[1]);
++                    break;
++                }
+                 default:
+                     Log.e(TAG, "Unknown event " + msg.what + " in RemoteControlClient handler");
+             }
+@@ -1414,17 +1450,24 @@ public class RemoteControlClient
+     }
+     // jbr-stubgen-classes end
+ 
++    private OnMetadataUpdateListener mJbrMetadataListener;   // jbr [AC220]
++    private boolean mJbrRatingEditable;
++
++    /** jbr [AC220]: told on the client's looper when a RemoteController sets the rating. @hide */
++    public void setMetadataUpdateListener(android.media.RemoteControlClient.OnMetadataUpdateListener p0) {
++        synchronized(mCacheLock) {
++            boolean changed = (p0 == null) != (mJbrMetadataListener == null);
++            mJbrMetadataListener = p0;
++            if (changed && mJbrRatingEditable) sendMetadata_syncCacheLock();
++        }
++    }
++
+     // jbr-stubgen begin
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+     public android.media.session.MediaSession getMediaSession() { return null; }
+-    /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
+-     * @hide
+-     */
+-    public void setMetadataUpdateListener(android.media.RemoteControlClient.OnMetadataUpdateListener p0) {  }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/BaseStatusBar.java b/packages/SystemUI/src/com/android/systemui/statusbar/BaseStatusBar.java
+index 4c138390..e791bedf 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/BaseStatusBar.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/BaseStatusBar.java
+@@ -215,6 +215,12 @@ public abstract class BaseStatusBar extends SystemUI implements
+     };
+ 
+     public void start() {
++        // jbr [AC220]: opt-in ranking
++        mNotificationData.jbrSetRanking(new JbrRanking(mContext, new Runnable() {
++            public void run() {
++                if (mNotificationData.jbrResort()) jbrResorted();
++            }
++        }));
+         mWindowManager = (WindowManager)mContext.getSystemService(Context.WINDOW_SERVICE);
+         mWindowManagerService = WindowManagerGlobal.getWindowManagerService();
+         mDisplay = mWindowManager.getDefaultDisplay();
+@@ -1314,6 +1320,10 @@ public abstract class BaseStatusBar extends SystemUI implements
+     protected abstract int getExpandedViewMaxHeight();
+     protected abstract boolean shouldDisableNavbarGestures();
+ 
++    /** jbr [AC220]: mNotificationData changed its order without a notification changing. */
++    protected void jbrResorted() {
++    }
++
+     protected boolean isTopNotification(ViewGroup parent, NotificationData.Entry entry) {
+         return parent != null && parent.indexOfChild(entry.row) == 0;
+     }
+@@ -1367,7 +1377,8 @@ public abstract class BaseStatusBar extends SystemUI implements
+                     && oldBigContentView.getLayoutId() == bigContentView.getLayoutId());
+         ViewGroup rowParent = (ViewGroup) oldEntry.row.getParent();
+         boolean orderUnchanged = notification.notification.when==oldNotification.notification.when
+-                && notification.score == oldNotification.score;
++                && notification.score == oldNotification.score
++                && mNotificationData.jbrBoost(notification) == oldEntry.jbrBoost;   // jbr [AC220]
+                 // score now encompasses/supersedes isOngoing()
+ 
+         boolean updateTicker = notification.notification.tickerText != null
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/JbrRanking.java b/packages/SystemUI/src/com/android/systemui/statusbar/JbrRanking.java
+new file mode 100644
+index 00000000..cd306cab
+--- /dev/null
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/JbrRanking.java
+@@ -0,0 +1,144 @@
++/* Licensed under the Apache License, Version 2.0. */
++
++package com.android.systemui.statusbar;
++
++import android.app.Notification;
++import android.app.Person;
++import android.content.Context;
++import android.database.ContentObserver;
++import android.database.Cursor;
++import android.net.Uri;
++import android.os.AsyncTask;
++import android.os.Bundle;
++import android.os.Handler;
++import android.provider.ContactsContract;
++import android.provider.Settings;
++import android.util.Log;
++
++import com.android.internal.statusbar.StatusBarNotification;
++
++import java.util.ArrayList;
++import java.util.HashMap;
++
++/**
++ * jbr [AC220]: Android 5 ranking inside one priority, opt-in (Settings.System jbr_notification_ranking): calls and alarms
++ * first, then messages and notifications about people, starred contacts higher; then the newest, as before.
++ * Main thread only.
++ */
++public final class JbrRanking {
++    private static final String SETTING = "jbr_notification_ranking";
++    private static final int MAX_PEOPLE = 8;
++
++    private final Context mContext;
++    private final Runnable mChanged;
++    private boolean mOn;
++    // contact URI -> starred; null while the lookup runs
++    private final HashMap<String, Boolean> mStarred = new HashMap<String, Boolean>();
++
++    public JbrRanking(Context context, Runnable changed) {
++        mContext = context;
++        mChanged = changed;
++        mOn = read();
++        context.getContentResolver().registerContentObserver(Settings.System.getUriFor(SETTING), false,
++                new ContentObserver(new Handler()) {
++                    @Override
++                    public void onChange(boolean selfChange) {
++                        mOn = read();
++                        mStarred.clear();   // shortcut: a new star counts after the switch or a SystemUI restart
++                        mChanged.run();
++                    }
++                });
++    }
++
++    private boolean read() {
++        return Settings.System.getInt(mContext.getContentResolver(), SETTING, 0) == 1;
++    }
++
++    /** 0 with the switch off; below 10, so it never lifts a notification over a higher priority. */
++    int boost(StatusBarNotification sbn) {
++        if (!mOn) return 0;
++        final Notification n = sbn.notification;
++        String category = n.category;
++        boolean person = false;
++        boolean starred = false;
++        try {
++            if (n.extras != null) {
++                final Bundle extras = new Bundle(n.extras);   // a copy: the app's extras stay parcelled
++                if (category == null) category = extras.getString("jbr.category");
++                final ArrayList<String> uris = new ArrayList<String>();
++                final String[] people = extras.getStringArray(Notification.EXTRA_PEOPLE);
++                if (people != null) {
++                    for (String uri : people) uris.add(uri);
++                }
++                final ArrayList<android.os.Parcelable> list = extras.getParcelableArrayList(Notification.EXTRA_PEOPLE_LIST);
++                if (list != null) {
++                    for (android.os.Parcelable p : list) {
++                        if (!(p instanceof Person)) continue;
++                        person |= ((Person) p).isImportant();
++                        uris.add(((Person) p).getUri());
++                    }
++                }
++                person |= !uris.isEmpty();
++                for (int i = 0; i < uris.size() && i < MAX_PEOPLE; i++) starred |= starred(uris.get(i));
++            }
++        } catch (RuntimeException e) {
++            Log.w("JbrRanking", "extras of " + sbn.pkg, e);   // the app's own classes in the extras
++        }
++        int boost = 0;
++        if (n.fullScreenIntent != null || "call".equals(category) || "alarm".equals(category)) boost = 5;
++        else if ("msg".equals(category)) boost = 2;
++        if (starred) boost += 3;
++        else if (person) boost += 1;
++        return boost;
++    }
++
++    private boolean starred(final String person) {
++        if (person == null) return false;
++        if (mStarred.containsKey(person)) return Boolean.TRUE.equals(mStarred.get(person));
++        final Uri query = contactQuery(person);
++        if (query == null) return false;
++        if (mStarred.size() > 200) mStarred.clear();
++        mStarred.put(person, null);
++        new AsyncTask<Void, Void, Boolean>() {
++            @Override
++            protected Boolean doInBackground(Void... unused) {
++                Cursor c = null;
++                try {
++                    c = mContext.getContentResolver().query(query, new String[] { "starred" }, null, null, null);
++                    return c != null && c.moveToFirst() && c.getInt(0) != 0;
++                } catch (RuntimeException e) {
++                    Log.w("JbrRanking", "contact lookup", e);
++                    return false;
++                } finally {
++                    if (c != null) c.close();
++                }
++            }
++
++            @Override
++            protected void onPostExecute(Boolean result) {
++                mStarred.put(person, result);
++                if (result) mChanged.run();
++            }
++        }.execute();
++        return false;
++    }
++
++    // the string comes from any app: only the contacts provider is ever asked
++    private static Uri contactQuery(String person) {
++        final Uri uri = Uri.parse(person);
++        final String scheme = uri.getScheme();
++        if ("tel".equals(scheme)) {
++            return Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI,
++                    Uri.encode(uri.getSchemeSpecificPart()));
++        }
++        if ("mailto".equals(scheme)) {
++            return Uri.withAppendedPath(ContactsContract.CommonDataKinds.Email.CONTENT_LOOKUP_URI,
++                    Uri.encode(uri.getSchemeSpecificPart()));
++        }
++        if ("content".equals(scheme) && ContactsContract.AUTHORITY.equals(uri.getAuthority())
++                && person.startsWith(ContactsContract.Contacts.CONTENT_URI + "/")) {
++            return uri;
++        }
++        return null;
++    }
++}
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/NotificationData.java b/packages/SystemUI/src/com/android/systemui/statusbar/NotificationData.java
+index c82f2500..ecddae9f 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/NotificationData.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/NotificationData.java
+@@ -40,6 +40,7 @@ public class NotificationData {
+         public View expanded; // the inflated RemoteViews
+         public ImageView largeIcon;
+         protected View expandedLarge;
++        int jbrBoost;   // jbr [AC220]: JbrRanking
+         public Entry() {}
+         public Entry(IBinder key, StatusBarNotification n, StatusBarIconView ic) {
+             this.key = key;
+@@ -86,11 +87,12 @@ public class NotificationData {
+     }
+     private final ArrayList<Entry> mEntries = new ArrayList<Entry>();
+     private final Comparator<Entry> mEntryCmp = new Comparator<Entry>() {
+-        // sort first by score, then by when
++        // sort first by score, then by the jbr [AC220] ranking, then by when
+         public int compare(Entry a, Entry b) {
+             final StatusBarNotification na = a.notification;
+             final StatusBarNotification nb = b.notification;
+             int d = na.score - nb.score;
++            if (d == 0) d = a.jbrBoost - b.jbrBoost;   // jbr [AC220]
+             return (d != 0)
+                 ? d
+                 : (int)(na.notification.when - nb.notification.when);
+@@ -114,7 +116,34 @@ public class NotificationData {
+         return null;
+     }
+ 
++    private JbrRanking mJbrRanking;   // jbr [AC220]
++
++    void jbrSetRanking(JbrRanking ranking) {
++        mJbrRanking = ranking;
++    }
++
++    int jbrBoost(StatusBarNotification notification) {
++        return mJbrRanking == null ? 0 : mJbrRanking.boost(notification);
++    }
++
++    /** jbr [AC220]: ranks again; true if a place may have changed. */
++    boolean jbrResort() {
++        boolean changed = false;
++        for (Entry e : mEntries) {
++            final int boost = jbrBoost(e.notification);
++            changed |= boost != e.jbrBoost;
++            e.jbrBoost = boost;
++        }
++        if (changed) {
++            final ArrayList<Entry> old = new ArrayList<Entry>(mEntries);
++            mEntries.clear();
++            for (Entry e : old) add(e);
++        }
++        return changed;
++    }
++
+     public int add(Entry entry) {
++        entry.jbrBoost = jbrBoost(entry.notification);   // jbr [AC220]
+         int i;
+         int N = mEntries.size();
+         for (i=0; i<N; i++) {
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java
+index aa173484..22e0d2d1 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java
+@@ -1177,6 +1177,13 @@ public class PhoneStatusBar extends BaseStatusBar {
+                 Settings.System.getUriFor(JbrShadeSections.SILENT), false, observer);
+     }
+ 
++    @Override
++    protected void jbrResorted() {   // jbr [AC220]
++        loadNotificationShade();
++        updateExpansionStates();
++        updateNotificationIcons();
++    }
++
+     @Override
+     protected void jbrNotificationDismissed(StatusBarNotification sbn) {
+         mJbrSections.dismissed(sbn, mNotificationData, mBarService);
+diff --git a/services/java/com/android/server/JbrNotificationListeners.java b/services/java/com/android/server/JbrNotificationListeners.java
+index 84407a6c..799f21c1 100644
+--- a/services/java/com/android/server/JbrNotificationListeners.java
++++ b/services/java/com/android/server/JbrNotificationListeners.java
+@@ -49,6 +49,12 @@ final class JbrNotificationListeners {
+         void jbrDismiss(String pkg, String tag, int id);
+         void jbrDismissAll();
+         void jbrSnooze(String pkg, String tag, int id, long durationMs);
++        /** jbr [AC220]: adds "channel" and "filtered" to a posted notification's message. */
++        void jbrRanking(StatusBarNotification n, Bundle out);
++        /** jbr [AC220]: the Do not disturb filter (1..4) and the keys it silences. Lock held. */
++        int jbrFilter(ArrayList<String> filteredKeys);
++        List<StatusBarNotification> jbrSnoozed();
++        void jbrSetFilter(int filter);
+         Object jbrLock();
+     }
+ 
+@@ -87,6 +93,8 @@ final class JbrNotificationListeners {
+                         hints = m.arg1;
+                         sendHints();
+                     }
++                } else if (m.what == NotificationListenerService.JBR_SET_FILTER) {
++                    mHost.jbrSetFilter(m.arg1);   // jbr [AC220]
+                 } else if (m.what == NotificationListenerService.JBR_UNBIND) {
+                     synchronized (mHost.jbrLock()) {
+                         send(NotificationListenerService.JBR_DISCONNECTED, null, 0);
+@@ -105,7 +113,9 @@ final class JbrNotificationListeners {
+             synchronized (mHost.jbrLock()) {
+                 if (mListeners.get(component) != this) return;
+                 remote = new Messenger(service);
++                sendFilter();   // jbr [AC220]: before the list, so the first ranking already knows it
+                 for (StatusBarNotification n : mHost.jbrActive()) send(NotificationListenerService.JBR_POSTED, n, 1);
++                for (StatusBarNotification n : mHost.jbrSnoozed()) send(NotificationListenerService.JBR_SNOOZED, n, 0);
+                 send(NotificationListenerService.JBR_CONNECTED, null, 0);
+                 if (hints() != 0) send(NotificationListenerService.JBR_HINTS_CHANGED, null, hints());
+             }
+@@ -119,14 +129,31 @@ final class JbrNotificationListeners {
+             }
+         }
+ 
+-        void send(int what, StatusBarNotification n, int initial) {
++        /** arg: 1 for the initial list, the cancel reason for JBR_REMOVED. */
++        void send(int what, StatusBarNotification n, int arg) {
+             if (remote == null) return;
+-            Message m = Message.obtain(null, what, initial, 0);
++            Message m = Message.obtain(null, what, arg, 0);
+             if (n != null) {
+                 Bundle b = new Bundle();
+                 b.putParcelable("n", n);
++                if (what == NotificationListenerService.JBR_POSTED) mHost.jbrRanking(n, b);   // jbr [AC220]
+                 m.setData(b);
+             }
++            deliver(m);
++        }
++
++        // jbr [AC220]
++        void sendFilter() {
++            if (remote == null) return;
++            ArrayList<String> keys = new ArrayList<String>();
++            Message m = Message.obtain(null, NotificationListenerService.JBR_FILTER, mHost.jbrFilter(keys), 0);
++            Bundle b = new Bundle();
++            b.putStringArrayList("filtered", keys);
++            m.setData(b);
++            deliver(m);
++        }
++
++        void deliver(Message m) {
+             m.replyTo = local;
+             try {
+                 remote.send(m);
+@@ -173,8 +200,34 @@ final class JbrNotificationListeners {
+     }
+ 
+     /** Called with mHost.jbrLock() held. */
+-    void removed(StatusBarNotification n) {
+-        for (Listener l : mListeners.values()) l.send(NotificationListenerService.JBR_REMOVED, n, 0);
++    void removed(StatusBarNotification n, int reason) {
++        for (Listener l : mListeners.values()) l.send(NotificationListenerService.JBR_REMOVED, n, reason);
++    }
++
++    /** jbr [AC220]: Do not disturb changed. Called with mHost.jbrLock() held. */
++    void filterChanged() {
++        for (Listener l : mListeners.values()) l.sendFilter();
++    }
++
++    /** jbr [AC220]: an app's channel or group was added, changed or deleted (type 1..3). Lock held. */
++    void channelChanged(String pkg, android.os.Parcelable channelOrGroup, int type) {
++        for (Listener l : mListeners.values()) {
++            if (l.remote == null || channelOrGroup == null) continue;
++            Message m = Message.obtain(null, NotificationListenerService.JBR_CHANNEL, type, 0);
++            Bundle b = new Bundle();
++            b.putString("pkg", pkg);
++            b.putParcelable("what", channelOrGroup);
++            m.setData(b);
++            l.deliver(m);
++        }
++    }
++
++    /** jbr [AC220]: has the user given a service of this package notification access? Called with jbrLock() held. */
++    boolean enabled(String pkg) {
++        for (ComponentName c : mListeners.keySet()) {
++            if (c.getPackageName().equals(pkg)) return true;
++        }
++        return false;
+     }
+ 
+     /** jbr [AC209]: what the listeners together ask for. Called with mHost.jbrLock() held. */
+diff --git a/services/java/com/android/server/NotificationManagerService.java b/services/java/com/android/server/NotificationManagerService.java
+index 14511dac..ee99fd81 100755
+--- a/services/java/com/android/server/NotificationManagerService.java
++++ b/services/java/com/android/server/NotificationManagerService.java
+@@ -58,6 +58,7 @@ import android.os.SystemClock;
+ import android.os.UserHandle;
+ import android.os.Vibrator;
+ import android.provider.Settings;
++import android.service.notification.NotificationListenerService;
+ import android.telephony.TelephonyManager;
+ import android.text.TextUtils;
+ import android.util.AtomicFile;
+@@ -293,7 +294,8 @@ public class NotificationManagerService extends INotificationManager.Stub
+                     for (int i=0; i<N; i++) {
+                         final NotificationRecord r = mNotificationList.get(i);
+                         if (r.pkg.equals(pkg)) {
+-                            cancelNotificationLocked(r, false);
++                            cancelNotificationLocked(r, false,
++                                    NotificationListenerService.REASON_PACKAGE_BANNED);
+                         }
+                     }
+                 }
+@@ -324,20 +326,52 @@ public class NotificationManagerService extends INotificationManager.Stub
+             if (component != null && pkg.equals(component.getPackageName())) mJbrListeners.rebind(component);
+             return out;
+         }
++        if (op == NotificationManager.JBR_LISTENER_CHANNELS) {   // jbr [AC220]: pkg is the listener's own
++            final String target = arg.getString("target");
++            synchronized (mNotificationList) {
++                if (userId != UserHandle.USER_OWNER || target == null || !mJbrListeners.enabled(pkg)) {
++                    throw new SecurityException("No notification access");
++                }
++            }
++            out.putParcelableArrayList("channels", mJbrChannels.list(userId, target));
++            out.putParcelableArrayList("groups", mJbrChannels.groups(userId, target));
++            return out;
++        }
+         final String id = arg.getString("id");
+         switch (op) {
+-            case NotificationManager.JBR_CHANNEL_CREATE:
+-                mJbrChannels.create(userId, pkg, (NotificationChannel) arg.getParcelable("channel"));
++            case NotificationManager.JBR_CHANNEL_CREATE: {
++                final NotificationChannel add = (NotificationChannel) arg.getParcelable("channel");
++                final boolean known = add != null && mJbrChannels.get(userId, pkg, add.getId()) != null;
++                mJbrChannels.create(userId, pkg, add);
++                // apps create their channels at every start: only a new one is told (NOTIFICATION_CHANNEL_OR_GROUP_ADDED)
++                if (add != null && !known) jbrChannelChanged(userId, pkg, mJbrChannels.get(userId, pkg, add.getId()), 1);
+                 break;
+-            case NotificationManager.JBR_CHANNEL_CREATE_GROUP:
+-                mJbrChannels.createGroup(userId, pkg, (NotificationChannelGroup) arg.getParcelable("group"));
++            }
++            case NotificationManager.JBR_CHANNEL_CREATE_GROUP: {
++                final NotificationChannelGroup group = (NotificationChannelGroup) arg.getParcelable("group");
++                boolean known = false;
++                for (NotificationChannelGroup g : mJbrChannels.groups(userId, pkg)) {
++                    known |= group != null && g.getId().equals(group.getId());
++                }
++                mJbrChannels.createGroup(userId, pkg, group);
++                if (!known) jbrChannelChanged(userId, pkg, group, 1);
+                 break;
+-            case NotificationManager.JBR_CHANNEL_DELETE:
++            }
++            case NotificationManager.JBR_CHANNEL_DELETE: {
++                final NotificationChannel gone = mJbrChannels.get(userId, pkg, id);
+                 mJbrChannels.delete(userId, pkg, id);
++                jbrChannelChanged(userId, pkg, gone, 3);
+                 break;
+-            case NotificationManager.JBR_CHANNEL_DELETE_GROUP:
++            }
++            case NotificationManager.JBR_CHANNEL_DELETE_GROUP: {
++                NotificationChannelGroup gone = null;
++                for (NotificationChannelGroup g : mJbrChannels.groups(userId, pkg)) {
++                    if (g.getId().equals(id)) gone = g;
++                }
+                 mJbrChannels.deleteGroup(userId, pkg, id);
++                jbrChannelChanged(userId, pkg, gone, 3);
+                 break;
++            }
+             case NotificationManager.JBR_CHANNEL_GET:
+                 out.putParcelable("channel", mJbrChannels.get(userId, pkg, id));
+                 break;
+@@ -348,9 +382,9 @@ public class NotificationManagerService extends INotificationManager.Stub
+             case NotificationManager.JBR_CHANNEL_SET_IMPORTANCE:
+                 if (!privileged) throw new SecurityException("Only the user sets a channel's importance");
+                 final int importance = arg.getInt("importance", NotificationManager.IMPORTANCE_UNSPECIFIED);
+-                if (mJbrChannels.setUserImportance(userId, pkg, id, importance)
+-                        && importance == NotificationManager.IMPORTANCE_NONE) {
+-                    jbrCancelChannel(userId, pkg, id);
++                if (mJbrChannels.setUserImportance(userId, pkg, id, importance)) {
++                    jbrChannelChanged(userId, pkg, mJbrChannels.get(userId, pkg, id), 2);
++                    if (importance == NotificationManager.IMPORTANCE_NONE) jbrCancelChannel(userId, pkg, id);
+                 }
+                 break;
+         }
+@@ -366,13 +400,21 @@ public class NotificationManagerService extends INotificationManager.Stub
+                         && (r.notification.flags & Notification.FLAG_FOREGROUND_SERVICE) == 0
+                         && channelId.equals(r.notification.getChannelId())) {
+                     mNotificationList.remove(i);
+-                    cancelNotificationLocked(r, false);
++                    cancelNotificationLocked(r, false,
++                            NotificationListenerService.REASON_CHANNEL_BANNED);
+                 }
+             }
+             updateLightsLocked();
+         }
+     }
+ 
++    // jbr [AC220]: channel callbacks of the notification listeners (owner user, as the listeners)
++    private void jbrChannelChanged(int userId, String pkg, android.os.Parcelable what, int type) {
++        synchronized (mNotificationList) {
++            if (userId == UserHandle.USER_OWNER && mJbrListeners.any()) mJbrListeners.channelChanged(pkg, what, type);
++        }
++    }
++
+     private static String idDebugString(Context baseContext, String packageName, int id) {
+         Context c = null;
+ 
+@@ -415,17 +457,50 @@ public class NotificationManagerService extends INotificationManager.Stub
+             ArrayList<android.service.notification.StatusBarNotification> all =
+                     new ArrayList<android.service.notification.StatusBarNotification>();
+             for (NotificationRecord r : mNotificationList) {
+-                if (jbrVisibleToListeners(r)) all.add(jbrSbn(r));
++                if (jbrVisibleToListeners(r) && !jbrSnoozedLocked(r.pkg, r.tag, r.id, r.userId)) all.add(jbrSbn(r));
+             }
+             return all;
+         }
+         public void jbrDismiss(String pkg, String tag, int id) {
+             // same rules as a swipe by the user: ongoing and foreground-service notifications stay
+             cancelNotification(pkg, tag, id, 0, Notification.FLAG_ONGOING_EVENT | Notification.FLAG_FOREGROUND_SERVICE,
+-                    true, UserHandle.USER_OWNER);
++                    true, UserHandle.USER_OWNER, NotificationListenerService.REASON_LISTENER_CANCEL);
+         }
+         public void jbrDismissAll() {
+-            cancelAll(UserHandle.USER_OWNER);
++            cancelAll(UserHandle.USER_OWNER, NotificationListenerService.REASON_LISTENER_CANCEL_ALL);
++        }
++        public void jbrRanking(android.service.notification.StatusBarNotification n, Bundle out) {   // jbr [AC220]
++            final Notification notification = n.getNotification();
++            final NotificationChannel channel = mJbrChannels.get(UserHandle.USER_OWNER, n.getPackageName(),
++                    notification.getChannelId());
++            if (channel != null) out.putParcelable("channel", channel);
++            out.putBoolean("filtered", jbrZenSuppresses(n.getPackageName(), notification));
++        }
++        public int jbrFilter(ArrayList<String> filteredKeys) {
++            final int zen = Settings.Global.getInt(mContext.getContentResolver(), "zen_mode", 0);
++            if (zen != 0) {
++                for (android.service.notification.StatusBarNotification n : jbrActive()) {
++                    if (jbrZenSuppresses(n.getPackageName(), n.getNotification())) filteredKeys.add(n.getKey());
++                }
++            }
++            return zen >= 0 && zen <= 3 ? zen + 1 : 0;
++        }
++        public List<android.service.notification.StatusBarNotification> jbrSnoozed() {
++            ArrayList<android.service.notification.StatusBarNotification> all =
++                    new ArrayList<android.service.notification.StatusBarNotification>();
++            for (JbrHeld h : mJbrHeld.values()) {
++                if (jbrVisibleToListeners(h.record)) all.add(jbrSbn(h.record));
++            }
++            for (NotificationRecord r : mNotificationList) {   // those snoozed in the shade
++                if (jbrVisibleToListeners(r) && jbrSnoozedLocked(r.pkg, r.tag, r.id, r.userId)) all.add(jbrSbn(r));
++            }
++            return all;
++        }
++        public void jbrSetFilter(int filter) {
++            // jbr [AC220]: the user gave this listener access. As for apps (AC214), never "no interruptions":
++            // alarm clocks keep ringing.
++            if (filter < 1 || filter > 4) return;
++            Settings.Global.putInt(mContext.getContentResolver(), "zen_mode", filter == 1 ? 0 : filter == 2 ? 1 : 3);
+         }
+         public void jbrSnooze(String pkg, String tag, int id, long durationMs) {
+             jbrSnoozeNotification(pkg, tag, id, durationMs);
+@@ -477,7 +552,7 @@ public class NotificationManagerService extends INotificationManager.Stub
+             JbrHeld held = new JbrHeld(key, r);
+             mJbrHeld.put(key, held);
+             mNotificationList.remove(index);
+-            cancelNotificationLocked(r, false);
++            cancelNotificationLocked(r, false, NotificationListenerService.REASON_SNOOZED);
+             updateLightsLocked();
+             mHandler.postDelayed(held, durationMs);   // shortcut: uptime, so deep sleep delays it
+         }
+@@ -539,9 +614,29 @@ public class NotificationManagerService extends INotificationManager.Stub
+                         intent.getIntExtra("id", 0), intent.getIntExtra("user", 0));
+                 if (index < 0) return;
+                 final NotificationRecord r = mNotificationList.get(index);
+-                mJbrSnoozed.put(jbrSnoozeKey(r.pkg, r.tag, r.id, r.userId), intent.getLongExtra("until", 0));
++                final long until = intent.getLongExtra("until", 0);
++                final String key = jbrSnoozeKey(r.pkg, r.tag, r.id, r.userId);
++                mJbrSnoozed.put(key, until);
+                 jbrStopAlertsLocked(r);
+                 updateLightsLocked();
++                // jbr [AC220]: listeners see it leave, and come back when SystemUI shows it again
++                if (mJbrListeners.any() && jbrVisibleToListeners(r)) {
++                    mJbrListeners.removed(jbrSbn(r), NotificationListenerService.REASON_SNOOZED);
++                    final String p = r.pkg;
++                    final String t = r.tag;
++                    final int i = r.id;
++                    final int u = r.userId;
++                    mHandler.postDelayed(new Runnable() {
++                        public void run() {
++                            synchronized (mNotificationList) {
++                                final Long now = mJbrSnoozed.get(key);
++                                if (now != null && now > SystemClock.elapsedRealtime()) return;   // snoozed again
++                                final int at = indexOfNotificationLocked(p, t, i, u);
++                                if (at >= 0) mJbrListeners.posted(jbrSbn(mNotificationList.get(at)));
++                            }
++                        }
++                    }, Math.max(0, until - SystemClock.elapsedRealtime()) + 500);
++                }
+             }
+         }
+     };
+@@ -671,7 +766,7 @@ public class NotificationManagerService extends INotificationManager.Stub
+         public void onClearAll() {
+             // XXX to be totally correct, the caller should tell us which user
+             // this is for.
+-            cancelAll(ActivityManager.getCurrentUser());
++            cancelAll(ActivityManager.getCurrentUser(), NotificationListenerService.REASON_CANCEL_ALL);
+         }
+ 
+         public void onNotificationClick(String pkg, String tag, int id) {
+@@ -679,7 +774,7 @@ public class NotificationManagerService extends INotificationManager.Stub
+             // this is for.
+             cancelNotification(pkg, tag, id, Notification.FLAG_AUTO_CANCEL,
+                     Notification.FLAG_FOREGROUND_SERVICE, false,
+-                    ActivityManager.getCurrentUser());
++                    ActivityManager.getCurrentUser(), NotificationListenerService.REASON_CLICK);
+         }
+ 
+         public void onNotificationClear(String pkg, String tag, int id) {
+@@ -687,7 +782,7 @@ public class NotificationManagerService extends INotificationManager.Stub
+             // this is for.
+             cancelNotification(pkg, tag, id, 0,
+                 Notification.FLAG_ONGOING_EVENT | Notification.FLAG_FOREGROUND_SERVICE,
+-                true, ActivityManager.getCurrentUser());
++                true, ActivityManager.getCurrentUser(), NotificationListenerService.REASON_CANCEL);
+         }
+ 
+         public void onPanelRevealed() {
+@@ -728,7 +823,8 @@ public class NotificationManagerService extends INotificationManager.Stub
+                     + "; will crashApplication(uid=" + uid + ", pid=" + initialPid + ")");
+             // XXX to be totally correct, the caller should tell us which user
+             // this is for.
+-            cancelNotification(pkg, tag, id, 0, 0, false, UserHandle.getUserId(uid));
++            cancelNotification(pkg, tag, id, 0, 0, false, UserHandle.getUserId(uid),
++                    NotificationListenerService.REASON_ERROR);
+             long ident = Binder.clearCallingIdentity();
+             try {
+                 ActivityManagerNative.getDefault().crashApplication(uid, initialPid, pkg,
+@@ -924,6 +1020,22 @@ public class NotificationManagerService extends INotificationManager.Stub
+         } catch (RuntimeException e) {
+             Slog.w(TAG, "jbrZenChanged", e);
+         }
++        jbrZenTellListeners();
++    }
++
++    // jbr [AC220]
++    private int mJbrZenTold = -1;
++
++    private void jbrZenTellListeners() {
++        if (mJbrListeners == null) return;
++        final ContentResolver cr = mContext.getContentResolver();
++        final int now = Settings.Global.getInt(cr, "zen_mode", 0) * 1000
++                + Settings.Global.getInt(cr, "jbr_zen_categories", NotificationManager.JBR_ZEN_DEFAULT);
++        if (now == mJbrZenTold) return;
++        mJbrZenTold = now;
++        synchronized (mNotificationList) {
++            mJbrListeners.filterChanged();
++        }
+     }
+ 
+     static long[] getLongArray(Resources r, int resid, int maxlen, long[] def) {
+@@ -1426,7 +1538,10 @@ public class NotificationManagerService extends INotificationManager.Stub
+                         Binder.restoreCallingIdentity(identity);
+                     }
+                 }
+-                if (mJbrListeners.any() && jbrVisibleToListeners(r)) mJbrListeners.posted(jbrSbn(r));   // jbr
++                if (mJbrListeners.any() && jbrVisibleToListeners(r)
++                        && !jbrSnoozedLocked(pkg, tag, id, userId)) {   // jbr [AC220]: gone for them while snoozed
++                    mJbrListeners.posted(jbrSbn(r));   // jbr
++                }
+                 // Send accessibility events only for the current user.
+                 if (currentUser == userId) {
+                     sendAccessibilityEvent(notification, pkg);
+@@ -1441,7 +1556,9 @@ public class NotificationManagerService extends INotificationManager.Stub
+                     finally {
+                         Binder.restoreCallingIdentity(identity);
+                     }
+-                    if (mJbrListeners.any() && jbrVisibleToListeners(old)) mJbrListeners.removed(jbrSbn(old));   // jbr
++                    if (mJbrListeners.any() && jbrVisibleToListeners(old)) {   // jbr
++                        mJbrListeners.removed(jbrSbn(old), NotificationListenerService.REASON_APP_CANCEL);
++                    }
+                 }
+             }
+ 
+@@ -1589,7 +1706,7 @@ public class NotificationManagerService extends INotificationManager.Stub
+         manager.sendAccessibilityEvent(event);
+     }
+ 
+-    private void cancelNotificationLocked(NotificationRecord r, boolean sendDelete) {
++    private void cancelNotificationLocked(NotificationRecord r, boolean sendDelete, int reason) {
+         // tell the app
+         if (sendDelete) {
+             if (r.notification.deleteIntent != null) {
+@@ -1613,7 +1730,8 @@ public class NotificationManagerService extends INotificationManager.Stub
+                 Binder.restoreCallingIdentity(identity);
+             }
+             r.statusBarKey = null;
+-            if (mJbrListeners.any() && jbrVisibleToListeners(r)) mJbrListeners.removed(jbrSbn(r));   // jbr
++            // jbr [AC220]: with the reason
++            if (mJbrListeners.any() && jbrVisibleToListeners(r)) mJbrListeners.removed(jbrSbn(r), reason);
+         }
+ 
+         jbrStopAlertsLocked(r);
+@@ -1661,12 +1779,16 @@ public class NotificationManagerService extends INotificationManager.Stub
+      * and none of the {@code mustNotHaveFlags}.
+      */
+     private void cancelNotification(String pkg, String tag, int id, int mustHaveFlags,
+-            int mustNotHaveFlags, boolean sendDelete, int userId) {
++            int mustNotHaveFlags, boolean sendDelete, int userId, int reason) {
+         EventLog.writeEvent(EventLogTags.NOTIFICATION_CANCEL, pkg, id, tag, userId,
+                 mustHaveFlags, mustNotHaveFlags);
+ 
+         synchronized (mNotificationList) {
+-            mJbrHeld.remove(jbrHeldKey(pkg, tag, id));   // jbr [AC209]: cancelled while snoozed
++            // jbr [AC209]: cancelled while snoozed; [AC220] listeners still list it as snoozed
++            final JbrHeld held = mJbrHeld.remove(jbrHeldKey(pkg, tag, id));
++            if (held != null && mJbrListeners.any() && jbrVisibleToListeners(held.record)) {
++                mJbrListeners.removed(jbrSbn(held.record), reason);
++            }
+             int index = indexOfNotificationLocked(pkg, tag, id, userId);
+             if (index >= 0) {
+                 NotificationRecord r = mNotificationList.get(index);
+@@ -1680,7 +1802,7 @@ public class NotificationManagerService extends INotificationManager.Stub
+ 
+                 mNotificationList.remove(index);
+ 
+-                cancelNotificationLocked(r, sendDelete);
++                cancelNotificationLocked(r, sendDelete, reason);
+                 updateLightsLocked();
+             }
+         }
+@@ -1740,7 +1862,10 @@ public class NotificationManagerService extends INotificationManager.Stub
+                     return true;
+                 }
+                 mNotificationList.remove(i);
+-                cancelNotificationLocked(r, false);
++                // jbr [AC220]: no package: a user was stopped; else the app itself or its package changed
++                cancelNotificationLocked(r, false, pkg == null ? NotificationListenerService.REASON_USER_STOPPED
++                        : mustNotHaveFlags != 0 ? NotificationListenerService.REASON_APP_CANCEL_ALL
++                        : NotificationListenerService.REASON_PACKAGE_CHANGED);
+             }
+             if (canceledSomething) {
+                 updateLightsLocked();
+@@ -1756,7 +1881,8 @@ public class NotificationManagerService extends INotificationManager.Stub
+         // Don't allow client applications to cancel foreground service notis.
+         cancelNotification(pkg, tag, id, 0,
+                 Binder.getCallingUid() == Process.SYSTEM_UID
+-                ? 0 : Notification.FLAG_FOREGROUND_SERVICE, false, userId);
++                ? 0 : Notification.FLAG_FOREGROUND_SERVICE, false, userId,
++                NotificationListenerService.REASON_APP_CANCEL);
+     }
+ 
+     public void cancelAllNotifications(String pkg, int userId) {
+@@ -1795,7 +1921,7 @@ public class NotificationManagerService extends INotificationManager.Stub
+         }
+     }
+ 
+-    void cancelAll(int userId) {
++    void cancelAll(int userId, int reason) {
+         synchronized (mNotificationList) {
+             final int N = mNotificationList.size();
+             for (int i=N-1; i>=0; i--) {
+@@ -1808,7 +1934,7 @@ public class NotificationManagerService extends INotificationManager.Stub
+                 if ((r.notification.flags & (Notification.FLAG_ONGOING_EVENT
+                                 | Notification.FLAG_NO_CLEAR)) == 0) {
+                     mNotificationList.remove(i);
+-                    cancelNotificationLocked(r, true);
++                    cancelNotificationLocked(r, true, reason);
+                 }
+             }
+ 
+diff --git a/services/java/com/android/server/WifiService.java b/services/java/com/android/server/WifiService.java
+index 18c3c29a..0e6c52af 100644
+--- a/services/java/com/android/server/WifiService.java
++++ b/services/java/com/android/server/WifiService.java
+@@ -923,6 +923,60 @@ public class WifiService extends IWifiManager.Stub {
+      * @return the supplicant-assigned identifier for the new or updated
+      * network if the operation succeeds, or {@code -1} if it fails
+      */
++    // jbr [AC220]: certificates of a WifiEnterpriseConfig. The names carry the caller's uid and the content, so an
++    // app cannot replace the user's or another app's entry.
++    // shortcut: entries stay when the network is removed; at most 8 of each kind per app.
++    public String jbrPutWifiCredential(byte[] ca, byte[] cert, byte[] key) {
++        enforceChangePermission();
++        final int uid = Binder.getCallingUid();
++        if (ca == null && cert == null || (cert == null) != (key == null)
++                || ca != null && ca.length > 16384 || cert != null && (cert.length > 16384 || key.length > 16384)) {
++            return null;
++        }
++        final android.security.KeyStore store = android.security.KeyStore.getInstance();
++        if (store.state() != android.security.KeyStore.State.UNLOCKED) return null;
++        try {
++            final java.security.MessageDigest sha = java.security.MessageDigest.getInstance("SHA-1");
++            if (ca != null) sha.update(ca);
++            if (cert != null) {
++                sha.update(cert);
++                sha.update(key);
++            }
++            final String prefix = "jbr_" + uid + "_";
++            final String name = prefix + new java.math.BigInteger(1, sha.digest()).toString(16);
++            final java.security.cert.CertificateFactory x509 =
++                    java.security.cert.CertificateFactory.getInstance("X.509");
++            if (ca != null) {
++                final String entry = android.security.Credentials.CA_CERTIFICATE;
++                if (!store.contains(entry + name) && jbrCount(store, entry + prefix) >= 8) return null;
++                if (!store.put(entry + name, android.security.Credentials.convertToPem(
++                        x509.generateCertificate(new java.io.ByteArrayInputStream(ca))))) return null;
++            }
++            if (cert != null) {
++                final String entry = android.security.Credentials.USER_CERTIFICATE;
++                if (!store.contains(entry + name) && jbrCount(store, entry + prefix) >= 8) return null;
++                store.delKey(android.security.Credentials.USER_PRIVATE_KEY + name);
++                if (!store.importKey(android.security.Credentials.USER_PRIVATE_KEY + name, key)
++                        || !store.put(entry + name, android.security.Credentials.convertToPem(
++                                x509.generateCertificate(new java.io.ByteArrayInputStream(cert))))) {
++                    return null;
++                }
++            }
++            return name;
++        } catch (java.security.GeneralSecurityException e) {
++            Slog.w(TAG, "bad certificate from uid " + uid, e);
++            return null;
++        } catch (java.io.IOException e) {
++            Slog.w(TAG, "cannot encode a certificate", e);
++            return null;
++        }
++    }
++
++    private static int jbrCount(android.security.KeyStore store, String prefix) {
++        final String[] names = store.saw(prefix);
++        return names == null ? 0 : names.length;
++    }
++
+     public int addOrUpdateNetwork(WifiConfiguration config) {
+         enforceChangePermission();
+         if (mWifiStateMachineChannel != null) {
+diff --git a/telephony/java/android/telephony/TelephonyManager.java b/telephony/java/android/telephony/TelephonyManager.java
+index 9bbe03ac..68b0272a 100755
+--- a/telephony/java/android/telephony/TelephonyManager.java
++++ b/telephony/java/android/telephony/TelephonyManager.java
+@@ -1756,7 +1756,7 @@ public class TelephonyManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.telephony.NetworkScan requestNetworkScan(android.telephony.NetworkScanRequest p0, java.util.concurrent.Executor p1, android.telephony.TelephonyScanManager.NetworkScanCallback p2) { return null; }
++    public android.telephony.NetworkScan requestNetworkScan(android.telephony.NetworkScanRequest p0, java.util.concurrent.Executor p1, android.telephony.TelephonyScanManager.NetworkScanCallback p2) { final android.telephony.TelephonyScanManager.NetworkScanCallback callback = p2; p1.execute(new Runnable() { public void run() { callback.onError(android.telephony.NetworkScan.ERROR_UNSUPPORTED); } }); return null; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -1793,7 +1793,7 @@ public class TelephonyManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void sendVisualVoicemailSms(String p0, int p1, String p2, android.app.PendingIntent p3) {  }
++    public void sendVisualVoicemailSms(String p0, int p1, String p2, android.app.PendingIntent p3) { if (p3 != null) try { p3.send(1 /* SmsManager.RESULT_ERROR_GENERIC_FAILURE, in telephony-common */); } catch (android.app.PendingIntent.CanceledException e) { } }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/wifi/java/android/net/wifi/IWifiManager.aidl b/wifi/java/android/net/wifi/IWifiManager.aidl
+index 4e7542ea..0a3e6f40 100644
+--- a/wifi/java/android/net/wifi/IWifiManager.aidl
++++ b/wifi/java/android/net/wifi/IWifiManager.aidl
+@@ -122,5 +122,8 @@ interface IWifiManager
+     void jbrAnswer(int id, boolean allow);
+ 
+     String jbrGetSharedKey(int netId);
++
++    // jbr [AC220]: DER certificates and PKCS#8 key into the keystore; the entry's name or null
++    String jbrPutWifiCredential(in byte[] ca, in byte[] cert, in byte[] key);
+ }
+ 
+diff --git a/wifi/java/android/net/wifi/WifiConfiguration.java b/wifi/java/android/net/wifi/WifiConfiguration.java
+index 293d37d4..7bdf991f 100644
+--- a/wifi/java/android/net/wifi/WifiConfiguration.java
++++ b/wifi/java/android/net/wifi/WifiConfiguration.java
+@@ -122,11 +122,15 @@ public class WifiConfiguration implements Parcelable {
+     public EnterpriseField key_id = new EnterpriseField("key_id");
+     /** {@hide} */
+     public EnterpriseField ca_cert = new EnterpriseField("ca_cert");
++    /** {@hide} jbr [AC220]: server name checks of WifiEnterpriseConfig */
++    public EnterpriseField subject_match = new EnterpriseField("subject_match");
++    /** {@hide} */
++    public EnterpriseField altsubject_match = new EnterpriseField("altsubject_match");
+ 
+     /** {@hide} */
+     public EnterpriseField[] enterpriseFields = {
+             eap, phase2, identity, anonymous_identity, password, client_cert,
+-            engine, engine_id, key_id, ca_cert };
++            engine, engine_id, key_id, ca_cert, subject_match, altsubject_match };
+ 
+     /**
+      * Recognized key management schemes.
+diff --git a/wifi/java/android/net/wifi/WifiManager.java b/wifi/java/android/net/wifi/WifiManager.java
+index 9514b755..72c62b8c 100644
+--- a/wifi/java/android/net/wifi/WifiManager.java
++++ b/wifi/java/android/net/wifi/WifiManager.java
+@@ -599,20 +599,17 @@ public class WifiManager {
+         return addOrUpdateNetwork(config);
+     }
+ 
+-    // jbr: API 18 enterpriseConfig -> the 4.2 supplicant fields.  Certificates and server-name matching
+-    // cannot be configured here, so such a network is refused rather than joined without verification.
+-    private static boolean applyEnterpriseConfig(final WifiConfiguration config) {
++    // jbr: API 18 enterpriseConfig -> the 4.2 supplicant fields.  What cannot be checked (domain suffix, several
++    // CA certificates) is refused rather than joined without verification.
++    private boolean applyEnterpriseConfig(final WifiConfiguration config) {
+         WifiEnterpriseConfig enterprise = config.enterpriseConfig;
+         if (enterprise == null || enterprise.getEapMethod() == WifiEnterpriseConfig.Eap.NONE) {
+             return true;
+         }
+-        if (enterprise.getCaCertificate() != null || enterprise.getClientCertificate() != null
+-                || enterprise.getSubjectMatch().length() > 0
+-                || enterprise.getAltSubjectMatch().length() > 0
+-                || enterprise.getDomainSuffixMatch().length() > 0) {
++        if (enterprise.getDomainSuffixMatch().length() > 0) {
+             return false;
+         }
+-        return enterprise.saveToSupplicant(new WifiEnterpriseConfig.SupplicantSaver() {
++        if (!enterprise.saveToSupplicant(new WifiEnterpriseConfig.SupplicantSaver() {
+             public boolean saveValue(String key, String value) {
+                 if (value == null || WifiEnterpriseConfig.EMPTY_VALUE.equals(value)) return true;
+                 if (value.length() >= 2 && value.startsWith("\"") && value.endsWith("\"")) {
+@@ -623,7 +620,42 @@ public class WifiManager {
+                 }
+                 return true;
+             }
+-        });
++        })) {
++            return false;
++        }
++        return jbrStoreCertificates(config, enterprise);
++    }
++
++    // jbr [AC220]: certificates and keys given as objects go into the keystore, which must be unlocked
++    private boolean jbrStoreCertificates(WifiConfiguration config, WifiEnterpriseConfig enterprise) {
++        final java.security.cert.X509Certificate[] cas = enterprise.getCaCertificates();
++        final java.security.cert.X509Certificate client = enterprise.getClientCertificate();
++        final java.security.PrivateKey key = enterprise.getClientPrivateKey();
++        if (cas == null && client == null && key == null) return true;
++        if (cas != null && cas.length != 1 || (client == null) != (key == null)
++                || key != null && !"RSA".equals(key.getAlgorithm())) {
++            return false;
++        }
++        try {
++            final String name = mService.jbrPutWifiCredential(cas == null ? null : cas[0].getEncoded(),
++                    client == null ? null : client.getEncoded(), key == null ? null : key.getEncoded());
++            if (name == null) return false;
++            if (cas != null) {
++                config.ca_cert.setValue(WifiConfiguration.KEYSTORE_URI + android.security.Credentials.CA_CERTIFICATE + name);
++            }
++            if (key != null) {
++                config.client_cert.setValue(WifiConfiguration.KEYSTORE_URI
++                        + android.security.Credentials.USER_CERTIFICATE + name);
++                config.engine.setValue(WifiConfiguration.ENGINE_ENABLE);
++                config.engine_id.setValue(WifiConfiguration.KEYSTORE_ENGINE_ID);
++                config.key_id.setValue(android.security.Credentials.USER_PRIVATE_KEY + name);
++            }
++            return true;
++        } catch (java.security.cert.CertificateEncodingException e) {
++            return false;
++        } catch (RemoteException e) {
++            return false;
++        }
+     }
+ 
+     /**
+-- 
+2.56.1
+

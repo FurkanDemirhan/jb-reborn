@@ -321,6 +321,19 @@ public final class MediaSession {
                 android.graphics.Bitmap art = md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
                 if (art == null) art = md.getBitmap(MediaMetadata.METADATA_KEY_ART);
                 if (art != null) ed.putBitmap(android.media.RemoteControlClient.MetadataEditor.BITMAP_KEY_ARTWORK, art);
+                // jbr [AC220]: a session with a rating type takes ratings from a RemoteController
+                if (ratingType() != Rating.RATING_NONE) {
+                    ed.addEditableKey(android.media.MediaMetadataEditor.RATING_KEY_BY_USER);
+                    final Rating rating = md.getRating(MediaMetadata.METADATA_KEY_USER_RATING);
+                    if (rating != null) ed.putObject(android.media.MediaMetadataEditor.RATING_KEY_BY_USER, rating);
+                    mRcc.setMetadataUpdateListener(new android.media.RemoteControlClient.OnMetadataUpdateListener() {
+                        public void onMetadataUpdate(int key, final Object value) {
+                            dispatch(new CallbackCall() {
+                                public void run(Callback cb) { cb.onSetRating((Rating) value); }
+                            });
+                        }
+                    });
+                }
                 ed.apply();
             }
         } catch (RuntimeException e) {

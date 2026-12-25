@@ -1,0 +1,268 @@
+From 5b1f146305f01dea25aa096aa9ba09f54986b9a8 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 09:35:28 +0300
+Subject: [PATCH] jbr: crash triage, API level by minSdk (off), Settings pages
+ (AC215)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ia8f920eaddd04c623bc5e856b16de9377d133bdc
+---
+ src/com/android/settings/ApnEditor.java            | 12 +++++++++---
+ src/com/android/settings/Settings.java             |  1 +
+ .../settings/applications/InstalledAppDetails.java |  4 ++--
+ .../settings/bluetooth/BluetoothPairingDialog.java | 14 ++++++++++++--
+ .../bluetooth/BluetoothPermissionActivity.java     |  3 ++-
+ .../bluetooth/RequestPermissionActivity.java       |  4 ++--
+ .../bluetooth/RequestPermissionHelperActivity.java |  4 ++--
+ .../inputmethod/UserDictionaryAddWordActivity.java |  9 +++++----
+ src/com/android/settings/nfc/AndroidBeam.java      |  5 +++++
+ src/com/android/settings/wifi/WifiSettings.java    |  4 +++-
+ 10 files changed, 43 insertions(+), 17 deletions(-)
+
+diff --git a/src/com/android/settings/ApnEditor.java b/src/com/android/settings/ApnEditor.java
+index 0ac375c..65ccfa4 100644
+--- a/src/com/android/settings/ApnEditor.java
++++ b/src/com/android/settings/ApnEditor.java
+@@ -181,9 +181,12 @@ public class ApnEditor extends PreferenceActivity
+ 
+         mFirstTime = icicle == null;
+ 
+-        if (action.equals(Intent.ACTION_EDIT)) {
++        // jbr [AC215]: exported; only telephony URIs, another app must not point this editor elsewhere
++        final boolean carrier = intent.getData() != null
++                && "telephony".equals(intent.getData().getAuthority());
++        if (carrier && Intent.ACTION_EDIT.equals(action)) {
+             mUri = intent.getData();
+-        } else if (action.equals(Intent.ACTION_INSERT)) {
++        } else if (carrier && Intent.ACTION_INSERT.equals(action)) {
+             if (mFirstTime || icicle.getInt(SAVED_POS) == 0) {
+                 mUri = getContentResolver().insert(intent.getData(), new ContentValues());
+             } else {
+@@ -211,7 +214,10 @@ public class ApnEditor extends PreferenceActivity
+         }
+ 
+         mCursor = managedQuery(mUri, sProjection, null, null);
+-        mCursor.moveToFirst();
++        if (mCursor == null || !mCursor.moveToFirst()) {   // jbr [AC215]: no such APN
++            finish();
++            return;
++        }
+ 
+         fillUi();
+     }
+diff --git a/src/com/android/settings/Settings.java b/src/com/android/settings/Settings.java
+index da36aef..1915278 100644
+--- a/src/com/android/settings/Settings.java
++++ b/src/com/android/settings/Settings.java
+@@ -899,6 +899,7 @@ public class Settings extends PreferenceActivity
+     public static class VpnSettingsActivity extends Settings { /* empty */ }
+     public static class DateTimeSettingsActivity extends Settings { /* empty */ }
+     public static class StorageSettingsActivity extends Settings { /* empty */ }
++    public static class UsbSettingsActivity extends Settings { /* empty */ }   // jbr [AC215]: in the manifest, was missing
+     public static class WifiSettingsActivity extends Settings { /* empty */ }
+     public static class WifiP2pSettingsActivity extends Settings { /* empty */ }
+     public static class InputMethodAndLanguageSettingsActivity extends Settings { /* empty */ }
+diff --git a/src/com/android/settings/applications/InstalledAppDetails.java b/src/com/android/settings/applications/InstalledAppDetails.java
+index dc5b527..d46a783 100644
+--- a/src/com/android/settings/applications/InstalledAppDetails.java
++++ b/src/com/android/settings/applications/InstalledAppDetails.java
+@@ -710,11 +710,11 @@ public class InstalledAppDetails extends Fragment
+         if (packageName == null) {
+             Intent intent = (args == null) ?
+                     getActivity().getIntent() : (Intent) args.getParcelable("intent");
+-            if (intent != null) {
++            if (intent != null && intent.getData() != null) {   // jbr [AC215]: no package, the page closes
+                 packageName = intent.getData().getSchemeSpecificPart();
+             }
+         }
+-        mAppEntry = mState.getEntry(packageName);
++        mAppEntry = packageName == null ? null : mState.getEntry(packageName);   // jbr [AC215]
+         if (mAppEntry != null) {
+             // Get application info again to refresh changed properties of application
+             try {
+diff --git a/src/com/android/settings/bluetooth/BluetoothPairingDialog.java b/src/com/android/settings/bluetooth/BluetoothPairingDialog.java
+index 940d8d0..8da390e 100755
+--- a/src/com/android/settings/bluetooth/BluetoothPairingDialog.java
++++ b/src/com/android/settings/bluetooth/BluetoothPairingDialog.java
+@@ -83,12 +83,15 @@ public final class BluetoothPairingDialog extends AlertActivity implements
+         }
+     };
+ 
++    private boolean mReceiverRegistered;   // jbr [AC215]
++
+     @Override
+     protected void onCreate(Bundle savedInstanceState) {
+         super.onCreate(savedInstanceState);
+ 
+         Intent intent = getIntent();
+-        if (!intent.getAction().equals(BluetoothDevice.ACTION_PAIRING_REQUEST))
++        if (!BluetoothDevice.ACTION_PAIRING_REQUEST.equals(intent.getAction())
++                || intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE) == null)   // jbr [AC215]
+         {
+             Log.e(TAG, "Error: this activity may be started only with intent " +
+                   BluetoothDevice.ACTION_PAIRING_REQUEST);
+@@ -118,6 +121,7 @@ public final class BluetoothPairingDialog extends AlertActivity implements
+                     intent.getIntExtra(BluetoothDevice.EXTRA_PAIRING_KEY, BluetoothDevice.ERROR);
+                 if (passkey == BluetoothDevice.ERROR) {
+                     Log.e(TAG, "Invalid Confirmation Passkey received, not showing any dialog");
++                    finish();   // jbr [AC215]
+                     return;
+                 }
+                 mPairingKey = String.format("%06d", passkey);
+@@ -135,6 +139,7 @@ public final class BluetoothPairingDialog extends AlertActivity implements
+                     intent.getIntExtra(BluetoothDevice.EXTRA_PAIRING_KEY, BluetoothDevice.ERROR);
+                 if (pairingKey == BluetoothDevice.ERROR) {
+                     Log.e(TAG, "Invalid Confirmation Passkey or PIN received, not showing any dialog");
++                    finish();   // jbr [AC215]
+                     return;
+                 }
+                 if (mType == BluetoothDevice.PAIRING_VARIANT_DISPLAY_PASSKEY) {
+@@ -147,6 +152,8 @@ public final class BluetoothPairingDialog extends AlertActivity implements
+ 
+             default:
+                 Log.e(TAG, "Incorrect pairing type received, not showing any dialog");
++                finish();   // jbr [AC215]
++                return;
+         }
+ 
+         /*
+@@ -155,6 +162,7 @@ public final class BluetoothPairingDialog extends AlertActivity implements
+          */
+         registerReceiver(mReceiver, new IntentFilter(BluetoothDevice.ACTION_PAIRING_CANCEL));
+         registerReceiver(mReceiver, new IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED));
++        mReceiverRegistered = true;
+     }
+ 
+     private void createUserEntryDialog(CachedBluetoothDeviceManager deviceManager) {
+@@ -294,7 +302,9 @@ public final class BluetoothPairingDialog extends AlertActivity implements
+     @Override
+     protected void onDestroy() {
+         super.onDestroy();
+-        unregisterReceiver(mReceiver);
++        if (mReceiverRegistered) {   // jbr [AC215]: onCreate may have finished early
++            unregisterReceiver(mReceiver);
++        }
+     }
+ 
+     public void afterTextChanged(Editable s) {
+diff --git a/src/com/android/settings/bluetooth/BluetoothPermissionActivity.java b/src/com/android/settings/bluetooth/BluetoothPermissionActivity.java
+index 16476fa..5ada0e7 100755
+--- a/src/com/android/settings/bluetooth/BluetoothPermissionActivity.java
++++ b/src/com/android/settings/bluetooth/BluetoothPermissionActivity.java
+@@ -81,7 +81,8 @@ public class BluetoothPermissionActivity extends AlertActivity implements
+ 
+         Intent i = getIntent();
+         String action = i.getAction();
+-        if (!action.equals(BluetoothDevice.ACTION_CONNECTION_ACCESS_REQUEST)) {
++        if (!BluetoothDevice.ACTION_CONNECTION_ACCESS_REQUEST.equals(action)
++                || i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE) == null) {   // jbr [AC215]
+             Log.e(TAG, "Error: this activity may be started only with intent "
+                   + "ACTION_CONNECTION_ACCESS_REQUEST");
+             finish();
+diff --git a/src/com/android/settings/bluetooth/RequestPermissionActivity.java b/src/com/android/settings/bluetooth/RequestPermissionActivity.java
+index 9f266a5..54e43d5 100644
+--- a/src/com/android/settings/bluetooth/RequestPermissionActivity.java
++++ b/src/com/android/settings/bluetooth/RequestPermissionActivity.java
+@@ -255,10 +255,10 @@ public class RequestPermissionActivity extends Activity implements
+      */
+     private boolean parseIntent() {
+         Intent intent = getIntent();
+-        if (intent != null && intent.getAction().equals(BluetoothAdapter.ACTION_REQUEST_ENABLE)) {
++        if (intent != null && BluetoothAdapter.ACTION_REQUEST_ENABLE.equals(intent.getAction())) {   // jbr [AC215]
+             mEnableOnly = true;
+         } else if (intent != null
+-                && intent.getAction().equals(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)) {
++                && BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE.equals(intent.getAction())) {
+             mTimeout = intent.getIntExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION,
+                     BluetoothDiscoverableEnabler.DEFAULT_DISCOVERABLE_TIMEOUT);
+ 
+diff --git a/src/com/android/settings/bluetooth/RequestPermissionHelperActivity.java b/src/com/android/settings/bluetooth/RequestPermissionHelperActivity.java
+index f108513..08142d6 100644
+--- a/src/com/android/settings/bluetooth/RequestPermissionHelperActivity.java
++++ b/src/com/android/settings/bluetooth/RequestPermissionHelperActivity.java
+@@ -133,10 +133,10 @@ public class RequestPermissionHelperActivity extends AlertActivity implements
+      */
+     private boolean parseIntent() {
+         Intent intent = getIntent();
+-        if (intent != null && intent.getAction().equals(ACTION_INTERNAL_REQUEST_BT_ON)) {
++        if (intent != null && ACTION_INTERNAL_REQUEST_BT_ON.equals(intent.getAction())) {   // jbr [AC215]
+             mEnableOnly = true;
+         } else if (intent != null
+-                && intent.getAction().equals(ACTION_INTERNAL_REQUEST_BT_ON_AND_DISCOVERABLE)) {
++                && ACTION_INTERNAL_REQUEST_BT_ON_AND_DISCOVERABLE.equals(intent.getAction())) {
+             mEnableOnly = false;
+             // Value used for display purposes. Not range checking.
+             mTimeout = intent.getIntExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION,
+diff --git a/src/com/android/settings/inputmethod/UserDictionaryAddWordActivity.java b/src/com/android/settings/inputmethod/UserDictionaryAddWordActivity.java
+index 1bf68ce..f19a891 100644
+--- a/src/com/android/settings/inputmethod/UserDictionaryAddWordActivity.java
++++ b/src/com/android/settings/inputmethod/UserDictionaryAddWordActivity.java
+@@ -51,14 +51,14 @@ public class UserDictionaryAddWordActivity extends Activity {
+         } else if (MODE_INSERT_ACTION.equals(action)) {
+             mode = UserDictionaryAddWordContents.MODE_INSERT;
+         } else {
+-            // Can never come here because we only support these two actions in the manifest
+-            throw new RuntimeException("Unsupported action: " + action);
++            finish();   // jbr [AC215]: exported, another app may send any action or none
++            return;
+         }
+ 
+         // The following will get the EXTRA_WORD and EXTRA_LOCALE fields that are in the intent.
+         // We do need to add the action by hand, because UserDictionaryAddWordContents expects
+         // it to be in the bundle, in the EXTRA_MODE key.
+-        final Bundle args = intent.getExtras();
++        final Bundle args = intent.getExtras() != null ? intent.getExtras() : new Bundle();
+         args.putInt(UserDictionaryAddWordContents.EXTRA_MODE, mode);
+ 
+         if (null != savedInstanceState) {
+@@ -76,7 +76,8 @@ public class UserDictionaryAddWordActivity extends Activity {
+ 
+     private void reportBackToCaller(final int resultCode, final Bundle result) {
+         final Intent senderIntent = getIntent();
+-        final Object listener = senderIntent.getExtras().get("listener");
++        final Bundle extras = senderIntent.getExtras();   // jbr [AC215]
++        final Object listener = extras == null ? null : extras.get("listener");
+         if (!(listener instanceof Messenger)) return; // This will work if listener is null too.
+         final Messenger messenger = (Messenger)listener;
+ 
+diff --git a/src/com/android/settings/nfc/AndroidBeam.java b/src/com/android/settings/nfc/AndroidBeam.java
+index 032681a..d91e15d 100644
+--- a/src/com/android/settings/nfc/AndroidBeam.java
++++ b/src/com/android/settings/nfc/AndroidBeam.java
+@@ -68,6 +68,10 @@ public class AndroidBeam extends Fragment
+         mActionBarSwitch.setOnCheckedChangeListener(this);
+ 
+         mNfcAdapter = NfcAdapter.getDefaultAdapter(getActivity());
++        if (mNfcAdapter == null) {   // jbr [AC215]: phone without NFC, reached by intent
++            getActivity().finish();
++            return;
++        }
+         mActionBarSwitch.setChecked(mNfcAdapter.isNdefPushEnabled());
+     }
+ 
+@@ -88,6 +92,7 @@ public class AndroidBeam extends Fragment
+     }
+ 
+     private void initView(View view) {
++        if (mNfcAdapter == null) return;   // jbr [AC215]
+         mActionBarSwitch.setOnCheckedChangeListener(this);
+         mActionBarSwitch.setChecked(mNfcAdapter.isNdefPushEnabled());
+     }
+diff --git a/src/com/android/settings/wifi/WifiSettings.java b/src/com/android/settings/wifi/WifiSettings.java
+index b4b9887..52be303 100644
+--- a/src/com/android/settings/wifi/WifiSettings.java
++++ b/src/com/android/settings/wifi/WifiSettings.java
+@@ -380,7 +380,9 @@ public class WifiSettings extends SettingsPreferenceFragment
+ 
+             if (activity instanceof PreferenceActivity) {
+                 PreferenceActivity preferenceActivity = (PreferenceActivity) activity;
+-                if (preferenceActivity.onIsHidingHeaders() || !preferenceActivity.onIsMultiPane()) {
++                // jbr [AC215]: WifiSetupActivity has the setup wizard theme, without an action bar
++                if (activity.getActionBar() != null
++                        && (preferenceActivity.onIsHidingHeaders() || !preferenceActivity.onIsMultiPane())) {
+                     final int padding = activity.getResources().getDimensionPixelSize(
+                             R.dimen.action_bar_switch_padding);
+                     actionBarSwitch.setPadding(0, 0, padding, 0);
+-- 
+2.56.1
+

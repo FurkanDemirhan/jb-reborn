@@ -23,7 +23,10 @@ import android.content.Intent;
 import android.graphics.Bitmap;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.IBinder;
 import android.os.Looper;
+import android.os.RemoteException;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.KeyEvent;
 
@@ -32,7 +35,7 @@ import java.lang.ref.WeakReference;
 /**
  * jbr [compat API 19]: shows and controls what other apps are playing (RemoteControlClient), over the 4.2
  * IRemoteControlDisplay interface. Needs notification access, see AudioManager.registerRemoteController().
- * That interface carries no playback position, so there is no scrubbing.
+ * jbr [AC220]: position, seeking and the user rating come as the "jbr." extras RemoteControlClient puts in the metadata.
  * @hide
  */
 public final class RemoteController {
@@ -45,10 +48,12 @@ public final class RemoteController {
     private final OnClientUpdateListener mListener;
     private final Display mDisplay;
 
-    // handler thread only
-    private int mGeneration;
-    private Bundle mMetadata = new Bundle();
+    // written on the handler thread only
+    private volatile int mGeneration;
+    private volatile Bundle mMetadata = new Bundle();
     private Bitmap mArtwork;
+    private volatile int mState;   // jbr [AC220]
+    private long mStateTime;
 
     private final Object mLock = new Object();
     private PendingIntent mClientIntent;
@@ -140,16 +145,56 @@ public final class RemoteController {
         }
     }
 
+    /** jbr [AC220]: false if the player publishes no position or takes no seeking. */
     public boolean seekTo(long timeMs) throws IllegalArgumentException {
-        return false;   // 4.2 players cannot be asked to seek
+        if (timeMs < 0) throw new IllegalArgumentException("illegal negative time value");
+        final IRemoteControlClient client = jbrClient("jbr.seek");
+        if (client == null) return false;
+        try {
+            client.seekTo(mGeneration, timeMs);
+            return true;
+        } catch (RemoteException e) {
+            Log.w(TAG, "the player is gone", e);
+            return false;
+        }
     }
 
+    /** jbr [AC220]: players push their position themselves, so both modes need no work here. */
     public boolean setSynchronizationMode(int sync) throws IllegalArgumentException {
-        return sync == POSITION_SYNCHRONIZATION_NONE;
+        if (sync != POSITION_SYNCHRONIZATION_NONE && sync != POSITION_SYNCHRONIZATION_CHECK) {
+            throw new IllegalArgumentException("Unknown synchronization mode " + sync);
+        }
+        return true;
     }
 
     public long getEstimatedMediaPosition() {
-        return -1;   // unknown: 4.2 players publish no position
+        return jbrPosition(mMetadata, mState);
+    }
+
+    private IRemoteControlClient jbrClient(String key) {
+        final IBinder binder = mMetadata.getBinder(key);
+        return binder == null ? null : IRemoteControlClient.Stub.asInterface(binder);
+    }
+
+    // -1: unknown
+    private static long jbrPosition(Bundle metadata, int state) {
+        final long position = metadata.getLong("jbr.position", -1);
+        if (position < 0) return -1;
+        final boolean moving = state == RemoteControlClient.PLAYSTATE_PLAYING
+                || state == RemoteControlClient.PLAYSTATE_FAST_FORWARDING
+                || state == RemoteControlClient.PLAYSTATE_REWINDING;
+        return RemoteControlClient.jbrPosition(position,
+                SystemClock.elapsedRealtime() - metadata.getLong("jbr.position_time"),
+                metadata.getFloat("jbr.speed"), moving,
+                metadata.getLong(String.valueOf(MediaMetadataRetriever.METADATA_KEY_DURATION), -1));
+    }
+
+    private void onState(int state, long stateChangeTimeMs) {
+        final long position = jbrPosition(mMetadata, mState);   // where the old state got to
+        mState = state;
+        mStateTime = stateChangeTimeMs;
+        if (position < 0) mListener.onClientPlaybackStateUpdate(state);
+        else mListener.onClientPlaybackStateUpdate(state, stateChangeTimeMs, position, mMetadata.getFloat("jbr.speed"));
     }
 
     /** The metadata last received, to read with getString() / getLong() / getBitmap(). */
@@ -157,14 +202,27 @@ public final class RemoteController {
         return new MetadataEditor(mMetadata, mArtwork);
     }
 
-    /** Read access to the current metadata. Editing (ratings) is not supported by 4.2 players. */
+    /** The current metadata; the user rating can be set if the player takes it. */
     public class MetadataEditor extends MediaMetadataEditor {
         private final Bundle mValues;
         private final Bitmap mBitmap;
 
+        private Rating mRating;   // jbr [AC220]: put by the app, sent by apply()
+
         MetadataEditor(Bundle values, Bitmap bitmap) {
             mValues = values;
             mBitmap = bitmap;
+        }
+
+        @Override
+        int[] editableKeys() {
+            return mValues.getBinder("jbr.rating") != null ? new int[] { RATING_KEY_BY_USER } : new int[0];
+        }
+
+        @Override
+        public synchronized MediaMetadataEditor putObject(int key, Object value) throws IllegalArgumentException {
+            if (key == RATING_KEY_BY_USER && value instanceof Rating) mRating = (Rating) value;
+            return this;
         }
 
         @Override
@@ -173,7 +231,17 @@ public final class RemoteController {
         }
 
         @Override
-        public void apply() {
+        public synchronized void apply() {
+            final IRemoteControlClient client = jbrClient("jbr.rating");
+            if (mRating == null || client == null) return;
+            final Bundle value = new Bundle();
+            value.putParcelable("v", mRating);
+            try {
+                client.updateMetadata(mGeneration, RATING_KEY_BY_USER, value);
+            } catch (RemoteException e) {
+                Log.w(TAG, "the player is gone", e);
+            }
+            mRating = null;
         }
     }
 
@@ -194,6 +262,7 @@ public final class RemoteController {
         }
         mMetadata = new Bundle();
         mArtwork = null;
+        mState = 0;
         mListener.onClientChange(clearing);
     }
 
@@ -203,10 +272,18 @@ public final class RemoteController {
         synchronized (mLock) {
             wanted = mArtworkWidth > 0;
         }
-        if (metadata != null) mMetadata = metadata;
+        boolean moved = false;
+        if (metadata != null) {
+            moved = metadata.getLong("jbr.position_time") != mMetadata.getLong("jbr.position_time");
+            mMetadata = metadata;
+        }
         if (artwork != null && wanted) mArtwork = artwork;
         if (metadata != null || (artwork != null && wanted)) {
             mListener.onClientMetadataUpdate(editMetadata());
+        }
+        final long position = moved ? jbrPosition(mMetadata, mState) : -1;   // jbr [AC220]
+        if (position >= 0) {
+            mListener.onClientPlaybackStateUpdate(mState, mStateTime, position, mMetadata.getFloat("jbr.speed"));
         }
     }
 
@@ -229,12 +306,12 @@ public final class RemoteController {
             });
         }
 
-        public void setPlaybackState(final int generation, final int state, long stateChangeTimeMs) {
+        public void setPlaybackState(final int generation, final int state, final long stateChangeTimeMs) {
             mHandler.post(new Runnable() {
                 public void run() {
                     RemoteController controller = mController.get();
                     if (controller != null && generation == controller.mGeneration) {
-                        controller.mListener.onClientPlaybackStateUpdate(state);
+                        controller.onState(state, stateChangeTimeMs);
                     }
                 }
             });

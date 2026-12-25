@@ -245,10 +245,16 @@ final class SamplesB {
         return Class.forName("android.content.Intent").getConstructor(String.class).newInstance("x");
     }
 
+    /** jbr [AC221]: the probe runs as uid shell, so a PendingIntent must be made in the shell's package, not "android" */
+    static Object shell() throws Exception {
+        return Class.forName("android.content.Context").getMethod("createPackageContext", String.class, int.class)
+                .invoke(Probe.context, "com.android.shell", 0);
+    }
+
     /** a broadcast PendingIntent through the system context (only called when there is one) */
     static Object broadcast() throws Exception {
         return Class.forName("android.app.PendingIntent")
                 .getMethod("getBroadcast", Class.forName("android.content.Context"), int.class, Class.forName("android.content.Intent"), int.class)
-                .invoke(null, Probe.context, 0, intent(), 0);
+                .invoke(null, shell(), 0, intent(), 0);
     }
 }

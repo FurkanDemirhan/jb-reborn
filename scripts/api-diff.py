@@ -53,12 +53,15 @@ def run(name, serial):
         subprocess.run(adb + ["push", os.path.join(ART, fn), d + "/" + fn], check=True, capture_output=True)
     subprocess.run(adb + ["shell", "chmod 644 %s/*" % d], check=True, capture_output=True)
     root = "uid=0" in subprocess.run(adb + ["shell", "id"], capture_output=True, text=True).stdout
-    out, start, crashes = [], 0, collections.Counter()
-    for attempt in range(200):                       # a native crash or a hang ends the process: skip that target and go on
+    out, start, crashes, previous = [], 0, collections.Counter(), None
+    for attempt in range(1000):                      # a native crash or a hang ends the process: skip that target and go on
         cmd = "cd / && CLASSPATH=%s/probe.jar app_process /system/bin Probe %s/targets.tsv %d %s/hints.tsv" % (d, d, start, d)
         if root: cmd = "su shell sh -c '%s'" % cmd
-        try: o = subprocess.run(adb + ["shell", cmd], capture_output=True, timeout=1800).stdout.decode("utf-8", "replace")
-        except subprocess.TimeoutExpired as e: o = (e.stdout or b"").decode("utf-8", "replace")
+        try:
+            run_ = subprocess.run(adb + ["shell", cmd], capture_output=True, timeout=1800)
+            o = run_.stdout.decode("utf-8", "replace")
+            err = run_.stderr.decode("utf-8", "replace")
+        except subprocess.TimeoutExpired as e: o, err = (e.stdout or b"").decode("utf-8", "replace"), "timeout"
         o = o.replace("\r", "")
         out.append(o)
         if re.search(r"(?m)^END$", o): break
@@ -67,10 +70,15 @@ def run(name, serial):
         start = int(begun[-1]) + 1
         out.append("\nR\t%s\t%s\tCRASH\n" % (begun[-1], t[int(begun[-1])][1]))
         print("crash at %s.%s, resuming" % t[int(begun[-1])][:2], flush=True)
-        c = t[start - 1][0]; crashes[c] += 1
-        while crashes[c] >= 3 and start < len(t) and t[start][0] == c:   # the probe cannot build this class: do not restart for every member
+        with open(os.path.join(ART, name + ".crashes"), "a" if attempt else "w") as f:   # why it died, for the next probe fix
+            f.write("== %s.%s\n%s\n%s\n" % (t[int(begun[-1])][:2] + (o[-600:], err[-600:])))
+        # jbr [AC221]: skip a whole class only after 8 members in a row died: one bad argument must not hide all of Paint
+        c = t[start - 1][0]
+        crashes[c] = crashes[c] + 1 if previous == start - 2 else 1   # previous = the last target that died
+        previous = start - 1
+        while crashes[c] >= 8 and start < len(t) and t[start][0] == c:   # the probe cannot build this class: do not restart for every member
             out.append("R\t%d\t%s\tCRASH\n" % (start, t[start][1])); start += 1
-    else: sys.exit("gave up after 200 crashes")
+    else: sys.exit("gave up after 1000 crashes")
     with open(os.path.join(ART, name + ".tsv"), "w") as f:
         for ln in "".join(out).split("\n"):
             p = ln.split("\t")

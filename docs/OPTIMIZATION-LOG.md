@@ -85,3 +85,19 @@ The memory growth is not explained yet: suspects are the heap's growth limit aft
 | CPU busy with the screen off | 3.1 % | 1.1 % | 1.2 % |
 
 boot.art 5.5 -> 10.1 MB, boot.oat 0.7 MB smaller. system_server: about 1.1 MB of its dirty memory goes with a forced GC (24.5 -> 23.4 MB some minutes after the start), so part of the growth since r141 is garbage of the first minutes. Self-test 10,745 pass, 0 fail, 0 crash. Default from now on (0 switches it off).
+
+### 2026-12-25 — camera and video memory shared with apps (AC219, kernel)
+MemTotal 871,692 -> 928,912 kB (+56 MB). Photo saved 0.76 -> 0.63 s, camera start unchanged. Large buffers with full memory: 1,200 of 1,200, average 17 to 174 ms, at most 339 ms. Apps used 50 of the 56 MB in one run and about 15 MB in the long run (allocator policy, `cma_balance_ratio` not tuned yet).
+
+### 2026-12-25 — look "Ten" against Holo (r146, two runs each with a reboot, order Ten/Holo/Ten/Holo)
+| | Holo | Ten |
+|---|---|---|
+| screen on after start | 17.8 / 17.6 s | 20.3 (first run after the self-test) / 17.7 s |
+| total PSS | 216.2 / 204.0 MB (kB/1000) | 208.0 / 215.5 |
+| available memory | 752 / 756 | 755 / 749 |
+| SystemUI PSS | 16.5 / 16.4 | 16.7 / 16.9 |
+| launcher PSS | 24.0 / 24.4 | 26.8 / 21.3 |
+| Settings scroll, mean frame | 17.5 / 17.1 ms | 17.1 / 16.7 ms |
+| empty app, cold start / dirty memory | 334, 350 ms / 7.4, 7.5 | 331, 330 ms / 7.5, 7.3 |
+
+No difference above the noise: the limits of docs/LOOK-TEN.md hold.

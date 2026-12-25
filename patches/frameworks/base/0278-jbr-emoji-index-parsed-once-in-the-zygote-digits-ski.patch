@@ -1,0 +1,184 @@
+From aa969831aa01f72d505a1af42e0f5b91fcc3df73 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 09:31:32 +0300
+Subject: [PATCH] jbr: emoji index parsed once in the zygote, digits skip the
+ emoji path (AC216)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I355495375627f54e210e6e931898288c973defd1
+---
+ core/java/android/text/EmojiSprites.java      | 84 ++++++++++++-------
+ core/java/android/view/LayoutInflater.java    |  4 +-
+ .../com/android/internal/os/ZygoteInit.java   |  1 +
+ 3 files changed, 58 insertions(+), 31 deletions(-)
+
+diff --git a/core/java/android/text/EmojiSprites.java b/core/java/android/text/EmojiSprites.java
+index ae48b4da..d42f8aae 100644
+--- a/core/java/android/text/EmojiSprites.java
++++ b/core/java/android/text/EmojiSprites.java
+@@ -12,6 +12,9 @@ import android.graphics.BitmapFactory;
+ import android.os.SystemProperties;
+ import android.util.Log;
+ 
++import java.io.BufferedInputStream;
++import java.io.DataInputStream;
++import java.io.FileInputStream;
+ import java.io.RandomAccessFile;
+ import java.util.HashMap;
+ import java.util.LinkedHashMap;
+@@ -59,55 +62,73 @@ public final class EmojiSprites {
+ 
+     private static void load() {
+         try {
+-            if (SystemProperties.getInt("persist.jbr.emoji", 1) == 0) return;
++            if (SystemProperties.getInt("persist.jbr.emoji", 1) != 0) sOk = parse();
++        } finally {
++            sLoaded = true;
++        }
++    }
++
++    /**
++     * jbr [AC216]: called by the zygote, so that all processes share one copy of the index (about 0.4 MB of heap
++     * each otherwise). Opens no file that would be left to the forked processes.
++     *
++     * @hide
++     */
++    public static void preload() {
++        if (SystemProperties.getInt("persist.jbr.emoji", 1) != 0) parse();
++    }
++
++    /** jbr [AC216]: reads the index in front of the sprites as a stream, not through a 4 MB buffer. */
++    private static synchronized boolean parse() {
++        if (sIndex != null) return true;
++        DataInputStream in = null;
++        try {
+             java.io.File f = new java.io.File(PATH);
+-            if (!f.exists()) return;
+-            RandomAccessFile raf = new RandomAccessFile(f, "r");
+-            byte[] head = new byte[16];
+-            raf.readFully(head);
+-            if (head[0] != 'J' || head[1] != 'E' || head[2] != 'M' || head[3] != '1') { raf.close(); return; }
+-            int nseq = ((head[8] & 255) << 24) | ((head[9] & 255) << 16) | ((head[10] & 255) << 8) | (head[11] & 255);
+-            int nsprite = ((head[12] & 255) << 24) | ((head[13] & 255) << 16) | ((head[14] & 255) << 8) | (head[15] & 255);
+-            // sequence table: read it in one go (nseq * ~12 bytes)
+-            long start = 16;
+-            byte[] buf = new byte[(int) Math.min(raf.length() - start, 4 * 1024 * 1024)];
+-            raf.seek(start);
+-            int got = raf.read(buf);
++            if (!f.exists()) return false;
++            in = new DataInputStream(new BufferedInputStream(new FileInputStream(f), 8192));
++            byte[] head = new byte[8];
++            in.readFully(head);
++            if (head[0] != 'J' || head[1] != 'E' || head[2] != 'M' || head[3] != '1') return false;
++            int nseq = in.readInt();
++            int nsprite = in.readInt();
++            long pos = 16;
+             HashMap<String, Integer> idx = new HashMap<String, Integer>(nseq * 2);
+-            int p = 0, max = 1;
++            int max = 1;
+             StringBuilder sb = new StringBuilder(32);
+             for (int i = 0; i < nseq; i++) {
+-                int n = buf[p++] & 255;
++                int n = in.readUnsignedByte();
+                 sb.setLength(0);
+                 for (int k = 0; k < n; k++) {
+-                    int cp = ((buf[p] & 255) << 16) | ((buf[p + 1] & 255) << 8) | (buf[p + 2] & 255);
+-                    p += 3;
++                    int cp = (in.readUnsignedByte() << 16) | in.readUnsignedShort();
+                     sb.appendCodePoint(cp);
+                     if (k == 0) {
+                         if (cp >= 0x10000) sFirstSurrogate = true;
+                         else if (cp < sFirstBmp.length) sFirstBmp[cp] = true;
+                     }
+                 }
+-                int sprite = ((buf[p] & 255) << 8) | (buf[p + 1] & 255);
+-                p += 2;
+-                idx.put(sb.toString(), sprite);
++                idx.put(sb.toString(), in.readUnsignedShort());
++                pos += 3 * n + 3;
+                 if (sb.length() > max) max = sb.length();
+             }
+             long[] offs = new long[nsprite + 1];
+-            long tab = start + p;
+-            raf.seek(tab);
+-            byte[] ob = new byte[4 * (nsprite + 1)];
+-            raf.readFully(ob);
+-            for (int i = 0; i <= nsprite; i++) {
+-                offs[i] = ((long) (ob[4 * i] & 255) << 24) | ((ob[4 * i + 1] & 255) << 16) | ((ob[4 * i + 2] & 255) << 8) | (ob[4 * i + 3] & 255);
+-            }
+-            sIndex = idx; sMaxLen = max; sOffsets = offs; sDataStart = tab + ob.length; sFile = raf; sOk = true;
++            for (int i = 0; i <= nsprite; i++) offs[i] = in.readInt() & 0xffffffffL;
++            sMaxLen = max;
++            sOffsets = offs;
++            sDataStart = pos + 4L * (nsprite + 1);
++            sIndex = idx;
+             Log.i(TAG, "Emoji sprites loaded: " + nseq + " sequences, " + nsprite + " sprites");
++            return true;
+         } catch (Throwable t) {
+             Log.w(TAG, "emoji asset unusable", t);
+-            sOk = false;
++            return false;
+         } finally {
+-            sLoaded = true;
++            if (in != null) {
++                try {
++                    in.close();
++                } catch (java.io.IOException e) {
++                    Log.w(TAG, "close", e);
++                }
++            }
+         }
+     }
+ 
+@@ -119,6 +140,8 @@ public final class EmojiSprites {
+     }
+ 
+     private static boolean maybeLoaded(char c) {
++        // jbr [AC216]: digits, # and * start keycaps only, which U+FE0F / U+20E3 flag; else every number takes the emoji path
++        if (c < 0x80) return false;
+         if (c >= 0xD83C && c <= 0xD83E) return true;               // U+1F000..U+1FBFF (SMP emoji, flags)
+         if (c == 0xFE0F || c == 0x200D || c == 0x20E3) return true;
+         return c < sFirstBmp.length && sFirstBmp[c];
+@@ -321,6 +344,7 @@ public final class EmojiSprites {
+             try {
+                 int n = (int) (sOffsets[id + 1] - sOffsets[id]);
+                 byte[] data = new byte[n];
++                if (sFile == null) sFile = new RandomAccessFile(PATH, "r");   // jbr [AC216]: per process, at first use
+                 sFile.seek(sDataStart + sOffsets[id]);
+                 sFile.readFully(data);
+                 b = BitmapFactory.decodeByteArray(data, 0, n);
+diff --git a/core/java/android/view/LayoutInflater.java b/core/java/android/view/LayoutInflater.java
+index afbe5550..3ed8e7e4 100644
+--- a/core/java/android/view/LayoutInflater.java
++++ b/core/java/android/view/LayoutInflater.java
+@@ -675,12 +675,14 @@ public abstract class LayoutInflater {
+         return createViewFromTag(parent, name, attrs, parent != null ? parent.getContext() : mContext);
+     }
+ 
++    private static final int[] JBR_THEME = { android.R.attr.theme };   // jbr [AC216]: not one array per view
++
+     // jbr [sBEHS]: android:theme on a view (API 21); views inside it inherit their parent's context
+     private View createViewFromTag(View parent, String name, AttributeSet attrs, Context context) {
+         if (mContext.getApplicationInfo().targetSdkVersion < 21) {
+             context = mContext;
+         } else {
+-            final TypedArray a = context.obtainStyledAttributes(attrs, new int[] { android.R.attr.theme });
++            final TypedArray a = context.obtainStyledAttributes(attrs, JBR_THEME);
+             final int theme = a.getResourceId(0, 0);
+             a.recycle();
+             if (theme != 0) context = new ContextThemeWrapper(context, theme);
+diff --git a/core/java/com/android/internal/os/ZygoteInit.java b/core/java/com/android/internal/os/ZygoteInit.java
+index 9e43749d..d77f434b 100644
+--- a/core/java/com/android/internal/os/ZygoteInit.java
++++ b/core/java/com/android/internal/os/ZygoteInit.java
+@@ -233,6 +233,7 @@ public class ZygoteInit {
+     static void preload() {
+         preloadClasses();
+         preloadResources();
++        android.text.EmojiSprites.preload();   // jbr [AC216]
+     }
+ 
+     /**
+-- 
+2.56.1
+

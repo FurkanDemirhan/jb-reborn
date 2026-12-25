@@ -222,7 +222,7 @@ def main():
     # triage.csv: placeholders someone compared with the Android 10 source. aosp-default = Android 10 does the same here (so it is done);
     # blocked = needs hardware / a service / native code we do not have (stays a stub, with the reason, and drops out of the work list)
     tri = {}
-    for f in ("triage.csv", "verdicts-ac196.csv", "verdicts-ac203.csv", "verdicts-ac207.csv", "verdicts-ac209.csv", "verdicts-ac213.csv"):   # later files win; done = real code in a subclass or same constant, where only the parent's stub was seen
+    for f in ("triage.csv", "verdicts-ac196.csv", "verdicts-ac203.csv", "verdicts-ac207.csv", "verdicts-ac209.csv", "verdicts-ac213.csv", "verdicts-ac221.csv"):   # later files win; done = real code in a subclass or same constant, where only the parent's stub was seen
         for x in csv.DictReader(open(os.path.join(OUT, f))): tri[(x["cls"], x["member"])] = (x["verdict"], x["reason"])
     for x in rows:
         v, x["note"] = tri.get((x["cls"], x["member"]), ("", ""))

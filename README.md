@@ -1,7 +1,7 @@
 # JB-Reborn — Android 4.2.2 with the ART runtime and Android 5–10 app compatibility
 
 A custom ROM for the **Samsung Galaxy S3 Mini Value Edition (GT-I8200 / `goldenve3g`, Marvell PXA988, 1 GB RAM)** built from **AOSP 4.2.2 (Jelly Bean MR1)**.
-It keeps the original **Holo** look and small footprint, but runs the **ART 5.1** runtime and carries a large compatibility layer so that **third-party apps written for Android 5–10 (minSdk 17–29) run**:
+It keeps the original **Holo** look (an Android 10 style look is optional) and small footprint, but runs the **ART 5.1** runtime and carries a large compatibility layer so that **third-party apps written for Android 5–10 (minSdk 17–29) run**:
 a Java 8 library (java.time, streams, `java.nio.file`, …), Android 5–10 framework APIs, native-library shims for modern NDK apps, a refreshed CA store and time-zone database, and many bug fixes.
 
 `Build.VERSION.SDK_INT` stays **17** by design. Nothing newer than Android 10 is targeted.
@@ -24,10 +24,13 @@ JB-Reborn takes the opposite route to a "port": keep the **original, known-good 
 **What it is not:** it is not a modern Android (`SDK_INT` stays 17, apps that need a real GPU, Bluetooth LE or API 30+ features do not all work), and it is experimental — see the status below.
 
 ## Status (2026-12-25)
-* Latest image: **r140** (phone: Samsung GT-I8200). New since r102: TLS 1.3 (Conscrypt + BoringSSL) for apps, PDF rendering, autofill, notification channels, reply suggestions, media seek bar, VP9 / HEVC / Opus codecs, ordered language list, smart text selection, colour correction and greyscale, print services, runtime permissions as on Android 6 (opt-in), Smart Lock with a trusted Bluetooth device (opt-in), an own recovery and an installer. **Settings > JB-Reborn > Compatibility** chooses the API level apps see, off by default (`SDK_INT` stays 17). Also new: media sessions between apps, animated transitions between activities, gesture navigation and Quick Settings editing (opt-in), animated WebP, chat notifications with pictures, HEIF photos, hardened media parsers (223 of 1,158 damaged samples made the old ones fail, none the new ones), files and location better protected by the permissions.
+* **New: a second look, "Ten"**, beside Holo: Android 10 design in light and dark for the notification shade, Quick Settings with an edit page, volume panel, lock screen, recents, home screen, Settings and system widgets. Holo stays the default and unchanged; in two measured runs each, Ten was as light as Holo (memory, start, scrolling). Switch: Settings > JB-Reborn > Look.
+
+  ![Holo, then Ten light (home, notification shade, Settings) and Ten dark, photographed on the GT-I8200](docs/img/look-ten.jpg)
+* Latest image: **r147** (phone: Samsung GT-I8200). Since r140: 24.4 -> 17.7 s start, 56 MB of camera memory shared with apps (test kernel), captions in `VideoView`, notification ranking (opt-in), more small Android 5-10 gaps closed. New since r102: TLS 1.3 (Conscrypt + BoringSSL) for apps, PDF rendering, autofill, notification channels, reply suggestions, media seek bar, VP9 / HEVC / Opus codecs, ordered language list, smart text selection, colour correction and greyscale, print services, runtime permissions as on Android 6 (opt-in), Smart Lock with a trusted Bluetooth device (opt-in), an own recovery and an installer. **Settings > JB-Reborn > Compatibility** chooses the API level apps see, off by default (`SDK_INT` stays 17). Also new: media sessions between apps, animated transitions between activities, gesture navigation and Quick Settings editing (opt-in), animated WebP, chat notifications with pictures, HEIF photos, hardened media parsers (223 of 1,158 damaged samples made the old ones fail, none the new ones), files and location better protected by the permissions.
 * Fixed in r132: apps crashing on the first start after an update ("Messaging has stopped").
 * App corpus (375 open-source apps, last full run in QEMU with an older image): **319 launch cleanly** (install + start + no crash + window in front). Of the 55 that do not, 21 run fine on the real phone (the emulator only has GLES 1), 3 need `java.lang.invoke` (not available on ART 5.1), 2 test the API level themselves (see the new setting), the rest are service-like apps, apps needing a real GPU / Bluetooth LE / API 30+, or network-only apps.
-* Self-test suite (`tests/selftest`, ~80K lines, runs on the ROM itself): **10,736 checks pass, none fails** (r140; one outdated check was corrected afterwards); one crash of the test program itself in r138 has not come back and is not explained.
+* Self-test suite (`tests/selftest`, ~80K lines, runs on the ROM itself): **10,762 checks pass, none fails** (r147); one crash of the test program itself in r138 has not come back and is not explained.
 * **Known open gaps:** no BLE GATT / HID stack, `android.icu` only partly implemented, MediaBrowser binder protocol, no `java.lang.invoke`, no GPU acceleration for GLES 2 apps (software rendering).
 
 ### How much of Android 10 is there? (measured, not claimed)
@@ -110,4 +113,4 @@ Issues and PRs are welcome. Rules that keep the project coherent (`CLAUDE.md`): 
 10. [docs/BUILD-LOG.md](docs/BUILD-LOG.md) — build failures and fixes; [docs/OPTIMIZATION-LOG.md](docs/OPTIMIZATION-LOG.md) — optimisation results
 
 ## Hard constraints (summary)
-Base is AOSP 4.2.2 (Android 10 is reference only); Holo UI unchanged; footprint budgeted (1 GB RAM device); builds in Docker; priority app compatibility > Holo look > footprint (details: [docs/00-vision-and-scope.md](docs/00-vision-and-scope.md), [docs/06-risks-and-decisions.md](docs/06-risks-and-decisions.md)).
+Base is AOSP 4.2.2 (Android 10 is reference only); Holo UI unchanged by default (look "Ten" is opt-in); footprint budgeted (1 GB RAM device); builds in Docker; priority app compatibility > Holo look > footprint (details: [docs/00-vision-and-scope.md](docs/00-vision-and-scope.md), [docs/06-risks-and-decisions.md](docs/06-risks-and-decisions.md)).

@@ -1,5 +1,7 @@
 # Research: Apple TV 3rd generation (J33AP / J33iAP) as a JB-Reborn target
 
+> **2026-12-25: partly outdated.** OrchardLinux now has a kernel for A5 devices and an SGX543MP2 driver with Mesa on A5 iPads (the Apple TV 3 itself is only listed as known, never booted there). Read `docs/DEVICE-RESEARCH-IPHONE7.md` (Apple TV part) before any further work; new first candidate for the kernel is their `armv7` branch.
+
 Written 2026-12-17 by the rom-agent (Claude) from web research only. **Nothing here was verified on a unit.** Every row has a confidence;
 the porting agent must verify on the real box and fix this file. Prompt for the porting swarm: `docs/prompts/GEMINI-APPLETV3-PROMPT.md`.
 

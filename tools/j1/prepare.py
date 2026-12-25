@@ -216,6 +216,7 @@ sub("java/util/concurrent/ConcurrentHashMap.java", r"\s*@dalvik\.annotation\.cod
 cp("java/lang/CharSequence.java")
 cp("java/lang/reflect/Type.java")
 cp("java/io/UncheckedIOException.java")
+cp("java/security/Principal.java")   # jbr [AC221]: default implies(Subject); replaces core's interface like CharSequence
 sub("java/util/stream/Stream.java", r"(\n    /\*\*\n     \* Returns a stream consisting of the elements of this stream that match)",
     r"""
     /** jbr [J1e, Java 16]: unmodifiable list of the elements (nulls allowed). */

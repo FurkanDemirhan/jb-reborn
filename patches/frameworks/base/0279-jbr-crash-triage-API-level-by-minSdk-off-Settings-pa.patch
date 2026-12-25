@@ -1,0 +1,318 @@
+From 27d34e2ad969710b9576bf59d4af7fa4b9be42cb Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 09:35:28 +0300
+Subject: [PATCH] jbr: crash triage, API level by minSdk (off), Settings pages
+ (AC215)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ib40a038bd8653a64651c48e0e2b1737ee46adbaa
+---
+ core/java/android/app/ActivityThread.java     |  8 +--
+ core/java/android/os/Build.java               | 53 ++++++++++++++++++-
+ core/res/res/values/strings.xml               |  3 ++
+ core/res/res/values/symbols.xml               |  2 +
+ .../server/am/ActivityManagerService.java     | 45 +++++++++++++++-
+ .../com/android/server/am/AppErrorDialog.java | 19 +++++--
+ .../com/android/server/am/ProcessRecord.java  |  1 +
+ .../server/pm/PackageManagerService.java      |  9 +++-
+ 8 files changed, 127 insertions(+), 13 deletions(-)
+
+diff --git a/core/java/android/app/ActivityThread.java b/core/java/android/app/ActivityThread.java
+index e6102b49..a6988143 100644
+--- a/core/java/android/app/ActivityThread.java
++++ b/core/java/android/app/ActivityThread.java
+@@ -4213,7 +4213,7 @@ public final class ActivityThread {
+             String pkg = data.appInfo != null ? data.appInfo.packageName : null;
+             if (pkg == null || android.os.Build.VERSION.SDK_INT >= 21) return;
+             String list = android.os.SystemProperties.get("ro.jbr.sdk21_packages",
+-                    "com.google.android.gms,com.google.android.gsf,com.android.vending");
++                    android.os.Build.VERSION.JBR_SDK21_PACKAGES);
+             for (String p : list.split(",")) {
+                 if (pkg.equals(p.trim())) {
+                     java.lang.reflect.Field f = android.os.Build.VERSION.class.getDeclaredField("SDK_INT");
+@@ -4239,8 +4239,7 @@ public final class ActivityThread {
+             int level = android.os.SystemProperties.getInt("persist.jbr.store_sdk_level", 27);
+             if (level <= android.os.Build.VERSION.SDK_INT) return;
+             String list = android.os.SystemProperties.get("persist.jbr.store_sdk_packages",
+-                    "org.fdroid.fdroid,org.fdroid.basic,com.looker.droidify,com.machiav3lli.fdroid,dev.imranr.obtainium,"
+-                    + "dev.imranr.obtainium.fdroid,in.sunilpaulmathew.izzyondroid");
++                    android.os.Build.VERSION.JBR_STORE_PACKAGES);
+             for (String p : list.split(",")) {
+                 if (pkg.equals(p.trim())) {
+                     java.lang.reflect.Field f = android.os.Build.VERSION.class.getDeclaredField("SDK_INT");
+@@ -4286,7 +4285,8 @@ public final class ActivityThread {
+         mProfiler.autoStopProfiler = data.initAutoStopProfiler;
+ 
+         // jbr [C108]: Settings > JB-Reborn > Compatibility: another Build.VERSION.SDK_INT for this app (system-wide or per app)
+-        android.os.Build.VERSION.jbrApplySpoof(data.appInfo.packageName, (data.appInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0);
++        android.os.Build.VERSION.jbrApplySpoof(data.appInfo.packageName, (data.appInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0,
++                data.appInfo.minSdkVersion);   // jbr [AC215]
+         // send up app name; do this *before* waiting for debugger
+         Process.setArgV0(data.processName);
+         android.ddm.DdmHandleAppName.setAppName(data.processName,
+diff --git a/core/java/android/os/Build.java b/core/java/android/os/Build.java
+index 5332fb15..8b02ed2a 100644
+--- a/core/java/android/os/Build.java
++++ b/core/java/android/os/Build.java
+@@ -140,11 +140,60 @@ public class Build {
+             return v >= 1 && v <= 29 ? v : real;
+         }
+ 
++        /**
++         * jbr [AC215] @hide: policy switch, off by default. On: an app with minSdkVersion N above the real level sees min(N, 29),
++         * because it has no code path for less than N. A per-app value still wins.
++         */
++        public static final String JBR_SDK_PROP_AUTO = "persist.sys.jbr_sdk_auto";
++
++        /** jbr [C47] [AC215] @hide: default of ro.jbr.sdk21_packages (ActivityThread). */
++        public static final String JBR_SDK21_PACKAGES = "com.google.android.gms,com.google.android.gsf,com.android.vending";
++
++        /** jbr [C80] [AC215] @hide: default of persist.jbr.store_sdk_packages (ActivityThread). */
++        public static final String JBR_STORE_PACKAGES = "org.fdroid.fdroid,org.fdroid.basic,com.looker.droidify,com.machiav3lli.fdroid,"
++                + "dev.imranr.obtainium,dev.imranr.obtainium.fdroid,in.sunilpaulmathew.izzyondroid";
++
++        /** jbr [AC215] @hide: microG and store clients have their own level rules; the minSdk rule leaves them alone. */
++        public static boolean jbrKeepsSdk(String pkg) {
++            String list = SystemProperties.get("ro.jbr.sdk21_packages", JBR_SDK21_PACKAGES) + ","
++                    + SystemProperties.get("persist.jbr.store_sdk_packages", JBR_STORE_PACKAGES) + ",com.aurora.store";
++            for (String p : list.split(",")) {
++                if (p.trim().equals(pkg)) return true;
++            }
++            return false;
++        }
++
++        /** jbr [AC215] @hide: the minSdkVersion the policy applies to this app, 0 = none. */
++        public static int jbrAutoFloor(String pkg, int minSdk) {
++            return SystemProperties.getBoolean(JBR_SDK_PROP_AUTO, false) && !jbrKeepsSdk(pkg) ? minSdk : 0;
++        }
++
++        /** jbr [AC215] @hide: jbrResolveSdk with the minSdk floor (from jbrAutoFloor); per-app values and system apps ignore the floor. */
++        public static int jbrResolveSdk(int real, int global, int perApp, boolean systemApp, int floor) {
++            int v = jbrResolveSdk(real, global, perApp, systemApp);
++            return perApp > 0 || systemApp ? v : Math.max(v, Math.min(floor, 29));
++        }
++
++        /**
++         * jbr [AC215] @hide: the level the crash dialog offers, 0 = none. A level named in the crash ("API level 21") counts at any time,
++         * the app's minSdkVersion only for a crash at start. Never above 29 and never below what the app already sees.
++         */
++        public static int jbrOfferSdk(int seen, int minSdk, String crash, boolean atStart) {
++            int asked = 0;
++            if (crash != null) {
++                java.util.regex.Matcher m = java.util.regex.Pattern.compile("API [Ll]evel (\\d{2})").matcher(crash);
++                while (m.find()) asked = Math.max(asked, Integer.parseInt(m.group(1)));
++            }
++            if (asked > 29 || (asked <= seen && !atStart)) return 0;
++            int v = Math.min(Math.max(asked, minSdk), 29);
++            return v > seen ? v : 0;
++        }
++
+         /** jbr [C108] @hide: called once per app process (ActivityThread.handleBindApplication), before any app code runs. */
+-        public static void jbrApplySpoof(String pkg, boolean systemApp) {
++        public static void jbrApplySpoof(String pkg, boolean systemApp, int minSdk) {
+             try {
+                 int v = jbrResolveSdk(SDK_INT, SystemProperties.getInt(JBR_SDK_PROP_ALL, 0),
+-                        SystemProperties.getInt(jbrSdkPropFor(pkg), 0), systemApp);
++                        SystemProperties.getInt(jbrSdkPropFor(pkg), 0), systemApp, jbrAutoFloor(pkg, minSdk));
+                 if (v != SDK_INT) {
+                     SDK_INT = v;
+                     SDK_INT_FULL = v * 100000;
+diff --git a/core/res/res/values/strings.xml b/core/res/res/values/strings.xml
+index a61072e5..6d358494 100755
+--- a/core/res/res/values/strings.xml
++++ b/core/res/res/values/strings.xml
+@@ -4025,4 +4025,7 @@
+     <!-- jbr [C44]: microG signature spoofing permission -->
+     <string name="permlab_fakePackageSignature">mimic package signature</string>
+     <string name="permdesc_fakePackageSignature">Allows the app to pretend to be a different app. Malicious apps might be able to use this to access private application data. Legitimate uses include an emulator pretending to be what it emulates (e.g. microG posing as Google Play services).</string>
++    <!-- jbr [AC215]: "has stopped" dialog -->
++    <string name="jbr_aerr_newer_sdk_text">It may need a newer Android version. You can open it again and tell it that this phone has Android API level <xliff:g id="level">%1$d</xliff:g>. Some features may still not work. Undo in Settings &gt; JB-Reborn &gt; Compatibility.</string>
++    <string name="jbr_aerr_newer_sdk_button">Open with a newer Android version</string>
+ </resources>
+diff --git a/core/res/res/values/symbols.xml b/core/res/res/values/symbols.xml
+index 88d22e1d..b4b8a543 100644
+--- a/core/res/res/values/symbols.xml
++++ b/core/res/res/values/symbols.xml
+@@ -1839,4 +1839,6 @@
+   <java-symbol type="anim" name="jbr_scene_fade_in" />
+   <java-symbol type="anim" name="jbr_scene_fade_out" />
+   <java-symbol type="anim" name="jbr_scene_hold" />
++  <java-symbol type="string" name="jbr_aerr_newer_sdk_text" /><!-- jbr [AC215] -->
++  <java-symbol type="string" name="jbr_aerr_newer_sdk_button" />
+ </resources>
+diff --git a/services/java/com/android/server/am/ActivityManagerService.java b/services/java/com/android/server/am/ActivityManagerService.java
+index 6b430843..964373eb 100644
+--- a/services/java/com/android/server/am/ActivityManagerService.java
++++ b/services/java/com/android/server/am/ActivityManagerService.java
+@@ -938,7 +938,8 @@ public final class ActivityManagerService extends ActivityManagerNative
+                     }
+                     if (mShowDialogs && !mSleeping && !mShuttingDown) {
+                         Dialog d = new AppErrorDialog(mContext,
+-                                ActivityManagerService.this, res, proc);
++                                ActivityManagerService.this, res, proc,
++                                (Integer) data.get("jbrSdk"));   // jbr [AC215]
+                         d.show();
+                         proc.crashDialog = d;
+                     } else {
+@@ -2187,6 +2188,7 @@ public final class ActivityManagerService extends ActivityManagerNative
+             buf.append("}");
+             Slog.i(TAG, buf.toString());
+             app.setPid(startResult.pid);
++            app.jbrStartTime = SystemClock.uptimeMillis();   // jbr [AC215]
+             app.usingWrapper = startResult.usingWrapper;
+             app.removed = false;
+             synchronized (mPidsSelfLocked) {
+@@ -8976,6 +8978,7 @@ public final class ActivityManagerService extends ActivityManagerNative
+         }
+ 
+         AppErrorResult result = new AppErrorResult();
++        int newerSdk = 0;
+         synchronized (this) {
+             if (mController != null) {
+                 try {
+@@ -9021,6 +9024,8 @@ public final class ActivityManagerService extends ActivityManagerNative
+             HashMap data = new HashMap();
+             data.put("result", result);
+             data.put("app", r);
++            newerSdk = jbrNewerSdk(r, crashInfo.stackTrace);   // jbr [AC215]
++            data.put("jbrSdk", Integer.valueOf(newerSdk));
+             msg.obj = data;
+             mHandler.sendMessage(msg);
+ 
+@@ -9029,6 +9034,10 @@ public final class ActivityManagerService extends ActivityManagerNative
+ 
+         int res = result.get();
+ 
++        if (res == AppErrorDialog.FORCE_QUIT_AND_NEWER_SDK) {
++            jbrRestartWithSdk(r, newerSdk);   // jbr [AC215]
++        }
++
+         Intent appErrorIntent = null;
+         synchronized (this) {
+             if (r != null && !r.isolated) {
+@@ -9051,6 +9060,40 @@ public final class ActivityManagerService extends ActivityManagerNative
+         }
+     }
+ 
++    /** jbr [AC215]: the API level to offer in the crash dialog, 0 = no button. */
++    private int jbrNewerSdk(ProcessRecord r, String stackTrace) {
++        final String pkg = r.info.packageName;
++        final boolean system = (r.info.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
++        if (system || r.isolated || r.pkgList.size() != 1 || Build.VERSION.jbrKeepsSdk(pkg)
++                || SystemProperties.getInt(Build.VERSION.jbrSdkPropFor(pkg), 0) != 0) {
++            return 0;
++        }
++        final int seen = Build.VERSION.jbrResolveSdk(Build.VERSION.SDK_INT,
++                SystemProperties.getInt(Build.VERSION.JBR_SDK_PROP_ALL, 0), 0, false,
++                Build.VERSION.jbrAutoFloor(pkg, r.info.minSdkVersion));
++        return Build.VERSION.jbrOfferSdk(seen, r.info.minSdkVersion, stackTrace,
++                SystemClock.uptimeMillis() - r.jbrStartTime < 20 * 1000);
++    }
++
++    /** jbr [AC215]: "Open with a newer Android version": set the per-app level and start the app again. */
++    private void jbrRestartWithSdk(ProcessRecord r, int sdk) {
++        final String pkg = r.info.packageName;
++        final long token = Binder.clearCallingIdentity();
++        try {
++            SystemProperties.set(Build.VERSION.jbrSdkPropFor(pkg), Integer.toString(sdk));
++            forceStopPackage(pkg, r.userId);
++            final Intent intent = mContext.getPackageManager().getLaunchIntentForPackage(pkg);
++            if (intent != null) {
++                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
++                mContext.startActivityAsUser(intent, new UserHandle(r.userId));
++            }
++        } catch (RuntimeException e) {
++            Slog.w(TAG, "jbr: could not restart " + pkg + " with API " + sdk, e);
++        } finally {
++            Binder.restoreCallingIdentity(token);
++        }
++    }
++
+     Intent createAppErrorIntentLocked(ProcessRecord r,
+             long timeMillis, ApplicationErrorReport.CrashInfo crashInfo) {
+         ApplicationErrorReport report = createAppErrorReportLocked(r, timeMillis, crashInfo);
+diff --git a/services/java/com/android/server/am/AppErrorDialog.java b/services/java/com/android/server/am/AppErrorDialog.java
+index ffa1e920..b2b0f734 100644
+--- a/services/java/com/android/server/am/AppErrorDialog.java
++++ b/services/java/com/android/server/am/AppErrorDialog.java
+@@ -33,12 +33,13 @@ class AppErrorDialog extends BaseErrorDialog {
+     // Event 'what' codes
+     static final int FORCE_QUIT = 0;
+     static final int FORCE_QUIT_AND_REPORT = 1;
++    static final int FORCE_QUIT_AND_NEWER_SDK = 2;   // jbr [AC215]
+ 
+     // 5-minute timeout, then we automatically dismiss the crash dialog
+     static final long DISMISS_TIMEOUT = 1000 * 60 * 5;
+     
+     public AppErrorDialog(Context context, ActivityManagerService service,
+-            AppErrorResult result, ProcessRecord app) {
++            AppErrorResult result, ProcessRecord app, int newerSdk) {
+         super(context);
+         
+         Resources res = context.getResources();
+@@ -47,17 +48,25 @@ class AppErrorDialog extends BaseErrorDialog {
+         mProc = app;
+         mResult = result;
+         CharSequence name;
++        CharSequence message;
+         if ((app.pkgList.size() == 1) &&
+                 (name=context.getPackageManager().getApplicationLabel(app.info)) != null) {
+-            setMessage(res.getString(
++            message = res.getString(
+                     com.android.internal.R.string.aerr_application,
+-                    name.toString(), app.info.processName));
++                    name.toString(), app.info.processName);
+         } else {
+             name = app.processName;
+-            setMessage(res.getString(
++            message = res.getString(
+                     com.android.internal.R.string.aerr_process,
+-                    name.toString()));
++                    name.toString());
+         }
++        if (newerSdk > 0) {   // jbr [AC215]
++            message = message + "\n\n" + res.getString(com.android.internal.R.string.jbr_aerr_newer_sdk_text, newerSdk);
++            setButton(DialogInterface.BUTTON_NEUTRAL,
++                    res.getText(com.android.internal.R.string.jbr_aerr_newer_sdk_button),
++                    mHandler.obtainMessage(FORCE_QUIT_AND_NEWER_SDK));
++        }
++        setMessage(message);
+ 
+         setCancelable(false);
+ 
+diff --git a/services/java/com/android/server/am/ProcessRecord.java b/services/java/com/android/server/am/ProcessRecord.java
+index 7fbab044..c2b59bab 100644
+--- a/services/java/com/android/server/am/ProcessRecord.java
++++ b/services/java/com/android/server/am/ProcessRecord.java
+@@ -58,6 +58,7 @@ class ProcessRecord {
+     int pid;                    // The process of this application; 0 if none
+     boolean starting;           // True if the process is being started
+     long lastActivityTime;      // For managing the LRU list
++    long jbrStartTime;          // jbr [AC215]: uptime at process start
+     long lruWeight;             // Weight for ordering in LRU list
+     int maxAdj;                 // Maximum OOM adjustment for this process
+     int hiddenAdj;              // If hidden, this is the adjustment to use
+diff --git a/services/java/com/android/server/pm/PackageManagerService.java b/services/java/com/android/server/pm/PackageManagerService.java
+index 25121223..0b26b36b 100644
+--- a/services/java/com/android/server/pm/PackageManagerService.java
++++ b/services/java/com/android/server/pm/PackageManagerService.java
+@@ -10550,8 +10550,15 @@ public class PackageManagerService extends IPackageManager.Stub {
+             if (app.sdk && own == 23) SystemProperties.set(prop, "0");
+             return;
+         }
++        // jbr [AC215]: with the minSdk rule on, the app may see 23+ by itself; a 23 written here would pin it below its minSdk
++        final int floor = Build.VERSION.jbrAutoFloor(ps.name, ps.pkg.applicationInfo.minSdkVersion);
++        if (app.sdk && own == 23 && floor > 23) {
++            SystemProperties.set(prop, "0");
++            app.sdk = false;
++            return;
++        }
+         final int level = Build.VERSION.jbrResolveSdk(Build.VERSION.SDK_INT,
+-                SystemProperties.getInt(Build.VERSION.JBR_SDK_PROP_ALL, 0), own, false);
++                SystemProperties.getInt(Build.VERSION.JBR_SDK_PROP_ALL, 0), own, false, floor);
+         if (level >= 23 || own != 0) return;
+         for (String permission : ps.pkg.requestedPermissions) {
+             final String group = JbrAppPerms.runtimeGroup(permission);
+-- 
+2.56.1
+

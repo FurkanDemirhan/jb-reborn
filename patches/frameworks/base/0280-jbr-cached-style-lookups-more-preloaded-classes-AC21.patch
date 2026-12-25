@@ -1,0 +1,452 @@
+From 699d6fe7e883cc24fe869b5d44299e860ee0e899 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 10:18:06 +0300
+Subject: [PATCH] jbr: cached style lookups, more preloaded classes (AC217), no
+ GC while preloading (AC218)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I6faae8e48ede6ccfb0ffef8e63088849333956db
+---
+ core/java/android/content/res/Resources.java  | 48 ++++++++++
+ core/java/android/text/EmojiSprites.java      | 11 +++
+ core/java/android/view/View.java              | 13 ++-
+ core/java/android/widget/TextView.java        |  1 +
+ .../com/android/internal/os/ZygoteInit.java   | 58 ++----------
+ preloaded-classes                             | 88 +++++++++++++++++++
+ 6 files changed, 166 insertions(+), 53 deletions(-)
+
+diff --git a/core/java/android/content/res/Resources.java b/core/java/android/content/res/Resources.java
+index 45c3a5ff..a39ddb77 100755
+--- a/core/java/android/content/res/Resources.java
++++ b/core/java/android/content/res/Resources.java
+@@ -90,6 +90,7 @@ public class Resources {
+     private static final LongSparseArray<Drawable.ConstantState> sPreloadedColorDrawables
+             = new LongSparseArray<Drawable.ConstantState>();
+     private static boolean sPreloaded;
++    private static volatile int sJbrConfigGeneration;   // jbr [AC217]: see Theme.jbrHasAny
+     private static int sPreloadedDensity;
+ 
+     /*package*/ final TypedValue mTmpValue = new TypedValue();
+@@ -1181,6 +1182,50 @@ public class Resources {
+         public void applyStyle(int resid, boolean force) {
+             AssetManager.applyThemeStyle(mTheme, resid, force);
+             remember(resid, force);
++            jbrForgetUnset();
++        }
++
++        // jbr [AC217]: per attribute array (by identity), {defStyleAttr, defStyleRes} -> whether theme or default style
++        // set one of its attributes; dropped when the theme or a configuration changes
++        private java.util.IdentityHashMap<int[], android.util.LongSparseArray<Boolean>> mJbrSets;
++        private int mJbrSetsGeneration;
++
++        private synchronized void jbrForgetUnset() {
++            mJbrSets = null;
++        }
++
++        /**
++         * jbr [AC217]: false when obtainStyledAttributes(set, attrs, defStyleAttr, defStyleRes) would hold no value,
++         * so that the call can be left out. attrs must be a constant, sorted array.
++         *
++         * @hide
++         */
++        public synchronized boolean jbrHasAny(AttributeSet set, int[] attrs, int defStyleAttr, int defStyleRes) {
++            if (set != null) {
++                if (set.getStyleAttribute() != 0) return true;
++                for (int i = set.getAttributeCount() - 1; i >= 0; i--) {
++                    if (java.util.Arrays.binarySearch(attrs, set.getAttributeNameResource(i)) >= 0) return true;
++                }
++            }
++            final int generation = sJbrConfigGeneration;
++            if (mJbrSets == null || mJbrSetsGeneration != generation) {
++                mJbrSets = new java.util.IdentityHashMap<int[], android.util.LongSparseArray<Boolean>>();
++                mJbrSetsGeneration = generation;
++            }
++            android.util.LongSparseArray<Boolean> known = mJbrSets.get(attrs);
++            if (known == null) {
++                known = new android.util.LongSparseArray<Boolean>();
++                mJbrSets.put(attrs, known);
++            }
++            final long key = ((long) defStyleAttr << 32) | (defStyleRes & 0xffffffffL);
++            Boolean has = known.get(key);
++            if (has == null) {
++                final TypedArray a = obtainStyledAttributes((AttributeSet) null, attrs, defStyleAttr, defStyleRes);
++                has = a.getIndexCount() != 0;
++                a.recycle();
++                known.put(key, has);
++            }
++            return has;
+         }
+ 
+         // jbr [compat API 29]: the applied styles, {resid, force} pairs, for rebase()
+@@ -1203,6 +1248,7 @@ public class Resources {
+                 AssetManager.applyThemeStyle(mTheme, mStyles[i], mStyles[i + 1] != 0);
+             }
+             mAssets.releaseTheme(old);
++            jbrForgetUnset();
+         }
+ 
+         /**
+@@ -1218,6 +1264,7 @@ public class Resources {
+             AssetManager.copyTheme(mTheme, other.mTheme);
+             mStyles = other.mStyles.clone();
+             mStyleCount = other.mStyleCount;
++            jbrForgetUnset();
+         }
+ 
+         /**
+@@ -1780,6 +1827,7 @@ public class Resources {
+             mColorStateListCache.clear();
+ 
+             flushLayoutCache();
++            sJbrConfigGeneration++;   // jbr [AC217]: after setConfiguration; a lost increment still changes the value
+         }
+         synchronized (mSync) {
+             if (mPluralRule != null) {
+diff --git a/core/java/android/text/EmojiSprites.java b/core/java/android/text/EmojiSprites.java
+index d42f8aae..235be668 100644
+--- a/core/java/android/text/EmojiSprites.java
++++ b/core/java/android/text/EmojiSprites.java
+@@ -37,6 +37,8 @@ public final class EmojiSprites {
+     private static volatile boolean sLoaded;
+     private static volatile boolean sOk;
+     private static HashMap<String, Integer> sIndex;   // UTF-16 sequence -> sprite id
++    // jbr [AC217]: first code point -> bit set of the sequence lengths in the index, so that other lengths are not tried
++    private static android.util.SparseIntArray sLengths;
+     private static int sMaxLen = 1;                   // longest sequence in UTF-16 chars
+     private static boolean[] sFirstBmp = new boolean[0x3300];   // possible BMP first chars below U+3300
+     private static boolean sFirstSurrogate;
+@@ -95,6 +97,7 @@ public final class EmojiSprites {
+             HashMap<String, Integer> idx = new HashMap<String, Integer>(nseq * 2);
+             int max = 1;
+             StringBuilder sb = new StringBuilder(32);
++            android.util.SparseIntArray lengths = new android.util.SparseIntArray(2048);
+             for (int i = 0; i < nseq; i++) {
+                 int n = in.readUnsignedByte();
+                 sb.setLength(0);
+@@ -107,6 +110,11 @@ public final class EmojiSprites {
+                     }
+                 }
+                 idx.put(sb.toString(), in.readUnsignedShort());
++                if (n > 0) {
++                    int first = sb.codePointAt(0);
++                    // 32 chars and more would not fit: try every length for such a first code point
++                    lengths.put(first, lengths.get(first) | (sb.length() < 32 ? 1 << sb.length() : -1));
++                }
+                 pos += 3 * n + 3;
+                 if (sb.length() > max) max = sb.length();
+             }
+@@ -115,6 +123,7 @@ public final class EmojiSprites {
+             sMaxLen = max;
+             sOffsets = offs;
+             sDataStart = pos + 4L * (nsprite + 1);
++            sLengths = lengths;
+             sIndex = idx;
+             Log.i(TAG, "Emoji sprites loaded: " + nseq + " sequences, " + nsprite + " sprites");
+             return true;
+@@ -204,8 +213,10 @@ public final class EmojiSprites {
+     public static int clusterEnd(char[] chs, int i, int end) {
+         if (i >= end || !startsAt(chs, i, end)) return i;
+         int limit = Math.min(end, i + sMaxLen);
++        final int lengths = sLengths.get(Character.codePointAt(chs, i, end));
+         for (int e = limit; e > i; e--) {
+             if (e < end && Character.isLowSurrogate(chs[e])) continue;   // never split a pair
++            if (e - i < 32 && (lengths & (1 << (e - i))) == 0) continue;
+             if (sIndex.containsKey(new String(chs, i, e - i))) return e;
+         }
+         return i;
+diff --git a/core/java/android/view/View.java b/core/java/android/view/View.java
+index e763cdc4..fa36f260 100644
+--- a/core/java/android/view/View.java
++++ b/core/java/android/view/View.java
+@@ -3802,6 +3802,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+     /** @hide jbr [AC182]: null when the app targets 17 or older or sets none of the (sorted) ids. */
+     public static TypedArray jbrXmlAttrs(Context context, AttributeSet attrs, int[] ids, int defStyle, int defStyleRes) {
+         if (context.getApplicationInfo().targetSdkVersion < 18) return null;
++        // jbr [AC217]: most views have none of these: a cached answer per theme instead of a style resolution
++        if (!context.getTheme().jbrHasAny(attrs, ids, defStyle, defStyleRes)) return null;
+         final TypedArray a = context.obtainStyledAttributes(attrs, ids, defStyle, defStyleRes);
+         if (a.getIndexCount() == 0) {
+             a.recycle();
+@@ -19191,8 +19193,14 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+         if (fg.isStateful()) fg.setState(getDrawableState());
+         final int dw = fg.getIntrinsicWidth() > 0 ? fg.getIntrinsicWidth() : w;
+         final int dh = fg.getIntrinsicHeight() > 0 ? fg.getIntrinsicHeight() : h;
+-        final android.graphics.Rect bounds = new android.graphics.Rect();
+-        android.view.Gravity.apply(e.mForegroundGravity, dw, dh, new android.graphics.Rect(0, 0, w, h), bounds);
++        // jbr [AC217]: reused, not two new Rects per draw
++        if (e.mForegroundBounds == null) {
++            e.mForegroundBounds = new android.graphics.Rect();
++            e.mForegroundContainer = new android.graphics.Rect();
++        }
++        final android.graphics.Rect bounds = e.mForegroundBounds;
++        e.mForegroundContainer.set(0, 0, w, h);
++        android.view.Gravity.apply(e.mForegroundGravity, dw, dh, e.mForegroundContainer, bounds);
+         fg.setBounds(bounds);
+         fg.draw(canvas);
+     }
+@@ -19213,6 +19221,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+         boolean mFocusedByDefault;
+         boolean mForceDarkAllowed = true;
+         android.graphics.drawable.Drawable mForeground;
++        android.graphics.Rect mForegroundBounds, mForegroundContainer;
+         int mForegroundGravity = android.view.Gravity.FILL;
+         android.graphics.BlendMode mForegroundTintBlendMode;
+         android.content.res.ColorStateList mForegroundTintList;
+diff --git a/core/java/android/widget/TextView.java b/core/java/android/widget/TextView.java
+index 00f5405e..a307b1f6 100644
+--- a/core/java/android/widget/TextView.java
++++ b/core/java/android/widget/TextView.java
+@@ -1292,6 +1292,7 @@ public class TextView extends View implements ViewTreeObserver.OnPreDrawListener
+ 
+     private void jbrApplyTextAppearance(Context context, int resid) {
+         if (context.getApplicationInfo().targetSdkVersion < 18) return;
++        if (!context.getTheme().jbrHasAny(null, JBR_TEXT_ATTRS, 0, resid)) return;   // jbr [AC217]
+         final TypedArray a = context.obtainStyledAttributes(resid, JBR_TEXT_ATTRS);
+         jbrApplyTextAttrs(a, true);
+         a.recycle();
+diff --git a/core/java/com/android/internal/os/ZygoteInit.java b/core/java/com/android/internal/os/ZygoteInit.java
+index d77f434b..26e93dd8 100644
+--- a/core/java/com/android/internal/os/ZygoteInit.java
++++ b/core/java/com/android/internal/os/ZygoteInit.java
+@@ -24,7 +24,6 @@ import android.content.res.Resources;
+ import android.content.res.TypedArray;
+ import android.graphics.drawable.Drawable;
+ import android.net.LocalServerSocket;
+-import android.os.Debug;
+ import android.os.Process;
+ import android.os.SystemClock;
+ import android.util.EventLog;
+@@ -67,9 +66,6 @@ public class ZygoteInit {
+     private static final int LOG_BOOT_PROGRESS_PRELOAD_START = 3020;
+     private static final int LOG_BOOT_PROGRESS_PRELOAD_END = 3030;
+ 
+-    /** when preloading, GC after allocating this many bytes */
+-    private static final int PRELOAD_GC_THRESHOLD = 50000;
+-
+     public static final String USAGE_STRING =
+             " <\"start-system-server\"|\"\" for startSystemServer>";
+ 
+@@ -263,11 +259,8 @@ public class ZygoteInit {
+             float defaultUtilization = runtime.getTargetHeapUtilization();
+             runtime.setTargetHeapUtilization(0.8f);
+ 
+-            // Start with a clean slate.
+-            System.gc();
+-            runtime.runFinalizationSync();
+-            Debug.startAllocCounting();
+-
++            // jbr [AC218]: no GC while preloading (as Android 10). On ART every System.gc() is a full collection,
++            // and one per 50 KB allocated was more than half of the preload time; gc() below collects once.
+             try {
+                 BufferedReader br
+                     = new BufferedReader(new InputStreamReader(is), 256);
+@@ -286,15 +279,6 @@ public class ZygoteInit {
+                             Log.v(TAG, "Preloading " + line + "...");
+                         }
+                         Class.forName(line);
+-                        if (Debug.getGlobalAllocSize() > PRELOAD_GC_THRESHOLD) {
+-                            if (false) {
+-                                Log.v(TAG,
+-                                    " GC at " + Debug.getGlobalAllocSize());
+-                            }
+-                            System.gc();
+-                            runtime.runFinalizationSync();
+-                            Debug.resetGlobalAllocSize();
+-                        }
+                         count++;
+                     } catch (ClassNotFoundException e) {
+                         Log.w(TAG, "Class not found for preloading: " + line);
+@@ -319,8 +303,6 @@ public class ZygoteInit {
+                 // Restore default.
+                 runtime.setTargetHeapUtilization(defaultUtilization);
+ 
+-                Debug.stopAllocCounting();
+-
+                 // Bring back root. We'll need it later.
+                 setEffectiveUser(ROOT_UID);
+                 setEffectiveGroup(ROOT_GID);
+@@ -336,12 +318,7 @@ public class ZygoteInit {
+      * range, and occasionally even larger.
+      */
+     private static void preloadResources() {
+-        final VMRuntime runtime = VMRuntime.getRuntime();
+-
+-        Debug.startAllocCounting();
+         try {
+-            System.gc();
+-            runtime.runFinalizationSync();
+             mResources = Resources.getSystem();
+             mResources.startPreloading();
+             if (PRELOAD_RESOURCES) {
+@@ -350,7 +327,7 @@ public class ZygoteInit {
+                 long startTime = SystemClock.uptimeMillis();
+                 TypedArray ar = mResources.obtainTypedArray(
+                         com.android.internal.R.array.preloaded_drawables);
+-                int N = preloadDrawables(runtime, ar);
++                int N = preloadDrawables(ar);
+                 ar.recycle();
+                 Log.i(TAG, "...preloaded " + N + " resources in "
+                         + (SystemClock.uptimeMillis()-startTime) + "ms.");
+@@ -358,7 +335,7 @@ public class ZygoteInit {
+                 startTime = SystemClock.uptimeMillis();
+                 ar = mResources.obtainTypedArray(
+                         com.android.internal.R.array.preloaded_color_state_lists);
+-                N = preloadColorStateLists(runtime, ar);
++                N = preloadColorStateLists(ar);
+                 ar.recycle();
+                 Log.i(TAG, "...preloaded " + N + " resources in "
+                         + (SystemClock.uptimeMillis()-startTime) + "ms.");
+@@ -366,22 +343,12 @@ public class ZygoteInit {
+             mResources.finishPreloading();
+         } catch (RuntimeException e) {
+             Log.w(TAG, "Failure preloading resources", e);
+-        } finally {
+-            Debug.stopAllocCounting();
+         }
+     }
+ 
+-    private static int preloadColorStateLists(VMRuntime runtime, TypedArray ar) {
++    private static int preloadColorStateLists(TypedArray ar) {
+         int N = ar.length();
+         for (int i=0; i<N; i++) {
+-            if (Debug.getGlobalAllocSize() > PRELOAD_GC_THRESHOLD) {
+-                if (false) {
+-                    Log.v(TAG, " GC at " + Debug.getGlobalAllocSize());
+-                }
+-                System.gc();
+-                runtime.runFinalizationSync();
+-                Debug.resetGlobalAllocSize();
+-            }
+             int id = ar.getResourceId(i, 0);
+             if (false) {
+                 Log.v(TAG, "Preloading resource #" + Integer.toHexString(id));
+@@ -399,17 +366,9 @@ public class ZygoteInit {
+     }
+ 
+ 
+-    private static int preloadDrawables(VMRuntime runtime, TypedArray ar) {
++    private static int preloadDrawables(TypedArray ar) {
+         int N = ar.length();
+         for (int i=0; i<N; i++) {
+-            if (Debug.getGlobalAllocSize() > PRELOAD_GC_THRESHOLD) {
+-                if (false) {
+-                    Log.v(TAG, " GC at " + Debug.getGlobalAllocSize());
+-                }
+-                System.gc();
+-                runtime.runFinalizationSync();
+-                Debug.resetGlobalAllocSize();
+-            }
+             int id = ar.getResourceId(i, 0);
+             if (false) {
+                 Log.v(TAG, "Preloading resource #" + Integer.toHexString(id));
+@@ -439,10 +398,7 @@ public class ZygoteInit {
+          */
+         System.gc();
+         runtime.runFinalizationSync();
+-        System.gc();
+-        runtime.runFinalizationSync();
+-        System.gc();
+-        runtime.runFinalizationSync();
++        System.gc();   // jbr [AC218]: two rounds, as Android 10
+     }
+ 
+     /**
+diff --git a/preloaded-classes b/preloaded-classes
+index 10c5c9e7..ad29e018 100644
+--- a/preloaded-classes
++++ b/preloaded-classes
+@@ -2558,3 +2558,91 @@ org.xml.sax.Attributes
+ org.xmlpull.v1.XmlPullParser
+ org.xmlpull.v1.XmlSerializer
+ sun.misc.Unsafe
++# jbr [AC217]: what AndroidX start code of >= 10 % of the corpus apps and the framework start path use (artifacts/scratch/sPERF2/dexrefs.py)
++# not AsyncTask (Handler of the preloading thread) and not GestureDetector (would keep the zygote's default long-press timeout)
++android.animation.StateListAnimator
++android.animation.ValueAnimator$AnimatorUpdateListener
++android.app.Activity$NonConfigurationInstances
++android.app.ActivityThread$DropBoxReporter
++android.app.AppComponentFactory
++android.app.AppOpsManager
++android.app.Application$ActivityLifecycleCallbacks
++android.app.Notification
++android.app.Notification$Action
++android.app.Notification$Builder
++android.app.Person
++android.app.SharedElementCallback
++android.app.job.JobInfo$Builder
++android.app.job.JobScheduler
++android.app.job.JobServiceEngine
++android.content.ClipData
++android.content.ClipData$Item
++android.content.ClipDescription
++android.content.ClipboardManager
++android.content.IntentSender
++android.content.res.CompatibilityInfo$Translator
++android.graphics.Outline
++android.graphics.Typeface$Builder
++android.graphics.drawable.Icon
++android.graphics.drawable.RippleDrawable
++android.os.BaseBundle
++android.os.Handler$Callback
++android.os.LocaleList
++android.security.keystore.JbrAndroidKeyStore
++android.text.InputFilter$LengthFilter
++android.text.PrecomputedText
++android.text.StaticLayout$Builder
++android.text.method.DialerKeyListener
++android.text.method.DigitsKeyListener
++android.text.style.ClickableSpan
++android.transition.Transition
++android.transition.Transition$EpicenterCallback
++android.util.JbrLongSparseArrayMap
++android.util.Size
++android.util.SizeF
++android.util.UtilConfig
++android.view.ActionMode$Callback2
++android.view.ActionProvider
++android.view.DisplayCutout
++android.view.DragEvent
++android.view.MenuItem$OnActionExpandListener
++android.view.MenuItem$OnMenuItemClickListener
++android.view.View$1
++android.view.View$AccessibilityDelegate
++android.view.View$JbrViewExtras
++android.view.View$OnApplyWindowInsetsListener
++android.view.View$OnAttachStateChangeListener
++android.view.ViewGroup$4
++android.view.ViewOutlineProvider
++android.view.ViewOverlay
++android.view.ViewPropertyAnimator
++android.view.ViewRootImpl$TakenSurfaceHolder
++android.view.WindowInsets
++android.view.WindowInsets$Builder
++android.view.accessibility.AccessibilityManager$TouchExplorationStateChangeListener
++android.view.accessibility.AccessibilityNodeInfo$AccessibilityAction
++android.view.accessibility.AccessibilityNodeInfo$CollectionInfo
++android.view.accessibility.AccessibilityNodeInfo$CollectionItemInfo
++android.view.accessibility.AccessibilityNodeInfo$RangeInfo
++android.view.accessibility.AccessibilityNodeInfo$TouchDelegateInfo
++android.view.accessibility.AccessibilityNodeProvider
++android.view.animation.AnimationSet
++android.view.animation.PathInterpolator
++android.view.inputmethod.InputContentInfo
++android.widget.MultiAutoCompleteTextView
++android.widget.RadioButton
++android.widget.RatingBar
++android.widget.SeekBar
++android.widget.TextView$Marquee
++android.widget.ThemedSpinnerAdapter
++android.widget.ToggleButton
++com.android.internal.view.BaseSurfaceHolder
++java.io.FileReader
++java.lang.Package
++java.nio.MappedByteBuffer
++java.nio.channels.FileChannel$MapMode
++java.nio.charset.StandardCharsets
++java.util.BitSet
++java.util.UUID
++java.util.concurrent.CopyOnWriteArraySet
++libcore.io.DropBox
+-- 
+2.56.1
+

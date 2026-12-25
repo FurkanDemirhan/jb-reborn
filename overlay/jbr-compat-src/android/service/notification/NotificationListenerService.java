@@ -4,7 +4,7 @@ package android.service.notification;
 
 /**
  * jbr: Android 4.3 notification access; the system end is services JbrNotificationListeners (Messenger protocol below).
- * Ranking is derived here from each notification's priority; snoozing, hints and channel lists keep default behaviour.
+ * The system sends each notification with its channel and whether Do not disturb silences it.
  * @hide
  */
 public abstract class NotificationListenerService extends android.app.Service {
@@ -49,7 +49,18 @@ public abstract class NotificationListenerService extends android.app.Service {
     public static final int JBR_UNBIND = 3, JBR_HINTS = 4, JBR_SNOOZE = 5;
     /** @hide jbr [AC209] */
     public static final int JBR_HINTS_CHANGED = 4, JBR_DISCONNECTED = 5;
+    /** @hide jbr [AC220] system to listener */
+    public static final int JBR_FILTER = 6, JBR_SNOOZED = 7, JBR_CHANNEL = 8;
+    /** @hide jbr [AC220] listener to system */
+    public static final int JBR_SET_FILTER = 6;
     private int mJbrHints;   // what all listeners together ask for
+    private int mJbrFilter;   // jbr [AC220]: 0 until the system told it
+    // jbr [AC220]: by key, only for active notifications
+    private final java.util.HashMap<String, android.app.NotificationChannel> mJbrChannels =
+            new java.util.HashMap<String, android.app.NotificationChannel>();
+    private final java.util.HashSet<String> mJbrFiltered = new java.util.HashSet<String>();
+    private final java.util.LinkedHashMap<String, android.service.notification.StatusBarNotification> mJbrSnoozed =
+            new java.util.LinkedHashMap<String, android.service.notification.StatusBarNotification>();
 
     private final java.util.LinkedHashMap<String, android.service.notification.StatusBarNotification> mActive =
             new java.util.LinkedHashMap<String, android.service.notification.StatusBarNotification>();
@@ -74,14 +85,52 @@ public abstract class NotificationListenerService extends android.app.Service {
         }
         android.os.Bundle data = m.getData();
         data.setClassLoader(android.service.notification.StatusBarNotification.class.getClassLoader());
+        if (m.what == JBR_FILTER) {   // jbr [AC220]
+            final boolean first = mJbrFilter == 0;
+            final boolean changed = mJbrFilter != m.arg1;
+            mJbrFilter = m.arg1;
+            mJbrFiltered.clear();
+            java.util.ArrayList<String> keys = data.getStringArrayList("filtered");
+            if (keys != null) mJbrFiltered.addAll(keys);
+            if (first) return;
+            if (changed) onInterruptionFilterChanged(mJbrFilter);
+            onNotificationRankingUpdate(getCurrentRanking());
+            return;
+        }
+        if (m.what == JBR_CHANNEL) {
+            String pkg = data.getString("pkg");
+            android.os.Parcelable what = data.getParcelable("what");
+            if (what instanceof android.app.NotificationChannel) {
+                onNotificationChannelModified(pkg, android.os.Process.myUserHandle(),
+                        (android.app.NotificationChannel) what, m.arg1);
+            } else if (what instanceof android.app.NotificationChannelGroup) {
+                onNotificationChannelGroupModified(pkg, android.os.Process.myUserHandle(),
+                        (android.app.NotificationChannelGroup) what, m.arg1);
+            }
+            return;
+        }
         android.service.notification.StatusBarNotification n = data.getParcelable("n");
         if (n == null) return;
         if (m.what == JBR_POSTED) {
-            mActive.put(n.getKey(), n);
+            final String key = n.getKey();
+            mActive.put(key, n);
+            mJbrSnoozed.remove(key);
+            android.app.NotificationChannel channel = data.getParcelable("channel");
+            if (channel != null) mJbrChannels.put(key, channel);
+            else mJbrChannels.remove(key);
+            if (data.getBoolean("filtered")) mJbrFiltered.add(key);
+            else mJbrFiltered.remove(key);
             if (m.arg1 == 0) onNotificationPosted(n, getCurrentRanking());
         } else if (m.what == JBR_REMOVED) {
-            mActive.remove(n.getKey());
-            onNotificationRemoved(n, getCurrentRanking(), REASON_CANCEL);
+            final String key = n.getKey();
+            mActive.remove(key);
+            mJbrChannels.remove(key);
+            mJbrFiltered.remove(key);
+            if (m.arg1 == REASON_SNOOZED) mJbrSnoozed.put(key, n);
+            else mJbrSnoozed.remove(key);
+            onNotificationRemoved(n, getCurrentRanking(), m.arg1);
+        } else if (m.what == JBR_SNOOZED) {
+            mJbrSnoozed.put(n.getKey(), n);
         }
     }
 
@@ -121,6 +170,7 @@ public abstract class NotificationListenerService extends android.app.Service {
         return found.toArray(new android.service.notification.StatusBarNotification[found.size()]);
     }
     public int getCurrentInterruptionFilter() {   // jbr [compat API 21]: the same answer NotificationManager gives
+        if (mJbrFilter != 0) return mJbrFilter;   // jbr [AC220]
         android.app.NotificationManager nm = (android.app.NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         return nm != null ? nm.getCurrentInterruptionFilter() : 0;
     }
@@ -139,22 +189,47 @@ public abstract class NotificationListenerService extends android.app.Service {
         });
         String[] keys = new String[sorted.size()];
         int[] importance = new int[keys.length];
-        String[] channels = new String[keys.length];
+        android.app.NotificationChannel[] channels = new android.app.NotificationChannel[keys.length];
+        boolean[] filtered = new boolean[keys.length];
         for (int i = 0; i < keys.length; i++) {
             keys[i] = sorted.get(i).getKey();
             importance[i] = jbrImportance(sorted.get(i));
-            channels[i] = sorted.get(i).getNotification().getChannelId();
+            channels[i] = mJbrChannels.get(keys[i]);   // jbr [AC220]: the app's real channel
+            filtered[i] = mJbrFiltered.contains(keys[i]);
         }
-        return new RankingMap(keys, importance, channels);
+        return new RankingMap(keys, importance, channels, filtered);
     }
 
     private static int jbrImportance(android.service.notification.StatusBarNotification n) {
         // priority -2..2 -> IMPORTANCE_MIN(1)..HIGH(4)
         return Math.max(1, Math.min(4, n.getNotification().priority + 3));
     }
-    public java.util.List<android.app.NotificationChannelGroup> getNotificationChannelGroups(String p0, android.os.UserHandle p1) { return java.util.Collections.emptyList(); }
-    public java.util.List<android.app.NotificationChannel> getNotificationChannels(String p0, android.os.UserHandle p1) { return java.util.Collections.emptyList(); }
-    public android.service.notification.StatusBarNotification[] getSnoozedNotifications() { return new android.service.notification.StatusBarNotification[0]; }
+    // jbr [AC220]: channels and groups of an app, for a package the user gave notification access
+    public java.util.List<android.app.NotificationChannelGroup> getNotificationChannelGroups(String p0, android.os.UserHandle p1) {
+        return jbrList(p0, "groups");
+    }
+    public java.util.List<android.app.NotificationChannel> getNotificationChannels(String p0, android.os.UserHandle p1) {
+        return jbrList(p0, "channels");
+    }
+    private <T extends android.os.Parcelable> java.util.List<T> jbrList(String target, String what) {
+        android.os.Bundle arg = new android.os.Bundle();
+        arg.putString("target", target);
+        try {
+            android.os.Bundle out = android.app.INotificationManager.Stub
+                    .asInterface(android.os.ServiceManager.getService("notification"))
+                    .jbrChannels(getPackageName(), android.os.UserHandle.myUserId(),
+                            android.app.NotificationManager.JBR_LISTENER_CHANNELS, arg);
+            out.setClassLoader(android.app.NotificationChannel.class.getClassLoader());
+            java.util.ArrayList<T> list = out.getParcelableArrayList(what);
+            if (list != null) return list;
+        } catch (android.os.RemoteException e) {
+            android.util.Log.w("NotificationListener", "system is gone", e);
+        }
+        return new java.util.ArrayList<T>();
+    }
+    public android.service.notification.StatusBarNotification[] getSnoozedNotifications() {
+        return mJbrSnoozed.values().toArray(new android.service.notification.StatusBarNotification[mJbrSnoozed.size()]);
+    }
     public android.os.IBinder onBind(android.content.Intent p0) {
         if (p0 == null || !SERVICE_INTERFACE.equals(p0.getAction())) return null;
         if (mMessenger == null) {
@@ -178,7 +253,7 @@ public abstract class NotificationListenerService extends android.app.Service {
     public void onNotificationRemoved(android.service.notification.StatusBarNotification p0, android.service.notification.NotificationListenerService.RankingMap p1) { onNotificationRemoved(p0); }
     public void onNotificationRemoved(android.service.notification.StatusBarNotification p0, android.service.notification.NotificationListenerService.RankingMap p1, int p2) { onNotificationRemoved(p0, p1); }
     public void onSilentStatusBarIconsVisibilityChanged(boolean p0) {  }
-    public void requestInterruptionFilter(int p0) {  }
+    public void requestInterruptionFilter(int p0) { jbrSend(JBR_SET_FILTER, null, null, p0); }   // jbr [AC220]
     public void requestListenerHints(int p0) { jbrSend(JBR_HINTS, null, null, p0); }   // jbr [AC209]
     public static void requestRebind(android.content.ComponentName p0) {
         // jbr [AC209]: undoes requestUnbind(); only for the caller's own package
@@ -214,7 +289,7 @@ public abstract class NotificationListenerService extends android.app.Service {
     public void updateNotificationChannel(String p0, android.os.UserHandle p1, android.app.NotificationChannel p2) {  }
     /**
      * jbr [compat API 24]: filled by RankingMap.getRanking; the constants are what a device without
-     * do-not-disturb, bubbles, suspension or a notification assistant reports.
+     * bubbles, suspension or a notification assistant reports.
      * @hide
      */
     public static class Ranking {
@@ -225,6 +300,7 @@ public abstract class NotificationListenerService extends android.app.Service {
         private int mRank = -1;
         private int mImportance = -1000;   // IMPORTANCE_UNSPECIFIED
         private android.app.NotificationChannel mChannel;
+        private boolean mMatches = true;
         public Ranking() { }
         public boolean canBubble() { return false; }
         public boolean canShowBadge() { return mKey != null; }
@@ -243,24 +319,28 @@ public abstract class NotificationListenerService extends android.app.Service {
         public java.util.List<android.app.Notification.Action> getSmartActions() {
             return java.util.Collections.emptyList();
         }
-        public boolean matchesInterruptionFilter() { return true; }   // jbr: no do-not-disturb, nothing is filtered
+        public boolean matchesInterruptionFilter() { return mMatches; }   // jbr [AC220]
     }
     /**
-     * jbr [compat stub]. @hide
+     * jbr [compat API 24]. @hide
      */
     public static class RankingMap implements android.os.Parcelable {
         public static final android.os.Parcelable.Creator<android.service.notification.NotificationListenerService.RankingMap> CREATOR =
                 new android.os.Parcelable.Creator<android.service.notification.NotificationListenerService.RankingMap>() {
             public android.service.notification.NotificationListenerService.RankingMap createFromParcel(android.os.Parcel in) {
-                return new RankingMap(in.createStringArray(), in.createIntArray(), in.createStringArray());
+                return new RankingMap(in.createStringArray(), in.createIntArray(),
+                        in.createTypedArray(android.app.NotificationChannel.CREATOR), in.createBooleanArray());
             }
             public android.service.notification.NotificationListenerService.RankingMap[] newArray(int size) { return new android.service.notification.NotificationListenerService.RankingMap[size]; }
         };
         private final String[] mKeys;
         private final int[] mImportance;
-        private final String[] mChannels;
-        public RankingMap() { this(new String[0], new int[0], new String[0]); }
-        RankingMap(String[] keys, int[] importance, String[] channels) { mKeys = keys; mImportance = importance; mChannels = channels; }
+        private final android.app.NotificationChannel[] mChannels;
+        private final boolean[] mFiltered;
+        public RankingMap() { this(new String[0], new int[0], new android.app.NotificationChannel[0], new boolean[0]); }
+        RankingMap(String[] keys, int[] importance, android.app.NotificationChannel[] channels, boolean[] filtered) {
+            mKeys = keys; mImportance = importance; mChannels = channels; mFiltered = filtered;
+        }
         public int describeContents() { return 0; }
         public String[] getOrderedKeys() { return mKeys.clone(); }
         public boolean getRanking(String p0, android.service.notification.NotificationListenerService.Ranking p1) {
@@ -269,10 +349,9 @@ public abstract class NotificationListenerService extends android.app.Service {
                 p1.mKey = mKeys[i];
                 p1.mRank = i;
                 p1.mImportance = mImportance[i];
-                // the app's channel names stay in its own process: the id and importance are real, the name is the id
-                String id = mChannels[i] != null ? mChannels[i] : "miscellaneous";
-                p1.mChannel = new android.app.NotificationChannel(id,
-                        "miscellaneous".equals(id) ? "Uncategorized" : id, mImportance[i]);
+                p1.mMatches = !mFiltered[i];
+                p1.mChannel = mChannels[i] != null ? mChannels[i]
+                        : new android.app.NotificationChannel("miscellaneous", "Uncategorized", mImportance[i]);
                 return true;
             }
             return false;
@@ -280,7 +359,8 @@ public abstract class NotificationListenerService extends android.app.Service {
         public void writeToParcel(android.os.Parcel p0, int p1) {
             p0.writeStringArray(mKeys);
             p0.writeIntArray(mImportance);
-            p0.writeStringArray(mChannels);
+            p0.writeTypedArray(mChannels, p1);
+            p0.writeBooleanArray(mFiltered);
         }
     }
 }

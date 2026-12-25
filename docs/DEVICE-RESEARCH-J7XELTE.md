@@ -58,3 +58,23 @@ EFS holds the IMEI: back it up first and never write to it.
 - Scripts: `artifacts/stage-j7load/` (local only; the Samsung files are not ours to publish).
 - Not tested: drawing, gralloc, real hardware, loading through our `libEGL` wrapper.
 - Next: R0, which needs the exact model from the label under the battery.
+
+## Exynos7870-Revived-Beta, checked again 2026-12-25 (file lists only, nothing downloaded or run)
+- Active: kernel `lineage-24.0` pushed 2026-12-24 (also `twrp-12.1`); j7xelte device tree has `lineage-19.1`, `lineage-24.0`, `twrp-12.1`, `fox_12.1`, `pbrp_12.1`.
+- `vendor_samsung_j7xelte`: Wi-Fi and Bluetooth firmware (BCM43438 / BCM4343A0), `libexynoscamera.so`, `sensors.universal7870.so`, NFC firmware and HAL (Samsung S3NRN81; only useful on models with the chip).
+- `vendor_samsung_universal7870-common`: `libGLES_mali.so`, `audio.primary.exynos7870.so`, `camera.vendor.exynos7870.so`, `gpsd`, RIL with single SIM (`libsec-ril.so`) and dual SIM (`libsec-ril-dsds.so`).
+- So every hardware part has a driver there, but the branches are for Android 12 and newer (HIDL services). For our 4.2.2 HALs the Android 7 files (Valera1978, `cm-14.1`) remain first choice;
+  this organisation is the source for the kernel, recovery, firmware, partition facts and open-source HALs. SM-J710FQ is still not named (not searched again).
+
+## Revised source plan (2026-12-25, user idea; study `docs/spikes/J7V-maintained-drivers.md`, file types checked again by hand)
+Default is now the maintained organisation, the Android 7 files only where it does not fit. This replaces "Drivers, old (preferred)" above.
+| Part | Source |
+|---|---|
+| Kernel, recovery, Wi-Fi and Bluetooth firmware, sensors file | Exynos7870-Revived-Beta |
+| Sound, gralloc | its open-source HALs, ported |
+| Graphics driver | Mali r28p0 from there (kernel matches); fallback r15p0 with Samsung's old gralloc |
+| Camera | Android 7 module with a HAL1 wrapper |
+| RIL, GPS, modem start (`cbd`) | Android 7: the maintained daemons are 64-bit only and its `libsec-ril.so` refers to HIDL |
+No HIDL, linker namespaces or SELinux work is needed for this mix. The "maintained" binaries themselves are Samsung builds for Android 8.1 to 10.
+Biggest unknown: whether r28p0 draws into a 4.2 window (`AHardwareBuffer` is only a stub here). First step without the phone: `libc++` and the missing bionic
+functions in the image, then `dlopen` of every chosen file on arm64 QEMU.
