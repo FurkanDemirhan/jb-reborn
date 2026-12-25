@@ -1,11 +1,12 @@
 # Behaviour check (scripts/api-diff.py)
 
-Reference: Android 10. 14848 members in the safe value classes: match 12688, untested 1028, differs 490, ran 314, lenient 180, tostring 144, timeout 4.
+Reference: Android 10. 14848 members in the safe value classes: match 12714, untested 1028, differs 463, ran 314, lenient 180, tostring 144, timeout 4, crash 1.
 `differs` = wrong result; `lenient` = Android 10 rejects the input and we accept it (or throws another exception); `tostring` = cosmetic.
 `ran` = returned without an obvious fault, NOT verified. `untested` = no instance could be built or the result is random.
 
 | class | member | verdict | call | ours | Android 10 |
 |---|---|---|---|---|---|
+| android.graphics.Canvas | drawPoint | crash | drawPoint | CRASH |  |
 | android.accessibilityservice.AccessibilityServiceInfo | writeToParcel | differs | writeToParcel(Parcel,int,)#0 | roundtrip lost hashCode | roundtrip lost isDirectBootAware! getId! |
 | android.app.ActivityManager.TaskDescription | readFromParcel | differs | readFromParcel(Parcel,)#0 | void <TaskDescription> getLabel=null getPrimaryColor=0 | void TaskDescription Label: null Icon: null IconRes: 0 IconFilename: null colorPrimary: 0  |
 | android.app.ActivityOptions | toBundle | differs | toBundle()#0 | Bundle[{}] | Bundle[{android:activity.animType=0}] |
@@ -54,7 +55,6 @@ Reference: Android 10. 14848 members in the safe value classes: match 12688, unt
 | android.graphics.Canvas | drawPaint | differs | drawPaint(Paint,)#0 | void <Canvas> getClipBounds=Rect(0, 0 - 0, 0) getHeight=0 getMaximumBitmapHeight=32766 get | void <Canvas> getClipBounds=Rect(0, 0 - 0, 0) getHeight=0 getMaximumBitmapHeight=32766 get |
 | android.graphics.Canvas | drawPath | differs | drawPath(Path,Paint,)#0 | void <Canvas> getClipBounds=Rect(0, 0 - 0, 0) getHeight=0 getMaximumBitmapHeight=32766 get | void <Canvas> getClipBounds=Rect(0, 0 - 0, 0) getHeight=0 getMaximumBitmapHeight=32766 get |
 | android.graphics.Canvas | drawPicture | differs | drawPicture(Picture,)#0 | void <Canvas> getClipBounds=Rect(0, 0 - 0, 0) getHeight=0 getMaximumBitmapHeight=32766 get | void <Canvas> getClipBounds=Rect(0, 0 - 0, 0) getHeight=0 getMaximumBitmapHeight=32766 get |
-| android.graphics.Canvas | drawPoint | differs | drawPoint(float,float,Paint,)#0 | void <Canvas> getClipBounds=Rect(0, 0 - 0, 0) getHeight=0 getMaximumBitmapHeight=32766 get | void <Canvas> getClipBounds=Rect(0, 0 - 0, 0) getHeight=0 getMaximumBitmapHeight=32766 get |
 | android.graphics.Canvas | drawPoints | differs | drawPoints(float[],Paint,)#0 | void <Canvas> arg0=0:[] getClipBounds=Rect(0, 0 - 0, 0) getHeight=0 getMaximumBitmapHeight | void <Canvas> arg0=0:[] getClipBounds=Rect(0, 0 - 0, 0) getHeight=0 getMaximumBitmapHeight |
 | android.graphics.Canvas | drawPosText | differs | drawPosText(String,float[],Paint,)#0 | void <Canvas> arg1=0:[] getClipBounds=Rect(0, 0 - 0, 0) getHeight=0 getMaximumBitmapHeight | void <Canvas> arg1=0:[] getClipBounds=Rect(0, 0 - 0, 0) getHeight=0 getMaximumBitmapHeight |
 | android.graphics.Canvas | drawRGB | differs | drawRGB(int,int,int,)#0 | void <Canvas> getClipBounds=Rect(0, 0 - 0, 0) getHeight=0 getMaximumBitmapHeight=32766 get | void <Canvas> getClipBounds=Rect(0, 0 - 0, 0) getHeight=0 getMaximumBitmapHeight=32766 get |
@@ -153,7 +153,6 @@ Reference: Android 10. 14848 members in the safe value classes: match 12688, unt
 | android.media.MediaFormat | createVideoFormat | differs | createVideoFormat(String,int,int,)#0 | {height=0, width=0, mime=} | {mime=, width=0, height=0} |
 | android.media.MediaFormat | getByteBuffer | differs | getByteBuffer(String,ByteBuffer,)#0 | java.nio.ByteArrayBuffer[pos=0 lim=7 cap=7] | java.nio.HeapByteBuffer[pos=0 lim=7 cap=7] |
 | android.media.MediaFormat | setByteBuffer | differs | setByteBuffer(String,ByteBuffer,)#0 | void {=java.nio.ByteArrayBuffer[pos=0 lim=7 cap=7]} getFeatures=[] getKeys=[""] | void {=java.nio.HeapByteBuffer[pos=0 lim=7 cap=7]} getFeatures=[] getKeys=[""] |
-| android.media.MediaFormat | setFeatureEnabled | differs | setFeatureEnabled(String,boolean,)#0 | void {feature-=0} getFeatures=[] getKeys=["feature-"] | void {feature-=0} getFeatures=[""] getKeys=[] |
 | android.media.audiofx.DynamicsProcessing.Config | getPostEqByChannelIndex | differs | getPostEqByChannelIndex(int,)#0 |  Stage InUse: true  Stage Enabled: true  Band Count: 2 --->EqBands: 2   Band 0  Enabled: t |  Stage InUse: true  Stage Enabled: true  Band Count: 2 --->EqBands: 2   Band 0  Enabled: t |
 | android.media.audiofx.DynamicsProcessing.Config | getPreEqByChannelIndex | differs | getPreEqByChannelIndex(int,)#0 |  Stage InUse: true  Stage Enabled: true  Band Count: 2 --->EqBands: 2   Band 0  Enabled: t |  Stage InUse: true  Stage Enabled: true  Band Count: 2 --->EqBands: 2   Band 0  Enabled: t |
 | android.net.NetworkRequest.Builder | build | differs | build()#0 | NetworkRequest [ caps=0xe000 transports=0x0 ] | NetworkRequest [ NONE id=0, [ Capabilities: NOT_RESTRICTED&TRUSTED&NOT_VPN Uid: 2000] ] |
@@ -260,24 +259,7 @@ Reference: Android 10. 14848 members in the safe value classes: match 12688, unt
 | android.print.PrintAttributes.MediaSize | ROC_8K | differs | ROC_8K | MediaSize{id: ROC_8K, label: ROC 8K, packageName: null, heightMils: 15354, widthMils: 1062 | MediaSize{id: ROC_8K, label: null, packageName: android, heightMils: 15354, widthMils: 106 |
 | android.print.PrintAttributes.MediaSize | UNKNOWN_LANDSCAPE | differs | UNKNOWN_LANDSCAPE | MediaSize{id: UNKNOWN_LANDSCAPE, label: Unknown landscape, packageName: null, heightMils:  | MediaSize{id: UNKNOWN_LANDSCAPE, label: null, packageName: android, heightMils: 1, widthMi |
 | android.print.PrintAttributes.MediaSize | UNKNOWN_PORTRAIT | differs | UNKNOWN_PORTRAIT | MediaSize{id: UNKNOWN_PORTRAIT, label: Unknown portrait, packageName: null, heightMils: 21 | MediaSize{id: UNKNOWN_PORTRAIT, label: null, packageName: android, heightMils: 2147483647, |
-| android.security.KeyPairGeneratorSpec | getEndDate | differs | getEndDate()#0 | Sun Sep 13 12:26:40 GMT+00:00 2020 | Sun Sep 13 12:26:40 UTC 2020 |
-| android.security.KeyPairGeneratorSpec | getStartDate | differs | getStartDate()#0 | Fri Jul 14 02:40:00 GMT+00:00 2017 | Fri Jul 14 02:40:00 UTC 2017 |
 | android.security.KeyPairGeneratorSpec.Builder | setAlias | differs | setAlias(String,)#1 | built "Hello World 42" getKeySize=-1 getKeyType=null getKeystoreAlias="Hello World 42" isE | built "Hello World 42" getKeySize=7 getKeyType=null getKeystoreAlias="Hello World 42" isEn |
-| android.security.KeyPairGeneratorSpec.Builder | setEndDate | differs | setEndDate(Date,)#0 | built Fri Jul 14 02:40:00 GMT+00:00 2017 get Fri Jul 14 02:40:00 GMT+00:00 2017 | built Fri Jul 14 02:40:00 UTC 2017 get Fri Jul 14 02:40:00 UTC 2017 |
-| android.security.KeyPairGeneratorSpec.Builder | setStartDate | differs | setStartDate(Date,)#0 | built Fri Jul 14 02:40:00 GMT+00:00 2017 get Fri Jul 14 02:40:00 GMT+00:00 2017 | built Fri Jul 14 02:40:00 UTC 2017 get Fri Jul 14 02:40:00 UTC 2017 |
-| android.security.keystore.KeyGenParameterSpec | getCertificateNotAfter | differs | getCertificateNotAfter()#0 | Wed Jan 01 00:00:00 GMT+00:00 2048 | Wed Jan 01 00:00:00 UTC 2048 |
-| android.security.keystore.KeyGenParameterSpec | getCertificateNotBefore | differs | getCertificateNotBefore()#0 | Thu Jan 01 00:00:00 GMT+00:00 1970 | Thu Jan 01 00:00:00 UTC 1970 |
-| android.security.keystore.KeyGenParameterSpec.Builder | setCertificateNotAfter | differs | setCertificateNotAfter(Date,)#0 | built Fri Jul 14 02:40:00 GMT+00:00 2017 get Fri Jul 14 02:40:00 GMT+00:00 2017 | built Fri Jul 14 02:40:00 UTC 2017 get Fri Jul 14 02:40:00 UTC 2017 |
-| android.security.keystore.KeyGenParameterSpec.Builder | setCertificateNotBefore | differs | setCertificateNotBefore(Date,)#0 | built Fri Jul 14 02:40:00 GMT+00:00 2017 get Fri Jul 14 02:40:00 GMT+00:00 2017 | built Fri Jul 14 02:40:00 UTC 2017 get Fri Jul 14 02:40:00 UTC 2017 |
-| android.security.keystore.KeyGenParameterSpec.Builder | setKeyValidityEnd | differs | setKeyValidityEnd(Date,)#0 | built Fri Jul 14 02:40:00 GMT+00:00 2017 getBlockModes=0:[] getDigests=! getEncryptionPadd | built Fri Jul 14 02:40:00 UTC 2017 getBlockModes=0:[] getDigests=! getEncryptionPaddings=0 |
-| android.security.keystore.KeyGenParameterSpec.Builder | setKeyValidityForConsumptionEnd | differs | setKeyValidityForConsumptionEnd(Date,)#0 | built Fri Jul 14 02:40:00 GMT+00:00 2017 get Fri Jul 14 02:40:00 GMT+00:00 2017 | built Fri Jul 14 02:40:00 UTC 2017 get Fri Jul 14 02:40:00 UTC 2017 |
-| android.security.keystore.KeyGenParameterSpec.Builder | setKeyValidityForOriginationEnd | differs | setKeyValidityForOriginationEnd(Date,)#0 | built Fri Jul 14 02:40:00 GMT+00:00 2017 get Fri Jul 14 02:40:00 GMT+00:00 2017 | built Fri Jul 14 02:40:00 UTC 2017 get Fri Jul 14 02:40:00 UTC 2017 |
-| android.security.keystore.KeyGenParameterSpec.Builder | setKeyValidityStart | differs | setKeyValidityStart(Date,)#0 | built Fri Jul 14 02:40:00 GMT+00:00 2017 get Fri Jul 14 02:40:00 GMT+00:00 2017 | built Fri Jul 14 02:40:00 UTC 2017 get Fri Jul 14 02:40:00 UTC 2017 |
-| android.security.keystore.KeyGenParameterSpec.Builder | setUserAuthenticationValidWhileOnBody | differs | setUserAuthenticationValidWhileOnBody(boolean,)#1 | built true get false | built true get true |
-| android.security.keystore.KeyProtection.Builder | setKeyValidityEnd | differs | setKeyValidityEnd(Date,)#0 | built Fri Jul 14 02:40:00 GMT+00:00 2017 getBlockModes=0:[] getDigests=! getEncryptionPadd | built Fri Jul 14 02:40:00 UTC 2017 getBlockModes=0:[] getDigests=! getEncryptionPaddings=0 |
-| android.security.keystore.KeyProtection.Builder | setKeyValidityForConsumptionEnd | differs | setKeyValidityForConsumptionEnd(Date,)#0 | built Fri Jul 14 02:40:00 GMT+00:00 2017 get Fri Jul 14 02:40:00 GMT+00:00 2017 | built Fri Jul 14 02:40:00 UTC 2017 get Fri Jul 14 02:40:00 UTC 2017 |
-| android.security.keystore.KeyProtection.Builder | setKeyValidityForOriginationEnd | differs | setKeyValidityForOriginationEnd(Date,)#0 | built Fri Jul 14 02:40:00 GMT+00:00 2017 get Fri Jul 14 02:40:00 GMT+00:00 2017 | built Fri Jul 14 02:40:00 UTC 2017 get Fri Jul 14 02:40:00 UTC 2017 |
-| android.security.keystore.KeyProtection.Builder | setKeyValidityStart | differs | setKeyValidityStart(Date,)#0 | built Fri Jul 14 02:40:00 GMT+00:00 2017 get Fri Jul 14 02:40:00 GMT+00:00 2017 | built Fri Jul 14 02:40:00 UTC 2017 get Fri Jul 14 02:40:00 UTC 2017 |
 | android.telephony.ServiceState | setOperatorName | differs | setOperatorName(String,String,String,)#0 | void 1 home     Unknown CSS not supported 0 0 RoamInd=0 DefRoamInd=0 EmergOnly=false getCd | void {mVoiceRegState=1(OUT_OF_SERVICE), mDataRegState=1(OUT_OF_SERVICE), mChannelNumber=0, |
 | android.telephony.ServiceState | setStateOff | differs | setStateOff()#0 | void 3 home null null null  Unknown CSS not supported -1 -1 RoamInd=-1 DefRoamInd=-1 Emerg | void {mVoiceRegState=3(POWER_OFF), mDataRegState=3(POWER_OFF), mChannelNumber=-1, duplexMo |
 | android.telephony.ServiceState | setStateOutOfService | differs | setStateOutOfService()#0 | void 1 home null null null  Unknown CSS not supported -1 -1 RoamInd=-1 DefRoamInd=-1 Emerg | void {mVoiceRegState=1(OUT_OF_SERVICE), mDataRegState=1(OUT_OF_SERVICE), mChannelNumber=-1 |
@@ -307,11 +289,10 @@ Reference: Android 10. 14848 members in the safe value classes: match 12688, unt
 | android.text.format.DateFormat | getDateFormatOrder | differs | getDateFormatOrder(Context,)#0 | !SecurityException | 3:["M", "d", "y"] |
 | android.text.format.DateUtils | formatSameDayTime | differs | formatSameDayTime(long,long,int,int,)#0 | "12:00:00 AM UTC" | "12:00:00 AM Coordinated Universal Time" |
 | android.text.format.DateUtils | getRelativeDateTimeString | differs | getRelativeDateTimeString(Context,long,long,long,int,)#0 | !SecurityException | "1/1/1970, 12:00 AM" |
-| android.text.format.DateUtils | sameMonthTable | differs | sameMonthTable | 16:[17039465, 17039466, 17039468, 17039464, 17039457, 17039459, 17039461, 17039463, 170394 | null |
-| android.text.format.DateUtils | sameYearTable | differs | sameYearTable | 16:[17039454, 17039455, 17039467, 17039469, 17039456, 17039458, 17039460, 17039462, 170394 | null |
-| android.text.format.Time | setToNow | differs | setToNow()#0 | void 20261225T125318UTC(5,358,0,0,1798203198) .allDay=false .gmtoff=0 .hour=12 .isDst=0 .m | void 20261225T125010UTC(5,358,0,0,1798203010) .allDay=false .gmtoff=0 .hour=12 .isDst=0 .m |
+| android.text.format.DateUtils | sameMonthTable | differs | sameMonthTable | 16:[17039466, 17039467, 17039469, 17039465, 17039458, 17039460, 17039462, 17039464, 170394 | null |
+| android.text.format.DateUtils | sameYearTable | differs | sameYearTable | 16:[17039455, 17039456, 17039468, 17039470, 17039457, 17039459, 17039461, 17039463, 170394 | null |
+| android.text.format.Time | setToNow | differs | setToNow()#0 | void 20261225T222119UTC(5,358,0,0,1798237279) .allDay=false .gmtoff=0 .hour=22 .isDst=0 .m | void 20261225T125010UTC(5,358,0,0,1798203010) .allDay=false .gmtoff=0 .hour=12 .isDst=0 .m |
 | android.text.style.TtsSpan | getArgs | differs | getArgs()#0 | PersistableBundle[{}] | PersistableBundle[EMPTY_PARCEL] |
-| android.util.EventLog | readEvents | differs | readEvents(int[],Collection,)#1 | void arg0=2:[7, 7] arg1=["b", "a", <Event>, <Event>, <Event>, <Event>, <Event>, <Event>, < | void arg0=2:[7, 7] arg1=["b", "a"] |
 | android.util.EventLog | writeEvent | differs | writeEvent(int,Object[],)#0 | 7 | 4 |
 | android.util.Log | d | differs | d(String,String,Throwable,)#0 | 283 | 284 |
 | android.util.Log | e | differs | e(String,String,Throwable,)#0 | 283 | 284 |
@@ -432,8 +413,8 @@ Reference: Android 10. 14848 members in the safe value classes: match 12688, unt
 | java.text.NumberFormat | getAvailableLocales | differs | getAvailableLocales()#0 | 645:[af, af_NA, af_ZA, agq, agq_CM, ak, ak_GH, am, am_ET, ar, ar_001, ar_AE, ar_BH, ar_DJ, | 734:[af, af_NA, af_ZA, agq, agq_CM, ak, ak_GH, am, am_ET, ar, ar_001, ar_AE, ar_BH, ar_DJ, |
 | java.text.NumberFormat | getCurrency | differs | getCurrency()#0 | XXX | USD |
 | java.text.NumberFormat | setCurrency | differs | setCurrency(Currency,)#0 | set USD before XXX after USD | set USD before USD after USD |
-| java.text.SimpleDateFormat | get2DigitYearStart | differs | get2DigitYearStart()#0 | Wed Dec 25 12:55:01 GMT+00:00 1946 | Wed Dec 25 12:50:23 UTC 1946 |
-| java.text.SimpleDateFormat | set2DigitYearStart | differs | set2DigitYearStart(Date,)#0 | set Fri Jul 14 02:40:00 GMT+00:00 2017 before Wed Dec 25 12:55:01 GMT+00:00 1946 after Fri | set Fri Jul 14 02:40:00 UTC 2017 before Wed Dec 25 12:50:23 UTC 1946 after Fri Jul 14 02:4 |
+| java.text.SimpleDateFormat | get2DigitYearStart | differs | get2DigitYearStart()#0 | Wed Dec 25 22:23:01 UTC 1946 | Wed Dec 25 12:50:23 UTC 1946 |
+| java.text.SimpleDateFormat | set2DigitYearStart | differs | set2DigitYearStart(Date,)#0 | set Fri Jul 14 02:40:00 UTC 2017 before Wed Dec 25 22:23:01 UTC 1946 after Fri Jul 14 02:4 | set Fri Jul 14 02:40:00 UTC 2017 before Wed Dec 25 12:50:23 UTC 1946 after Fri Jul 14 02:4 |
 | java.text.SimpleDateFormat | setDateFormatSymbols | differs | setDateFormatSymbols(DateFormatSymbols,)#0 | set java.text.DateFormatSymbols[amPmStrings=[AM, PM],eras=[BC, AD],localPatternChars=GyMdk | set <DateFormatSymbols> before <DateFormatSymbols> after <DateFormatSymbols> |
 | java.time.ZoneId | getAvailableZoneIds | differs | getAvailableZoneIds()#0 | ["Africa/Abidjan", "Africa/Accra", "Africa/Addis_Ababa", "Africa/Algiers", "Africa/Asmara" | ["ACT", "AET", "AGT", "ART", "AST", "Africa/Abidjan", "Africa/Accra", "Africa/Addis_Ababa" |
 | java.time.ZoneId | getDisplayName | differs | getDisplayName(TextStyle,Locale,)#0 | "GMT+00:00" | "UTC" |
@@ -454,27 +435,20 @@ Reference: Android 10. 14848 members in the safe value classes: match 12688, unt
 | java.util.Calendar | clone | differs | clone()#0 | java.util.GregorianCalendar[time=1500000000000,areFieldsSet=true,lenient=true,zone=UTC,fir | java.util.GregorianCalendar[time=1500000000000,areFieldsSet=true,areAllFieldsSet=true,leni |
 | java.util.Calendar | getAvailableLocales | differs | getAvailableLocales()#0 | 645:[af, af_NA, af_ZA, agq, agq_CM, ak, ak_GH, am, am_ET, ar, ar_001, ar_AE, ar_BH, ar_DJ, | 734:[af, af_NA, af_ZA, agq, agq_CM, ak, ak_GH, am, am_ET, ar, ar_001, ar_AE, ar_BH, ar_DJ, |
 | java.util.Calendar | getDisplayNames | differs | getDisplayNames(int,int,Locale,)#0 | ["AD"=1, "BC"=0] | ["A"=1, "AD"=1, "Anno Domini"=1, "B"=0, "BC"=0, "Before Christ"=0] |
-| java.util.Calendar | getTime | differs | getTime()#0 | Fri Jul 14 02:40:00 GMT+00:00 2017 | Fri Jul 14 02:40:00 UTC 2017 |
 | java.util.Calendar | getTimeZone | differs | getTimeZone()#0 | java.util.SimpleTimeZone[id=UTC,offset=0,dstSavings=3600000,useDaylight=false,startYear=0, | java.util.SimpleTimeZone[id=UTC,offset=0,dstSavings=3600000,useDaylight=false,startYear=0, |
 | java.util.Calendar | roll | differs | roll(int,boolean,)#0 | void java.util.GregorianCalendar[time=-125770656000000,areFieldsSet=true,lenient=true,zone | void java.util.GregorianCalendar[time=?,areFieldsSet=false,areAllFieldsSet=true,lenient=tr |
 | java.util.Calendar | set | differs | set(int,int,)#0 | void java.util.GregorianCalendar[time=?,areFieldsSet=false,lenient=true,zone=UTC,firstDayO | void java.util.GregorianCalendar[time=?,areFieldsSet=false,areAllFieldsSet=true,lenient=tr |
-| java.util.Calendar | setTime | differs | setTime(Date,)#0 | set Fri Jul 14 02:40:00 GMT+00:00 2017 before Fri Jul 14 02:40:00 GMT+00:00 2017 after Fri | set Fri Jul 14 02:40:00 UTC 2017 before Fri Jul 14 02:40:00 UTC 2017 after Fri Jul 14 02:4 |
 | java.util.Calendar | setTimeZone | differs | setTimeZone(TimeZone,)#0 | set java.util.SimpleTimeZone[id=UTC,offset=0,dstSavings=3600000,useDaylight=false,startYea | set java.util.SimpleTimeZone[id=UTC,offset=0,dstSavings=3600000,useDaylight=false,startYea |
 | java.util.Calendar | setWeekDate | differs | setWeekDate(int,int,int,)#1 | void java.util.GregorianCalendar[time=-61942828800000,areFieldsSet=true,lenient=true,zone= | void java.util.GregorianCalendar[time=-61942828800000,areFieldsSet=true,areAllFieldsSet=tr |
 | java.util.Calendar.Builder | build | differs | build()#0 | java.util.GregorianCalendar[time=0,areFieldsSet=false,lenient=true,zone=UTC,firstDayOfWeek | java.util.GregorianCalendar[time=?,areFieldsSet=false,areAllFieldsSet=false,lenient=true,z |
-| java.util.Calendar.Builder | setInstant | differs | setInstant(Date,)#0 | built Fri Jul 14 02:40:00 GMT+00:00 2017 getCalendarType="gregory" getFirstDayOfWeek=1 get | built Fri Jul 14 02:40:00 UTC 2017 getCalendarType="gregory" getFirstDayOfWeek=1 getMinima |
 | java.util.Calendar.Builder | setTimeZone | differs | setTimeZone(TimeZone,)#0 | built java.util.SimpleTimeZone[id=UTC,offset=0,dstSavings=3600000,useDaylight=false,startY | built java.util.SimpleTimeZone[id=UTC,offset=0,dstSavings=3600000,useDaylight=false,startY |
 | java.util.Currency | getAvailableCurrencies | differs | getAvailableCurrencies()#0 | [AED, AFN, ALL, AMD, ANG, AOA, ARS, AUD, AWG, AZN, BAM, BBD, BDT, BGN, BHD, BIF, BMD, BND, | [ADP, AED, AFA, AFN, ALK, ALL, AMD, ANG, AOA, AOK, AON, AOR, ARA, ARL, ARM, ARP, ARS, ATS, |
 | java.util.Currency | getDisplayName | differs | getDisplayName()#0 | "USD" | "US Dollar" |
 | java.util.Currency | getSymbol | differs | getSymbol()#0 | "US$" | "$" |
-| java.util.Date | clone | differs | clone()#0 | Fri Jul 14 02:40:00 GMT+00:00 2017 | Fri Jul 14 02:40:00 UTC 2017 |
-| java.util.Date | from | differs | from(Instant,)#0 | Thu Jan 01 00:00:00 GMT+00:00 1970 | Thu Jan 01 00:00:00 UTC 1970 |
 | java.util.Formatter | locale | differs | locale()#0 | hello world 42 | en_US |
 | java.util.GregorianCalendar | add | differs | add(int,int,)#0 | void java.util.GregorianCalendar[time=1500000000000,areFieldsSet=true,lenient=true,zone=UT | void java.util.GregorianCalendar[time=1500000000000,areFieldsSet=true,areAllFieldsSet=true |
 | java.util.GregorianCalendar | from | differs | from(ZonedDateTime,)#0 | java.util.GregorianCalendar[time=1577934240000,areFieldsSet=true,lenient=true,zone=UTC,fir | java.util.GregorianCalendar[time=1577934240000,areFieldsSet=true,areAllFieldsSet=true,leni |
-| java.util.GregorianCalendar | getGregorianChange | differs | getGregorianChange()#0 | Fri Oct 15 00:00:00 GMT+00:00 1582 | Fri Oct 15 00:00:00 UTC 1582 |
 | java.util.GregorianCalendar | roll | differs | roll(int,boolean,)#0 | void java.util.GregorianCalendar[time=-125770656000000,areFieldsSet=true,lenient=true,zone | void java.util.GregorianCalendar[time=?,areFieldsSet=false,areAllFieldsSet=true,lenient=tr |
-| java.util.GregorianCalendar | setGregorianChange | differs | setGregorianChange(Date,)#0 | set Fri Jul 14 02:40:00 GMT+00:00 2017 before Fri Oct 15 00:00:00 GMT+00:00 1582 after Fri | set Fri Jul 14 02:40:00 UTC 2017 before Fri Oct 15 00:00:00 UTC 1582 after Fri Jul 14 02:4 |
 | java.util.Iterator | forEachRemaining | differs | forEachRemaining(Consumer,)#0 | void <FullListIterator> hasNext=false hasPrevious=true calls accept("a",) accept("b",) | void <ListItr> hasNext=false hasPrevious=true calls accept("a",) accept("b",) |
 | java.util.ListIterator | add | differs | add(Object,)#0 | void <FullListIterator> hasNext=true hasPrevious=true | void <ListItr> hasNext=true hasPrevious=true |
 | java.util.Locale | getAvailableLocales | differs | getAvailableLocales()#0 | 645:[af, af_NA, af_ZA, agq, agq_CM, ak, ak_GH, am, am_ET, ar, ar_001, ar_AE, ar_BH, ar_DJ, | 734:[af, af_NA, af_ZA, agq, agq_CM, ak, ak_GH, am, am_ET, ar, ar_001, ar_AE, ar_BH, ar_DJ, |

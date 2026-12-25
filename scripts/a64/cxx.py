@@ -160,7 +160,7 @@ def convert_functions(f, owners, classes, report):
 
 
 def convert_ids(f, classes, report):
-    for m in jni.FIELD_ID.finditer(f.s):
+    for m in jni.field_ids(f.s):
         var, name = re.split(r"\.|->", m.group(1))[-1], m.group(3)
         desc = field_desc(classes, jni.class_of(f.s, m.group(2), m.start()), name)
         if desc != {"J"} or m.group(4) == "J":
@@ -240,7 +240,7 @@ def check(f, owners, classes, problems, stats):
             ok = re.search(r"\b(jlong|int64_t|long long)\b", t) if j == "J" else not (jni.ptr_type(t) or "jlong" in t)
             if not ok:
                 problems.append("%s: %s is '%s', signature says %s" % (where, "return" if i == len(args) else "parameter %d" % i, t, j))
-    for m in jni.FIELD_ID.finditer(f.s):
+    for m in jni.field_ids(f.s):
         desc = field_desc(classes, jni.class_of(f.s, m.group(2), m.start()), m.group(3))
         stats["field ids"] += 1
         stats["field ids unverified (class unknown)"] += len(desc) != 1

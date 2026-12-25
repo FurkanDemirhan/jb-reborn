@@ -10,7 +10,8 @@ LOCAL_SRC_FILES := lib/$(1)$(3)
 LOCAL_MODULE_TAGS := optional
 include $$(BUILD_PREBUILT)
 endef
-$(foreach l,libc libm libdl libstdc++,$(eval $(call a64-prebuilt,$(l),SHARED_LIBRARIES,.so)))
+# plus what only the milestone-A build can make for arm64 (5.1 sources): libnativehelper for ART, 5.1 OpenSSL
+$(foreach l,libc libm libdl libstdc++ libc++ libnativehelper libcrypto libssl,$(eval $(call a64-prebuilt,$(l),SHARED_LIBRARIES,.so)))
 $(foreach l,libc libm,$(eval $(call a64-prebuilt,$(l),STATIC_LIBRARIES,.a)))
 
 include $(CLEAR_VARS)

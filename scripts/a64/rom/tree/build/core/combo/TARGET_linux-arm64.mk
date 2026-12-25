@@ -25,7 +25,9 @@ TARGET_ANDROID_CONFIG_CFLAGS := -include $(android_config_h) -I $(dir $(android_
 TARGET_GLOBAL_CFLAGS += $(TARGET_ANDROID_CONFIG_CFLAGS)
 
 TARGET_GLOBAL_LDFLAGS += -Wl,-z,noexecstack -Wl,-z,relro -Wl,-z,now -Wl,-maarch64linux $(arch_variant_ldflags)
-TARGET_GLOBAL_CPPFLAGS += -fvisibility-inlines-hidden
+# shortcut: pointer->int casts only warn, so that left-out parts (hwui headers, RS) do not stop the build. Every such warning is a
+# truncation candidate: list them with grep "loses precision" $OUT_DIR/build.log
+TARGET_GLOBAL_CPPFLAGS += -fvisibility-inlines-hidden -fpermissive
 TARGET_RELEASE_CFLAGS := -DNDEBUG -O2 -fno-strict-aliasing
 
 libc_root := bionic/libc

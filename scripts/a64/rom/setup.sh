@@ -16,12 +16,15 @@ mountpoint -q /aosp/bionic || mount --bind $A/bionic /aosp/bionic
 # 5.1 pixelflinger and its private headers
 mountpoint -q /aosp/system/core/libpixelflinger || mount --bind $A/pf /aosp/system/core/libpixelflinger
 mountpoint -q /aosp/system/core/include/private/pixelflinger || mount --bind $A/pfinc /aosp/system/core/include/private/pixelflinger
+# 5.1 OpenSSL headers: the 4.2.2 opensslconf.h is 32-bit
+mountpoint -q /aosp/external/openssl/include || mount --bind /work/openssl/include /aosp/external/openssl/include
 cp -a $W/rom/tree/. /aosp/
+cp /w/scripts/art/shim/jbrnet_*.cpp /aosp/jbr-a64/jbrnet/
 mkdir -p /aosp/build/core/combo/include/arch/linux-arm64
 sed 's/#define ARCH_ARM\b.*/\/* arm64 *\//; s/android-arm"/android-arm64"/' /aosp/build/core/combo/include/arch/linux-arm/AndroidConfig.h > /aosp/build/core/combo/include/arch/linux-arm64/AndroidConfig.h
 L=/aosp/jbr-a64/lib; mkdir -p $L
 O=/work/out
-for f in $O/lib/libc.so $O/lib/libm.so $O/lib/libdl.so $O/lib/libstdc++.so $O/lib/libc.a $O/lib/crtbegin_so.o $O/lib/crtend_so.o \
+for f in $O/lib/libc.so $O/lib/libm.so $O/lib/libdl.so $O/lib/libstdc++.so $O/lib/libc++.so $O/lib/libnativehelper.so $O/lib/libcrypto.so $O/lib/libssl.so $O/lib/libc.a $O/lib/crtbegin_so.o $O/lib/crtend_so.o \
   $O/lib/crtbegin_static.o $O/lib/crtbegin_dynamic.o $O/lib/crtend_android.o $O/bin/linker64; do cp -p $f $L/; done
 [ -f $L/libm.a ] || /work/gcc/bin/aarch64-linux-android-ar crsP $L/libm.a $(find $O/obj/shared/libm $O/obj/static/libm -name '*.o' 2>/dev/null)
 if [ ! -f $A/done ]; then
@@ -32,3 +35,13 @@ fi
 cp /w/aosp-art/bionic/libc/bionic/dlmalloc.h /aosp/bionic/libc/bionic/dlmalloc.h
 # kernel headers 5.1 no longer ships (android_pmem.h, ...): 4.2.2's, searched last
 mkdir -p /aosp/jbr-a64/kheaders && cp -a /w/aosp-art/bionic/libc/kernel/common/. /aosp/jbr-a64/kheaders/
+# the converted C++ (scripts/a64/rom/java.sh), as a diff so that the patches above survive
+cp $W/jbr_jlong.h /aosp/jbr-a64/kheaders/
+C=/w/artifacts/scratch/a64/m4/copy
+if [ -s $C/converted-cxx.txt ] && [ ! -f $A/converted ]; then
+  for f in $(cat $C/converted-cxx.txt); do
+    diff -u /w/aosp-art/$f $C/$f > /tmp/conv.diff || patch -s --no-backup-if-mismatch /aosp/$f < /tmp/conv.diff
+  done
+  touch $A/converted
+fi
+python3 $W/rom/hand-native.py /aosp

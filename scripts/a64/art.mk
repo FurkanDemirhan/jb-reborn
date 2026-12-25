@@ -33,6 +33,7 @@ $(eval $(call art_support,libart_nb,$(R51)/system/core/libnativebridge,native_br
 $(eval $(call art_support,libsigchain,$(ART)/sigchainlib,sigchain.cc))
 $(eval $(call art_support,libart_bt,$(W64),backtrace_stub.cc))
 $(eval $(call art_support,libart_vstub,$(W64),vixl_cpu_stub.cc))
+$(eval $(call art_support,libart_atrace,/w/scripts/a64,jbr_atrace.c))
 
 include $(CLEAR_VARS)
 LOCAL_PATH := $(R51)/libnativehelper
@@ -72,7 +73,7 @@ LOCAL_CFLAGS := $(ART_CFLAGS)
 LOCAL_CPPFLAGS := $(ART_CPP)
 LOCAL_ASFLAGS := $(ART_CFLAGS)
 LOCAL_LDFLAGS := -Wl,--allow-multiple-definition
-LOCAL_WHOLE_STATIC_LIBRARIES := libart_zip libart_utils libart_nb libsigchain libart_bt
+LOCAL_WHOLE_STATIC_LIBRARIES := libart_zip libart_utils libart_nb libsigchain libart_bt libart_atrace
 LOCAL_SHARED_LIBRARIES := libnativehelper libc++ liblog libcutils libz
 LOCAL_SYSTEM_SHARED_LIBRARIES := $(ART_SYS)
 include $(BUILD_SHARED_LIBRARY)
@@ -138,10 +139,18 @@ include $(R51)/external/icu/icu4c/source/i18n/Android.mk
 LOCAL_PATH := /work/openssl
 include $(LOCAL_PATH)/build-config-64.mk
 include $(LOCAL_PATH)/Crypto.mk
+# libssl for the 4.2.2 framework and libjbrnet (the 4.2.2 openssl has no 64-bit configuration)
+LOCAL_PATH := /work/openssl
+include $(LOCAL_PATH)/Ssl.mk
+shared/libssl.inc := $(patsubst external/openssl%,/work/openssl%,$(shared/libssl.inc))
 # the real build resolves these from the tree root; ICU is built with rtti and the platform STL (libc++)
 shared/libcrypto.inc := $(patsubst external/openssl%,/work/openssl%,$(shared/libcrypto.inc))
 shared/libcrypto.shared += libdl
 $(foreach m,shared/libicuuc shared/libicui18n,$(eval $(m).inc := $(R51)/external/libcxx/include $($(m).inc))$(eval $(m).cpp += -frtti -std=gnu++11 -nostdinc++ -D_USING_LIBCXX)$(eval $(m).shared += libc++))
+
+# the ROM's layout: ART uses ICU 53 as lib*-jbr.so, the 4.2.2 framework keeps its own ICU 50 (build-art.sh copies the files to these names)
+shared/libicuuc.ld += -Wl,-soname,libicuuc-jbr.so
+shared/libicui18n.ld += -Wl,-soname,libicui18n-jbr.so
 
 L := $(R51)/libcore
 include $(CLEAR_VARS)

@@ -15,7 +15,8 @@ JFLAGS="-source 7 -target 7 -nowarn -proc:none -encoding UTF-8 -Xmaxerrs 100000 
 # compile with the project's javac (jbr-builder) and list errors without line numbers, so before/after compare
 compile() { run jbr-builder "rm -rf /tmp/cls; mkdir /tmp/cls; javac $JFLAGS -J-Xmx6g -J-Xss16m -d /tmp/cls @/work/a64/files-boot.txt > /work/a64/javac-$1.log 2>&1 || true
   grep -E '^[^ ].*error:' /work/a64/javac-$1.log | sed 's/:[0-9]*:/:/' | sort > /work/a64/javac-$1.err || true
-  cd /tmp/cls && find . -name '*.class' | sed 's|^\./||; s|\.class\$||' | tr / . | xargs javap -s -p -classpath /tmp/cls > /work/a64/javap-$1.txt"; }
+  cd /tmp/cls && rm -f /work/a64/cls-$1.jar; [ -z \"\$(ls)\" ] || jar cf /work/a64/cls-$1.jar .
+  find . -name '*.class' | sed 's|^\./||; s|\.class\$||' | tr / . | xargs javap -s -p -classpath /tmp/cls > /work/a64/javap-$1.txt"; }
 
 rm -rf "$W/copy"
 python3 -I "$A/slice.py" "$TREE" "$W" "$W/files-boot.txt" "$W/units-boot.json" "$W/spec.tsv" \
@@ -25,12 +26,15 @@ echo "== Java"; run jbr-spdf-ndk:latest "mkdir /tmp/c; javac -d /tmp/c /work/scr
   java -Xss16m -Xmx6g -cp /tmp/c A64 --files /work/a64/files-boot.txt --out /work/a64/slice.tsv --spec /work/a64/spec-slice.tsv \
     --boot $J/core_intermediates/classes.jar --classpath $CP --rewrite 2>&1 | grep -v '^ \|\^' | grep -v ': error' "
 python3 -I "$A/hand-graphics.py" "$W/copy"
+[ -z "${HAND-}" ] || python3 -I "$HAND" "$W/copy"
 echo "== javac after"; compile after; wc -l < "$W/javac-after.err"
 echo "new javac errors:"; comm -13 "$W/javac-before.err" "$W/javac-after.err" | tee "$W/javac-new.err"
+[ -z "${JAVA_ONLY-}" ] || exit 0
 echo "== check of the UNCONVERTED C++ against the converted Java (must fail)"
 python3 -I "$A/cxx.py" check "$TREE" "$W/units-boot.json" "$W/slice.tsv" "$W/javap-after.txt" > "$W/check-before.log" && exit 1; tail -1 "$W/check-before.log"
 echo "== C++"; python3 -I "$A/cxx.py" convert "$W/copy" "$W/units-boot.json" "$W/slice.tsv" "$W/javap-after.txt" | tee "$W/cxx.log"
 echo "== check"; rc=0; python3 -I "$A/cxx.py" check "$W/copy" "$W/units-boot.json" "$W/slice.tsv" "$W/javap-after.txt" > "$W/check-after.log" || rc=1; cat "$W/check-after.log"
+[ "${SYNTAX-1}" != 0 ] || exit $rc
 echo "== C++ syntax, original vs converted, arm64 and arm32"
 python3 -I - "$W" <<'PY'
 import json,sys

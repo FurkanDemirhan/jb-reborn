@@ -113,6 +113,36 @@ def definitions(s, func):
 FIELD_ID = re.compile(r"([\w.>-]+)\s*=\s*(?:\w+(?:->|\.|::))?[Gg]et(?:Static)?FieldID\w*\s*\(\s*(?:env\s*,\s*)?([^,;\"]+?|\"[\w/$]+\")\s*,\s*\"(\w+)\"\s*,\s*\"([IJ])\"")
 
 
+# the same lookup through a GET_FIELD_ID(var, clazz, "name", "I") helper macro, or with the name in a #define
+FIELD_MACRO = re.compile(r"\bGET_FIELD_ID\s*\(\s*([\w.>-]+)\s*,\s*([^,;\"]+?|\"[\w/$]+\")\s*,\s*\"(\w+)\"\s*,\s*\"([IJ])\"")
+FIELD_NAMED = re.compile(r"([\w.>-]+)\s*=\s*(?:\w+(?:->|\.|::))?[Gg]et(?:Static)?FieldID\w*\s*\(\s*(?:env\s*,\s*)?([^,;\"]+?)\s*,\s*([A-Z][A-Z0-9_]+)\s*,\s*\"([IJ])\"")
+HEADER_NAMES = {"ANDROID_VIEW_SURFACE_JNI_ID": "mNativeSurface"}     # field names defined in a header
+
+
+class Found:
+    """match of a field id with its name macro resolved"""
+    def __init__(self, m, name):
+        self.m, self.name = m, name
+
+    def group(self, i):
+        return self.name if i == 3 else self.m.group(i)
+
+    def start(self, i=0):
+        return self.m.start(i)
+
+    def end(self, i=0):
+        return self.m.end(i)
+
+
+def field_ids(s):
+    names = dict(HEADER_NAMES, **dict(re.findall(r"#\s*define\s+(\w+)\s+\"(\w+)\"", s)))
+    yield from FIELD_ID.finditer(s)
+    yield from FIELD_MACRO.finditer(s)
+    for m in FIELD_NAMED.finditer(s):
+        if m.group(3) in names:
+            yield Found(m, names[m.group(3)])
+
+
 def cast_re(name):
     n = re.escape(name)
     ptr = r"(?:const\s+)?[A-Za-z_][\w:]*(?:\s*<[\w:,\s*]*>)?(?:\s+const)?\s*\*+(?:\s*const)?"
@@ -179,7 +209,7 @@ def scan_file(path, text, diaglines):
             e["pos"], e["how"], e["problems"] = analyse(s, e, cand[0], diaglines)
         out["entries"].append(e)
     # field ids of type int, and whether the value read/written through them is a pointer
-    for m in FIELD_ID.finditer(s):
+    for m in field_ids(s):
         if m.group(4) != "I":
             continue
         var, clazz, field = m.group(1).split(".")[-1].split(">")[-1], m.group(2), m.group(3)
@@ -198,7 +228,10 @@ def class_of(s, expr, pos):
     if lit:
         return lit.group(1)
     var = expr.split(".")[-1].split(">")[-1]
-    hits = list(re.finditer(r'\b%s\s*=[^;]*?(?:FindClass|findClass\w*|make_globalref)\s*\([^;"]*("[\w/$]+"|\w+)' % re.escape(var), s[:pos], re.S))
+    macro = list(re.finditer(r'\bFIND_CLASS\s*\(\s*(?:[\w.]+\.)?%s\s*,\s*"([\w/$]+)"' % re.escape(var), s[:pos]))
+    if macro:
+        return macro[-1].group(1)
+    hits = list(re.finditer(r'\b%s\s*=[^;]*?(?:FindClass|findClass\w*|make_globalref)\s*\([^;"]*("[\w/$]+"|\b\w+)' % re.escape(var), s[:pos], re.S))
     if not hits:
         return None
     a = hits[-1].group(1)
