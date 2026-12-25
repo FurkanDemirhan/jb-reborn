@@ -7,20 +7,20 @@ Behaviour check (BEHAVIOUR.md): match 12139, untested 1226, ran 793, differs 376
 
 | area | members | base | done | partial | stub | missing | % implemented | % stubbed | % missing | missing constants (harmless) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| ALL Android 10 public API | 54271 | 30748 | 23091 | 1 | 242 | 189 | 99.2 | 0.4 | 0.3 | 3034 |
-| IN SCOPE only | 43459 | 27152 | 16134 | 1 | 151 | 21 | 99.6 | 0.3 | 0.0 | 2107 |
-| in scope, used by a corpus app | 16331 | 11176 | 5112 | 1 | 40 | 2 | 99.7 | 0.3 | 0.0 | 0 |
+| ALL Android 10 public API | 54273 | 30748 | 23095 | 1 | 240 | 189 | 99.2 | 0.4 | 0.3 | 3032 |
+| IN SCOPE only | 43461 | 27152 | 16138 | 1 | 149 | 21 | 99.6 | 0.3 | 0.0 | 2105 |
+| in scope, used by a corpus app | 16331 | 11176 | 5114 | 1 | 38 | 2 | 99.7 | 0.2 | 0.0 | 0 |
 | decision needed (resource ids) | 2172 | 1805 | 367 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 372 |
 | out of scope | 8640 | 1791 | 6590 | 0 | 91 | 168 | 97.0 | 1.1 | 1.9 | 555 |
-| added after 4.2.2 (in scope) | 16307 | 0 | 16134 | 1 | 151 | 21 | 98.9 | 0.9 | 0.1 | 2107 |
+| added after 4.2.2 (in scope) | 16309 | 0 | 16138 | 1 | 149 | 21 | 99.0 | 0.9 | 0.1 | 2105 |
 
 ## In scope, by package (most work left first)
 
 | area | members | base | done | partial | stub | missing | % implemented | % stubbed | % missing | missing constants (harmless) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| android.media | 2077 | 1042 | 1011 | 0 | 23 | 1 | 98.8 | 1.1 | 0.0 | 475 |
+| android.media | 2079 | 1042 | 1014 | 0 | 22 | 1 | 98.9 | 1.1 | 0.0 | 473 |
 | android.view | 2648 | 1989 | 636 | 0 | 21 | 2 | 99.1 | 0.8 | 0.1 | 191 |
-| android.app | 2191 | 1267 | 908 | 0 | 14 | 2 | 99.3 | 0.6 | 0.1 | 85 |
+| android.app | 2191 | 1267 | 909 | 0 | 13 | 2 | 99.3 | 0.6 | 0.1 | 85 |
 | android.telephony | 969 | 303 | 651 | 0 | 10 | 5 | 98.5 | 1.0 | 0.5 | 112 |
 | android.content.pm | 816 | 433 | 373 | 0 | 10 | 0 | 98.8 | 1.2 | 0.0 | 150 |
 | android.service.voice | 22 | 0 | 14 | 0 | 8 | 0 | 63.6 | 36.4 | 0.0 | 0 |

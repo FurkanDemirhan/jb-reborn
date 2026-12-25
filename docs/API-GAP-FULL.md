@@ -1,6 +1,6 @@
 # Full API gap: Android 10 public API vs the built ART image (scripts/api-gap-full.py, generated)
 
-built classes 15443; A10 classes 4517; **missing classes 28, classes with missing members 317 (2771 member names)**
+built classes 15452; A10 classes 4517; **missing classes 28, classes with missing members 316 (2769 member names)**
 
 Name-level check (overloads are not distinguished). Known deliberate gaps: see docs/STUB-AUDIT.md (android.icu.number, java.lang.invoke, ...).
 
@@ -186,7 +186,6 @@ Name-level check (overloads are not distinguished). Known deliberate gaps: see d
 - `android.icu.util.TimeZone` (2): m:getIDForWindowsID, m:getWindowsID
 - `android.icu.util.ULocale` (2): f:PRIVATE_USE_EXTENSION, f:UNICODE_LOCALE_EXTENSION
 - `android.media.MediaPlayer.TrackInfo` (2): f:MEDIA_TRACK_TYPE_METADATA, f:MEDIA_TRACK_TYPE_SUBTITLE
-- `android.media.MediaRecorder` (2): f:MEDIA_RECORDER_INFO_MAX_FILESIZE_APPROACHING, f:MEDIA_RECORDER_INFO_NEXT_OUTPUT_FILE_STARTED
 - `android.media.MediaRecorder.AudioEncoder` (2): f:OPUS, f:VORBIS
 - `android.media.MediaRecorder.VideoEncoder` (2): f:HEVC, f:VP8
 - `android.media.MediaRouter` (2): f:CALLBACK_FLAG_PERFORM_ACTIVE_SCAN, f:CALLBACK_FLAG_UNFILTERED_EVENTS

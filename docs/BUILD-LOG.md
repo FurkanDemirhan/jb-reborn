@@ -897,3 +897,9 @@ A new public method or class whose types are `@hide` (Image, BitmapParams) needs
 
 ### 2026-12-25 — qemu_arm image: libhevc and libvpx_vp9 assembly refuses NEON
 The QEMU board is plain armv7-a. Both modules now add `-mfpu=neon` themselves (vexpress-a9 has NEON). The QEMU product had not been built since AC191 (r130), so nobody saw it: build it after every native import.
+
+### 2026-12-25 — open: one GCDaemon crash in the self-test process (r138)
+First run after flashing: SIGSEGV at 0xc in `MarkSweep::ProcessMarkStack` -> `Object::VisitReferences` (an object with a null class on the mark stack) while the main thread was in `ReleasePrimitiveArrayCritical`; `tombstone_08`, test `ViewAttrTests.testTiming...`. Not seen again in three full runs (`run-r138l1..3.txt`), nor with `app_process -Xgc:preverify -Xgc:postverify` over all classes in one process (no verification failure). Not explained. If it comes back: compare the classes that ran before it, suspect a race between allocation and concurrent marking or a native writer in the main space. r128 had one crash too (`AudioRecordShortTests.testReadShorts`), cause not recorded.
+
+### 2026-12-25 — corpus run 139: 320 of 375 clean (run 93: 320)
+Real regression: `com.eblan.launcher` crashed because `UserManager.isUserRunning(own user)` needed INTERACT_ACROSS_USERS; now only for other users, as Android 10. The self-test runs as root and cannot see this kind of error. `org.solovyev.android.calculator` is the known false alarm. Better: fm.helio, org.woheller69.audio_analyzer_for_android.

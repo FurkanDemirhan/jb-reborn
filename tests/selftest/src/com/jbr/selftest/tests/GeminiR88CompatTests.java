@@ -859,11 +859,11 @@ public class GeminiR88CompatTests {
                         android.net.Uri.parse("content://zen/bed"), 2, true);
         String id = (String) android.app.NotificationManager.class.getMethod("addAutomaticZenRule", azCls).invoke(nm, az);
         assertNotNull("NM.addAutomaticZenRule", id);
-        assertSame("NM.getAutomaticZenRule", az,
-                android.app.NotificationManager.class.getMethod("getAutomaticZenRule", String.class).invoke(nm, id));
+        Object stored = android.app.NotificationManager.class.getMethod("getAutomaticZenRule", String.class).invoke(nm, id);   // a copy: the rule lives in the system (AC214)
         assertTrue("NM.removeAutomaticZenRule",
                 ((Boolean) android.app.NotificationManager.class.getMethod("removeAutomaticZenRule", String.class)
                         .invoke(nm, id)).booleanValue());
+        assertEquals("NM.getAutomaticZenRule", azCls.getMethod("getName").invoke(az), azCls.getMethod("getName").invoke(stored));   // after the removal, so a failure leaves no rule
     }
 
     public void testR90Next05NotificationBubblesAndMessaging() throws Throwable {
