@@ -1,7 +1,7 @@
 #!/bin/sh
 # Run the app corpus in N parallel QEMU VMs (each VM = 2 cores, 1 GB; this Mac has 10 cores) and merge the results.
 # usage: scripts/corpus-parallel.sh N TAG [IMAGES_DIR]     IMAGES_DIR default artifacts/qemu_art (ART) - use artifacts/qemu_arm for the Dalvik image
-# env: CORPUS_ADAPTIVE=1 (default here) CORPUS_PRELAUNCH=120 CORPUS_SETTLE=45 ; extra corpus-run args via CORPUS_ARGS (e.g. "--only pkg1,pkg2")
+# env: CORPUS_ADAPTIVE=1 (default here) CORPUS_PRELAUNCH=120 CORPUS_SETTLE=45 ; CORPUS_SETUP="guest command after boot"; extra corpus-run args via CORPUS_ARGS (e.g. "--only pkg1,pkg2")
 # Do not run while another VM is using the same IMAGES_DIR: each shard works on its own APFS clone (artifacts/<dir>_sI).
 R=$(cd "$(dirname "$0")/.." && pwd); N=${1:-4}; TAG=${2:?tag}; SRC=${3:-$R/artifacts/qemu_art}
 export CORPUS_ADAPTIVE=${CORPUS_ADAPTIVE:-1}

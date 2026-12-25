@@ -903,3 +903,9 @@ First run after flashing: SIGSEGV at 0xc in `MarkSweep::ProcessMarkStack` -> `Ob
 
 ### 2026-12-25 — corpus run 139: 320 of 375 clean (run 93: 320)
 Real regression: `com.eblan.launcher` crashed because `UserManager.isUserRunning(own user)` needed INTERACT_ACROSS_USERS; now only for other users, as Android 10. The self-test runs as root and cannot see this kind of error. `org.solovyev.android.calculator` is the known false alarm. Better: fm.helio, org.woheller69.audio_analyzer_for_android.
+
+### 2026-12-25 — every Settings page opened once (r140)
+`tests/phone/settings-pages.py` opens all Settings activities and closes the crash dialogs itself: 123 opened, 10 crashed, one of them reachable for every user (`JbrNotificationAccess`, `addContentView()` before the list existed), the others only without their usual intent data. `tests/phone/failing-apps.py`: 22 of the 28 corpus apps that crash or do not install in QEMU work on the phone, so the QEMU number (320/375) is a lower limit. Run both on every release image.
+
+### 2026-12-25 — r141 on the phone: apps that fail in QEMU, Settings pages
+24 of the 28 start (all three HiddenApiBypass apps no longer crash there; rootlessjamesdsp and wifi_password_manager run, dsusideloader needs hidden API calls that this ROM cannot give), notificationalerter opens our repaired page, fourthtools (okhttp 5) and natural_revenge (libGDX, 3D) run after one tap on "Open with a newer Android version": **27 of 28**. Settings: 123 pages opened, 1 crash left (`WifiSettingsForSetupWizardXL`, a tablet layout that is not in this build; only by explicit intent). Traps: a wait loop with `pgrep -f NAME` finds the shell that contains NAME in its own command line; the crash dialog blocks `am start -W`.

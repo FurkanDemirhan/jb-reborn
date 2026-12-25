@@ -56,6 +56,7 @@ try:
     assert q.wait_for(r"(?m)^1\s*$", timeout=900, poll="getprop sys.boot_completed"), "boot failed"
     q.send("svc power stayon true", 6); time.sleep(15)
     q.send("input keyevent 224", 8); q.send("input keyevent 82", 10)
+    if os.environ.get("CORPUS_SETUP"): print("setup:", q.sh(os.environ["CORPUS_SETUP"], 8))   # e.g. "setprop persist.sys.jbr_sdk_auto 1"
     n = q.send("ls /mnt/corpus", 6).count(".apk"); print("apks visible in guest:", n); assert n, "corpus disk not mounted"
     for app in corpus:
         if app["pkg"] in carry:

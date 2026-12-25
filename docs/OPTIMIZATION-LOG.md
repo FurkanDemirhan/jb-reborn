@@ -47,3 +47,41 @@ Budgets from `docs/00` are relative to these numbers (+80 MB system, +10 % idle 
 
 ### 2026-12-24 — colour modes (AC195), r130 -> r131
 Frame drawn into a texture (FBO) instead of glCopyTexSubImage2D. Scrolling in Settings, average frame: normal 20.3 -> 21.0 ms, greyscale 58.8 -> 33.3 ms, deutan 85.3 -> 44.0 ms. Off by default, no cost when off.
+
+## Performance phase (from 2026-12-25), measured with `tests/perf/measure.sh`, fresh boot, medians
+
+| Value | r140 (start) |
+|---|---|
+| system_server start / PMS / AMS / screen, s after kernel start | 16.2 / 17.8 / 19.6 / 24.4 |
+| free / available memory after boot, MB | 412 / 693 |
+| PSS and private dirty, MB: zygote, system_server, SystemUI, launcher, empty app | 17.8/0.9, 39.4/21.3, 16.9/10.6, 26.7/16.3, 10.5/7.8 |
+| scrolling Settings, app drawer: median frame, janky | 16.5 ms 3.9 %, 16.5 ms 1.4 % |
+| cold start, ms: Settings, Contacts, Calculator, Clock, Gallery, Calendar, empty app, Aurora Store | 783, 958, 728, 853, 786, 718, 403, 2746 |
+| idle with the screen off: CPU busy, ksmd, kworker/u:2, system_server (ms per minute) | 3.1 %, 1500, 600, 70 |
+
+### r141 (AC216: emoji index in the zygote, digits skip the emoji path) against r140
+No clear effect in the script: cold starts within noise (Settings 783 -> 774, empty app 403 -> 393 ms), empty app private dirty 7.8 -> 7.9 MB, screen after 24.4 -> 23.7 s, preload 7.9 s in both. The empty app draws no text that needs the index, so the script cannot show the saving; the log shows that apps no longer parse the index themselves. Kept: it costs nothing. Janky frames 3.9 -> 5.2 % and 1.4 -> 2.0 % are 2 to 3 frames of one run each: watch it in r142.
+
+### r142 (AC217: KSM paused with the screen off, cached style lookups; AC218: no GC while preloading) against r141
+| Value | r141 | r142 |
+|---|---|---|
+| zygote preload | 7.9 s | **2.9 s** |
+| screen enabled after kernel start | 23.7 s | **19.0 s** |
+| CPU busy, screen off | 2.9 % | **1.1 %** (interrupts 111 -> 91 /s, context switches 83 -> 64 /s) |
+| cold starts, scrolling | | same within noise |
+| private dirty after boot: system_server, SystemUI | 22.2, 10.4 MB | 27.7, 13.6 MB (**worse**; available memory 689 -> 684 MB) |
+
+The memory growth is not explained yet: suspects are the heap's growth limit after a preload without collections (more garbage before the first GC) and the later point of measuring relative to the start. Check with `kill -10` (forced GC) before blaming real use.
+
+### r143 (the preloaded classes in boot.art, `JBR_IMAGE_CLASSES=1`; else equal to r142)
+| Value | r140 | r142 | r143 |
+|---|---|---|---|
+| screen enabled after kernel start | 24.4 s | 19.0 s | **17.7 s** |
+| preload in the zygote | 7.9 s | 2.9 s | 2.2 s |
+| available memory after boot | 693 MB | 684 MB | **699 MB** |
+| PSS of all processes | 212 MB | 222 MB | **206 MB** |
+| private dirty: system_server, SystemUI, launcher, empty app (MB) | 21.3, 10.6, 16.3, 7.8 | 27.7, 13.6, 16.4, 7.9 | 27.3, 10.0, 15.7, **7.3** |
+| cold start ms: Settings, Contacts, Calculator, Clock, Gallery, Calendar, empty, Aurora | 783, 958, 728, 853, 786, 718, 403, 2746 | 767, 987, 711, 806, 773, 780, 383, 2778 | **698, 897, 621, 789, 750, 748, 354, 2768** |
+| CPU busy with the screen off | 3.1 % | 1.1 % | 1.2 % |
+
+boot.art 5.5 -> 10.1 MB, boot.oat 0.7 MB smaller. system_server: about 1.1 MB of its dirty memory goes with a forced GC (24.5 -> 23.4 MB some minutes after the start), so part of the growth since r141 is garbage of the first minutes. Self-test 10,745 pass, 0 fail, 0 crash. Default from now on (0 switches it off).

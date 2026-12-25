@@ -12,6 +12,9 @@ import android.graphics.BitmapFactory;
 import android.os.SystemProperties;
 import android.util.Log;
 
+import java.io.BufferedInputStream;
+import java.io.DataInputStream;
+import java.io.FileInputStream;
 import java.io.RandomAccessFile;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -34,6 +37,8 @@ public final class EmojiSprites {
     private static volatile boolean sLoaded;
     private static volatile boolean sOk;
     private static HashMap<String, Integer> sIndex;   // UTF-16 sequence -> sprite id
+    // jbr [AC217]: first code point -> bit set of the sequence lengths in the index, so that other lengths are not tried
+    private static android.util.SparseIntArray sLengths;
     private static int sMaxLen = 1;                   // longest sequence in UTF-16 chars
     private static boolean[] sFirstBmp = new boolean[0x3300];   // possible BMP first chars below U+3300
     private static boolean sFirstSurrogate;
@@ -59,55 +64,80 @@ public final class EmojiSprites {
 
     private static void load() {
         try {
-            if (SystemProperties.getInt("persist.jbr.emoji", 1) == 0) return;
+            if (SystemProperties.getInt("persist.jbr.emoji", 1) != 0) sOk = parse();
+        } finally {
+            sLoaded = true;
+        }
+    }
+
+    /**
+     * jbr [AC216]: called by the zygote, so that all processes share one copy of the index (about 0.4 MB of heap
+     * each otherwise). Opens no file that would be left to the forked processes.
+     *
+     * @hide
+     */
+    public static void preload() {
+        if (SystemProperties.getInt("persist.jbr.emoji", 1) != 0) parse();
+    }
+
+    /** jbr [AC216]: reads the index in front of the sprites as a stream, not through a 4 MB buffer. */
+    private static synchronized boolean parse() {
+        if (sIndex != null) return true;
+        DataInputStream in = null;
+        try {
             java.io.File f = new java.io.File(PATH);
-            if (!f.exists()) return;
-            RandomAccessFile raf = new RandomAccessFile(f, "r");
-            byte[] head = new byte[16];
-            raf.readFully(head);
-            if (head[0] != 'J' || head[1] != 'E' || head[2] != 'M' || head[3] != '1') { raf.close(); return; }
-            int nseq = ((head[8] & 255) << 24) | ((head[9] & 255) << 16) | ((head[10] & 255) << 8) | (head[11] & 255);
-            int nsprite = ((head[12] & 255) << 24) | ((head[13] & 255) << 16) | ((head[14] & 255) << 8) | (head[15] & 255);
-            // sequence table: read it in one go (nseq * ~12 bytes)
-            long start = 16;
-            byte[] buf = new byte[(int) Math.min(raf.length() - start, 4 * 1024 * 1024)];
-            raf.seek(start);
-            int got = raf.read(buf);
+            if (!f.exists()) return false;
+            in = new DataInputStream(new BufferedInputStream(new FileInputStream(f), 8192));
+            byte[] head = new byte[8];
+            in.readFully(head);
+            if (head[0] != 'J' || head[1] != 'E' || head[2] != 'M' || head[3] != '1') return false;
+            int nseq = in.readInt();
+            int nsprite = in.readInt();
+            long pos = 16;
             HashMap<String, Integer> idx = new HashMap<String, Integer>(nseq * 2);
-            int p = 0, max = 1;
+            int max = 1;
             StringBuilder sb = new StringBuilder(32);
+            android.util.SparseIntArray lengths = new android.util.SparseIntArray(2048);
             for (int i = 0; i < nseq; i++) {
-                int n = buf[p++] & 255;
+                int n = in.readUnsignedByte();
                 sb.setLength(0);
                 for (int k = 0; k < n; k++) {
-                    int cp = ((buf[p] & 255) << 16) | ((buf[p + 1] & 255) << 8) | (buf[p + 2] & 255);
-                    p += 3;
+                    int cp = (in.readUnsignedByte() << 16) | in.readUnsignedShort();
                     sb.appendCodePoint(cp);
                     if (k == 0) {
                         if (cp >= 0x10000) sFirstSurrogate = true;
                         else if (cp < sFirstBmp.length) sFirstBmp[cp] = true;
                     }
                 }
-                int sprite = ((buf[p] & 255) << 8) | (buf[p + 1] & 255);
-                p += 2;
-                idx.put(sb.toString(), sprite);
+                idx.put(sb.toString(), in.readUnsignedShort());
+                if (n > 0) {
+                    int first = sb.codePointAt(0);
+                    // 32 chars and more would not fit: try every length for such a first code point
+                    lengths.put(first, lengths.get(first) | (sb.length() < 32 ? 1 << sb.length() : -1));
+                }
+                pos += 3 * n + 3;
                 if (sb.length() > max) max = sb.length();
             }
             long[] offs = new long[nsprite + 1];
-            long tab = start + p;
-            raf.seek(tab);
-            byte[] ob = new byte[4 * (nsprite + 1)];
-            raf.readFully(ob);
-            for (int i = 0; i <= nsprite; i++) {
-                offs[i] = ((long) (ob[4 * i] & 255) << 24) | ((ob[4 * i + 1] & 255) << 16) | ((ob[4 * i + 2] & 255) << 8) | (ob[4 * i + 3] & 255);
-            }
-            sIndex = idx; sMaxLen = max; sOffsets = offs; sDataStart = tab + ob.length; sFile = raf; sOk = true;
+            for (int i = 0; i <= nsprite; i++) offs[i] = in.readInt() & 0xffffffffL;
+            sMaxLen = max;
+            sOffsets = offs;
+            sDataStart = pos + 4L * (nsprite + 1);
+            sLengths = lengths;
+            sIndex = idx;
             Log.i(TAG, "Emoji sprites loaded: " + nseq + " sequences, " + nsprite + " sprites");
+            return true;
         } catch (Throwable t) {
             Log.w(TAG, "emoji asset unusable", t);
-            sOk = false;
+            return false;
         } finally {
-            sLoaded = true;
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (java.io.IOException e) {
+                    Log.w(TAG, "close", e);
+                }
+            }
         }
     }
 
@@ -119,6 +149,8 @@ public final class EmojiSprites {
     }
 
     private static boolean maybeLoaded(char c) {
+        // jbr [AC216]: digits, # and * start keycaps only, which U+FE0F / U+20E3 flag; else every number takes the emoji path
+        if (c < 0x80) return false;
         if (c >= 0xD83C && c <= 0xD83E) return true;               // U+1F000..U+1FBFF (SMP emoji, flags)
         if (c == 0xFE0F || c == 0x200D || c == 0x20E3) return true;
         return c < sFirstBmp.length && sFirstBmp[c];
@@ -181,8 +213,10 @@ public final class EmojiSprites {
     public static int clusterEnd(char[] chs, int i, int end) {
         if (i >= end || !startsAt(chs, i, end)) return i;
         int limit = Math.min(end, i + sMaxLen);
+        final int lengths = sLengths.get(Character.codePointAt(chs, i, end));
         for (int e = limit; e > i; e--) {
             if (e < end && Character.isLowSurrogate(chs[e])) continue;   // never split a pair
+            if (e - i < 32 && (lengths & (1 << (e - i))) == 0) continue;
             if (sIndex.containsKey(new String(chs, i, e - i))) return e;
         }
         return i;
@@ -321,6 +355,7 @@ public final class EmojiSprites {
             try {
                 int n = (int) (sOffsets[id + 1] - sOffsets[id]);
                 byte[] data = new byte[n];
+                if (sFile == null) sFile = new RandomAccessFile(PATH, "r");   // jbr [AC216]: per process, at first use
                 sFile.seek(sDataStart + sOffsets[id]);
                 sFile.readFully(data);
                 b = BitmapFactory.decodeByteArray(data, 0, n);
