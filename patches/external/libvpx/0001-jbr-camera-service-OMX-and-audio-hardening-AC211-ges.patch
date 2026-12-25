@@ -1,0 +1,184 @@
+From 073c0e69e9e57468517e2304d8167b501915fe3c Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 04:34:05 +0300
+Subject: [PATCH] jbr: camera service, OMX and audio hardening (AC211); gesture
+ navigation, Quick Settings editing, old downloads (AC212)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ic15b3c605dc8a1dd45726beb364ec1c564646aa5
+---
+ mkvparser/mkvparser.cpp | 60 +++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 58 insertions(+), 2 deletions(-)
+
+diff --git a/mkvparser/mkvparser.cpp b/mkvparser/mkvparser.cpp
+index e48343f..a395baf 100644
+--- a/mkvparser/mkvparser.cpp
++++ b/mkvparser/mkvparser.cpp
+@@ -2419,6 +2419,10 @@ void Cues::Init() const
+         assert((pos + len) <= stop);
+ 
+         pos += len;  //consume Size field
++
++        // jbr [AC211]: the asserts are not compiled in; bad sizes looped for ever
++        if (id < 0 || size < 0 || size > stop - pos)
++            break;
+         assert((pos + size) <= stop);
+ 
+         if (id == 0x3B)  //CuePoint ID
+@@ -2491,6 +2495,12 @@ bool Cues::LoadCuePoint() const
+         assert((m_pos + len) <= stop);
+ 
+         m_pos += len;  //consume Size field
++
++        // jbr [AC211]: the asserts are not compiled in; bad sizes looped for ever
++        if (id < 0 || size < 0 || size > stop - m_pos) {
++            m_pos = stop;  // DoneParsing() must become true
++            break;
++        }
+         assert((m_pos + size) <= stop);
+ 
+         if (id != 0x3B)  //CuePoint ID
+@@ -2501,7 +2511,10 @@ bool Cues::LoadCuePoint() const
+             continue;
+         }
+ 
+-        assert(m_preload_count > 0);
++        if (m_preload_count <= 0) {  // jbr [AC211]: fewer preloaded than found now
++            m_pos = stop;
++            return false;
++        }
+ 
+         CuePoint* const pCP = m_cue_points[m_count];
+         assert(pCP);
+@@ -3041,6 +3054,10 @@ void CuePoint::Load(IMkvReader* pReader)
+         assert((pos + len) <= stop);
+ 
+         pos += len;  //consume Size field
++
++        // jbr [AC211]: the asserts are not compiled in; bad sizes looped for ever
++        if (id < 0 || size < 0 || size > stop - pos)
++            break;
+         assert((pos + size) <= stop);
+ 
+         if (id == 0x33)  //CueTime ID
+@@ -3060,7 +3077,7 @@ void CuePoint::Load(IMkvReader* pReader)
+     //   << " timecode=" << m_timecode
+     //   << endl;
+ 
+-    m_track_positions = new TrackPosition[m_track_positions_count];
++    m_track_positions = new TrackPosition[m_track_positions_count]();  // jbr [AC211]: zeroed
+ 
+     //Now parse track positions
+ 
+@@ -3082,6 +3099,10 @@ void CuePoint::Load(IMkvReader* pReader)
+         assert((pos + len) <= stop);
+ 
+         pos += len;  //consume Size field
++
++        // jbr [AC211]: the asserts are not compiled in; bad sizes looped for ever
++        if (id < 0 || size < 0 || size > stop - pos)
++            break;
+         assert((pos + size) <= stop);
+ 
+         if (id == 0x37) //CueTrackPosition(s) ID
+@@ -3129,6 +3150,10 @@ void CuePoint::TrackPosition::Parse(
+         assert((pos + len) <= stop);
+ 
+         pos += len;  //consume Size field
++
++        // jbr [AC211]: the asserts are not compiled in; bad sizes looped for ever
++        if (id < 0 || size < 0 || size > stop - pos)
++            break;
+         assert((pos + size) <= stop);
+ 
+         if (id == 0x77)  //CueTrack ID
+@@ -3358,6 +3383,10 @@ const Cluster* Segment::GetNext(const Cluster* pCurr)
+         assert(size >= 0);  //TODO
+ 
+         pos += len;  //consume length of size of element
++
++        // jbr [AC211]: the asserts are not compiled in; bad sizes looped for ever
++        if (id < 0 || size < 0)  // a live cluster has the unknown (huge) size
++            break;
+         assert((pos + size) <= stop);  //TODO
+ 
+         const long long element_size = size + pos - idpos;
+@@ -4535,6 +4564,10 @@ void ContentEncoding::ParseEncryptionEntry(
+       assert((pos + len) <= stop);
+ 
+       pos += len;  //consume length of size
++
++      // jbr [AC211]: the asserts are not compiled in; bad sizes looped for ever
++      if (id < 0 || size < 0 || size > stop - pos)
++          break;
+       assert((pos + size) <= stop);
+ 
+       pos += size;  //consume payload
+@@ -4570,6 +4603,10 @@ bool ContentEncoding::ParseContentEncodingEntry(long long start,
+ 
+     pos1 += len;  //consume length of size
+ 
++    // jbr [AC211]: the asserts are not compiled in; bad sizes looped for ever
++    if (id < 0 || size < 0 || size > stop - pos1)
++        break;
++
+     //pos now designates start of element
+     if (id == 0x1034)  // ContentCompression ID
+       ++compression_count;
+@@ -4626,6 +4663,10 @@ bool ContentEncoding::ParseContentEncodingEntry(long long start,
+       assert((pos + len) <= stop);
+ 
+       pos += len;  //consume length of size
++
++      // jbr [AC211]: the asserts are not compiled in; bad sizes looped for ever
++      if (id < 0 || size < 0 || size > stop - pos)
++          break;
+       assert((pos + size) <= stop);
+ 
+       //pos now designates start of payload
+@@ -5063,6 +5104,10 @@ void Track::ParseContentEncodingsEntry(long long start, long long size) {
+ 
+     pos1 += len;  //consume length of size
+ 
++    // jbr [AC211]: the asserts are not compiled in; bad sizes looped for ever
++    if (id < 0 || size < 0 || size > stop - pos1)
++        break;
++
+     //pos now designates start of element
+     if (id == 0x2240)  // ContentEncoding ID
+       ++count;
+@@ -6479,6 +6524,9 @@ long Cluster::Parse(long long& pos, long& len) const
+             return -1;  //defend against trucated stream
+     }
+ 
++    // jbr [AC211]: else GetEntry() asks for more for ever (cut short by the next cluster or the file end)
++    m_element_size = m_pos - m_element_start;
++
+     return 1;  //no more entries
+ }
+ 
+@@ -7046,6 +7094,10 @@ bool Cluster::HasBlockEntries(
+ 
+         pos += len;  //consume size
+ 
++        // jbr [AC211]: the asserts are not compiled in; bad sizes looped for ever
++        if (id < 0 || size < 0 || size > stop - pos)
++            break;
++
+         if (id == 0x20)  //BlockGroup ID
+             return true;
+ 
+@@ -7445,6 +7497,10 @@ long Cluster::CreateBlockGroup(
+ 
+         pos += len;  //consume size
+ 
++        // jbr [AC211]: the asserts are not compiled in; bad sizes looped for ever
++        if (id < 0 || size < 0 || size > stop - pos)
++            break;
++
+         if (id == 0x21) //Block ID
+         {
+             if (bpos < 0) //Block ID
+-- 
+2.56.1
+

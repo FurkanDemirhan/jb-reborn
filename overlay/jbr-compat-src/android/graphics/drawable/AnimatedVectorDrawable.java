@@ -13,6 +13,7 @@ import android.animation.AnimatorInflater;
 import android.animation.AnimatorListenerAdapter;
 import android.animation.AnimatorSet;
 import android.animation.ObjectAnimator;
+import android.animation.ValueAnimator;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.res.Resources;
@@ -46,6 +47,13 @@ public class AnimatedVectorDrawable extends Drawable implements Animatable {
     private final ArrayList<Animator> mAnimators = new ArrayList<Animator>();
     private ArrayList<Animatable2.AnimationCallback> mCallbacks;
     private int mPending;   // animators started and not yet ended
+    // jbr [AC209]: what a constant state needs to build an equal copy
+    private Resources mRes;
+    private Resources.Theme mTheme;
+    private int mDrawableId;
+    private State mState;
+    private final ArrayList<String> mTargetNames = new ArrayList<String>();
+    private final ArrayList<Integer> mTargetAnimations = new ArrayList<Integer>();
     private final Animator.AnimatorListener mListener = new AnimatorListenerAdapter() {
         @Override
         public void onAnimationEnd(Animator animation) {
@@ -75,18 +83,106 @@ public class AnimatedVectorDrawable extends Drawable implements Animatable {
         TypedArray a = obtainAttributes(r, theme, attrs, R.styleable.AnimatedVectorDrawable);
         int id = a.getResourceId(R.styleable.AnimatedVectorDrawable_drawable, 0);
         a.recycle();
-        if (id != 0) {
-            mDrawable = r.getDrawable(id, theme);
-            if (mDrawable != null) mDrawable = mDrawable.mutate();
-        }
+        mRes = r;
+        mTheme = theme;
+        mDrawableId = id;
+        loadDrawable();
         int depth = parser.getDepth();
         int type;
         while ((type = parser.next()) != XmlPullParser.END_DOCUMENT && (type != XmlPullParser.END_TAG || parser.getDepth() > depth)) {
             if (type == XmlPullParser.START_TAG && "target".equals(parser.getName())) {
-                addTarget(r, theme, attrs.getAttributeValue(ANDROID_NS, "name"),
-                        attrs.getAttributeResourceValue(ANDROID_NS, "animation", 0));
+                String name = attrs.getAttributeValue(ANDROID_NS, "name");
+                int animation = attrs.getAttributeResourceValue(ANDROID_NS, "animation", 0);
+                mTargetNames.add(name);
+                mTargetAnimations.add(animation);
+                addTarget(r, theme, name, animation);
             }
         }
+    }
+
+    private void loadDrawable() {
+        if (mDrawableId == 0) return;
+        mDrawable = mRes.getDrawable(mDrawableId, mTheme);
+        if (mDrawable != null) mDrawable = mDrawable.mutate();
+    }
+
+    // jbr [AC209]: Android 10 has a constant state; callers do getConstantState().newDrawable()
+    @Override
+    public ConstantState getConstantState() {
+        if (mRes == null) return null;
+        if (mState == null) mState = new State(this);   // kept: Resources holds constant states weakly
+        return mState;
+    }
+
+    private static final class State extends ConstantState {
+        private final AnimatedVectorDrawable mFirst;
+
+        State(AnimatedVectorDrawable first) {
+            mFirst = first;
+        }
+
+        @Override
+        public Drawable newDrawable() {
+            return newDrawable(mFirst.mRes);
+        }
+
+        @Override
+        public Drawable newDrawable(Resources res) {
+            AnimatedVectorDrawable copy = new AnimatedVectorDrawable();
+            copy.mRes = res;
+            copy.mTheme = res == mFirst.mRes ? mFirst.mTheme : null;
+            copy.mDrawableId = mFirst.mDrawableId;
+            copy.loadDrawable();
+            for (int i = 0; i < mFirst.mTargetNames.size(); i++) {
+                String name = mFirst.mTargetNames.get(i);
+                int animation = mFirst.mTargetAnimations.get(i);
+                copy.mTargetNames.add(name);
+                copy.mTargetAnimations.add(animation);
+                copy.addTarget(res, copy.mTheme, name, animation);
+            }
+            return copy;
+        }
+
+        @Override
+        public int getChangingConfigurations() {
+            return 0;
+        }
+    }
+
+    /**
+     * jbr [AC209]: hidden in Android too.
+     * @hide
+     */
+    public boolean canReverse() {
+        for (Animator animator : mAnimators) {
+            if (animator instanceof AnimatorSet) {
+                if (((AnimatorSet) animator).getTotalDuration() == -1) return false;
+            } else if (!(animator instanceof ValueAnimator)) {
+                return false;
+            }
+        }
+        return !mAnimators.isEmpty();
+    }
+
+    /**
+     * jbr [AC209]: play backwards from the end, or turn a running animation around.
+     * @hide
+     */
+    public void reverse() {
+        if (!canReverse()) return;
+        boolean running = mPending > 0;
+        mPending = 0;   // AnimatorSet.reverse() cancels first; those end notifications do not count
+        for (Animator animator : mAnimators) {
+            if (animator instanceof AnimatorSet) ((AnimatorSet) animator).reverse();
+            else {
+                ValueAnimator value = (ValueAnimator) animator;
+                if (value.isStarted() && value.getCurrentPlayTime() == 0) value.cancel();   // no first frame yet
+                value.reverse();
+            }
+        }
+        mPending = mAnimators.size();
+        if (!running) notifyCallbacks(true);
+        invalidateSelf();
     }
 
     private static final String ANDROID_NS = "http://schemas.android.com/apk/res/android";
@@ -219,6 +315,8 @@ public class AnimatedVectorDrawable extends Drawable implements Animatable {
 
     private static void rewind(Animator animator) {
         if (animator instanceof ObjectAnimator) {
+            ((ObjectAnimator) animator).start();   // jbr [AC209]: forget a reverse() direction, else 0 is the end value
+            ((ObjectAnimator) animator).cancel();
             ((ObjectAnimator) animator).setCurrentPlayTime(0);
             ((ObjectAnimator) animator).cancel();   // setCurrentPlayTime leaves a stopped animator seeking
         } else if (animator instanceof AnimatorSet) {

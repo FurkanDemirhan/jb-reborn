@@ -35,13 +35,13 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * jbr [compat API 21], hand-written (the generated stub kept no state and its Token/QueueItem CREATORs were null): an
- * IN-PROCESS media session. It stores state, hands it to MediaControllers built from its Token in the same process, and runs
+ * jbr [compat API 21], hand-written (the generated stub kept no state and its Token/QueueItem CREATORs were null): a
+ * media session. It stores state, hands it to MediaControllers built from its Token, and runs
  * transport controls / media buttons on the session callback's Handler. That is what MediaSessionCompat (AndroidX media)
  * needs on its API 21+ path, which R8 makes unconditional for minSdk >= 21 apps (noice, AntennaPod, NewPipe, VLC ...).
- * shortcut: no system-wide session service — other processes do not see the session, a Token parcelled to another process
- * resolves to "no session" (a media notification's seek bar talks to the token's binder, jbr [AC192]); hardware media buttons reach the app through its own MediaButtonReceiver as on
- * 4.2. An active session with a media-button PendingIntent also drives a RemoteControlClient (4.2 lock-screen controls, C31).
+ * jbr [AC208]: a controller in another process talks to the Token's binder (holding the token is the permission, as on
+ * Android 10); active sessions are listed by JbrMediaSessionService, which also gives media keys to the playing one.
+ * An active session with a media-button PendingIntent also drives a RemoteControlClient (4.2 lock-screen controls, C31).
  * @hide
  */
 public final class MediaSession {
@@ -57,6 +57,29 @@ public final class MediaSession {
     /** @hide */ public static final int JBR_SEEK = IBinder.FIRST_CALL_TRANSACTION + 2;       // long position
     /** @hide to the watcher: long duration, long position now, float speed (0 = standing), int seekable */
     public static final int JBR_STATE = IBinder.FIRST_CALL_TRANSACTION + 3;
+
+    // jbr [AC208]: controller <-> session across processes, on the same binder as the seek bar above
+    /** @hide */ public static final String JBR_DESCRIPTOR = "android.media.session.jbr";
+    static final int JBR_GET = IBinder.FIRST_CALL_TRANSACTION + 4;       // int which -> Bundle {"v"}
+    /** @hide int command, Bundle args, int hasReceiver, [ResultReceiver]; one-way */
+    public static final int JBR_DO = IBinder.FIRST_CALL_TRANSACTION + 5;
+    static final int JBR_LISTEN = IBinder.FIRST_CALL_TRANSACTION + 6;    // binder of the controller callback, int on
+    static final int JBR_EVENT = IBinder.FIRST_CALL_TRANSACTION + 7;     // to the controller: int event, Bundle
+
+    static final int GET_STATE = 1, GET_METADATA = 2, GET_QUEUE = 3, GET_TITLE = 4, GET_EXTRAS = 5, GET_RATING = 6,
+            GET_FLAGS = 7, GET_ACTIVITY = 8, GET_INFO = 9, GET_PACKAGE = 10, GET_TAG = 11, GET_AUDIO = 12;
+    static final int EV_DESTROYED = 1, EV_EVENT = 2, EV_STATE = 3, EV_METADATA = 4, EV_QUEUE = 5, EV_TITLE = 6,
+            EV_EXTRAS = 7, EV_AUDIO = 8;
+    static final int CMD_COMMAND = 1, CMD_PREPARE = 2, CMD_PREPARE_ID = 3, CMD_PREPARE_SEARCH = 4, CMD_PREPARE_URI = 5,
+            CMD_PLAY = 6, CMD_PLAY_ID = 7, CMD_PLAY_SEARCH = 8, CMD_PLAY_URI = 9, CMD_QUEUE_ITEM = 10, CMD_PAUSE = 11,
+            CMD_STOP = 12, CMD_SEEK = 13, CMD_FORWARD = 14, CMD_NEXT = 15, CMD_REWIND = 16, CMD_PREVIOUS = 17,
+            CMD_RATING = 18, CMD_SPEED = 19, CMD_CUSTOM = 20, CMD_VOLUME_SET = 22, CMD_VOLUME_ADJUST = 23;
+    /** @hide */ public static final int JBR_CMD_MEDIA_KEY = 21;
+    private static final int MAX_LISTENERS = 32, MAX_ART = 320, MAX_QUEUE_BYTES = 256 * 1024;
+
+    private final ArrayList<Listener> mListeners = new ArrayList<Listener>();   // controllers in other processes
+    private final Object mReportLock = new Object();
+    private int mReported;
 
     private static final ArrayList<WeakReference<MediaSession>> sSessions = new ArrayList<WeakReference<MediaSession>>();
     private static int sNextId = 1;
@@ -107,7 +130,7 @@ public final class MediaSession {
             for (int i = sSessions.size() - 1; i >= 0; i--) {
                 MediaSession s = sSessions.get(i).get();
                 if (s == null) { sSessions.remove(i); continue; }
-                if (s.mToken.mId == token.mId) return s.mReleased ? null : s;
+                if (s.mToken.mId == token.mId && s.mToken.mRemote == token.mRemote) return s.mReleased ? null : s;
             }
         }
         return null;
@@ -132,14 +155,18 @@ public final class MediaSession {
     public void setCallback(Callback callback, Handler handler) {
         synchronized (mLock) {
             mCallback = callback;
-            if (callback == null) { mCallbackHandler = null; return; }
-            if (handler == null) {
-                Looper l = Looper.myLooper();
-                handler = new Handler(l != null ? l : Looper.getMainLooper());
+            if (callback == null) {
+                mCallbackHandler = null;
+            } else {
+                if (handler == null) {
+                    Looper l = Looper.myLooper();
+                    handler = new Handler(l != null ? l : Looper.getMainLooper());
+                }
+                mCallbackHandler = handler;
+                callback.mSession = this;
             }
-            mCallbackHandler = handler;
-            callback.mSession = this;
         }
+        jbrReport();
     }
 
     public void setSessionActivity(PendingIntent pi) { synchronized (mLock) { mSessionActivity = pi; } }
@@ -163,15 +190,18 @@ public final class MediaSession {
             if (mActive == active) return;
             mActive = active;
         }
-        MediaSessionManager.notifyActiveSessionsChanged();
+        jbrReport();
         jbrUpdateRcc();
     }
 
     public boolean isActive() { synchronized (mLock) { return mActive; } }
 
-    public void sendSessionEvent(final String event, final Bundle extras) {
+    public void sendSessionEvent(String event, Bundle extras) {
         if (TextUtils.isEmpty(event)) throw new IllegalArgumentException("event cannot be null or empty");
-        for (final ControllerCb c : cbs()) c.post(new Runnable() { public void run() { c.cb.onSessionEvent(event, extras); } });
+        Bundle b = new Bundle();
+        b.putString("e", event);
+        b.putBundle("v", extras);
+        emit(EV_EVENT, b);
     }
 
     public void release() {
@@ -181,9 +211,10 @@ public final class MediaSession {
             mActive = false;
             mCallback = null;
         }
-        for (final ControllerCb c : cbs()) c.post(new Runnable() { public void run() { c.cb.onSessionDestroyed(); } });
+        emit(EV_DESTROYED, new Bundle());
         synchronized (mLock) { mControllerCbs.clear(); }
-        MediaSessionManager.notifyActiveSessionsChanged();
+        for (Listener l : listeners()) jbrListen(l.binder, false);
+        jbrReport();
         jbrUpdateRcc();
         jbrPushState();
         synchronized (mLock) { mWatchers.clear(); }
@@ -192,37 +223,47 @@ public final class MediaSession {
     public Token getSessionToken() { return mToken; }
     public MediaController getController() { return mController; }
 
-    public void setPlaybackState(final PlaybackState state) {
+    public void setPlaybackState(PlaybackState state) {
         synchronized (mLock) { mPlaybackState = state; }
+        jbrReport();
         jbrUpdateRcc();
         jbrPushState();
-        for (final ControllerCb c : cbs()) c.post(new Runnable() { public void run() { c.cb.onPlaybackStateChanged(state); } });
+        Bundle b = new Bundle();
+        b.putParcelable("v", state);
+        emit(EV_STATE, b);
     }
 
     public void setMetadata(MediaMetadata metadata) {
-        final MediaMetadata m = metadata;
-        synchronized (mLock) { mMetadata = m; }
+        synchronized (mLock) { mMetadata = metadata; }
         jbrUpdateRcc();
         jbrPushState();
-        for (final ControllerCb c : cbs()) c.post(new Runnable() { public void run() { c.cb.onMetadataChanged(m); } });
+        Bundle b = new Bundle();
+        b.putParcelable("v", metadata);
+        emit(EV_METADATA, b);
     }
 
     public void setQueue(List<QueueItem> queue) {
-        final List<QueueItem> q = queue == null ? null : new ArrayList<QueueItem>(queue);
+        ArrayList<QueueItem> q = queue == null ? null : new ArrayList<QueueItem>(queue);
         synchronized (mLock) { mQueue = q; }
-        for (final ControllerCb c : cbs()) c.post(new Runnable() { public void run() { c.cb.onQueueChanged(q); } });
+        Bundle b = new Bundle();
+        b.putParcelableArrayList("v", q);
+        emit(EV_QUEUE, b);
     }
 
-    public void setQueueTitle(final CharSequence title) {
+    public void setQueueTitle(CharSequence title) {
         synchronized (mLock) { mQueueTitle = title; }
-        for (final ControllerCb c : cbs()) c.post(new Runnable() { public void run() { c.cb.onQueueTitleChanged(title); } });
+        Bundle b = new Bundle();
+        b.putCharSequence("v", title);
+        emit(EV_TITLE, b);
     }
 
     public void setRatingType(int type) { synchronized (mLock) { mRatingType = type; } }
 
-    public void setExtras(final Bundle extras) {
+    public void setExtras(Bundle extras) {
         synchronized (mLock) { mExtras = extras; }
-        for (final ControllerCb c : cbs()) c.post(new Runnable() { public void run() { c.cb.onExtrasChanged(extras); } });
+        Bundle b = new Bundle();
+        b.putBundle("v", extras);
+        emit(EV_EXTRAS, b);
     }
 
     public MediaSessionManager.RemoteUserInfo getCurrentControllerInfo() {
@@ -306,6 +347,30 @@ public final class MediaSession {
 
         @Override
         protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+            if (code == JBR_GET || code == JBR_DO || code == JBR_LISTEN) {   // jbr [AC208]
+                data.enforceInterface(JBR_DESCRIPTOR);
+                MediaSession s = mSession.get();
+                if (code == JBR_GET) {
+                    int which = data.readInt();
+                    Bundle b = s == null || s.released() ? new Bundle() : shrink(s.jbrGet(which));
+                    reply.writeNoException();
+                    reply.writeBundle(b);
+                } else if (code == JBR_DO) {
+                    int command = data.readInt();
+                    Bundle args = data.readBundle();
+                    ResultReceiver rr = data.readInt() != 0 ? ResultReceiver.CREATOR.createFromParcel(data) : null;
+                    if (args != null) {
+                        args.setClassLoader(MediaSession.class.getClassLoader());
+                        args.size();   // unparcel on this thread: a bad parcel fails here, not on the app's callback thread
+                    }
+                    if (s != null && !s.released()) s.jbrCommand(command, args == null ? new Bundle() : args, rr, true);
+                } else {
+                    IBinder listener = data.readStrongBinder();
+                    boolean on = data.readInt() != 0;
+                    if (s != null && listener != null) s.jbrListen(listener, on);
+                }
+                return true;
+            }
             if (code != JBR_WATCH && code != JBR_UNWATCH && code != JBR_SEEK) {
                 return super.onTransact(code, data, reply, flags);
             }
@@ -402,6 +467,205 @@ public final class MediaSession {
         return f;
     }
 
+    // ---- jbr [AC208]: session list, events and commands across processes ----------------------------------------------
+    static boolean isPlaying(PlaybackState st) {
+        if (st == null) return false;
+        switch (st.getState()) {
+            case PlaybackState.STATE_PLAYING: case PlaybackState.STATE_BUFFERING: case PlaybackState.STATE_CONNECTING:
+            case PlaybackState.STATE_FAST_FORWARDING: case PlaybackState.STATE_REWINDING:
+            case PlaybackState.STATE_SKIPPING_TO_NEXT: case PlaybackState.STATE_SKIPPING_TO_PREVIOUS:
+            case PlaybackState.STATE_SKIPPING_TO_QUEUE_ITEM: return true;
+        }
+        return false;
+    }
+
+    /** tells the system service, only when what it needs to know changes (not on every position update) */
+    private void jbrReport() {
+        synchronized (mReportLock) {
+            int state;
+            synchronized (mLock) {
+                state = mReleased || !mActive ? 0 : MediaSessionManager.STATE_ACTIVE
+                        | (isPlaying(mPlaybackState) ? MediaSessionManager.STATE_PLAYING : 0)
+                        | (mCallback != null ? MediaSessionManager.STATE_KEYS : 0);
+            }
+            if (state == mReported) return;
+            mReported = state;
+            MediaSessionManager.publish(mToken, mContext.getPackageName(), state);
+        }
+    }
+
+    boolean released() { synchronized (mLock) { return mReleased; } }
+
+    /** one item of the session, under "v" */
+    Bundle jbrGet(int which) {
+        Bundle b = new Bundle();
+        switch (which) {
+            case GET_STATE: b.putParcelable("v", playbackState()); break;
+            case GET_METADATA: b.putParcelable("v", metadata()); break;
+            case GET_QUEUE: {
+                List<QueueItem> q = queue();
+                b.putParcelableArrayList("v", q == null ? null : new ArrayList<QueueItem>(q));
+                break;
+            }
+            case GET_TITLE: b.putCharSequence("v", queueTitle()); break;
+            case GET_EXTRAS: b.putBundle("v", extras()); break;
+            case GET_RATING: b.putInt("v", ratingType()); break;
+            case GET_FLAGS: b.putLong("v", flags()); break;
+            case GET_ACTIVITY: b.putParcelable("v", sessionActivity()); break;
+            case GET_INFO: b.putBundle("v", mSessionInfo); break;
+            case GET_PACKAGE: b.putString("v", mContext.getPackageName()); break;
+            case GET_TAG: b.putString("v", mTag); break;
+            case GET_AUDIO: b.putParcelable("v", playbackInfo()); break;
+        }
+        return b;
+    }
+
+    /** a command of a controller; {@code args} may come from another process, a wrong entry reads as null / 0 */
+    void jbrCommand(final int command, final Bundle args, final ResultReceiver rr, boolean remote) {
+        Object value = args.get("v");   // checked here: a cast failing on the callback thread would kill the app
+        if ((command == CMD_PREPARE_URI || command == CMD_PLAY_URI) && !(value instanceof Uri)) return;
+        if (command == CMD_RATING && value != null && !(value instanceof Rating)) return;
+        if (command == JBR_CMD_MEDIA_KEY && !(value instanceof KeyEvent)) return;
+        if (command == CMD_VOLUME_SET || command == CMD_VOLUME_ADJUST) {
+            Runnable r = new Runnable() {
+                public void run() { jbrVolume(command == CMD_VOLUME_SET, args.getInt("v"), args.getInt("f")); }
+            };
+            Handler h;
+            synchronized (mLock) { h = mCallbackHandler; }
+            if (remote) (h != null ? h : new Handler(Looper.getMainLooper())).post(r); else r.run();
+            return;
+        }
+        dispatch(new CallbackCall() {
+            public void run(Callback c) {
+                switch (command) {
+                    case CMD_COMMAND: c.onCommand(args.getString("v"), args.getBundle("x"), rr); break;
+                    case CMD_PREPARE: c.onPrepare(); break;
+                    case CMD_PREPARE_ID: c.onPrepareFromMediaId(args.getString("v"), args.getBundle("x")); break;
+                    case CMD_PREPARE_SEARCH: c.onPrepareFromSearch(args.getString("v"), args.getBundle("x")); break;
+                    case CMD_PREPARE_URI: c.onPrepareFromUri((Uri) args.getParcelable("v"), args.getBundle("x")); break;
+                    case CMD_PLAY: c.onPlay(); break;
+                    case CMD_PLAY_ID: c.onPlayFromMediaId(args.getString("v"), args.getBundle("x")); break;
+                    case CMD_PLAY_SEARCH: c.onPlayFromSearch(args.getString("v"), args.getBundle("x")); break;
+                    case CMD_PLAY_URI: c.onPlayFromUri((Uri) args.getParcelable("v"), args.getBundle("x")); break;
+                    case CMD_QUEUE_ITEM: c.onSkipToQueueItem(args.getLong("v")); break;
+                    case CMD_PAUSE: c.onPause(); break;
+                    case CMD_STOP: c.onStop(); break;
+                    case CMD_SEEK: c.onSeekTo(args.getLong("v")); break;
+                    case CMD_FORWARD: c.onFastForward(); break;
+                    case CMD_NEXT: c.onSkipToNext(); break;
+                    case CMD_REWIND: c.onRewind(); break;
+                    case CMD_PREVIOUS: c.onSkipToPrevious(); break;
+                    case CMD_RATING: c.onSetRating((Rating) args.getParcelable("v")); break;
+                    case CMD_SPEED: c.onSetPlaybackSpeed(args.getFloat("v")); break;
+                    case CMD_CUSTOM: c.onCustomAction(args.getString("v"), args.getBundle("x")); break;
+                    case JBR_CMD_MEDIA_KEY: {
+                        Intent i = new Intent(Intent.ACTION_MEDIA_BUTTON);
+                        i.putExtra(Intent.EXTRA_KEY_EVENT, args.getParcelable("v"));
+                        c.onMediaButtonEvent(i);
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    private void jbrVolume(boolean set, int value, int flags) {
+        VolumeProvider vp = volumeProvider();
+        if (vp != null) {
+            if (set) vp.onSetVolumeTo(value); else vp.onAdjustVolume(value);
+        } else {
+            AudioManager am = (AudioManager) mContext.getSystemService(Context.AUDIO_SERVICE);
+            if (set) am.setStreamVolume(AudioManager.STREAM_MUSIC, value, flags);
+            else am.adjustStreamVolume(AudioManager.STREAM_MUSIC, value, flags);
+        }
+        notifyAudioInfo();
+    }
+
+    private final class Listener implements IBinder.DeathRecipient {
+        final IBinder binder;
+        Listener(IBinder binder) { this.binder = binder; }
+        public void binderDied() { jbrListen(binder, false); }
+    }
+
+    private ArrayList<Listener> listeners() { synchronized (mLock) { return new ArrayList<Listener>(mListeners); } }
+
+    void jbrListen(IBinder binder, boolean on) {
+        synchronized (mLock) {
+            for (int i = mListeners.size() - 1; i >= 0; i--) {
+                Listener l = mListeners.get(i);
+                if (l.binder == binder) { l.binder.unlinkToDeath(l, 0); mListeners.remove(i); }
+            }
+            if (!on || mReleased || mListeners.size() >= MAX_LISTENERS) return;
+            Listener l = new Listener(binder);
+            try {
+                binder.linkToDeath(l, 0);
+                mListeners.add(l);
+            } catch (RemoteException e) {
+                // already dead
+            }
+        }
+    }
+
+    /** to the controller callbacks of this process and of other processes */
+    private void emit(final int event, final Bundle b) {
+        for (final ControllerCb c : cbs()) c.post(new Runnable() { public void run() { MediaController.deliver(c.cb, event, b); } });
+        ArrayList<Listener> remote = listeners();
+        if (remote.isEmpty()) return;
+        Bundle small = shrink(b);
+        for (Listener l : remote) {
+            Parcel data = Parcel.obtain();
+            try {
+                data.writeInterfaceToken(JBR_DESCRIPTOR);
+                data.writeInt(event);
+                data.writeBundle(small);
+                l.binder.transact(JBR_EVENT, data, null, IBinder.FLAG_ONEWAY);
+            } catch (RemoteException e) {
+                if (!l.binder.isBinderAlive()) jbrListen(l.binder, false);
+            } catch (RuntimeException e) {
+                android.util.Log.w("MediaSession", "event " + event + " not sent: " + e);
+            } finally {
+                data.recycle();
+            }
+        }
+    }
+
+    /** a binder transaction holds 1 MB: artwork at most 320 px, a long queue cut at the end */
+    private static Bundle shrink(Bundle b) {
+        Object v = b.get("v");
+        if (v instanceof MediaMetadata) {
+            MediaMetadata md = (MediaMetadata) v;
+            MediaMetadata.Builder builder = null;
+            String[] keys = { MediaMetadata.METADATA_KEY_ART, MediaMetadata.METADATA_KEY_ALBUM_ART,
+                    MediaMetadata.METADATA_KEY_DISPLAY_ICON };
+            for (String key : keys) {
+                android.graphics.Bitmap bm = md.getBitmap(key);
+                if (bm == null || (bm.getWidth() <= MAX_ART && bm.getHeight() <= MAX_ART)) continue;
+                float scale = (float) MAX_ART / Math.max(bm.getWidth(), bm.getHeight());
+                if (builder == null) builder = new MediaMetadata.Builder(md);
+                builder.putBitmap(key, android.graphics.Bitmap.createScaledBitmap(bm,
+                        Math.max(1, (int) (bm.getWidth() * scale)), Math.max(1, (int) (bm.getHeight() * scale)), true));
+            }
+            if (builder == null) return b;
+            Bundle out = new Bundle(b);
+            out.putParcelable("v", builder.build());
+            return out;
+        }
+        if (v instanceof ArrayList) {
+            ArrayList<?> all = (ArrayList<?>) v;
+            Parcel p = Parcel.obtain();
+            int n = 0;
+            while (n < all.size() && p.dataSize() < MAX_QUEUE_BYTES) p.writeValue(all.get(n++));
+            p.recycle();
+            if (n == all.size()) return b;
+            Bundle out = new Bundle(b);
+            ArrayList<QueueItem> cut = new ArrayList<QueueItem>();
+            for (int i = 0; i < n; i++) cut.add((QueueItem) all.get(i));
+            out.putParcelableArrayList("v", cut);
+            return out;
+        }
+        return b;
+    }
+
     // ---- state for MediaController ---------------------------------------------------------------------------------------
     PlaybackState playbackState() { synchronized (mLock) { return mPlaybackState; } }
     MediaMetadata metadata() { synchronized (mLock) { return mMetadata; } }
@@ -444,8 +708,9 @@ public final class MediaSession {
     private ArrayList<ControllerCb> cbs() { synchronized (mLock) { return new ArrayList<ControllerCb>(mControllerCbs); } }
 
     void notifyAudioInfo() {
-        final MediaController.PlaybackInfo info = playbackInfo();
-        for (final ControllerCb c : cbs()) c.post(new Runnable() { public void run() { c.cb.onAudioInfoChanged(info); } });
+        Bundle b = new Bundle();
+        b.putParcelable("v", playbackInfo());
+        emit(EV_AUDIO, b);
     }
 
     /** runs {@code r} with the session callback on its handler (transport controls, commands, media buttons) */

@@ -11,7 +11,7 @@ S = R + "/scripts/art/libc-compat"
 d = T + "/external/jbr-dlext"
 os.makedirs(d, exist_ok=True)
 subprocess.check_call([sys.executable, S + "/gen_stubs.py", S + "/src/ndk"])
-for f in glob.glob(S + "/src/*.c") + glob.glob(S + "/src/ndk/*.c"):
+for f in glob.glob(S + "/src/*.c") + [f for e in ("c", "cpp", "map") for f in glob.glob(S + "/src/ndk/*." + e)]:
     shutil.copyfile(f, d + "/" + os.path.basename(f))
 shim = ["dlext.c"] + sorted(os.path.basename(f) for f in glob.glob(S + "/src/libc_*.c") + glob.glob(S + "/src/libm_*.c")) + ["ndk_ashmem.c", "stub_libandroid.c", "stub_liblog.c"]
 mk = ["LOCAL_PATH := $(call my-dir)", "",
@@ -19,10 +19,13 @@ mk = ["LOCAL_PATH := $(call my-dir)", "",
       "LOCAL_SRC_FILES := " + " ".join(shim), "LOCAL_MODULE := libjbrdlext", "LOCAL_MODULE_TAGS := eng optional",
       "LOCAL_CFLAGS := -std=gnu99 -fno-builtin -Wno-unused-function -Wno-unused-value -Wno-pointer-sign",
       "LOCAL_SHARED_LIBRARIES := libdl libc libm", "include $(BUILD_SHARED_LIBRARY)", ""]
-for lib, files in [("libmediandk", ["ndk_mediandk.c"]), ("libvulkan", ["ndk_vulkan.c"]), ("libcamera2ndk", ["ndk_camera2ndk.c"]), ("libaaudio", ["ndk_aaudio.c"]),
-                   ("libnativewindow", ["ndk_nativewindow.c", "ndk_nativewindow_fwd.c"]), ("libamidi", ["ndk_amidi.c"]), ("libneuralnetworks", ["ndk_neuralnetworks.c"]),
+for lib, files in [("libmediandk", ["ndk_mediandk.c"]), ("libvulkan", ["ndk_vulkan.c"]), ("libcamera2ndk", ["ndk_camera2ndk.c"]), ("libnativewindow", ["ndk_nativewindow.c", "ndk_nativewindow_fwd.c"]), ("libamidi", ["ndk_amidi.c"]), ("libneuralnetworks", ["ndk_neuralnetworks.c"]),
                    ("libbinder_ndk", ["ndk_binder.c"])]:
     mk += ["include $(CLEAR_VARS)", "LOCAL_SRC_FILES := " + " ".join(files), "LOCAL_MODULE := " + lib, "LOCAL_MODULE_TAGS := eng optional",
            "LOCAL_CFLAGS := -std=gnu99 -fno-builtin -Wno-unused-function", "LOCAL_SHARED_LIBRARIES := libdl libc", "include $(BUILD_SHARED_LIBRARY)", ""]
+# jbr [AC213]: libaaudio is real (C++ on libmedia), ndk_aaudio.cpp
+mk += ["include $(CLEAR_VARS)", "LOCAL_SRC_FILES := ndk_aaudio.cpp", "LOCAL_MODULE := libaaudio", "LOCAL_MODULE_TAGS := eng optional",
+       "LOCAL_C_INCLUDES := frameworks/av/include", "LOCAL_LDFLAGS := -Wl,--version-script=$(LOCAL_PATH)/aaudio.map",
+       "LOCAL_SHARED_LIBRARIES := libmedia libbinder libutils libcutils liblog", "include $(BUILD_SHARED_LIBRARY)", ""]
 open(d + "/Android.mk", "w").write("\n".join(mk))
-print("a47: %d shim sources, 8 stub libraries -> %s" % (len(shim), d))
+print("a47: %d shim sources, 8 libraries -> %s" % (len(shim), d))

@@ -1,0 +1,583 @@
+From 673bcce626b92d961d5914c4cd23a83567d2b104 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 04:51:37 +0300
+Subject: [PATCH] jbr: setNextOutputFile, codec surfaces answer clearly (AC213)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Iaf150afef259979ceb250f622d0b9e6659c8fb49
+---
+ media/libmedia/mediarecorder.cpp              |   5 +
+ media/libmediaplayerservice/Android.mk        |   1 +
+ .../libmediaplayerservice/JbrFileSwitcher.cpp | 294 ++++++++++++++++++
+ media/libmediaplayerservice/JbrFileSwitcher.h |  71 +++++
+ .../StagefrightRecorder.cpp                   |  47 +++
+ .../StagefrightRecorder.h                     |   5 +
+ 6 files changed, 423 insertions(+)
+ create mode 100644 media/libmediaplayerservice/JbrFileSwitcher.cpp
+ create mode 100644 media/libmediaplayerservice/JbrFileSwitcher.h
+
+diff --git a/media/libmedia/mediarecorder.cpp b/media/libmedia/mediarecorder.cpp
+index 4f6f252..025f3e9 100644
+--- a/media/libmedia/mediarecorder.cpp
++++ b/media/libmedia/mediarecorder.cpp
+@@ -291,6 +291,11 @@ status_t MediaRecorder::setOutputFile(int fd, int64_t offset, int64_t length)
+         ALOGE("media recorder is not initialized yet");
+         return INVALID_OPERATION;
+     }
++    // jbr [AC213]: offset -1 is setNextOutputFile(), valid while prepared or recording; a failure leaves the recording alone
++    if (offset == -1) {
++        if (!(mCurrentState & (MEDIA_RECORDER_PREPARED | MEDIA_RECORDER_RECORDING)) || fd < 0) return INVALID_OPERATION;
++        return mMediaRecorder->setOutputFile(fd, offset, length);
++    }
+     if (mIsOutputFileSet) {
+         ALOGE("output file has already been set");
+         return INVALID_OPERATION;
+diff --git a/media/libmediaplayerservice/Android.mk b/media/libmediaplayerservice/Android.mk
+index 1937668..0863544 100644
+--- a/media/libmediaplayerservice/Android.mk
++++ b/media/libmediaplayerservice/Android.mk
+@@ -9,6 +9,7 @@ include $(CLEAR_VARS)
+ LOCAL_SRC_FILES:=               \
+     ActivityManager.cpp         \
+     Crypto.cpp                  \
++    JbrFileSwitcher.cpp         \
+     HDCP.cpp                    \
+     MediaPlayerFactory.cpp      \
+     MediaPlayerService.cpp      \
+diff --git a/media/libmediaplayerservice/JbrFileSwitcher.cpp b/media/libmediaplayerservice/JbrFileSwitcher.cpp
+new file mode 100644
+index 0000000..7cf4561
+--- /dev/null
++++ b/media/libmediaplayerservice/JbrFileSwitcher.cpp
+@@ -0,0 +1,294 @@
++// jbr [AC213]
++#define LOG_TAG "JbrFileSwitcher"
++
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include <media/mediarecorder.h>
++#include <media/stagefright/MediaBuffer.h>
++#include <media/stagefright/MediaDefs.h>
++#include <media/stagefright/MediaErrors.h>
++#include <media/stagefright/MetaData.h>
++#include <media/stagefright/MPEG4Writer.h>
++#include <utils/Log.h>
++
++#include "JbrFileSwitcher.h"
++
++namespace android {
++
++// Android 10's info codes
++static const int kInfoMaxFileSizeApproaching = 802;
++static const int kInfoNextOutputFileStarted = 803;
++
++struct JbrFileSwitcher::Proxy : public MediaSource {
++    Proxy(JbrFileSwitcher* owner, size_t index) : mOwner(owner), mIndex(index) {}
++    // the encoder was started by the first writer and keeps running across files
++    virtual status_t start(MetaData* params) {
++        if (mOwner->mSwitching) return OK;
++        status_t err = mOwner->mFeeds[mIndex].real->start(params);
++        if (err == OK) mOwner->mFeeds[mIndex].stopped = false;
++        return err;
++    }
++    virtual status_t stop() { return mOwner->stopSource(mIndex); }
++    virtual sp<MetaData> getFormat() { return mOwner->mFeeds[mIndex].real->getFormat(); }
++    virtual status_t read(MediaBuffer** buffer, const ReadOptions* options) { return mOwner->read(mIndex, buffer, options); }
++
++private:
++    JbrFileSwitcher* mOwner;    // outlives its writers
++    size_t mIndex;
++};
++
++JbrFileSwitcher::JbrFileSwitcher(const sp<IMediaRecorderClient>& listener, int64_t maxFileSizeBytes, int64_t maxDurationUs,
++        int32_t interleaveUs, int32_t latitudex10000, int32_t longitudex10000)
++    : mNumFeeds(0), mBytes(0), mCutUs(-1), mNextFd(-1), mPaused(false), mSwitching(false), mStopping(false),
++      mApproachingSent(false), mThreadStarted(false), mDurationUs(maxDurationUs), mInterleaveUs(interleaveUs),
++      mLatitude(latitudex10000), mLongitude(longitudex10000) {
++    mMaxFileSizeLimitBytes = maxFileSizeBytes;
++    setListener(listener);
++}
++
++JbrFileSwitcher::~JbrFileSwitcher() {
++    stop();
++}
++
++sp<MediaSource> JbrFileSwitcher::wrap(const sp<MediaSource>& source, bool video) {
++    if (mNumFeeds >= 2) return source;
++    Feed& f = mFeeds[mNumFeeds];
++    f.real = source;
++    f.video = video;
++    f.cut = f.replayConfig = false;
++    f.stopped = true;           // until it is started: an unstarted encoder is never stopped
++    f.config = NULL;
++    f.configSize = 0;
++    f.held = NULL;
++    return new Proxy(this, mNumFeeds++);
++}
++
++bool JbrFileSwitcher::allCut() const {
++    for (size_t i = 0; i < mNumFeeds; i++) {
++        if (!mFeeds[i].cut) return false;
++    }
++    return mNumFeeds > 0;
++}
++
++status_t JbrFileSwitcher::read(size_t index, MediaBuffer** buffer, const MediaSource::ReadOptions* options) {
++    Feed& f = mFeeds[index];
++    {
++        Mutex::Autolock l(mLock);
++        if (f.cut) return ERROR_END_OF_STREAM;
++        if (f.replayConfig) {
++            f.replayConfig = false;
++            MediaBuffer* config = new MediaBuffer(f.configSize);
++            memcpy(config->data(), f.config, f.configSize);
++            config->meta_data()->setInt32(kKeyIsCodecConfig, 1);
++            *buffer = config;
++            return OK;
++        }
++        if (f.held != NULL) {
++            *buffer = f.held;
++            f.held = NULL;
++            mBytes += (*buffer)->range_length();
++            return OK;
++        }
++    }
++
++    status_t err = f.real->read(buffer, options);
++    if (err != OK) return err;
++    MediaBuffer* b = *buffer;
++    const size_t size = b->range_length();
++    if (size == 0) return OK;
++
++    bool approaching = false;
++    {
++        Mutex::Autolock l(mLock);
++        int32_t isConfig = 0;
++        if (b->meta_data()->findInt32(kKeyIsCodecConfig, &isConfig) && isConfig) {
++            free(f.config);
++            f.config = malloc(size);
++            f.configSize = f.config != NULL ? size : 0;
++            if (f.config != NULL) memcpy(f.config, (const uint8_t*) b->data() + b->range_offset(), size);
++            return OK;
++        }
++        int64_t timeUs = 0;
++        int32_t isSync = 0;
++        b->meta_data()->findInt64(kKeyTime, &timeUs);
++        b->meta_data()->findInt32(kKeyIsSyncFrame, &isSync);
++        if (!mPaused && mNextFd >= 0) {
++            const bool hasVideo = mFeeds[0].video;
++            const bool full = mBytes >= mMaxFileSizeLimitBytes / 100 * 95;
++            // video decides where the file ends; audio follows to the same time
++            const bool cut = f.video ? full && isSync : hasVideo ? mCutUs >= 0 && timeUs >= mCutUs : full;
++            if (cut) {
++                MediaBuffer* next = new MediaBuffer(size);
++                memcpy(next->data(), (const uint8_t*) b->data() + b->range_offset(), size);
++                next->meta_data()->setInt64(kKeyTime, timeUs);
++                next->meta_data()->setInt32(kKeyIsSyncFrame, isSync);
++                int64_t other;
++                if (b->meta_data()->findInt64(kKeyDecodingTime, &other)) next->meta_data()->setInt64(kKeyDecodingTime, other);
++                if (b->meta_data()->findInt64(kKeyDriftTime, &other)) next->meta_data()->setInt64(kKeyDriftTime, other);
++                b->release();
++                *buffer = NULL;
++                f.held = next;
++                f.cut = true;
++                if (f.video) mCutUs = timeUs;
++                if (allCut()) mCondition.signal();
++                return ERROR_END_OF_STREAM;
++            }
++        }
++        if (!mPaused) mBytes += size;       // a paused writer drops the sample
++        if (!mApproachingSent && mBytes >= mMaxFileSizeLimitBytes / 10 * 9) {
++            approaching = mApproachingSent = true;
++        }
++    }
++    if (approaching) notify(MEDIA_RECORDER_EVENT_INFO, kInfoMaxFileSizeApproaching, 0);
++    return OK;
++}
++
++status_t JbrFileSwitcher::stopSource(size_t index) {
++    if (mSwitching) return OK;
++    Feed& f = mFeeds[index];
++    if (f.stopped) return OK;
++    f.stopped = true;
++    return f.real->stop();
++}
++
++status_t JbrFileSwitcher::setNextFd(int fd) {
++    Mutex::Autolock il(mInnerLock);
++    if (mInner == NULL || mInner->reachedEOS()) return UNKNOWN_ERROR;   // too late, the limit has ended the file
++    Mutex::Autolock l(mLock);
++    if (mStopping || mNextFd >= 0) return UNKNOWN_ERROR;
++    mNextFd = dup(fd);
++    if (mNextFd < 0) return UNKNOWN_ERROR;
++    mInner->setMaxFileSize(0);      // the switch replaces the writer's own stop at the limit
++    return OK;
++}
++
++bool JbrFileSwitcher::reachedEOS() {
++    Mutex::Autolock il(mInnerLock);
++    return mInner != NULL && mInner->reachedEOS();
++}
++
++status_t JbrFileSwitcher::start(MetaData* params) {
++    Mutex::Autolock il(mInnerLock);
++    if (mInner == NULL) return NO_INIT;
++    if (params != NULL) mParams = params;
++    status_t err = mInner->start(params);
++    if (err != OK) return err;
++    {
++        Mutex::Autolock l(mLock);
++        mPaused = false;
++    }
++    if (!mThreadStarted) {
++        if (pthread_create(&mThread, NULL, threadWrapper, this) != 0) return NO_MEMORY;
++        mThreadStarted = true;
++    }
++    return OK;
++}
++
++status_t JbrFileSwitcher::pause() {
++    Mutex::Autolock il(mInnerLock);
++    {
++        Mutex::Autolock l(mLock);
++        mPaused = true;
++    }
++    return mInner != NULL ? mInner->pause() : NO_INIT;
++}
++
++status_t JbrFileSwitcher::stop() {
++    {
++        Mutex::Autolock l(mLock);
++        mStopping = true;
++        mCondition.signal();
++    }
++    if (mThreadStarted) {
++        pthread_join(mThread, NULL);
++        mThreadStarted = false;
++    }
++    Mutex::Autolock il(mInnerLock);
++    status_t err = OK;
++    if (mInner != NULL) {
++        err = mInner->stop();
++        mInner.clear();
++    }
++    for (size_t i = 0; i < mNumFeeds; i++) {
++        stopSource(i);              // a next writer that failed to start never stopped its sources
++        if (mFeeds[i].held != NULL) mFeeds[i].held->release();
++        mFeeds[i].held = NULL;
++        free(mFeeds[i].config);
++        mFeeds[i].config = NULL;
++    }
++    mNumFeeds = 0;
++    if (mNextFd >= 0) close(mNextFd);
++    mNextFd = -1;
++    return err;
++}
++
++status_t JbrFileSwitcher::dump(int fd, const Vector<String16>& args) {
++    Mutex::Autolock il(mInnerLock);
++    return mInner != NULL ? mInner->dump(fd, args) : OK;
++}
++
++void* JbrFileSwitcher::threadWrapper(void* self) {
++    static_cast<JbrFileSwitcher*>(self)->threadFunc();
++    return NULL;
++}
++
++void JbrFileSwitcher::threadFunc() {
++    while (true) {
++        int fd;
++        {
++            Mutex::Autolock l(mLock);
++            while (!mStopping && !allCut()) mCondition.wait(mLock);
++            if (mStopping) return;
++            fd = mNextFd;
++            mNextFd = -1;
++        }
++        switchFile(fd);
++    }
++}
++
++void JbrFileSwitcher::switchFile(int fd) {
++    status_t err;
++    {
++        Mutex::Autolock il(mInnerLock);
++        mSwitching = true;
++        err = mInner->stop();       // writes the index of the finished file
++        ALOGI("file finished: %d", err);
++        mInner.clear();
++
++        sp<MPEG4Writer> writer = new MPEG4Writer(fd);
++        close(fd);                  // the writer has its own
++        if (mInterleaveUs > 0) writer->setInterleaveDuration(mInterleaveUs);
++        if (mLongitude > -3600000 && mLatitude > -3600000) writer->setGeoData(mLatitude, mLongitude);
++        sp<MediaWriter> next = writer;
++        if (mDurationUs != 0) next->setMaxFileDuration(mDurationUs);
++        next->setMaxFileSize(mMaxFileSizeLimitBytes);
++        next->setListener(mListener);
++        bool paused;
++        {
++            Mutex::Autolock l(mLock);
++            for (size_t i = 0; i < mNumFeeds; i++) {
++                mFeeds[i].cut = false;
++                mFeeds[i].replayConfig = mFeeds[i].configSize > 0;
++            }
++            mBytes = 0;
++            mCutUs = -1;
++            mApproachingSent = false;
++            paused = mPaused;
++        }
++        for (size_t i = 0; i < mNumFeeds; i++) next->addSource(new Proxy(this, i));
++        err = next->start(mParams.get());
++        if (err == OK && paused) next->pause();
++        mInner = next;
++        mSwitching = false;
++    }
++    if (err == OK) {
++        notify(MEDIA_RECORDER_EVENT_INFO, kInfoNextOutputFileStarted, 0);
++    } else {
++        ALOGE("next file failed: %d", err);
++        notify(MEDIA_RECORDER_EVENT_ERROR, MEDIA_RECORDER_ERROR_UNKNOWN, err);
++    }
++}
++
++}  // namespace android
+diff --git a/media/libmediaplayerservice/JbrFileSwitcher.h b/media/libmediaplayerservice/JbrFileSwitcher.h
+new file mode 100644
+index 0000000..f26f459
+--- /dev/null
++++ b/media/libmediaplayerservice/JbrFileSwitcher.h
+@@ -0,0 +1,71 @@
++// jbr [AC213]: MediaRecorder.setNextOutputFile (API 26) on the 4.2 MPEG4Writer, which cannot change its file. The encoders are
++// wrapped: at the first video sync frame near the size limit the wrappers report end of stream, the writer finishes its file, and a
++// new writer takes over the running encoders.
++#ifndef JBR_FILE_SWITCHER_H_
++#define JBR_FILE_SWITCHER_H_
++
++#include <pthread.h>
++
++#include <media/stagefright/MediaSource.h>
++#include <media/stagefright/MediaWriter.h>
++#include <utils/threads.h>
++
++namespace android {
++
++class MediaBuffer;
++class MetaData;
++
++struct JbrFileSwitcher : public MediaWriter {
++    JbrFileSwitcher(const sp<IMediaRecorderClient>& listener, int64_t maxFileSizeBytes, int64_t maxDurationUs,
++            int32_t interleaveUs, int32_t latitudex10000, int32_t longitudex10000);
++
++    // video first, then audio: the sources of the first writer
++    sp<MediaSource> wrap(const sp<MediaSource>& source, bool video);
++    void setWriter(const sp<MediaWriter>& writer) { mInner = writer; }
++    status_t setNextFd(int fd);
++
++    virtual status_t addSource(const sp<MediaSource>&) { return INVALID_OPERATION; }
++    virtual bool reachedEOS();
++    virtual status_t start(MetaData* params = NULL);
++    virtual status_t stop();
++    virtual status_t pause();
++    virtual status_t dump(int fd, const Vector<String16>& args);
++
++protected:
++    virtual ~JbrFileSwitcher();
++
++private:
++    struct Proxy;
++    struct Feed {
++        sp<MediaSource> real;
++        bool video, cut, replayConfig, stopped;
++        void* config;
++        size_t configSize;
++        MediaBuffer* held;      // first buffer of the next file
++    };
++
++    status_t read(size_t index, MediaBuffer** buffer, const MediaSource::ReadOptions* options);
++    status_t stopSource(size_t index);
++    bool allCut() const;
++    static void* threadWrapper(void* self);
++    void threadFunc();
++    void switchFile(int fd);
++
++    Mutex mInnerLock;           // mInner; taken before mLock
++    sp<MediaWriter> mInner;
++    sp<MetaData> mParams;
++    Mutex mLock;                // everything below
++    Condition mCondition;
++    Feed mFeeds[2];
++    size_t mNumFeeds;
++    int64_t mBytes, mCutUs;
++    int mNextFd;
++    bool mPaused, mSwitching, mStopping, mApproachingSent, mThreadStarted;
++    pthread_t mThread;
++    int64_t mDurationUs;
++    int32_t mInterleaveUs, mLatitude, mLongitude;
++};
++
++}  // namespace android
++
++#endif
+diff --git a/media/libmediaplayerservice/StagefrightRecorder.cpp b/media/libmediaplayerservice/StagefrightRecorder.cpp
+index 0162de5..7ea031f 100644
+--- a/media/libmediaplayerservice/StagefrightRecorder.cpp
++++ b/media/libmediaplayerservice/StagefrightRecorder.cpp
+@@ -19,6 +19,7 @@
+ #include <utils/Log.h>
+ 
+ #include "StagefrightRecorder.h"
++#include "JbrFileSwitcher.h"
+ 
+ #include <binder/IPCThreadState.h>
+ #include <binder/IServiceManager.h>
+@@ -239,6 +240,7 @@ private:
+ 
+ StagefrightRecorder::StagefrightRecorder()
+     : mWriter(NULL),
++      mJbrNextFd(-1),
+       mOutputFd(-1),
+       mAudioSource(AUDIO_SOURCE_CNT),
+       mVideoSource(VIDEO_SOURCE_LIST_END),
+@@ -414,8 +416,23 @@ status_t StagefrightRecorder::setOutputFile(const char *path) {
+     return -EPERM;
+ }
+ 
++// jbr [AC213]: MediaRecorder.setNextOutputFile()
++status_t StagefrightRecorder::jbrSetNextOutputFile(int fd) {
++    if (fd < 0) return -EBADF;
++    if (!mJbrFileSwitch || mMaxFileSizeBytes <= 0 || (mOutputFormat != OUTPUT_FORMAT_DEFAULT
++            && mOutputFormat != OUTPUT_FORMAT_THREE_GPP && mOutputFormat != OUTPUT_FORMAT_MPEG_4)) {
++        return ERROR_UNSUPPORTED;
++    }
++    if (mJbrSwitcher != NULL) return mJbrSwitcher->setNextFd(fd);
++    if (mWriter != NULL || mJbrNextFd >= 0) return UNKNOWN_ERROR;
++    mJbrNextFd = dup(fd);
++    return mJbrNextFd >= 0 ? OK : UNKNOWN_ERROR;
++}
++
+ status_t StagefrightRecorder::setOutputFile(int fd, int64_t offset, int64_t length) {
+     ALOGV("setOutputFile: %d, %lld, %lld", fd, offset, length);
++    if (offset == -1 && length == 0) return jbrSetNextOutputFile(fd);    // jbr [AC213]
++
+     // These don't make any sense, do they?
+     if (offset != 0 || length != 0) {  // jbr [AC211]: were CHECKs
+         return BAD_VALUE;
+@@ -753,6 +770,10 @@ status_t StagefrightRecorder::setParamGeoDataLatitude(
+ status_t StagefrightRecorder::setParameter(
+         const String8 &key, const String8 &value) {
+     ALOGV("setParameter: key (%s) => value (%s)", key.string(), value.string());
++    if (key == "jbr-file-switch") {     // jbr [AC213]
++        mJbrFileSwitch = value == "1";
++        return OK;
++    }
+     if (key == "jbr-pause" || key == "jbr-resume") {   // jbr [compat API 24]
+         return jbrSetPaused(key == "jbr-pause");
+     }
+@@ -1683,6 +1704,7 @@ status_t StagefrightRecorder::setupAudioEncoder(const sp<MediaWriter>& writer) {
+         return UNKNOWN_ERROR;
+     }
+ 
++    if (mJbrSwitcher != NULL) audioEncoder = mJbrSwitcher->wrap(audioEncoder, false);   // jbr [AC213]
+     writer->addSource(audioEncoder);
+     return OK;
+ }
+@@ -1697,6 +1719,12 @@ status_t StagefrightRecorder::setupMPEG4Recording(
+     *totalBitRate = 0;
+     status_t err = OK;
+     sp<MediaWriter> writer = new MPEG4Writer(outputFd);
++    // jbr [AC213]
++    mJbrSwitcher.clear();
++    if (mJbrFileSwitch && mMaxFileSizeBytes > 0) {
++        mJbrSwitcher = new JbrFileSwitcher(mListener, mMaxFileSizeBytes, mMaxFileDurationUs, mInterleaveDurationUs,
++                mLatitudex10000, mLongitudex10000);
++    }
+ 
+     if (mVideoSource < VIDEO_SOURCE_LIST_END) {
+ 
+@@ -1712,6 +1740,7 @@ status_t StagefrightRecorder::setupMPEG4Recording(
+             return err;
+         }
+ 
++        if (mJbrSwitcher != NULL) encoder = mJbrSwitcher->wrap(encoder, true);
+         writer->addSource(encoder);
+         *totalBitRate += videoBitRate;
+     }
+@@ -1781,10 +1810,21 @@ status_t StagefrightRecorder::startMPEG4Recording() {
+     sp<MetaData> meta = new MetaData;
+     setupMPEG4MetaData(startTimeUs, totalBitRate, &meta);
+ 
++    // jbr [AC213]
++    if (mJbrSwitcher != NULL) {
++        mJbrSwitcher->setWriter(mWriter);
++        mWriter = mJbrSwitcher;
++    }
++
+     err = mWriter->start(meta.get());
+     if (err != OK) {
+         return err;
+     }
++    if (mJbrSwitcher != NULL && mJbrNextFd >= 0) {
++        mJbrSwitcher->setNextFd(mJbrNextFd);
++        ::close(mJbrNextFd);
++        mJbrNextFd = -1;
++    }
+ 
+     return OK;
+ }
+@@ -1869,6 +1909,11 @@ status_t StagefrightRecorder::stop() {
+         err = mWriter->stop();
+         mWriter.clear();
+     }
++    mJbrSwitcher.clear();   // jbr [AC213]
++    if (mJbrNextFd >= 0) {
++        ::close(mJbrNextFd);
++        mJbrNextFd = -1;
++    }
+ 
+     if (mSurfaceMediaSource != NULL) {   // jbr [AC199]: unblock a producer of a never-started source
+         mSurfaceMediaSource->getBufferQueue()->consumerDisconnect();
+@@ -1913,6 +1958,8 @@ status_t StagefrightRecorder::reset() {
+     mAudioSource = AUDIO_SOURCE_CNT;
+     mVideoSource = VIDEO_SOURCE_LIST_END;
+ 
++    mJbrFileSwitch = false;     // jbr [AC213]
++
+     // Default parameters
+     mOutputFormat  = OUTPUT_FORMAT_THREE_GPP;
+     mAudioEncoder  = AUDIO_ENCODER_AMR_NB;
+diff --git a/media/libmediaplayerservice/StagefrightRecorder.h b/media/libmediaplayerservice/StagefrightRecorder.h
+index fb26866..498bed1 100644
+--- a/media/libmediaplayerservice/StagefrightRecorder.h
++++ b/media/libmediaplayerservice/StagefrightRecorder.h
+@@ -28,6 +28,7 @@ namespace android {
+ 
+ class Camera;
+ class ICameraRecordingProxy;
++struct JbrFileSwitcher;
+ class CameraSource;
+ class CameraSourceTimeLapse;
+ struct MediaSource;
+@@ -73,6 +74,9 @@ private:
+     sp<Surface> mPreviewSurface;
+     sp<IMediaRecorderClient> mListener;
+     sp<MediaWriter> mWriter;
++    sp<JbrFileSwitcher> mJbrSwitcher;   // jbr [AC213]: MPEG-4 with a size limit, apps targeting API 26
++    bool mJbrFileSwitch;
++    int mJbrNextFd;                     // set between prepare() and start()
+     int mOutputFd;
+     sp<AudioSource> mAudioSourceNode;
+ 
+@@ -155,6 +159,7 @@ private:
+     // Encoding parameter handling utilities
+     status_t setParameter(const String8 &key, const String8 &value);
+     status_t jbrSetPaused(bool paused);   // jbr [compat API 24]
++    status_t jbrSetNextOutputFile(int fd);  // jbr [AC213]
+     status_t setParamAudioEncodingBitRate(int32_t bitRate);
+     status_t setParamAudioNumberOfChannels(int32_t channles);
+     status_t setParamAudioSamplingRate(int32_t sampleRate);
+-- 
+2.56.1
+

@@ -1,0 +1,71 @@
+From 13a5fc77f8923e62eee5cad2b54d37503956f381 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 03:54:24 +0300
+Subject: [PATCH] jbr: scene transitions, animated state lists, listener
+ snooze, SD card id (AC209); App Links, animated WebP, chat notifications,
+ companion pairing (AC210)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I1c7774ab64b258f905e7a93c9af71a73ebadf7c9
+---
+ Volume.cpp | 30 ++++++++++++++++++++++++++++++
+ 1 file changed, 30 insertions(+)
+
+diff --git a/Volume.cpp b/Volume.cpp
+index 32922b0..7742927 100644
+--- a/Volume.cpp
++++ b/Volume.cpp
+@@ -289,6 +289,34 @@ bool Volume::isMountpointMounted(const char *path) {
+     return false;
+ }
+ 
++/*
++ * jbr [AC209]: StorageVolume.getUuid(). The FAT/exFAT volume id goes to vold.uuid.<mount point name>; devicePath
++ * NULL clears it. Apps cannot read the block device, vold can.
++ */
++static void jbrPublishVolumeId(const char *mountpoint, const char *devicePath) {
++    const char *name = strrchr(mountpoint, '/');
++    char key[PROPERTY_KEY_MAX];
++    char value[10] = "";
++    unsigned char boot[512];
++    int fd;
++
++    snprintf(key, sizeof(key), "vold.uuid.%s", name ? name + 1 : mountpoint);
++    if (devicePath && (fd = open(devicePath, O_RDONLY)) >= 0) {
++        if (read(fd, boot, sizeof(boot)) == (ssize_t) sizeof(boot)) {
++            int at = -1;
++            if (!memcmp(boot + 3, "EXFAT   ", 8)) at = 0x64;
++            else if (!memcmp(boot + 0x52, "FAT32", 5)) at = 0x43;
++            else if (!memcmp(boot + 0x36, "FAT", 3)) at = 0x27;
++            if (at >= 0) {
++                snprintf(value, sizeof(value), "%02X%02X-%02X%02X",
++                        boot[at + 3], boot[at + 2], boot[at + 1], boot[at]);
++            }
++        }
++        close(fd);
++    }
++    property_set(key, value);
++}
++
+ int Volume::mountVol() {
+     dev_t deviceNodes[4];
+     int n, i, rc = 0;
+@@ -457,6 +485,7 @@ int Volume::mountVol() {
+             setState(Volume::State_Idle);
+             return -1;
+         }
++        jbrPublishVolumeId(getMountpoint(), devicePath);   // jbr [AC209]
+         setState(Volume::State_Mounted);
+         mCurrentlyMountedKdev = deviceNodes[i];
+         return 0;
+@@ -651,6 +680,7 @@ int Volume::unmountVol(bool force, bool revert) {
+         SLOGI("Encrypted volume %s reverted successfully", getMountpoint());
+     }
+ 
++    jbrPublishVolumeId(getMountpoint(), NULL);   // jbr [AC209]
+     setState(Volume::State_Idle);
+     mCurrentlyMountedKdev = -1;
+     return 0;
+-- 
+2.56.1
+

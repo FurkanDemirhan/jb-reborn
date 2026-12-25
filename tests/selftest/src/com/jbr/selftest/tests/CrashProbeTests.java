@@ -339,7 +339,7 @@ public class CrashProbeTests {
     }
 
     private static android.content.Context systemContext() throws Exception {
-        if (android.os.Looper.myLooper() == null) android.os.Looper.prepare();
+        if (android.os.Looper.getMainLooper() == null) android.os.Looper.prepareMainLooper();   // one thread runs all tests
         Class<?> at = Class.forName("android.app.ActivityThread");
         return (android.content.Context) at.getMethod("getSystemContext").invoke(at.getMethod("systemMain").invoke(null));
     }

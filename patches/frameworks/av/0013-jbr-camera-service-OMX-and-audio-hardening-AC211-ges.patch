@@ -1,0 +1,963 @@
+From c1ea460d0f51447739a0e36d876f747b15403509 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 04:34:05 +0300
+Subject: [PATCH] jbr: camera service, OMX and audio hardening (AC211); gesture
+ navigation, Quick Settings editing, old downloads (AC212)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I953190a2e746618b7afa66ed1e9dd90c3159a150
+---
+ camera/ICameraClient.cpp                      |  5 ++
+ include/media/stagefright/CameraSource.h      |  2 +-
+ media/libmedia/IMediaPlayer.cpp               |  3 +-
+ media/libmedia/IOMX.cpp                       |  6 +-
+ .../MediaPlayerService.cpp                    | 14 +++-
+ .../StagefrightRecorder.cpp                   | 20 ++++--
+ media/libstagefright/CameraSource.cpp         | 51 ++++++++++----
+ .../codecs/on2/h264dec/source/h264bsd_util.c  |  7 +-
+ .../matroska/MatroskaExtractor.cpp            |  1 +
+ media/libstagefright/mp4/TrackFragment.cpp    | 10 +--
+ media/libstagefright/omx/OMX.cpp              | 69 ++++++++++++++-----
+ media/libstagefright/omx/OMXNodeInstance.cpp  | 20 ++++++
+ services/audioflinger/AudioFlinger.cpp        | 39 +++++++----
+ services/audioflinger/AudioFlinger.h          |  3 +
+ .../camera/libcameraservice/Camera2Client.cpp |  2 +
+ .../camera/libcameraservice/CameraClient.cpp  | 25 ++++++-
+ .../CameraHardwareInterface.h                 | 33 ++++++++-
+ .../camera/libcameraservice/CameraService.cpp |  3 +
+ 18 files changed, 244 insertions(+), 69 deletions(-)
+
+diff --git a/camera/ICameraClient.cpp b/camera/ICameraClient.cpp
+index 205c8ba..88d3681 100644
+--- a/camera/ICameraClient.cpp
++++ b/camera/ICameraClient.cpp
+@@ -105,6 +105,11 @@ status_t BnCameraClient::onTransact(
+             if (data.dataAvail() > 0) {
+                 metadata = new camera_frame_metadata_t;
+                 metadata->number_of_faces = data.readInt32();
++                // jbr [AC211]: the count must fit what was sent
++                if (metadata->number_of_faces < 0 || (size_t)metadata->number_of_faces >
++                        data.dataAvail() / sizeof(camera_face_t)) {
++                    metadata->number_of_faces = 0;
++                }
+                 metadata->faces = (camera_face_t *) data.readInplace(
+                         sizeof(camera_face_t) * metadata->number_of_faces);
+             }
+diff --git a/include/media/stagefright/CameraSource.h b/include/media/stagefright/CameraSource.h
+index 6d6b8a9..ac21297 100644
+--- a/include/media/stagefright/CameraSource.h
++++ b/include/media/stagefright/CameraSource.h
+@@ -163,7 +163,7 @@ protected:
+                  const sp<Surface>& surface,
+                  bool storeMetaDataInVideoBuffers);
+ 
+-    virtual void startCameraRecording();
++    virtual status_t startCameraRecording();  // jbr [AC211]: was void (same vtable slot)
+     virtual void releaseRecordingFrame(const sp<IMemory>& frame);
+ 
+     // Returns true if need to skip the current frame.
+diff --git a/media/libmedia/IMediaPlayer.cpp b/media/libmedia/IMediaPlayer.cpp
+index 4e58304..45e56e5 100644
+--- a/media/libmedia/IMediaPlayer.cpp
++++ b/media/libmedia/IMediaPlayer.cpp
+@@ -380,7 +380,8 @@ status_t BnMediaPlayer::onTransact(
+             CHECK_INTERFACE(IMediaPlayer, data, reply);
+             sp<IStreamSource> source =
+                 interface_cast<IStreamSource>(data.readStrongBinder());
+-            reply->writeInt32(setDataSource(source));
++            // jbr [AC211]: the player calls into it
++            reply->writeInt32(source == 0 ? (status_t)BAD_VALUE : setDataSource(source));
+             return NO_ERROR;
+         }
+         case SET_VIDEO_SURFACETEXTURE: {
+diff --git a/media/libmedia/IOMX.cpp b/media/libmedia/IOMX.cpp
+index 655fc78..3481d37 100644
+--- a/media/libmedia/IOMX.cpp
++++ b/media/libmedia/IOMX.cpp
+@@ -616,10 +616,12 @@ status_t BnOMX::onTransact(
+             node_id node = (void*)data.readIntPtr();
+             OMX_U32 port_index = data.readInt32();
+             sp<GraphicBuffer> graphicBuffer = new GraphicBuffer();
+-            data.read(*graphicBuffer);
++            // jbr [AC211]: without a handle the component got a NULL buffer
++            status_t readErr = data.read(*graphicBuffer);
+ 
+             buffer_id buffer;
+-            status_t err = useGraphicBuffer(
++            status_t err = readErr != OK || graphicBuffer->handle == NULL
++                    ? (status_t)BAD_VALUE : useGraphicBuffer(
+                     node, port_index, graphicBuffer, &buffer);
+             reply->writeInt32(err);
+ 
+diff --git a/media/libmediaplayerservice/MediaPlayerService.cpp b/media/libmediaplayerservice/MediaPlayerService.cpp
+index 49af28c..6344868 100644
+--- a/media/libmediaplayerservice/MediaPlayerService.cpp
++++ b/media/libmediaplayerservice/MediaPlayerService.cpp
+@@ -908,8 +908,20 @@ status_t MediaPlayerService::Client::getDuration(int *msec)
+ 
+ status_t MediaPlayerService::Client::setNextPlayer(const sp<IMediaPlayer>& player) {
+     ALOGV("setNextPlayer");
++    // jbr [AC211]: the binder is the app's word; only our own players can be cast to Client
++    sp<Client> c;
++    if (player != 0) {
++        Mutex::Autolock serviceLock(mService->mLock);
++        for (size_t i = 0; i < mService->mClients.size(); i++) {
++            // promote only the match: dropping a last reference under this lock would deadlock
++            if (static_cast<IMediaPlayer*>(mService->mClients[i].unsafe_get()) == player.get()) {
++                c = mService->mClients[i].promote();
++                break;
++            }
++        }
++        if (c == 0) return BAD_VALUE;
++    }
+     Mutex::Autolock l(mLock);
+-    sp<Client> c = static_cast<Client*>(player.get());
+     mNextClient = c;
+ 
+     if (c != NULL) {
+diff --git a/media/libmediaplayerservice/StagefrightRecorder.cpp b/media/libmediaplayerservice/StagefrightRecorder.cpp
+index 5a0fbf3..0162de5 100644
+--- a/media/libmediaplayerservice/StagefrightRecorder.cpp
++++ b/media/libmediaplayerservice/StagefrightRecorder.cpp
+@@ -417,8 +417,9 @@ status_t StagefrightRecorder::setOutputFile(const char *path) {
+ status_t StagefrightRecorder::setOutputFile(int fd, int64_t offset, int64_t length) {
+     ALOGV("setOutputFile: %d, %lld, %lld", fd, offset, length);
+     // These don't make any sense, do they?
+-    CHECK_EQ(offset, 0ll);
+-    CHECK_EQ(length, 0ll);
++    if (offset != 0 || length != 0) {  // jbr [AC211]: were CHECKs
++        return BAD_VALUE;
++    }
+ 
+     if (fd < 0) {
+         ALOGE("Invalid file descriptor: %d", fd);
+@@ -923,7 +924,9 @@ status_t StagefrightRecorder::prepare() {
+ }
+ 
+ status_t StagefrightRecorder::start() {
+-    CHECK_GE(mOutputFd, 0);
++    if (mOutputFd < 0) {  // jbr [AC211]: start() without an output file was a CHECK
++        return INVALID_OPERATION;
++    }
+ 
+     if (mWriter != NULL) {
+         ALOGE("File writer is not avaialble");
+@@ -1050,10 +1053,13 @@ status_t StagefrightRecorder::startAACRecording() {
+     // Add support for OUTPUT_FORMAT_AAC_ADIF
+     CHECK_EQ(mOutputFormat, OUTPUT_FORMAT_AAC_ADTS);
+ 
+-    CHECK(mAudioEncoder == AUDIO_ENCODER_AAC ||
+-          mAudioEncoder == AUDIO_ENCODER_HE_AAC ||
+-          mAudioEncoder == AUDIO_ENCODER_AAC_ELD);
+-    CHECK(mAudioSource != AUDIO_SOURCE_CNT);
++    // jbr [AC211]: were CHECKs; the app picks format, encoder and source
++    if ((mAudioEncoder != AUDIO_ENCODER_AAC &&
++          mAudioEncoder != AUDIO_ENCODER_HE_AAC &&
++          mAudioEncoder != AUDIO_ENCODER_AAC_ELD) ||
++          mAudioSource == AUDIO_SOURCE_CNT) {
++        return BAD_VALUE;
++    }
+ 
+     mWriter = new AACWriter(mOutputFd);
+     status_t status = startRawAudioRecording();
+diff --git a/media/libstagefright/CameraSource.cpp b/media/libstagefright/CameraSource.cpp
+index 6b9acfc..e0d31cc 100755
+--- a/media/libstagefright/CameraSource.cpp
++++ b/media/libstagefright/CameraSource.cpp
+@@ -87,6 +87,9 @@ void CameraSourceListener::postDataTimestamp(
+ }
+ 
+ static int32_t getColorFormat(const char* colorFormat) {
++    // jbr [AC211]: the parameters can come from the app's own ICamera
++    if (colorFormat == NULL) return -1;
++
+     if (!strcmp(colorFormat, CameraParameters::PIXEL_FORMAT_YUV420P)) {
+        return OMX_COLOR_FormatYUV420Planar;
+     }
+@@ -129,7 +132,7 @@ static int32_t getColorFormat(const char* colorFormat) {
+     ALOGE("Uknown color format (%s), please add it to "
+          "CameraSource::getColorFormat", colorFormat);
+ 
+-    CHECK(!"Unknown color format");
++    return -1;  // jbr [AC211]: was CHECK
+ }
+ 
+ CameraSource *CameraSource::Create() {
+@@ -338,10 +341,12 @@ status_t CameraSource::configureCamera(
+     }
+ 
+     if (frameRate != -1) {
+-        CHECK(frameRate > 0 && frameRate <= 120);
+         const char* supportedFrameRates =
+                 params->get(CameraParameters::KEY_SUPPORTED_PREVIEW_FRAME_RATES);
+-        CHECK(supportedFrameRates != NULL);
++        // jbr [AC211]: were CHECKs
++        if (frameRate <= 0 || frameRate > 120 || supportedFrameRates == NULL) {
++            return BAD_VALUE;
++        }
+         ALOGV("Supported frame rates: %s", supportedFrameRates);
+         char buf[4];
+         snprintf(buf, 4, "%d", frameRate);
+@@ -402,7 +407,9 @@ status_t CameraSource::checkVideoSize(
+         // video size may not be the same as preview
+         params.getVideoSize(&frameWidthActual, &frameHeightActual);
+     }
+-    if (frameWidthActual < 0 || frameHeightActual < 0) {
++    // jbr [AC211]: w * h * 2 must not overflow later
++    if (frameWidthActual <= 0 || frameHeightActual <= 0 ||
++            frameWidthActual > 8192 || frameHeightActual > 8192) {
+         ALOGE("Failed to retrieve video frame size (%dx%d)",
+                 frameWidthActual, frameHeightActual);
+         return UNKNOWN_ERROR;
+@@ -440,7 +447,7 @@ status_t CameraSource::checkFrameRate(
+ 
+     ALOGV("checkFrameRate");
+     int32_t frameRateActual = params.getPreviewFrameRate();
+-    if (frameRateActual < 0) {
++    if (frameRateActual <= 0 || frameRateActual > 1000) {  // jbr [AC211]: divided by
+         ALOGE("Failed to retrieve preview frame rate (%d)", frameRateActual);
+         return UNKNOWN_ERROR;
+     }
+@@ -536,7 +543,10 @@ status_t CameraSource::initWithCameraAccess(
+     if (mSurface != NULL) {
+         // This CHECK is good, since we just passed the lock/unlock
+         // check earlier by calling mCamera->setParameters().
+-        CHECK_EQ((status_t)OK, mCamera->setPreviewDisplay(mSurface));
++        // jbr [AC211]: was CHECK; an app's ICamera can answer anything
++        if ((err = mCamera->setPreviewDisplay(mSurface)) != OK) {
++            return err;
++        }
+     }
+ 
+     // By default, do not store metadata in video buffers
+@@ -577,7 +587,7 @@ CameraSource::~CameraSource() {
+     }
+ }
+ 
+-void CameraSource::startCameraRecording() {
++status_t CameraSource::startCameraRecording() {
+     ALOGV("startCameraRecording");
+     // Reset the identity to the current thread because media server owns the
+     // camera and recording is started by the applications. The applications
+@@ -595,22 +605,23 @@ void CameraSource::startCameraRecording() {
+         }
+     }
+ 
++    status_t err = OK;  // jbr [AC211]: a camera that refuses was a CHECK
+     if (mCameraFlags & FLAGS_HOT_CAMERA) {
+         mCamera->unlock();
+         mCamera.clear();
+-        CHECK_EQ((status_t)OK,
+-            mCameraRecordingProxy->startRecording(new ProxyListener(this)));
++        err = mCameraRecordingProxy->startRecording(new ProxyListener(this));
+     } else {
+         mCamera->setListener(new CameraSourceListener(this));
+         mCamera->startRecording();
+-        CHECK(mCamera->recordingEnabled());
++        if (!mCamera->recordingEnabled()) err = UNKNOWN_ERROR;
+     }
+     IPCThreadState::self()->restoreCallingIdentity(token);
++    return err;
+ }
+ 
+ status_t CameraSource::start(MetaData *meta) {
+     ALOGV("start");
+-    CHECK(!mStarted);
++    if (mStarted) return INVALID_OPERATION;  // jbr [AC211]: was CHECK
+     if (mInitCheck != OK) {
+         ALOGE("CameraSource is not initialized yet");
+         return mInitCheck;
+@@ -637,7 +648,8 @@ status_t CameraSource::start(MetaData *meta) {
+         }
+     }
+ 
+-    startCameraRecording();
++    status_t err = startCameraRecording();
++    if (err != OK) return err;
+ 
+     mStarted = true;
+     return OK;
+@@ -814,14 +826,26 @@ void CameraSource::dataCallbackTimestamp(int64_t timestampUs,
+         int32_t msgType, const sp<IMemory> &data) {
+     ALOGV("dataCallbackTimestamp: timestamp %lld us", timestampUs);
+     Mutex::Autolock autoLock(mLock);
++    // jbr [AC211]: the app holds the ProxyListener binder and can send any memory
++    if (data == 0 || data->pointer() == NULL || data->size() == 0) return;
+     if (!mStarted || (mNumFramesReceived == 0 && timestampUs < mStartTimeUs)) {
+         ALOGV("Drop frame at %lld/%lld us", timestampUs, mStartTimeUs);
+         releaseOneRecordingFrame(data);
+         return;
+     }
+ 
++    if (!mIsMetaDataStoredInVideoBuffers && mColorFormat != OMX_COLOR_FormatAndroidOpaque &&
++            data->size() < (size_t)mVideoSize.width * mVideoSize.height * 3 / 2) {
++        ALOGW("frame of %u bytes is too small", data->size());
++        releaseOneRecordingFrame(data);
++        return;
++    }
++
+     if (mNumFramesReceived > 0) {
+-        CHECK(timestampUs > mLastFrameTimestampUs);
++        if (timestampUs <= mLastFrameTimestampUs) {  // jbr [AC211]: was CHECK
++            releaseOneRecordingFrame(data);
++            return;
++        }
+         if (timestampUs - mLastFrameTimestampUs > mGlitchDurationThresholdUs) {
+             ++mNumGlitches;
+         }
+@@ -850,7 +874,6 @@ void CameraSource::dataCallbackTimestamp(int64_t timestampUs,
+     }
+     ++mNumFramesReceived;
+ 
+-    CHECK(data != NULL && data->size() > 0);
+     mFramesReceived.push_back(data);
+     int64_t timeUs = mStartTimeUs + (timestampUs - mFirstFrameTimeUs);
+     mFrameTimes.push_back(timeUs);
+diff --git a/media/libstagefright/codecs/on2/h264dec/source/h264bsd_util.c b/media/libstagefright/codecs/on2/h264dec/source/h264bsd_util.c
+index 53b2fd8..ed6fc22 100755
+--- a/media/libstagefright/codecs/on2/h264dec/source/h264bsd_util.c
++++ b/media/libstagefright/codecs/on2/h264dec/source/h264bsd_util.c
+@@ -220,7 +220,7 @@ u32 h264bsdNextMbAddress(u32 *pSliceGroupMap, u32 picSizeInMbs, u32 currMbAddr)
+ 
+ /* Variables */
+ 
+-    u32 i, sliceGroup, tmp;
++    u32 i, sliceGroup;
+ 
+ /* Code */
+ 
+@@ -231,11 +231,10 @@ u32 h264bsdNextMbAddress(u32 *pSliceGroupMap, u32 picSizeInMbs, u32 currMbAddr)
+     sliceGroup = pSliceGroupMap[currMbAddr];
+ 
+     i = currMbAddr + 1;
+-    tmp = pSliceGroupMap[i];
+-    while ((i < picSizeInMbs) && (tmp != sliceGroup))
++    /* jbr [AC211]: the map was read one entry past its end */
++    while ((i < picSizeInMbs) && (pSliceGroupMap[i] != sliceGroup))
+     {
+         i++;
+-        tmp = pSliceGroupMap[i];
+     }
+ 
+     if (i == picSizeInMbs)
+diff --git a/media/libstagefright/matroska/MatroskaExtractor.cpp b/media/libstagefright/matroska/MatroskaExtractor.cpp
+index 85d30e9..2bf4c11 100644
+--- a/media/libstagefright/matroska/MatroskaExtractor.cpp
++++ b/media/libstagefright/matroska/MatroskaExtractor.cpp
+@@ -426,6 +426,7 @@ void BlockIterator::seek(
+         return;
+     }
+ 
++    if (pTP->m_pos < 0) return;    // jbr [AC211]: a cue without a cluster position
+     mCluster = pSegment->FindOrPreloadCluster(pTP->m_pos);
+ 
+     // mBlockEntryIndex starts at 0 but m_block starts at 1
+diff --git a/media/libstagefright/mp4/TrackFragment.cpp b/media/libstagefright/mp4/TrackFragment.cpp
+index 3699038..f2866fd 100644
+--- a/media/libstagefright/mp4/TrackFragment.cpp
++++ b/media/libstagefright/mp4/TrackFragment.cpp
+@@ -253,7 +253,7 @@ status_t FragmentedMP4Parser::StaticTrackFragment::parseSampleSizes(
+     uint32_t sampleSize = parser->readU32(offset + 4);
+     uint32_t sampleCount = parser->readU32(offset + 8);
+ 
+-    if (sampleSize == 0 && offset + 12 + sampleCount * 4 != size) {
++    if (sampleSize == 0 && offset + 12 + (uint64_t)sampleCount * 4 != size) {    // jbr [AC211]: no 32 bit wrap
+         return ERROR_MALFORMED;
+     }
+ 
+@@ -282,7 +282,7 @@ status_t FragmentedMP4Parser::StaticTrackFragment::parseCompactSampleSizes(
+ 
+     uint32_t sampleCount = parser->readU32(offset + 8);
+ 
+-    if (offset + 12 + (sampleCount * fieldSize + 4) / 8 != size) {
++    if (offset + 12 + ((uint64_t)sampleCount * fieldSize + 4) / 8 != size) {
+         return ERROR_MALFORMED;
+     }
+ 
+@@ -309,7 +309,7 @@ status_t FragmentedMP4Parser::StaticTrackFragment::parseSampleToChunk(
+         return OK;
+     }
+ 
+-    if (offset + 8 + entryCount * 12 != size) {
++    if (offset + 8 + (uint64_t)entryCount * 12 != size) {
+         return ERROR_MALFORMED;
+     }
+ 
+@@ -330,7 +330,7 @@ status_t FragmentedMP4Parser::StaticTrackFragment::parseChunkOffsets(
+ 
+     uint32_t entryCount = parser->readU32(offset + 4);
+ 
+-    if (offset + 8 + entryCount * 4 != size) {
++    if (offset + 8 + (uint64_t)entryCount * 4 != size) {
+         return ERROR_MALFORMED;
+     }
+ 
+@@ -351,7 +351,7 @@ status_t FragmentedMP4Parser::StaticTrackFragment::parseChunkOffsets64(
+ 
+     uint32_t entryCount = parser->readU32(offset + 4);
+ 
+-    if (offset + 8 + entryCount * 8 != size) {
++    if (offset + 8 + (uint64_t)entryCount * 8 != size) {
+         return ERROR_MALFORMED;
+     }
+ 
+diff --git a/media/libstagefright/omx/OMX.cpp b/media/libstagefright/omx/OMX.cpp
+index 29bc733..2190616 100644
+--- a/media/libstagefright/omx/OMX.cpp
++++ b/media/libstagefright/omx/OMX.cpp
+@@ -251,6 +251,7 @@ status_t OMX::allocateNode(
+ 
+ status_t OMX::freeNode(node_id node) {
+     OMXNodeInstance *instance = findInstance(node);
++    if (instance == NULL) return NAME_NOT_FOUND;  // jbr [AC211]
+ 
+     {
+         Mutex::Autolock autoLock(mLock);
+@@ -279,93 +280,123 @@ status_t OMX::freeNode(node_id node) {
+ 
+ status_t OMX::sendCommand(
+         node_id node, OMX_COMMANDTYPE cmd, OMX_S32 param) {
+-    return findInstance(node)->sendCommand(cmd, param);
++    OMXNodeInstance *instance = findInstance(node);
++    if (instance == NULL) return NAME_NOT_FOUND;  // jbr [AC211]
++    return instance->sendCommand(cmd, param);
+ }
+ 
+ status_t OMX::getParameter(
+         node_id node, OMX_INDEXTYPE index,
+         void *params, size_t size) {
+-    return findInstance(node)->getParameter(
++    OMXNodeInstance *instance = findInstance(node);
++    if (instance == NULL) return NAME_NOT_FOUND;  // jbr [AC211]
++    return instance->getParameter(
+             index, params, size);
+ }
+ 
+ status_t OMX::setParameter(
+         node_id node, OMX_INDEXTYPE index,
+         const void *params, size_t size) {
+-    return findInstance(node)->setParameter(
++    OMXNodeInstance *instance = findInstance(node);
++    if (instance == NULL) return NAME_NOT_FOUND;  // jbr [AC211]
++    return instance->setParameter(
+             index, params, size);
+ }
+ 
+ status_t OMX::getConfig(
+         node_id node, OMX_INDEXTYPE index,
+         void *params, size_t size) {
+-    return findInstance(node)->getConfig(
++    OMXNodeInstance *instance = findInstance(node);
++    if (instance == NULL) return NAME_NOT_FOUND;  // jbr [AC211]
++    return instance->getConfig(
+             index, params, size);
+ }
+ 
+ status_t OMX::setConfig(
+         node_id node, OMX_INDEXTYPE index,
+         const void *params, size_t size) {
+-    return findInstance(node)->setConfig(
++    OMXNodeInstance *instance = findInstance(node);
++    if (instance == NULL) return NAME_NOT_FOUND;  // jbr [AC211]
++    return instance->setConfig(
+             index, params, size);
+ }
+ 
+ status_t OMX::getState(
+         node_id node, OMX_STATETYPE* state) {
+-    return findInstance(node)->getState(
++    OMXNodeInstance *instance = findInstance(node);
++    if (instance == NULL) return NAME_NOT_FOUND;  // jbr [AC211]
++    return instance->getState(
+             state);
+ }
+ 
+ status_t OMX::enableGraphicBuffers(
+         node_id node, OMX_U32 port_index, OMX_BOOL enable) {
+-    return findInstance(node)->enableGraphicBuffers(port_index, enable);
++    OMXNodeInstance *instance = findInstance(node);
++    if (instance == NULL) return NAME_NOT_FOUND;  // jbr [AC211]
++    return instance->enableGraphicBuffers(port_index, enable);
+ }
+ 
+ status_t OMX::getGraphicBufferUsage(
+         node_id node, OMX_U32 port_index, OMX_U32* usage) {
+-    return findInstance(node)->getGraphicBufferUsage(port_index, usage);
++    OMXNodeInstance *instance = findInstance(node);
++    if (instance == NULL) return NAME_NOT_FOUND;  // jbr [AC211]
++    return instance->getGraphicBufferUsage(port_index, usage);
+ }
+ 
+ status_t OMX::storeMetaDataInBuffers(
+         node_id node, OMX_U32 port_index, OMX_BOOL enable) {
+-    return findInstance(node)->storeMetaDataInBuffers(port_index, enable);
++    OMXNodeInstance *instance = findInstance(node);
++    if (instance == NULL) return NAME_NOT_FOUND;  // jbr [AC211]
++    return instance->storeMetaDataInBuffers(port_index, enable);
+ }
+ 
+ status_t OMX::useBuffer(
+         node_id node, OMX_U32 port_index, const sp<IMemory> &params,
+         buffer_id *buffer) {
+-    return findInstance(node)->useBuffer(
++    OMXNodeInstance *instance = findInstance(node);
++    if (instance == NULL) return NAME_NOT_FOUND;  // jbr [AC211]
++    return instance->useBuffer(
+             port_index, params, buffer);
+ }
+ 
+ status_t OMX::useGraphicBuffer(
+         node_id node, OMX_U32 port_index,
+         const sp<GraphicBuffer> &graphicBuffer, buffer_id *buffer) {
+-    return findInstance(node)->useGraphicBuffer(
++    OMXNodeInstance *instance = findInstance(node);
++    if (instance == NULL) return NAME_NOT_FOUND;  // jbr [AC211]
++    return instance->useGraphicBuffer(
+             port_index, graphicBuffer, buffer);
+ }
+ 
+ status_t OMX::allocateBuffer(
+         node_id node, OMX_U32 port_index, size_t size,
+         buffer_id *buffer, void **buffer_data) {
+-    return findInstance(node)->allocateBuffer(
++    OMXNodeInstance *instance = findInstance(node);
++    if (instance == NULL) return NAME_NOT_FOUND;  // jbr [AC211]
++    return instance->allocateBuffer(
+             port_index, size, buffer, buffer_data);
+ }
+ 
+ status_t OMX::allocateBufferWithBackup(
+         node_id node, OMX_U32 port_index, const sp<IMemory> &params,
+         buffer_id *buffer) {
+-    return findInstance(node)->allocateBufferWithBackup(
++    OMXNodeInstance *instance = findInstance(node);
++    if (instance == NULL) return NAME_NOT_FOUND;  // jbr [AC211]
++    return instance->allocateBufferWithBackup(
+             port_index, params, buffer);
+ }
+ 
+ status_t OMX::freeBuffer(node_id node, OMX_U32 port_index, buffer_id buffer) {
+-    return findInstance(node)->freeBuffer(
++    OMXNodeInstance *instance = findInstance(node);
++    if (instance == NULL) return NAME_NOT_FOUND;  // jbr [AC211]
++    return instance->freeBuffer(
+             port_index, buffer);
+ }
+ 
+ status_t OMX::fillBuffer(node_id node, buffer_id buffer) {
+-    return findInstance(node)->fillBuffer(buffer);
++    OMXNodeInstance *instance = findInstance(node);
++    if (instance == NULL) return NAME_NOT_FOUND;  // jbr [AC211]
++    return instance->fillBuffer(buffer);
+ }
+ 
+ status_t OMX::emptyBuffer(
+@@ -373,7 +404,9 @@ status_t OMX::emptyBuffer(
+         buffer_id buffer,
+         OMX_U32 range_offset, OMX_U32 range_length,
+         OMX_U32 flags, OMX_TICKS timestamp) {
+-    return findInstance(node)->emptyBuffer(
++    OMXNodeInstance *instance = findInstance(node);
++    if (instance == NULL) return NAME_NOT_FOUND;  // jbr [AC211]
++    return instance->emptyBuffer(
+             buffer, range_offset, range_length, flags, timestamp);
+ }
+ 
+@@ -381,7 +414,9 @@ status_t OMX::getExtensionIndex(
+         node_id node,
+         const char *parameter_name,
+         OMX_INDEXTYPE *index) {
+-    return findInstance(node)->getExtensionIndex(
++    OMXNodeInstance *instance = findInstance(node);
++    if (instance == NULL) return NAME_NOT_FOUND;  // jbr [AC211]
++    return instance->getExtensionIndex(
+             parameter_name, index);
+ }
+ 
+diff --git a/media/libstagefright/omx/OMXNodeInstance.cpp b/media/libstagefright/omx/OMXNodeInstance.cpp
+index f38cb12..283893c 100644
+--- a/media/libstagefright/omx/OMXNodeInstance.cpp
++++ b/media/libstagefright/omx/OMXNodeInstance.cpp
+@@ -136,6 +136,18 @@ OMX_CALLBACKTYPE OMXNodeInstance::kCallbacks = {
+     &OnEvent, &OnEmptyBufferDone, &OnFillBufferDone
+ };
+ 
++// jbr [AC211]: template, as ActiveBuffer is private to the class. With a port index given,
++// it must be the port the buffer was made on.
++template<class V>
++static bool jbrIsActive(const V &buffers, OMX::buffer_id id, const OMX_U32 *portIndex) {
++    for (size_t i = 0; i < buffers.size(); ++i) {
++        if (buffers[i].mID == id) {
++            return portIndex == NULL || buffers[i].mPortIndex == *portIndex;
++        }
++    }
++    return false;
++}
++
+ OMXNodeInstance::OMXNodeInstance(
+         OMX *owner, const sp<IOMXObserver> &observer)
+     : mOwner(owner),
+@@ -451,6 +463,8 @@ status_t OMXNodeInstance::useBuffer(
+         OMX::buffer_id *buffer) {
+     Mutex::Autolock autoLock(mLock);
+ 
++    if (params->pointer() == NULL) return BAD_VALUE;  // jbr [AC211]: a heap that does not map
++
+     BufferMeta *buffer_meta = new BufferMeta(params);
+ 
+     OMX_BUFFERHEADERTYPE *header;
+@@ -721,6 +735,8 @@ status_t OMXNodeInstance::allocateBufferWithBackup(
+         OMX::buffer_id *buffer) {
+     Mutex::Autolock autoLock(mLock);
+ 
++    if (params->pointer() == NULL) return BAD_VALUE;  // jbr [AC211]
++
+     BufferMeta *buffer_meta = new BufferMeta(params, true);
+ 
+     OMX_BUFFERHEADERTYPE *header;
+@@ -752,6 +768,8 @@ status_t OMXNodeInstance::freeBuffer(
+         OMX_U32 portIndex, OMX::buffer_id buffer) {
+     Mutex::Autolock autoLock(mLock);
+ 
++    // jbr [AC211]: buffer ids are header pointers; only follow ones handed out
++    if (!jbrIsActive(mActiveBuffers, buffer, &portIndex)) return BAD_VALUE;
+     removeActiveBuffer(portIndex, buffer);
+ 
+     OMX_BUFFERHEADERTYPE *header = (OMX_BUFFERHEADERTYPE *)buffer;
+@@ -768,6 +786,7 @@ status_t OMXNodeInstance::freeBuffer(
+ status_t OMXNodeInstance::fillBuffer(OMX::buffer_id buffer) {
+     Mutex::Autolock autoLock(mLock);
+ 
++    if (!jbrIsActive(mActiveBuffers, buffer, NULL)) return BAD_VALUE;  // jbr [AC211]
+     OMX_BUFFERHEADERTYPE *header = (OMX_BUFFERHEADERTYPE *)buffer;
+     header->nFilledLen = 0;
+     header->nOffset = 0;
+@@ -784,6 +803,7 @@ status_t OMXNodeInstance::emptyBuffer(
+         OMX_U32 flags, OMX_TICKS timestamp) {
+     Mutex::Autolock autoLock(mLock);
+ 
++    if (!jbrIsActive(mActiveBuffers, buffer, NULL)) return BAD_VALUE;  // jbr [AC211]
+     OMX_BUFFERHEADERTYPE *header = (OMX_BUFFERHEADERTYPE *)buffer;
+     // jbr [AC205]: the range comes from the client; the codec reads (and copies) it
+     if (rangeOffset > header->nAllocLen || rangeLength > header->nAllocLen - rangeOffset) {
+diff --git a/services/audioflinger/AudioFlinger.cpp b/services/audioflinger/AudioFlinger.cpp
+index af988e2..db38822 100644
+--- a/services/audioflinger/AudioFlinger.cpp
++++ b/services/audioflinger/AudioFlinger.cpp
+@@ -4285,12 +4285,18 @@ int AudioFlinger::ThreadBase::TrackBase::sampleRate() const {
+     return (int)mCblk->sampleRate;
+ }
+ 
++// jbr [AC211]: the app can write cblk->frameSize, so it may only choose between the two values a
++// constructor sets (RecordTrack: one byte per sample for 8 bit PCM)
++size_t AudioFlinger::ThreadBase::TrackBase::jbrFrameSize() const {
++    if (mFormat == AUDIO_FORMAT_PCM_8_BIT && mCblk->frameSize == mChannelCount) {
++        return mChannelCount;
++    }
++    return audio_is_linear_pcm(mFormat) ? mChannelCount * sizeof(int16_t) : sizeof(uint8_t);
++}
++
+ void* AudioFlinger::ThreadBase::TrackBase::getBuffer(uint32_t offset, uint32_t frames) const {
+     audio_track_cblk_t* cblk = this->cblk();
+-    // jbr [AC205]: the app can write the control block: take the frame size from the track, and
+-    // check the range in release builds too (the assert was compiled out)
+-    const size_t frameSize = audio_is_linear_pcm(mFormat)
+-            ? mChannelCount * sizeof(int16_t) : sizeof(uint8_t);
++    const size_t frameSize = jbrFrameSize();
+     const uint32_t first = offset - cblk->serverBase;
+     const size_t capacity = ((const int8_t *)mBufferEnd - (const int8_t *)mBuffer) / frameSize;
+     if (first > capacity || frames > capacity - first) {
+@@ -5074,7 +5080,7 @@ void AudioFlinger::PlaybackThread::TimedTrack::trimTimedBufferQueue_l() {
+             // this frame in media time units and adding it to the PTS of the
+             // buffer.
+             int64_t frameCount = mTimedBufferQueue[trimEnd].buffer()->size()
+-                               / mCblk->frameSize;
++                               / jbrFrameSize();
+ 
+             if (!mMediaTimeToSampleTransform.doReverseTransform(frameCount,
+                                                                 &bufEnd)) {
+@@ -5134,7 +5140,7 @@ void AudioFlinger::PlaybackThread::TimedTrack::updateFramesPendingAfterTrim_l(
+                 " bytes.  (update reason: \"%s\")",
+                 bufBytes, consumedAlready, logTag);
+ 
+-    uint32_t bufFrames = (bufBytes - consumedAlready) / mCblk->frameSize;
++    uint32_t bufFrames = (bufBytes - consumedAlready) / jbrFrameSize();
+     ALOG_ASSERT(mFramesPendingInQueue >= bufFrames,
+                 "Bad bookkeeping while updating frames pending.  Should have at"
+                 " least %u queued frames, but we think we have only %u.  (update"
+@@ -5153,9 +5159,14 @@ status_t AudioFlinger::PlaybackThread::TimedTrack::queueTimedBuffer(
+             return INVALID_OPERATION;
+     }
+ 
++    // jbr [AC211]: only memory from allocateTimedBuffer(), which is ours
++    if (buffer == 0 || buffer->asBinder()->localBinder() == NULL) {
++        return BAD_VALUE;
++    }
++
+     Mutex::Autolock _l(mTimedBufferQueueLock);
+ 
+-    uint32_t bufFrames = buffer->size() / mCblk->frameSize;
++    uint32_t bufFrames = buffer->size() / jbrFrameSize();
+     mFramesPendingInQueue += bufFrames;
+     mTimedBufferQueue.add(TimedBuffer(buffer, pts));
+ 
+@@ -5252,7 +5263,7 @@ status_t AudioFlinger::PlaybackThread::TimedTrack::getNextBuffer(
+         // adjust the head buffer's PTS to reflect the portion of the head buffer
+         // that has already been consumed
+         int64_t effectivePTS = headLocalPTS +
+-                ((head.position() / mCblk->frameSize) * mLocalTimeFreq / sampleRate());
++                ((head.position() / jbrFrameSize()) * mLocalTimeFreq / sampleRate());
+ 
+         // Calculate the delta in samples between the head of the input buffer
+         // queue and the start of the next output buffer that will be written.
+@@ -5317,7 +5328,7 @@ status_t AudioFlinger::PlaybackThread::TimedTrack::getNextBuffer(
+             // the next input sample is late
+             uint32_t lateFrames = static_cast<uint32_t>(-((sampleDelta + 0x80000000) >> 32));
+             size_t onTimeSamplePosition =
+-                    head.position() + lateFrames * mCblk->frameSize;
++                    head.position() + lateFrames * jbrFrameSize();
+ 
+             if (onTimeSamplePosition > head.buffer()->size()) {
+                 // all the remaining samples in the head are too late, so
+@@ -5352,7 +5363,7 @@ void AudioFlinger::PlaybackThread::TimedTrack::timedYieldSamples_l(
+                    head.position());
+ 
+     uint32_t framesLeftInHead = ((head.buffer()->size() - head.position()) /
+-                                 mCblk->frameSize);
++                                 jbrFrameSize());
+     size_t framesRequested = buffer->frameCount;
+     buffer->frameCount = min(framesLeftInHead, framesRequested);
+ 
+@@ -5367,9 +5378,9 @@ void AudioFlinger::PlaybackThread::TimedTrack::timedYieldSilence_l(
+     uint32_t numFrames, AudioBufferProvider::Buffer* buffer) {
+ 
+     // lazily allocate a buffer filled with silence
+-    if (mTimedSilenceBufferSize < numFrames * mCblk->frameSize) {
++    if (mTimedSilenceBufferSize < numFrames * jbrFrameSize()) {
+         delete [] mTimedSilenceBuffer;
+-        mTimedSilenceBufferSize = numFrames * mCblk->frameSize;
++        mTimedSilenceBufferSize = numFrames * jbrFrameSize();
+         mTimedSilenceBuffer = new uint8_t[mTimedSilenceBufferSize];
+         memset(mTimedSilenceBuffer, 0, mTimedSilenceBufferSize);
+     }
+@@ -5417,7 +5428,7 @@ void AudioFlinger::PlaybackThread::TimedTrack::releaseBuffer(
+                     start, end, buffer->raw);
+ 
+         head.setPosition(head.position() +
+-                (buffer->frameCount * mCblk->frameSize));
++                (buffer->frameCount * jbrFrameSize()));
+         mQueueHeadInFlight = false;
+ 
+         ALOG_ASSERT(mFramesPendingInQueue >= buffer->frameCount,
+@@ -6209,7 +6220,7 @@ bool AudioFlinger::RecordThread::threadLoop()
+                         size_t framesIn = mFrameCount - mRsmpInIndex;
+                         if (framesIn) {
+                             int8_t *src = (int8_t *)mRsmpInBuffer + mRsmpInIndex * mFrameSize;
+-                            int8_t *dst = buffer.i8 + (buffer.frameCount - framesOut) * mActiveTrack->mCblk->frameSize;
++                            int8_t *dst = buffer.i8 + (buffer.frameCount - framesOut) * mActiveTrack->jbrFrameSize();  // jbr [AC211]
+                             if (framesIn > framesOut)
+                                 framesIn = framesOut;
+                             mRsmpInIndex += framesIn;
+diff --git a/services/audioflinger/AudioFlinger.h b/services/audioflinger/AudioFlinger.h
+index 3ead0e5..bf30df0 100644
+--- a/services/audioflinger/AudioFlinger.h
++++ b/services/audioflinger/AudioFlinger.h
+@@ -370,6 +370,9 @@ private:
+         class TrackBase : public ExtendedAudioBufferProvider, public RefBase {
+ 
+         public:
++            // jbr [AC211]: bytes per frame in the ring, never more than it can hold (not virtual: same layout)
++            size_t jbrFrameSize() const;
++
+             enum track_state {
+                 IDLE,
+                 TERMINATED,
+diff --git a/services/camera/libcameraservice/Camera2Client.cpp b/services/camera/libcameraservice/Camera2Client.cpp
+index 0f1e650..b37a272 100644
+--- a/services/camera/libcameraservice/Camera2Client.cpp
++++ b/services/camera/libcameraservice/Camera2Client.cpp
+@@ -421,6 +421,7 @@ status_t Camera2Client::connect(const sp<ICameraClient>& client) {
+     ATRACE_CALL();
+     ALOGV("%s: E", __FUNCTION__);
+     Mutex::Autolock icl(mICameraLock);
++    if (client == 0) return BAD_VALUE;  // jbr [AC211]
+ 
+     if (mClientPid != 0 && getCallingPid() != mClientPid) {
+         ALOGE("%s: Camera %d: Connection attempt from pid %d; "
+@@ -955,6 +956,7 @@ void Camera2Client::releaseRecordingFrame(const sp<IMemory>& mem) {
+     ATRACE_CALL();
+     Mutex::Autolock icl(mICameraLock);
+     if ( checkPid(__FUNCTION__) != OK) return;
++    if (mem == 0) return;  // jbr [AC211]
+ 
+     mStreamingProcessor->releaseRecordingFrame(mem);
+ }
+diff --git a/services/camera/libcameraservice/CameraClient.cpp b/services/camera/libcameraservice/CameraClient.cpp
+index b930c02..af8b34f 100644
+--- a/services/camera/libcameraservice/CameraClient.cpp
++++ b/services/camera/libcameraservice/CameraClient.cpp
+@@ -116,7 +116,8 @@ status_t CameraClient::dump(int fd, const Vector<String16>& args) {
+             mClientPid);
+     len = (len > SIZE - 1) ? SIZE - 1 : len;
+     write(fd, buffer, len);
+-    return mHardware->dump(fd, args);
++    sp<CameraHardwareInterface> hardware = mHardware;  // jbr [AC211]: gone after disconnect
++    return hardware != 0 ? hardware->dump(fd, args) : NO_ERROR;
+ }
+ 
+ // ----------------------------------------------------------------------------
+@@ -163,7 +164,7 @@ status_t CameraClient::unlock() {
+     // allow anyone to use camera (after they lock the camera)
+     status_t result = checkPid();
+     if (result == NO_ERROR) {
+-        if (mHardware->recordingEnabled()) {
++        if (mHardware != 0 && mHardware->recordingEnabled()) {  // jbr [AC211]
+             ALOGE("Not allowed to unlock camera during recording.");
+             return INVALID_OPERATION;
+         }
+@@ -182,6 +183,8 @@ status_t CameraClient::connect(const sp<ICameraClient>& client) {
+     LOG1("connect E (pid %d)", callingPid);
+     Mutex::Autolock lock(mLock);
+ 
++    if (client == 0) return BAD_VALUE;  // jbr [AC211]
++
+     if (mClientPid != 0 && checkPid() != NO_ERROR) {
+         ALOGW("Tried to connect to a locked camera (old pid %d, new pid %d)",
+                 mClientPid, callingPid);
+@@ -543,6 +546,18 @@ status_t CameraClient::setParameters(const String8& params) {
+     if (result != NO_ERROR) return result;
+ 
+     CameraParameters p(params);
++    // jbr [AC211]: the closed HAL sizes buffers from these; no good value is near the limit
++    static const char* const kSizeKeys[] = { CameraParameters::KEY_PREVIEW_SIZE,
++            CameraParameters::KEY_PICTURE_SIZE, CameraParameters::KEY_VIDEO_SIZE,
++            CameraParameters::KEY_JPEG_THUMBNAIL_WIDTH, CameraParameters::KEY_JPEG_THUMBNAIL_HEIGHT };
++    for (size_t i = 0; i < sizeof(kSizeKeys) / sizeof(kSizeKeys[0]); i++) {
++        const char *v = p.get(kSizeKeys[i]);
++        if (v == NULL) continue;
++        char *end;
++        long a = strtol(v, &end, 10);
++        long b = (*end == 'x') ? strtol(end + 1, NULL, 10) : 0;
++        if (a < 0 || a > 16383 || b < 0 || b > 16383) return BAD_VALUE;
++    }
+     return mHardware->setParameters(p);
+ }
+ 
+@@ -921,6 +936,12 @@ void CameraClient::copyFrameAndPostCopiedFrame(
+         return;
+     }
+     previewBuffer = mPreviewBuffer;
++    // jbr [AC211]: an allocation that failed leaves no mapping
++    if (previewBuffer->getHeapID() < 0 || heap == 0 || heap->base() == MAP_FAILED) {
++        mPreviewBuffer.clear();
++        mLock.unlock();
++        return;
++    }
+ 
+     memcpy(previewBuffer->base(), (uint8_t *)heap->base() + offset, size);
+ 
+diff --git a/services/camera/libcameraservice/CameraHardwareInterface.h b/services/camera/libcameraservice/CameraHardwareInterface.h
+index 05ac9fa..3d67da7 100644
+--- a/services/camera/libcameraservice/CameraHardwareInterface.h
++++ b/services/camera/libcameraservice/CameraHardwareInterface.h
+@@ -17,6 +17,8 @@
+ #ifndef ANDROID_HARDWARE_CAMERA_HARDWARE_INTERFACE_H
+ #define ANDROID_HARDWARE_CAMERA_HARDWARE_INTERFACE_H
+ 
++#include <utils/KeyedVector.h>
++#include <utils/threads.h>
+ #include <binder/IMemory.h>
+ #include <binder/MemoryBase.h>
+ #include <binder/MemoryHeapBase.h>
+@@ -276,6 +278,7 @@ public:
+     status_t startRecording()
+     {
+         ALOGV("%s(%s)", __FUNCTION__, mName.string());
++        clearFrames();
+         if (mDevice->ops->start_recording)
+             return mDevice->ops->start_recording(mDevice);
+         return INVALID_OPERATION;
+@@ -289,6 +292,7 @@ public:
+         ALOGV("%s(%s)", __FUNCTION__, mName.string());
+         if (mDevice->ops->stop_recording)
+             mDevice->ops->stop_recording(mDevice);
++        clearFrames();
+     }
+ 
+     /**
+@@ -316,9 +320,21 @@ public:
+     {
+         ALOGV("%s(%s)", __FUNCTION__, mName.string());
+         if (mDevice->ops->release_recording_frame) {
++            // jbr [AC211]: the HAL gets a pointer, so only frames it sent itself; an app
++            // could hand in any memory of its own (or none)
++            if (mem == 0) return;
++            sp<IMemory> sent;
++            {
++                Mutex::Autolock l(mFrameLock);
++                sent = mFrames.valueFor(mem->asBinder().get());
++            }
++            if (sent == 0) {
++                ALOGW("releaseRecordingFrame: not a frame of this camera");
++                return;
++            }
+             ssize_t offset;
+             size_t size;
+-            sp<IMemoryHeap> heap = mem->getMemory(&offset, &size);
++            sp<IMemoryHeap> heap = sent->getMemory(&offset, &size);
+             void *data = ((uint8_t *)heap->base()) + offset;
+             return mDevice->ops->release_recording_frame(mDevice, data);
+         }
+@@ -420,6 +436,7 @@ public:
+      */
+     void release() {
+         ALOGV("%s(%s)", __FUNCTION__, mName.string());
++        clearFrames();
+         if (mDevice->ops->release)
+             mDevice->ops->release(mDevice);
+     }
+@@ -481,6 +498,11 @@ private:
+                  index, mem->mNumBufs);
+             return;
+         }
++        {
++            Mutex::Autolock l(__this->mFrameLock);  // jbr [AC211]
++            sp<IMemory> frame = mem->mBuffers[index];
++            __this->mFrames.add(frame->asBinder().get(), frame);
++        }
+         __this->mDataCbTimestamp(timestamp, msg_type, mem->mBuffers[index], __this->mCbUser);
+     }
+ 
+@@ -684,6 +706,15 @@ private:
+ 
+     struct camera_preview_window mHalPreviewWindow;
+ 
++    // jbr [AC211]: video frames handed out since startRecording()
++    Mutex mFrameLock;
++    DefaultKeyedVector<IBinder*, sp<IMemory> > mFrames;
++
++    void clearFrames() {
++        Mutex::Autolock l(mFrameLock);
++        mFrames.clear();
++    }
++
+     notify_callback         mNotifyCb;
+     data_callback           mDataCb;
+     data_callback_timestamp mDataCbTimestamp;
+diff --git a/services/camera/libcameraservice/CameraService.cpp b/services/camera/libcameraservice/CameraService.cpp
+index 124d24d..9fec634 100644
+--- a/services/camera/libcameraservice/CameraService.cpp
++++ b/services/camera/libcameraservice/CameraService.cpp
+@@ -142,6 +142,9 @@ sp<ICamera> CameraService::connect(
+         return NULL;
+     }
+ 
++    // jbr [AC211]: a null binder from a raw transaction was dereferenced below
++    if (cameraClient == 0) return NULL;
++
+     sp<Client> client;
+     if (cameraId < 0 || cameraId >= mNumberOfCameras) {
+         ALOGE("CameraService::connect X (pid %d) rejected (invalid cameraId %d).",
+-- 
+2.56.1
+

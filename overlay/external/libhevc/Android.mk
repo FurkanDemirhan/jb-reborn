@@ -144,6 +144,9 @@ LOCAL_C_INCLUDES := \
 LOCAL_CFLAGS := -std=gnu99 -O3 -D_LIB -DANDROID -DDISABLE_SEI -DDISABLE_NEONINTR -DARM -DARMGCC \
     -DDEFAULT_ARCH=D_ARCH_ARM_A9Q -fno-tree-vectorize -fvisibility=hidden -w
 
+# jbr [AC191]: NEON is chosen for these files whatever the board says (the QEMU board is plain armv7-a)
+LOCAL_CFLAGS += -mfpu=neon
+
 LOCAL_MODULE := libhevcdec
 LOCAL_MODULE_TAGS := optional
 

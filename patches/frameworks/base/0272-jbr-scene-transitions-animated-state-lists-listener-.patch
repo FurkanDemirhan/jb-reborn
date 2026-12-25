@@ -1,0 +1,3981 @@
+From 2cb70e703196ab7543c3425f7d52b7273a07888b Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 03:54:23 +0300
+Subject: [PATCH] jbr: scene transitions, animated state lists, listener
+ snooze, SD card id (AC209); App Links, animated WebP, chat notifications,
+ companion pairing (AC210)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ibf023c963f8366e2e7c1c29f3d259858758f732f
+---
+ core/java/android/app/Activity.java           |  29 +-
+ core/java/android/app/ActivityOptions.java    |  24 +-
+ core/java/android/app/BackStackRecord.java    |  59 +++
+ core/java/android/app/ContextImpl.java        |   2 +-
+ core/java/android/app/Fragment.java           |   2 +-
+ .../java/android/app/FragmentTransaction.java |   2 +-
+ core/java/android/app/Instrumentation.java    |   3 +
+ core/java/android/app/JbrSceneTransition.java | 383 ++++++++++++++++
+ core/java/android/app/Notification.java       | 129 +++++-
+ .../java/android/app/NotificationManager.java |   1 +
+ .../companion/CompanionDeviceManager.java     |  56 ++-
+ .../java/android/content/ContentResolver.java |  46 ++
+ .../android/content/pm/IPackageManager.aidl   |  12 +
+ .../android/content/pm/PackageParser.java     |   8 +
+ core/java/android/graphics/ImageDecoder.java  |  37 +-
+ .../drawable/AnimatedImageDrawable.java       | 266 ++++++++++-
+ .../drawable/AnimatedStateListDrawable.java   | 291 +++++++++++-
+ .../drawable/AnimatedVectorDrawable.java      | 110 ++++-
+ .../android/os/storage/StorageVolume.java     |  34 +-
+ core/java/android/provider/MediaStore.java    |   5 +-
+ .../NotificationListenerService.java          |  52 ++-
+ core/java/android/view/TouchDelegate.java     |  12 +-
+ core/java/android/view/Window.java            |   8 +-
+ .../internal/app/JbrCompanionActivity.java    | 255 +++++++++++
+ .../internal/content/JbrAssetLinks.java       |  73 +++
+ core/res/AndroidManifest.xml                  |   8 +
+ core/res/res/anim/jbr_scene_fade_in.xml       |   5 +
+ core/res/res/anim/jbr_scene_fade_out.xml      |   5 +
+ core/res/res/anim/jbr_scene_hold.xml          |   5 +
+ .../notification_template_jbr_message.xml     |  40 ++
+ .../notification_template_jbr_messaging.xml   | 181 ++++++++
+ core/res/res/values/symbols.xml               |  12 +
+ .../android/graphics/drawable/Drawable.java   |   2 +-
+ .../graphics/drawable/StateListDrawable.java  |  21 +-
+ jbr-compat-classes.list                       |   3 +
+ .../server/JbrNotificationListeners.java      |  49 ++
+ .../server/NotificationManagerService.java    |  71 +++
+ .../server/am/ActivityManagerService.java     |  25 +
+ .../com/android/server/am/ActivityRecord.java |   1 +
+ .../com/android/server/am/ActivityStack.java  |   2 +
+ .../com/android/server/am/JbrUsageTime.java   |  80 ++++
+ .../com/android/server/pm/JbrAppLinks.java    | 428 ++++++++++++++++++
+ .../android/server/pm/JbrCompanionStore.java  |  92 ++++
+ .../server/pm/PackageManagerService.java      |  92 +++-
+ 44 files changed, 2931 insertions(+), 90 deletions(-)
+ create mode 100644 core/java/android/app/JbrSceneTransition.java
+ create mode 100644 core/java/com/android/internal/app/JbrCompanionActivity.java
+ create mode 100644 core/java/com/android/internal/content/JbrAssetLinks.java
+ create mode 100644 core/res/res/anim/jbr_scene_fade_in.xml
+ create mode 100644 core/res/res/anim/jbr_scene_fade_out.xml
+ create mode 100644 core/res/res/anim/jbr_scene_hold.xml
+ create mode 100644 core/res/res/layout/notification_template_jbr_message.xml
+ create mode 100644 core/res/res/layout/notification_template_jbr_messaging.xml
+ create mode 100644 services/java/com/android/server/am/JbrUsageTime.java
+ create mode 100644 services/java/com/android/server/pm/JbrAppLinks.java
+ create mode 100644 services/java/com/android/server/pm/JbrCompanionStore.java
+
+diff --git a/core/java/android/app/Activity.java b/core/java/android/app/Activity.java
+index 80d0bcd8..d254cb7b 100644
+--- a/core/java/android/app/Activity.java
++++ b/core/java/android/app/Activity.java
+@@ -2206,7 +2206,8 @@ public class Activity extends ContextThemeWrapper
+     public void onBackPressed() {
+         if (mJbrToolbarActionBar != null && mJbrToolbarActionBar.jbrCollapse()) return;   // jbr [compat API 21]
+         if (!mFragments.popBackStackImmediate()) {
+-            finish();
++            if (mJbrScene != null) finishAfterTransition();   // jbr [AC209]
++            else finish();
+         }
+     }
+ 
+@@ -5143,6 +5144,7 @@ public class Activity extends ContextThemeWrapper
+     final void performCreate(Bundle icicle) {
+         mJbrPermissionRequest = icicle != null && icicle.getBoolean(JBR_PERMISSIONS_PENDING, false);   // jbr [AC200]
+         onCreate(icicle);
++        mJbrScene = JbrSceneTransition.enter(this, icicle != null);   // jbr [AC209]
+         mVisibleFromClient = !mWindow.getWindowStyle().getBoolean(
+                 com.android.internal.R.styleable.Window_windowNoDisplay, false);
+         mFragments.dispatchActivityCreated();
+@@ -5541,7 +5543,16 @@ public class Activity extends ContextThemeWrapper
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void finishAfterTransition() { jbrFinishSelf(); }   // jbr C98/C100 shortcut: no exit transition
++    public void finishAfterTransition() {
++        // jbr [AC209] / C100: not finish(), apps override it to call this
++        JbrSceneTransition scene = mJbrScene;
++        if (scene == null) {
++            jbrFinishSelf();
++        } else if (!scene.exit()) {
++            mJbrScene = null;   // before finish(): an override may call this again
++            finish();
++        }
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -5578,8 +5589,10 @@ public class Activity extends ContextThemeWrapper
+     public int getMaxNumPictureInPictureActions() { return 3; }   // jbr [compat API 26]: Android 10 constant
+     private android.media.session.MediaController mJbrMediaController;
+     private android.transition.TransitionManager mJbrContentTransitionManager;
+-    private android.app.SharedElementCallback mJbrEnterSharedElementCallback;
+-    private android.app.SharedElementCallback mJbrExitSharedElementCallback;
++    android.app.SharedElementCallback mJbrEnterSharedElementCallback;
++    android.app.SharedElementCallback mJbrExitSharedElementCallback;
++    JbrSceneTransition mJbrScene;   // jbr [AC209]: only for activities started with a scene transition
++    boolean mJbrEnterPostponed;
+     private android.app.ActivityManager.TaskDescription mJbrTaskDescription;
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+@@ -5719,7 +5732,7 @@ public class Activity extends ContextThemeWrapper
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void postponeEnterTransition() {  }
++    public void postponeEnterTransition() { mJbrEnterPostponed = true; }   // jbr [AC209]
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -5878,7 +5891,11 @@ public class Activity extends ContextThemeWrapper
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void startPostponedEnterTransition() {  }
++    public void startPostponedEnterTransition() {
++        mJbrEnterPostponed = false;   // jbr [AC209]
++        View decor = mWindow != null ? mWindow.peekDecorView() : null;
++        if (decor != null) decor.invalidate();
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/app/ActivityOptions.java b/core/java/android/app/ActivityOptions.java
+index 1ffc901f..f98a6118 100644
+--- a/core/java/android/app/ActivityOptions.java
++++ b/core/java/android/app/ActivityOptions.java
+@@ -329,6 +329,17 @@ public class ActivityOptions {
+         }
+     }
+ 
++    private Bundle mJbrScene;   // jbr [AC209]
++    private PendingIntent mJbrUsageReport;
++
++    void jbrSetScene(Bundle scene, int enterResId, int exitResId) {
++        mJbrScene = scene;
++        mPackageName = "android";
++        mAnimationType = ANIM_CUSTOM;
++        mCustomEnterResId = enterResId;
++        mCustomExitResId = exitResId;
++    }
++
+     /** @hide */
+     public String getPackageName() {
+         return mPackageName;
+@@ -460,6 +471,12 @@ public class ActivityOptions {
+      */
+     public Bundle toBundle() {
+         Bundle b = new Bundle();
++        if (mJbrUsageReport != null) {
++            b.putParcelable("android:activity.usageTimeReport", mJbrUsageReport);   // jbr [AC209]
++        }
++        if (mJbrScene != null) {
++            b.putBundle(JbrSceneTransition.KEY_OPTIONS, mJbrScene);   // jbr [AC209]
++        }
+         if (mPackageName != null) {
+             b.putString(KEY_PACKAGE_NAME, mPackageName);
+         }
+@@ -572,12 +589,13 @@ public class ActivityOptions {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static android.app.ActivityOptions makeSceneTransitionAnimation(android.app.Activity p0, android.view.View p1, String p2) { return new ActivityOptions();   /* no shared-element transitions on this platform */ }
++    @SuppressWarnings("unchecked")
++    public static android.app.ActivityOptions makeSceneTransitionAnimation(android.app.Activity p0, android.view.View p1, String p2) { return makeSceneTransitionAnimation(p0, new android.util.Pair[] { android.util.Pair.create(p1, p2) }); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public static android.app.ActivityOptions makeSceneTransitionAnimation(android.app.Activity p0, android.util.Pair<android.view.View,java.lang.String>... p1) { return new ActivityOptions(); }
++    public static android.app.ActivityOptions makeSceneTransitionAnimation(android.app.Activity p0, android.util.Pair<android.view.View,java.lang.String>... p1) { ActivityOptions o = new ActivityOptions(); JbrSceneTransition.fill(o, p0, p1); return o; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -587,7 +605,7 @@ public class ActivityOptions {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void requestUsageTimeReport(android.app.PendingIntent p0) {  }
++    public void requestUsageTimeReport(android.app.PendingIntent p0) { mJbrUsageReport = p0; }   // jbr [AC209]
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/app/BackStackRecord.java b/core/java/android/app/BackStackRecord.java
+index 0f595c86..2299f69f 100644
+--- a/core/java/android/app/BackStackRecord.java
++++ b/core/java/android/app/BackStackRecord.java
+@@ -16,6 +16,11 @@
+ 
+ package android.app;
+ 
++import java.util.LinkedHashMap;
++import android.view.ViewTreeObserver;
++import android.view.ViewGroup;
++import android.view.View;
++import android.graphics.Rect;
+ import android.os.Parcel;
+ import android.os.Parcelable;
+ import android.text.TextUtils;
+@@ -620,6 +625,57 @@ final class BackStackRecord extends FragmentTransaction implements
+         return mIndex;
+     }
+     
++    // jbr [AC209]: forward transactions only; popping the back stack is not animated
++    private ArrayList<View> mJbrSharedViews;
++    private ArrayList<String> mJbrSharedNames;
++
++    @Override
++    public FragmentTransaction addSharedElement(View sharedElement, String name) {
++        if (sharedElement == null || name == null) return this;
++        if (mJbrSharedViews == null) {
++            mJbrSharedViews = new ArrayList<View>();
++            mJbrSharedNames = new ArrayList<String>();
++        }
++        mJbrSharedViews.add(sharedElement);
++        mJbrSharedNames.add(name);
++        return this;
++    }
++
++    private ArrayList<Rect> jbrSharedBounds() {
++        if (mJbrSharedViews == null) return null;
++        ArrayList<Rect> bounds = new ArrayList<Rect>();
++        int[] at = new int[2];
++        for (View view : mJbrSharedViews) {
++            if (!view.isAttachedToWindow()) return null;
++            view.getLocationOnScreen(at);
++            bounds.add(new Rect(at[0], at[1], at[0] + view.getWidth(), at[1] + view.getHeight()));
++        }
++        mJbrSharedViews.clear();   // the transaction stays on the back stack; do not keep the old views
++        return bounds;
++    }
++
++    private void jbrPlayShared(final ArrayList<Rect> from) {
++        for (Op op = mHead; op != null; op = op.next) {
++            final Fragment f = op.fragment;
++            if ((op.cmd != OP_ADD && op.cmd != OP_REPLACE) || f == null || !(f.mView instanceof ViewGroup)) continue;
++            final ViewGroup view = (ViewGroup) f.mView;
++            if (!view.isAttachedToWindow()) continue;
++            final View window = view.getRootView();   // stays attached if the fragment view is removed again
++            window.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
++                public boolean onPreDraw() {
++                    window.getViewTreeObserver().removeOnPreDrawListener(this);
++                    if (!view.isAttachedToWindow()) return true;
++                    LinkedHashMap<String, View> views = new LinkedHashMap<String, View>();
++                    JbrSceneTransition.findNamed(view, views);
++                    return !JbrSceneTransition.play((ViewGroup) window, view, views, mJbrSharedNames, from,
++                            f.mJbrEnterSharedCb, f.getSharedElementEnterTransition(),
++                            f.getEnterTransition());
++                }
++            });
++            return;
++        }
++    }
++
+     public void run() {
+         if (FragmentManagerImpl.DEBUG) Log.v(TAG, "Run: " + this);
+ 
+@@ -629,6 +685,8 @@ final class BackStackRecord extends FragmentTransaction implements
+             }
+         }
+ 
++        ArrayList<Rect> jbrFrom = jbrSharedBounds();   // jbr [AC209]: before the old views go
++
+         bumpBackStackNesting(1);
+         if (mJbrPrimaryNav != null) mManager.mJbrPrimaryNav = mJbrPrimaryNav;
+ 
+@@ -710,6 +768,7 @@ final class BackStackRecord extends FragmentTransaction implements
+         if (mAddToBackStack) {
+             mManager.addBackStackState(this);
+         }
++        if (jbrFrom != null) jbrPlayShared(jbrFrom);
+     }
+ 
+     public void popFromBackStack(boolean doStateMove) {
+diff --git a/core/java/android/app/ContextImpl.java b/core/java/android/app/ContextImpl.java
+index 64859f4b..010db206 100644
+--- a/core/java/android/app/ContextImpl.java
++++ b/core/java/android/app/ContextImpl.java
+@@ -606,7 +606,7 @@ class ContextImpl extends Context {
+         registerService("ipsec", new ServiceFetcher() {
+                 public Object createService(ContextImpl ctx) { return new android.net.IpSecManager(); }});
+         registerService("companiondevice", new ServiceFetcher() {
+-                public Object createService(ContextImpl ctx) { return new android.companion.CompanionDeviceManager(); }});
++                public Object createService(ContextImpl ctx) { return new android.companion.CompanionDeviceManager(ctx.getOuterContext()); }});   // jbr [AC210]
+         registerService("systemhealth", new ServiceFetcher() {
+                 public Object createService(ContextImpl ctx) { return new android.os.health.SystemHealthManager(); }});
+         registerService("hardware_properties", new ServiceFetcher() {
+diff --git a/core/java/android/app/Fragment.java b/core/java/android/app/Fragment.java
+index 64888c8b..7244e675 100644
+--- a/core/java/android/app/Fragment.java
++++ b/core/java/android/app/Fragment.java
+@@ -2008,7 +2008,7 @@ public class Fragment implements ComponentCallbacks2, OnCreateContextMenuListene
+     private android.transition.Transition mJbrReturnTransition;
+     private android.transition.Transition mJbrSharedEnterTransition;
+     private android.transition.Transition mJbrSharedReturnTransition;
+-    private SharedElementCallback mJbrEnterSharedCb;
++    SharedElementCallback mJbrEnterSharedCb;   // jbr [AC209]: read by BackStackRecord
+     private SharedElementCallback mJbrExitSharedCb;
+     public boolean getAllowEnterTransitionOverlap() { return mJbrAllowEnterOverlap; }
+     /**
+diff --git a/core/java/android/app/FragmentTransaction.java b/core/java/android/app/FragmentTransaction.java
+index 8f540fcf..d1cec3cf 100644
+--- a/core/java/android/app/FragmentTransaction.java
++++ b/core/java/android/app/FragmentTransaction.java
+@@ -286,7 +286,7 @@ public abstract class FragmentTransaction {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.app.FragmentTransaction addSharedElement(android.view.View p0, String p1) { return this; }
++    public android.app.FragmentTransaction addSharedElement(android.view.View p0, String p1) { return this; }   // jbr [AC209]: BackStackRecord overrides
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/app/Instrumentation.java b/core/java/android/app/Instrumentation.java
+index c79daa2e..c590be10 100644
+--- a/core/java/android/app/Instrumentation.java
++++ b/core/java/android/app/Instrumentation.java
+@@ -1511,6 +1511,7 @@ public class Instrumentation {
+             }
+         }
+         jbrSettingsFallback(who, intent);
++        intent = JbrSceneTransition.attach(intent, options);   // jbr [AC209]
+         try {
+             intent.setAllowFds(false);
+             intent.migrateExtraStreamToClipData();
+@@ -1627,6 +1628,7 @@ public class Instrumentation {
+             }
+         }
+         jbrSettingsFallback(who, intent);
++        intent = JbrSceneTransition.attach(intent, options);   // jbr [AC209]
+         try {
+             intent.setAllowFds(false);
+             intent.migrateExtraStreamToClipData();
+@@ -1688,6 +1690,7 @@ public class Instrumentation {
+             }
+         }
+         jbrSettingsFallback(who, intent);
++        intent = JbrSceneTransition.attach(intent, options);   // jbr [AC209]
+         try {
+             intent.setAllowFds(false);
+             intent.migrateExtraStreamToClipData();
+diff --git a/core/java/android/app/JbrSceneTransition.java b/core/java/android/app/JbrSceneTransition.java
+new file mode 100644
+index 00000000..ddc0f66e
+--- /dev/null
++++ b/core/java/android/app/JbrSceneTransition.java
+@@ -0,0 +1,383 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++
++package android.app;
++
++import android.animation.ValueAnimator;
++import android.content.Intent;
++import android.graphics.Rect;
++import android.os.Bundle;
++import android.os.Handler;
++import android.os.Parcelable;
++import android.transition.ChangeBounds;
++import android.transition.ChangeImageTransform;
++import android.transition.Fade;
++import android.transition.Transition;
++import android.transition.TransitionManager;
++import android.transition.TransitionSet;
++import android.util.Log;
++import android.util.Pair;
++import android.view.View;
++import android.view.ViewGroup;
++import android.view.ViewParent;
++import android.view.ViewTreeObserver;
++import android.view.Window;
++
++import com.android.internal.R;
++
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++
++/**
++ * jbr [AC209]: activity and fragment scene transitions without the Android 5 window machinery. The window manager
++ * cross-fades the two windows; the arriving side moves its shared views from the caller's screen bounds with
++ * android.transition. The caller is never touched and nothing waits for another process, so a failure of any kind
++ * leaves an ordinary activity start.
++ * shortcut: no translucent activities, so exit/reenter transitions of the caller are not run and on return the
++ * shared view flies before (not while) the caller reappears.
++ * @hide
++ */
++public final class JbrSceneTransition {
++    private static final String TAG = "JbrSceneTransition";
++
++    static final String KEY_OPTIONS = "android:jbrScene";
++    private static final String EXTRA = "android:jbrScene";
++    /** Private intent flag (unused up to Android 10): extras are only read for a transition start. */
++    private static final int FLAG_SCENE = 0x00000400;
++
++    /** A postponed transition that is not started by then runs anyway. */
++    static final long POSTPONE_TIMEOUT_MS = 1000;
++    private static final long MAX_RETURN_MS = 800;
++    private static final long DEFAULT_MOVE_MS = 300;
++
++    private final Activity mActivity;
++    private final ArrayList<String> mNames;
++    private final ArrayList<Rect> mBounds;
++    private final int mScreenWidth;
++    private final int mScreenHeight;
++    private boolean mExpired;
++    private boolean mReturning;
++
++    private JbrSceneTransition(Activity activity, ArrayList<String> names, ArrayList<Rect> bounds, int width, int height) {
++        mActivity = activity;
++        mNames = names;
++        mBounds = bounds;
++        mScreenWidth = width;
++        mScreenHeight = height;
++    }
++
++    // ---- caller side
++
++    static void fill(ActivityOptions options, Activity activity, Pair<View, String>[] shared) {
++        if (activity == null) return;
++        LinkedHashMap<String, View> views = new LinkedHashMap<String, View>();
++        if (shared != null) {
++            for (Pair<View, String> pair : shared) {
++                if (pair != null && pair.first != null && pair.second != null) views.put(pair.second, pair.first);
++            }
++        }
++        ArrayList<String> names = new ArrayList<String>(views.keySet());
++        if (activity.mJbrExitSharedElementCallback != null) {
++            activity.mJbrExitSharedElementCallback.onMapSharedElements(names, views);
++        }
++        Bundle scene = new Bundle();
++        put(scene, activity, names, views);
++        options.jbrSetScene(scene, R.anim.jbr_scene_fade_in, R.anim.jbr_scene_hold);
++    }
++
++    private static void put(Bundle scene, Activity activity, List<String> names, Map<String, View> views) {
++        ArrayList<String> found = new ArrayList<String>();
++        ArrayList<Parcelable> bounds = new ArrayList<Parcelable>();
++        for (String name : names) {
++            View view = views.get(name);
++            if (view == null || view.getWidth() <= 0 || view.getHeight() <= 0) continue;
++            found.add(name);
++            bounds.add(screenBounds(view));
++        }
++        scene.putStringArrayList("names", found);
++        scene.putParcelableArrayList("bounds", bounds);
++        scene.putInt("width", activity.getResources().getDisplayMetrics().widthPixels);
++        scene.putInt("height", activity.getResources().getDisplayMetrics().heightPixels);
++    }
++
++    private static Rect screenBounds(View view) {
++        int[] at = new int[2];
++        view.getLocationOnScreen(at);
++        return new Rect(at[0], at[1], at[0] + Math.round(view.getWidth() * view.getScaleX()),
++                at[1] + Math.round(view.getHeight() * view.getScaleY()));
++    }
++
++    /** Instrumentation: a copy of the intent that carries the scene, when the options have one. */
++    static Intent attach(Intent intent, Bundle options) {
++        if (options == null || !options.containsKey(KEY_OPTIONS)) return intent;
++        try {
++            Intent copy = new Intent(intent);
++            copy.putExtra(EXTRA, options.getBundle(KEY_OPTIONS));
++            copy.addFlags(FLAG_SCENE);
++            return copy;
++        } catch (RuntimeException e) {   // forwarded extras of classes this app does not know cannot be read
++            Log.w(TAG, "started without the scene", e);
++            return intent;
++        }
++    }
++
++    // ---- called activity
++
++    /** After onCreate. Returns null for every ordinary start. */
++    static JbrSceneTransition enter(Activity activity, boolean restored) {
++        Intent intent = activity.getIntent();
++        if (intent == null || (intent.getFlags() & FLAG_SCENE) == 0) return null;
++        try {
++            Bundle scene = intent.getBundleExtra(EXTRA);
++            intent.removeExtra(EXTRA);
++            intent.setFlags(intent.getFlags() & ~FLAG_SCENE);
++            View decor = activity.getWindow().peekDecorView();
++            if (restored || scene == null || decor == null || activity.isFinishing() || activity.getParent() != null) {
++                return null;
++            }
++            ArrayList<String> names = scene.getStringArrayList("names");
++            ArrayList<Rect> bounds = scene.getParcelableArrayList("bounds");
++            if (names == null || bounds == null || names.size() != bounds.size()) return null;
++            JbrSceneTransition result = new JbrSceneTransition(activity, names, bounds,
++                    scene.getInt("width"), scene.getInt("height"));
++            result.holdFirstFrame(decor);
++            return result;
++        } catch (RuntimeException e) {
++            Log.w(TAG, "scene not read", e);
++            return null;
++        }
++    }
++
++    private void holdFirstFrame(final View decor) {
++        final ViewTreeObserver.OnPreDrawListener listener = new ViewTreeObserver.OnPreDrawListener() {
++            private boolean mTimerSet;
++
++            public boolean onPreDraw() {
++                if (mActivity.mJbrEnterPostponed && !mExpired) {
++                    if (!mTimerSet) {
++                        mTimerSet = true;
++                        new Handler().postDelayed(new Runnable() {
++                            public void run() {
++                                mExpired = true;
++                                decor.invalidate();
++                            }
++                        }, POSTPONE_TIMEOUT_MS);
++                    }
++                    return false;
++                }
++                decor.getViewTreeObserver().removeOnPreDrawListener(this);
++                return !runEnter(decor);
++            }
++        };
++        decor.getViewTreeObserver().addOnPreDrawListener(listener);
++    }
++
++    private boolean runEnter(View decor) {
++        if (!sameScreen() || !(decor instanceof ViewGroup)) return false;
++        LinkedHashMap<String, View> views = new LinkedHashMap<String, View>();
++        findNamed(decor, views);
++        SharedElementCallback callback = mActivity.mJbrEnterSharedElementCallback;
++        Window window = mActivity.getWindow();
++        return play((ViewGroup) decor, (ViewGroup) decor.findViewById(android.R.id.content), views, mNames, mBounds,
++                callback, window.getSharedElementEnterTransition(), window.getEnterTransition());
++    }
++
++    private boolean sameScreen() {
++        return mScreenWidth == mActivity.getResources().getDisplayMetrics().widthPixels
++                && mScreenHeight == mActivity.getResources().getDisplayMetrics().heightPixels;
++    }
++
++    static void findNamed(View view, Map<String, View> out) {
++        if (view.getVisibility() != View.VISIBLE) return;
++        String name = view.getTransitionName();
++        if (name != null && !out.containsKey(name)) out.put(name, view);
++        if (view instanceof ViewGroup) {
++            ViewGroup group = (ViewGroup) view;
++            for (int i = 0; i < group.getChildCount(); i++) findNamed(group.getChildAt(i), out);
++        }
++    }
++
++    /**
++     * Moves the named views from the given screen bounds to where layout put them, and runs {@code content} (may be
++     * null) on everything else below {@code contentRoot}. False if there is nothing to animate.
++     */
++    static boolean play(ViewGroup root, ViewGroup contentRoot, Map<String, View> views, List<String> names,
++            List<Rect> bounds, final SharedElementCallback callback, Transition move, Transition content) {
++        final ArrayList<String> found = new ArrayList<String>(names);
++        if (callback != null) callback.onMapSharedElements(found, views);
++        final ArrayList<View> shared = new ArrayList<View>();
++        ArrayList<Rect> from = new ArrayList<Rect>();
++        for (int i = found.size() - 1; i >= 0; i--) {
++            View view = views.get(found.get(i));
++            int index = names.indexOf(found.get(i));
++            if (view == null || index < 0 || view.getWidth() <= 0 || view.getHeight() <= 0) {
++                found.remove(i);
++            } else {
++                shared.add(0, view);
++                from.add(0, bounds.get(index));
++            }
++        }
++        ArrayList<View> others = new ArrayList<View>();
++        if (content != null && contentRoot != null) collectOthers(contentRoot, shared, others);
++        if (shared.isEmpty() && others.isEmpty()) return false;
++        if (callback != null) callback.onSharedElementStart(found, shared, new ArrayList<View>());
++        TransitionSet set = new TransitionSet();
++        set.addTransition(moveTransition(move));
++        if (!others.isEmpty()) set.addTransition(content.clone());
++        final ArrayList<ViewGroup> unclipped = unclip(shared);
++        for (int i = 0; i < shared.size(); i++) moveTo(shared.get(i), from.get(i));
++        for (View view : others) view.setVisibility(View.INVISIBLE);
++        // also on a timer, in case the transition does not run and so never ends
++        root.postDelayed(new Runnable() {
++            public void run() {
++                for (ViewGroup group : unclipped) group.setClipChildren(true);
++            }
++        }, 2000);
++        set.addListener(new Transition.TransitionListener() {
++            public void onTransitionStart(Transition transition) { }
++            public void onTransitionPause(Transition transition) { }
++            public void onTransitionResume(Transition transition) { }
++            public void onTransitionCancel(Transition transition) { }
++            public void onTransitionEnd(Transition transition) {
++                for (ViewGroup group : unclipped) group.setClipChildren(true);
++                if (callback != null) callback.onSharedElementEnd(found, shared, new ArrayList<View>());
++            }
++        });
++        TransitionManager.beginDelayedTransition(root, set);   // records the start state now
++        // back to the real state; the next layout and frame are the end state
++        for (View view : others) view.setVisibility(View.VISIBLE);
++        for (View view : shared) view.requestLayout();
++        root.invalidate();
++        return true;
++    }
++
++    private static Transition moveTransition(Transition chosen) {
++        return chosen != null ? chosen.clone() : defaultMove();
++    }
++
++    /** Android's default shared element transition, for Window.getSharedElementEnterTransition(). */
++    public static Transition defaultMove() {
++        TransitionSet move = new TransitionSet();
++        move.addTransition(new ChangeBounds());
++        move.addTransition(new ChangeImageTransform());
++        move.setDuration(DEFAULT_MOVE_MS);
++        return move;
++    }
++
++    /** Lays the view out over the given screen rectangle; its parent's next layout puts it back. */
++    private static void moveTo(View view, Rect target) {
++        Rect now = screenBounds(view);
++        int left = view.getLeft() + target.left - now.left;
++        int top = view.getTop() + target.top - now.top;
++        view.layout(left, top, left + target.width(), top + target.height());
++    }
++
++    private static ArrayList<ViewGroup> unclip(List<View> views) {
++        ArrayList<ViewGroup> changed = new ArrayList<ViewGroup>();
++        for (View view : views) {
++            for (ViewParent parent = view.getParent(); parent instanceof ViewGroup; parent = parent.getParent()) {
++                ViewGroup group = (ViewGroup) parent;
++                if (group.getClipChildren()) {
++                    group.setClipChildren(false);
++                    changed.add(group);
++                }
++            }
++        }
++        return changed;
++    }
++
++    private static void collectOthers(ViewGroup group, List<View> shared, List<View> out) {
++        for (int i = 0; i < group.getChildCount(); i++) {
++            View child = group.getChildAt(i);
++            if (child.getVisibility() != View.VISIBLE || shared.contains(child)) continue;
++            if (child instanceof ViewGroup && containsAny((ViewGroup) child, shared)) {
++                collectOthers((ViewGroup) child, shared, out);
++            } else {
++                out.add(child);
++            }
++        }
++    }
++
++    private static boolean containsAny(ViewGroup group, List<View> views) {
++        for (View view : views) {
++            for (ViewParent parent = view.getParent(); parent != null; parent = parent.getParent()) {
++                if (parent == group) return true;
++            }
++        }
++        return false;
++    }
++
++    // ---- return
++
++    /**
++     * finishAfterTransition(): true if the shared views are flying back and finish() follows on a timer; false if the
++     * caller has to finish at once.
++     */
++    boolean exit() {
++        if (mReturning) return true;
++        float scale = ValueAnimator.getDurationScale();
++        View decor = mActivity.getWindow().peekDecorView();
++        if (scale <= 0 || !(decor instanceof ViewGroup) || !mActivity.mResumed || !sameScreen()) return false;
++        LinkedHashMap<String, View> views = new LinkedHashMap<String, View>();
++        findNamed(decor, views);
++        ArrayList<String> names = new ArrayList<String>(mNames);
++        SharedElementCallback callback = mActivity.mJbrEnterSharedElementCallback;
++        if (callback != null) callback.onMapSharedElements(names, views);
++        ArrayList<View> shared = new ArrayList<View>();
++        ArrayList<Rect> to = new ArrayList<Rect>();
++        for (String name : names) {
++            View view = views.get(name);
++            int index = mNames.indexOf(name);
++            if (view != null && index >= 0 && view.getWidth() > 0 && view.isShown()) {
++                shared.add(view);
++                to.add(mBounds.get(index));
++            }
++        }
++        if (shared.isEmpty()) return false;
++        Window window = mActivity.getWindow();
++        Transition move = moveTransition(window.getSharedElementReturnTransition());
++        Transition content = window.getReturnTransition();
++        if (content == null) content = window.getEnterTransition();
++        content = content != null ? content.clone() : new Fade();
++        ArrayList<View> others = new ArrayList<View>();
++        ViewGroup contentRoot = (ViewGroup) decor.findViewById(android.R.id.content);
++        if (contentRoot != null) collectOthers(contentRoot, shared, others);
++        final ArrayList<View> hidden = others;
++        final ArrayList<View> flown = shared;
++        long duration = move.getDuration() > 0 ? move.getDuration() : DEFAULT_MOVE_MS;
++        duration = Math.min(duration, MAX_RETURN_MS);
++        content.setDuration(duration);
++        TransitionSet set = new TransitionSet();
++        set.addTransition(move);
++        set.addTransition(content);
++        unclip(shared);   // the activity is going away: nothing to restore
++        mReturning = true;
++        TransitionManager.beginDelayedTransition((ViewGroup) decor, set);
++        for (View view : others) view.setVisibility(View.INVISIBLE);
++        for (int i = 0; i < shared.size(); i++) moveTo(shared.get(i), to.get(i));
++        decor.invalidate();
++        // a timer, not a transition listener: finish() must happen whatever becomes of the animation
++        new Handler().postDelayed(new Runnable() {
++            public void run() {
++                mActivity.mJbrScene = null;   // an app's finish() may call finishAfterTransition()
++                if (mActivity.isFinishing()) return;
++                mActivity.finish();
++                if (mActivity.isFinishing()) {
++                    mActivity.overridePendingTransition(R.anim.jbr_scene_hold, R.anim.jbr_scene_fade_out);
++                } else {
++                    // the app's finish() did not finish: it must not stay with a blank page
++                    for (View view : hidden) view.setVisibility(View.VISIBLE);
++                    for (View view : flown) view.requestLayout();
++                }
++            }
++        }, (long) (duration * scale));
++        return true;
++    }
++}
+diff --git a/core/java/android/app/Notification.java b/core/java/android/app/Notification.java
+index af2b7e9a..ffb1ce07 100644
+--- a/core/java/android/app/Notification.java
++++ b/core/java/android/app/Notification.java
+@@ -3167,16 +3167,10 @@ public class Notification implements Parcelable
+             final CharSequence oldText = mBuilder.mContentText;
+             mBuilder.mContentTitle = mConversationTitle != null ? mConversationTitle
+                     : last.getSender() != null ? last.getSender() : oldTitle;
+-            mBuilder.mContentText = mConversationTitle != null ? line(last) : last.getText();
++            mBuilder.mContentText = isGroupConversation() ? line(last) : last.getText();
+             final Bitmap oldIcon = mBuilder.mLargeIcon;
+-            if (oldIcon == null && last.mSenderPerson != null
+-                    && last.mSenderPerson.getIcon() != null) {
+-                android.graphics.drawable.Drawable face =
+-                        last.mSenderPerson.getIcon().loadDrawable(mBuilder.mContext);
+-                if (face instanceof android.graphics.drawable.BitmapDrawable) {
+-                    mBuilder.mLargeIcon =
+-                            ((android.graphics.drawable.BitmapDrawable) face).getBitmap();
+-                }
++            if (oldIcon == null) {   // jbr [AC210]: any kind of icon, not only bitmaps
++                mBuilder.mLargeIcon = jbrFace(mBuilder.mContext, last.mSenderPerson, 64);
+             }
+             Notification wip = mBuilder.buildUnstyled();
+             jbrAddStyleExtras(wip);
+@@ -3184,23 +3178,112 @@ public class Notification implements Parcelable
+                 wip.extras.putCharSequence(EXTRA_CONVERSATION_TITLE, mConversationTitle);
+             }
+             if (mBuilder.mCustomBigContentView == null) {
+-                android.text.SpannableStringBuilder all = new android.text.SpannableStringBuilder();
+-                for (int i = Math.max(0, mMessages.size() - 5); i < mMessages.size(); i++) {
+-                    if (all.length() > 0) all.append('\n');
+-                    all.append(line(mMessages.get(i)));
+-                }
+                 mBuilder.mContentText = null;
+-                RemoteViews big = getStandardView(R.layout.notification_template_big_text);
+-                big.setTextViewText(R.id.big_text, all);
+-                big.setViewVisibility(R.id.big_text, View.VISIBLE);
+-                big.setViewVisibility(R.id.text2, View.GONE);
+-                wip.bigContentView = big;
++                mBuilder.mLargeIcon = oldIcon;   // the lines below show the faces
++                wip.bigContentView = jbrMessagesView();
+             }
+             mBuilder.mContentTitle = oldTitle;
+             mBuilder.mContentText = oldText;
+             mBuilder.mLargeIcon = oldIcon;
+             return wip;
+         }
++        // jbr [AC210]: sender pictures, picture attachments. Bitmaps travel in one binder transaction: small and few.
++        private RemoteViews jbrMessagesView() {
++            final Context context = mBuilder.mContext;
++            final RemoteViews big = getStandardView(R.layout.notification_template_jbr_messaging);
++            big.setViewVisibility(R.id.text2, View.GONE);
++            big.removeAllViews(R.id.jbr_messages);   // reapplied on update
++            final int count = mMessages.size();
++            int pictureAt = -1;   // only the newest picture among the last three messages
++            Bitmap picture = null;
++            for (int i = count - 1; i >= Math.max(0, count - 3) && picture == null; i--) {
++                picture = jbrPicture(context, mMessages.get(i));
++                if (picture != null) pictureAt = i;
++            }
++            // the expanded view is 256dp high at most
++            final int rows = (picture != null ? 3 : 5) - (mBuilder.mActions.isEmpty() ? 0 : 1);
++            final java.util.HashMap<android.app.Person, Bitmap> faces = new java.util.HashMap<android.app.Person, Bitmap>();
++            for (int i = Math.max(0, count - rows); i < count; i++) {
++                final Message message = mMessages.get(i);
++                final RemoteViews row = new RemoteViews(context.getPackageName(),
++                        R.layout.notification_template_jbr_message);
++                final android.app.Person person = message.mSenderPerson != null ? message.mSenderPerson : mUser;
++                if (!faces.containsKey(person)) faces.put(person, jbrFace(context, person, 24));
++                final Bitmap face = faces.get(person);
++                if (face != null) {
++                    row.setImageViewBitmap(R.id.jbr_message_face, face);
++                } else {
++                    row.setViewVisibility(R.id.jbr_message_face, View.INVISIBLE);
++                }
++                // in a one to one chat the title already names the other side
++                if (isGroupConversation() || message.mSenderPerson == null || mConversationTitle != null) {
++                    row.setTextViewText(R.id.jbr_message_text, line(message));
++                } else {
++                    row.setTextViewText(R.id.jbr_message_text, message.getText());
++                }
++                if (i == count - 1 && picture == null) row.setInt(R.id.jbr_message_text, "setMaxLines", 3);
++                if (i == pictureAt) {
++                    row.setImageViewBitmap(R.id.jbr_message_image, picture);
++                    row.setViewVisibility(R.id.jbr_message_image, View.VISIBLE);
++                }
++                big.addView(R.id.jbr_messages, row);
++            }
++            return big;
++        }
++        private static Bitmap jbrFace(Context context, android.app.Person person, int dp) {
++            if (person == null || person.getIcon() == null) return null;
++            try {
++                final android.graphics.drawable.Drawable d = person.getIcon().loadDrawable(context);
++                if (d == null) return null;
++                final int size = Math.round(dp * context.getResources().getDisplayMetrics().density);
++                final Bitmap face = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
++                d.setBounds(0, 0, size, size);
++                d.draw(new android.graphics.Canvas(face));
++                return face;
++            } catch (RuntimeException e) {
++                return null;
++            } catch (OutOfMemoryError e) {
++                return null;
++            }
++        }
++        private static Bitmap jbrPicture(Context context, Message message) {
++            if (message.mDataUri == null || message.mDataMimeType == null
++                    || !message.mDataMimeType.startsWith("image/")) {
++                return null;
++            }
++            try {
++                final android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
++                o.inJustDecodeBounds = true;
++                jbrDecode(context, message.mDataUri, o);
++                if (o.outWidth <= 0 || o.outHeight <= 0) return null;
++                o.inSampleSize = 1;
++                while (o.outWidth / (o.inSampleSize * 2) >= 320 || o.outHeight / (o.inSampleSize * 2) >= 144) {
++                    o.inSampleSize *= 2;
++                }
++                o.inJustDecodeBounds = false;
++                final Bitmap full = jbrDecode(context, message.mDataUri, o);
++                if (full == null) return null;
++                final float scale = Math.min(1f, Math.min(320f / full.getWidth(), 144f / full.getHeight()));
++                return scale == 1f ? full : Bitmap.createScaledBitmap(full,
++                        Math.max(1, (int) (full.getWidth() * scale)), Math.max(1, (int) (full.getHeight() * scale)), true);
++            } catch (java.io.IOException e) {
++                return null;
++            } catch (RuntimeException e) {   // no permission for the uri, for one
++                return null;
++            } catch (OutOfMemoryError e) {
++                return null;
++            }
++        }
++        private static Bitmap jbrDecode(Context context, android.net.Uri uri, android.graphics.BitmapFactory.Options o)
++                throws java.io.IOException {
++            final java.io.InputStream in = context.getContentResolver().openInputStream(uri);
++            if (in == null) return null;
++            try {
++                return android.graphics.BitmapFactory.decodeStream(in, null, o);
++            } finally {
++                in.close();
++            }
++        }
+         private CharSequence line(Message message) {
+             CharSequence sender = message.getSender() != null ? message.getSender() : getUserDisplayName();
+             android.text.SpannableStringBuilder out = new android.text.SpannableStringBuilder();
+@@ -3234,7 +3317,13 @@ public class Notification implements Parcelable
+         public java.util.List<android.app.Notification.MessagingStyle.Message> getMessages() { return mMessages; }
+         public android.app.Person getUser() { return mUser; }
+         public CharSequence getUserDisplayName() { return mUser != null ? mUser.getName() : null; }
+-        public boolean isGroupConversation() { return mIsGroupConversation; }
++        public boolean isGroupConversation() {
++            // jbr [AC210]: as Android 10, apps older than 9 mark a group by its title
++            if (mBuilder != null && mBuilder.mContext.getApplicationInfo().targetSdkVersion < 28) {
++                return mConversationTitle != null;
++            }
++            return mIsGroupConversation;
++        }
+         public android.app.Notification.MessagingStyle setConversationTitle(CharSequence p0) { mConversationTitle = p0; return this; }
+         public android.app.Notification.MessagingStyle setGroupConversation(boolean p0) { mIsGroupConversation = p0; return this; }
+         /**
+diff --git a/core/java/android/app/NotificationManager.java b/core/java/android/app/NotificationManager.java
+index f7bceb27..d01ee214 100644
+--- a/core/java/android/app/NotificationManager.java
++++ b/core/java/android/app/NotificationManager.java
+@@ -256,6 +256,7 @@ public class NotificationManager
+     /** @hide */ public static final int JBR_CHANNEL_GET = 5;
+     /** @hide */ public static final int JBR_CHANNEL_LIST = 6;
+     /** @hide */ public static final int JBR_CHANNEL_SET_IMPORTANCE = 7;
++    /** @hide jbr [AC209]: NotificationListenerService.requestRebind */ public static final int JBR_LISTENER_REBIND = 8;
+     /** @hide Priority categories of Do not disturb until the user changes them (Settings.Global jbr_zen_categories). */
+     public static final int JBR_ZEN_DEFAULT = 1 | 2 | 4 | 8 | 32 | 64;   // reminders, events, messages, calls, alarms, media
+ 
+diff --git a/core/java/android/companion/CompanionDeviceManager.java b/core/java/android/companion/CompanionDeviceManager.java
+index 26d4840b..f2cb19ea 100644
+--- a/core/java/android/companion/CompanionDeviceManager.java
++++ b/core/java/android/companion/CompanionDeviceManager.java
+@@ -1,16 +1,62 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/* Licensed under the Apache License, Version 2.0. Hand-written (was generated by scripts/api-stubgen-classes.py). */
+ 
+ package android.companion;
+ 
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [AC210]: companion device pairing of Android 8. associate() shows a system chooser (JbrCompanionActivity); only the
++ * user's choice there creates an association, which the package manager stores.
++ * shortcut: notification access is not granted through this class.
+  * @hide
+  */
+ public final class CompanionDeviceManager {
+     public static final String EXTRA_DEVICE = "android.companion.extra.DEVICE";
+-    public void associate(android.companion.AssociationRequest p0, android.companion.CompanionDeviceManager.Callback p1, android.os.Handler p2) {  }
+-    public void disassociate(String p0) {  }
+-    public java.util.List<java.lang.String> getAssociations() { return java.util.Collections.emptyList(); }
++
++    private static final java.util.concurrent.atomic.AtomicInteger sRequests =
++            new java.util.concurrent.atomic.AtomicInteger();
++
++    private final android.content.Context mContext;
++
++    /** @hide */
++    public CompanionDeviceManager(android.content.Context context) {
++        mContext = context;
++    }
++
++    public void associate(android.companion.AssociationRequest p0,
++            final android.companion.CompanionDeviceManager.Callback p1, android.os.Handler p2) {
++        if (p0 == null || p1 == null) throw new NullPointerException("request and callback must not be null");
++        final android.content.Intent intent = new android.content.Intent()
++                .setClassName("android", "com.android.internal.app.JbrCompanionActivity")
++                .putExtra("request", p0);
++        final android.content.IntentSender chooser = android.app.PendingIntent.getActivity(mContext,
++                sRequests.incrementAndGet(), intent, android.app.PendingIntent.FLAG_CANCEL_CURRENT
++                        | android.app.PendingIntent.FLAG_ONE_SHOT).getIntentSender();
++        final android.os.Handler handler = p2 != null ? p2 : new android.os.Handler(android.os.Looper.getMainLooper());
++        handler.post(new Runnable() {
++            public void run() {
++                p1.onDeviceFound(chooser);
++            }
++        });
++    }
++
++    public void disassociate(String p0) {
++        if (p0 == null) return;
++        try {
++            android.app.AppGlobals.getPackageManager().jbrDisassociate(mContext.getPackageName(), p0,
++                    android.os.UserHandle.myUserId());
++        } catch (android.os.RemoteException e) {
++            throw new RuntimeException("Package manager has died", e);
++        }
++    }
++
++    public java.util.List<java.lang.String> getAssociations() {
++        try {
++            return java.util.Arrays.asList(android.app.AppGlobals.getPackageManager().jbrGetAssociations(
++                    mContext.getPackageName(), android.os.UserHandle.myUserId()));
++        } catch (android.os.RemoteException e) {
++            throw new RuntimeException("Package manager has died", e);
++        }
++    }
++
+     public boolean hasNotificationAccess(android.content.ComponentName p0) { return false; }
+     public void requestNotificationAccess(android.content.ComponentName p0) {  }
+     /**
+diff --git a/core/java/android/content/ContentResolver.java b/core/java/android/content/ContentResolver.java
+index a1d5f634..f170abca 100644
+--- a/core/java/android/content/ContentResolver.java
++++ b/core/java/android/content/ContentResolver.java
+@@ -2130,6 +2130,48 @@ public abstract class ContentResolver {
+         return new MimeTypeInfo(android.graphics.drawable.Icon.createWithResource("android", icon),
+                 label, label);
+     }
++    private android.graphics.Bitmap jbrMediaThumbnail(Uri uri, android.util.Size size, boolean video,
++            android.os.CancellationSignal signal) throws java.io.IOException {
++        final AssetFileDescriptor afd = openAssetFileDescriptor(uri, "r", signal);
++        if (afd == null) throw new FileNotFoundException("cannot open " + uri);
++        final android.media.MediaMetadataRetriever retriever = new android.media.MediaMetadataRetriever();
++        android.graphics.Bitmap image = null;
++        try {
++            if (afd.getDeclaredLength() < 0) {
++                retriever.setDataSource(afd.getFileDescriptor());
++            } else {
++                retriever.setDataSource(afd.getFileDescriptor(), afd.getStartOffset(), afd.getDeclaredLength());
++            }
++            if (video) {
++                image = retriever.getFrameAtTime();
++            } else {
++                final byte[] cover = retriever.getEmbeddedPicture();
++                if (cover != null) {
++                    final android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
++                    o.inJustDecodeBounds = true;
++                    android.graphics.BitmapFactory.decodeByteArray(cover, 0, cover.length, o);
++                    o.inSampleSize = 1;
++                    while (o.outWidth / (o.inSampleSize * 2) >= Math.max(1, size.getWidth())
++                            || o.outHeight / (o.inSampleSize * 2) >= Math.max(1, size.getHeight())) {
++                        o.inSampleSize *= 2;
++                    }
++                    o.inJustDecodeBounds = false;
++                    image = android.graphics.BitmapFactory.decodeByteArray(cover, 0, cover.length, o);
++                }
++            }
++        } catch (RuntimeException e) {
++            throw new java.io.IOException("no thumbnail for " + uri + ": " + e);
++        } finally {
++            retriever.release();
++            try { afd.close(); } catch (IOException ignored) { }
++        }
++        if (image == null) throw new java.io.IOException("no thumbnail for " + uri);
++        final float scale = Math.min(1f, Math.min((float) size.getWidth() / image.getWidth(),
++                (float) size.getHeight() / image.getHeight()));
++        return scale == 1f ? image : android.graphics.Bitmap.createScaledBitmap(image,
++                Math.max(1, (int) (image.getWidth() * scale)), Math.max(1, (int) (image.getHeight() * scale)), true);
++    }
++
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -2137,6 +2179,10 @@ public abstract class ContentResolver {
+     public android.graphics.Bitmap loadThumbnail(android.net.Uri p0, android.util.Size p1, android.os.CancellationSignal p2) throws java.io.IOException {
+         if (p0 == null || p1 == null) throw new NullPointerException("uri/size must not be null");
+         if (p2 != null) p2.throwIfCanceled();
++        final String type = getType(p0);   // jbr [AC210]: a video frame or the cover of a song
++        if (type != null && (type.startsWith("video/") || type.startsWith("audio/"))) {
++            return jbrMediaThumbnail(p0, p1, type.startsWith("video/"), p2);
++        }
+         int sample = 1;
+         AssetFileDescriptor afd = openAssetFileDescriptor(p0, "r", p2);
+         if (afd == null) return null;
+diff --git a/core/java/android/content/pm/IPackageManager.aidl b/core/java/android/content/pm/IPackageManager.aidl
+index b3605713..ca9a69d0 100644
+--- a/core/java/android/content/pm/IPackageManager.aidl
++++ b/core/java/android/content/pm/IPackageManager.aidl
+@@ -399,4 +399,16 @@ interface IPackageManager {
+     // jbr [AC206]: "location only while in use" now (system callers), and the permission usage (signature permission).
+     boolean jbrIsBackgroundLocationBlocked(int uid);
+     String[] jbrGetPermissionUsage();
++
++    // jbr [AC210]: verified App Links. All but jbrAppLinksEnabled need SET_PREFERRED_APPLICATIONS (system).
++    boolean jbrAppLinksEnabled();
++    void jbrSetAppLinksEnabled(boolean enabled);
++    int jbrGetAppLinkState(String packageName);
++    String[] jbrGetAppLinkHosts(String packageName);
++    void jbrSetAppLinkChoice(String packageName, int choice);
++
++    // jbr [AC210]: CompanionDeviceManager. Own package only (or system); jbrAssociate is for the system chooser.
++    String[] jbrGetAssociations(String packageName, int userId);
++    void jbrDisassociate(String packageName, String address, int userId);
++    void jbrAssociate(String packageName, String address, int userId);
+ }
+diff --git a/core/java/android/content/pm/PackageParser.java b/core/java/android/content/pm/PackageParser.java
+index 20fa9d9f..ba6b4555 100644
+--- a/core/java/android/content/pm/PackageParser.java
++++ b/core/java/android/content/pm/PackageParser.java
+@@ -3241,6 +3241,12 @@ public class PackageParser {
+         outInfo.logo = sa.getResourceId(
+                 com.android.internal.R.styleable.AndroidManifestIntentFilter_logo, 0);
+ 
++        for (int i = attrs.getAttributeCount() - 1; i >= 0; i--) {
++            if (attrs.getAttributeNameResource(i) == 0x010104ee) {   // jbr [AC210]: android:autoVerify
++                outInfo.jbrAutoVerify = attrs.getAttributeBooleanValue(i, false);
++            }
++        }
++
+         sa.recycle();
+ 
+         int outerDepth = parser.getDepth();
+@@ -3963,6 +3969,8 @@ public class PackageParser {
+ 
+     public static class IntentInfo extends IntentFilter {
+         public boolean hasDefault;
++        /** jbr [AC210] */
++        public boolean jbrAutoVerify;
+         public int labelRes;
+         public CharSequence nonLocalizedLabel;
+         public int icon;
+diff --git a/core/java/android/graphics/ImageDecoder.java b/core/java/android/graphics/ImageDecoder.java
+index bc8bbc90..8a5b9690 100644
+--- a/core/java/android/graphics/ImageDecoder.java
++++ b/core/java/android/graphics/ImageDecoder.java
+@@ -84,13 +84,23 @@ public final class ImageDecoder implements java.lang.AutoCloseable {
+     private static Bitmap decodeBitmap(Source src, byte[] data, OnHeaderDecodedListener listener) throws IOException {
+         BitmapFactory.Options bounds = new BitmapFactory.Options();
+         bounds.inJustDecodeBounds = true;
+-        BitmapFactory.decodeByteArray(data, 0, data.length, bounds);
++        // jbr [AC210]: BitmapFactory cannot read an animation; decodeBitmap gives its first frame
++        android.graphics.drawable.AnimatedImageDrawable.JbrWebp webp =
++                android.graphics.drawable.AnimatedImageDrawable.JbrWebp.parse(data);
++        if (webp != null) {
++            bounds.outWidth = webp.width;
++            bounds.outHeight = webp.height;
++            bounds.outMimeType = "image/webp";
++        } else {
++            BitmapFactory.decodeByteArray(data, 0, data.length, bounds);
++        }
+         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+             throw new DecodeException(DecodeException.SOURCE_MALFORMED_DATA, "Failed to decode image bounds", null, src);
+         }
+ 
+         ImageDecoder decoder = new ImageDecoder();
+         ImageInfo info = new ImageInfo(bounds.outWidth, bounds.outHeight, bounds.outMimeType);
++        info.mAnimated = webp != null;
+         if (listener != null) {
+             listener.onHeaderDecoded(decoder, info, src);
+         }
+@@ -99,7 +109,11 @@ public final class ImageDecoder implements java.lang.AutoCloseable {
+         opts.inSampleSize = decoder.mSampleSize > 1 ? decoder.mSampleSize : 1;
+         opts.inMutable = decoder.mMutable || decoder.mPostProcessor != null;
+         opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+-        Bitmap bm = BitmapFactory.decodeByteArray(data, 0, data.length, opts);
++        Bitmap bm = webp != null ? webp.frame(0) : BitmapFactory.decodeByteArray(data, 0, data.length, opts);
++        if (webp != null && opts.inSampleSize > 1) {
++            bm = Bitmap.createScaledBitmap(bm, Math.max(1, bm.getWidth() / opts.inSampleSize),
++                    Math.max(1, bm.getHeight() / opts.inSampleSize), true);
++        }
+         if (bm == null) {
+             throw new DecodeException(DecodeException.SOURCE_MALFORMED_DATA, "Failed to decode bitmap", null, src);
+         }
+@@ -149,9 +163,23 @@ public final class ImageDecoder implements java.lang.AutoCloseable {
+     public static Drawable decodeDrawable(Source src, OnHeaderDecodedListener listener) throws IOException {
+         if (src == null) throw new IllegalArgumentException("Source is null");
+         byte[] data = src.readBytes();
++        final android.graphics.drawable.AnimatedImageDrawable.JbrWebp webp =   // jbr [AC210]
++                android.graphics.drawable.AnimatedImageDrawable.JbrWebp.parse(data);
++        if (webp != null) {
++            ImageDecoder decoder = new ImageDecoder();
++            if (listener != null) {
++                ImageInfo info = new ImageInfo(webp.width, webp.height, "image/webp");
++                info.mAnimated = true;
++                listener.onHeaderDecoded(decoder, info, src);
++            }
++            return new android.graphics.drawable.AnimatedImageDrawable(webp, decoder.mDesiredWidth, decoder.mDesiredHeight,
++                    decoder.mCropRect, decoder.mPostProcessor);
++        }
+         if (data.length > 6 && data[0] == 'G' && data[1] == 'I' && data[2] == 'F') {
+             Movie movie = Movie.decodeByteArray(data, 0, data.length);
+-            if (movie != null && movie.duration() > 0 && movie.width() > 0 && movie.height() > 0) {
++            if (movie != null && movie.duration() > 0 && movie.width() > 0 && movie.height() > 0
++                    // jbr [AC210]: a huge GIF stays a still picture
++                    && (long) movie.width() * movie.height() <= android.graphics.drawable.AnimatedImageDrawable.JbrWebp.MAX_PIXELS) {
+                 ImageDecoder decoder = new ImageDecoder();
+                 if (listener != null) {
+                     ImageInfo info = new ImageInfo(movie.width(), movie.height(), "image/gif");
+@@ -222,6 +250,9 @@ public final class ImageDecoder implements java.lang.AutoCloseable {
+             byte[] buf = new byte[8192];
+             int n;
+             while ((n = in.read(buf)) >= 0) {
++                if (out.size() + n > 64 << 20) {   // jbr [AC210]: an endless or absurd stream must not fill the heap
++                    throw new DecodeException(DecodeException.SOURCE_EXCEPTION, "Image larger than 64 MB", null, src);
++                }
+                 out.write(buf, 0, n);
+             }
+             return out.toByteArray();
+diff --git a/core/java/android/graphics/drawable/AnimatedImageDrawable.java b/core/java/android/graphics/drawable/AnimatedImageDrawable.java
+index b1b94c86..6356ca23 100644
+--- a/core/java/android/graphics/drawable/AnimatedImageDrawable.java
++++ b/core/java/android/graphics/drawable/AnimatedImageDrawable.java
+@@ -3,8 +3,9 @@
+ package android.graphics.drawable;
+ 
+ /**
+- * jbr [compat API 28]: animated GIFs played with android.graphics.Movie (4.2.2 has no animated image decoder; WebP stays still).
+- * Frames are rendered in software and drawn as a bitmap, so hardware accelerated canvases work.
++ * jbr [compat API 28]: animated GIFs played with android.graphics.Movie (4.2.2 has no animated image decoder); animated WebP
++ * with {@link JbrWebp} (AC210). Frames are rendered in software and drawn as a bitmap, so hardware accelerated canvases work.
++ * shortcut: WebP frames are decoded in draw(); decode ahead on a thread if large animations stutter.
+  */
+ public class AnimatedImageDrawable extends android.graphics.drawable.Drawable implements android.graphics.drawable.Animatable {
+     public static final int REPEAT_INFINITE = -1;
+@@ -23,6 +24,10 @@ public class AnimatedImageDrawable extends android.graphics.drawable.Drawable im
+     private boolean mRunning;
+     private long mStart;
+     private long mElapsed;
++    // jbr [AC210]: WebP playback is by frame, never skipping: each step costs one frame decode
++    private JbrWebp mWebp;
++    private int mIndex, mLoop;
++    private long mNextAt;
+ 
+     private final Runnable mInvalidate = new Runnable() {
+         public void run() {
+@@ -45,8 +50,68 @@ public class AnimatedImageDrawable extends android.graphics.drawable.Drawable im
+         mPostProcessor = postProcessor;
+     }
+ 
++    /**
++     * jbr [AC210]: used by ImageDecoder.
++     * @hide
++     */
++    public AnimatedImageDrawable(JbrWebp webp, int width, int height, android.graphics.Rect crop,
++            android.graphics.PostProcessor postProcessor) {
++        this(null, webp.repeatCount, width > 0 ? width : webp.width, height > 0 ? height : webp.height, crop, postProcessor);
++        mWebp = webp;
++    }
++
++    private void drawWebp(android.graphics.Canvas canvas) {
++        final long now = android.os.SystemClock.uptimeMillis();
++        boolean finished = false;
++        if (mRunning && now >= mNextAt) {
++            if (mIndex + 1 < mWebp.frameCount()) {
++                mIndex++;
++            } else if (mRepeatCount == REPEAT_INFINITE || mLoop < mRepeatCount) {
++                mLoop++;
++                mIndex = 0;
++            } else {
++                finished = true;
++            }
++            if (!finished) mNextAt = now + mWebp.duration(mIndex);
++        }
++        android.graphics.Bitmap image = mWebp.frame(mIndex);
++        if (mPostProcessor != null) {   // on a copy: the next frame is composed on the unprocessed one
++            if (mFrame == null) {
++                mFrame = android.graphics.Bitmap.createBitmap(mWebp.width, mWebp.height,
++                        android.graphics.Bitmap.Config.ARGB_8888);
++            }
++            mFrame.eraseColor(0);
++            android.graphics.Canvas copy = new android.graphics.Canvas(mFrame);
++            copy.drawBitmap(image, 0, 0, null);
++            mPostProcessor.onPostProcess(copy);
++            image = mFrame;
++        }
++        blit(canvas, image);
++        if (finished) {
++            mRunning = false;
++            notifyAnimation(false);
++        } else if (mRunning) {
++            scheduleSelf(mInvalidate, mNextAt);
++        }
++    }
++
++    private void blit(android.graphics.Canvas canvas, android.graphics.Bitmap image) {
++        if (mCrop == null) {
++            canvas.drawBitmap(image, null, getBounds(), mPaint);
++            return;
++        }
++        final float sx = (float) image.getWidth() / Math.max(mWidth, mCrop.right);
++        final float sy = (float) image.getHeight() / Math.max(mHeight, mCrop.bottom);
++        canvas.drawBitmap(image, new android.graphics.Rect((int) (mCrop.left * sx), (int) (mCrop.top * sy),
++                (int) (mCrop.right * sx), (int) (mCrop.bottom * sy)), getBounds(), mPaint);
++    }
++
+     @Override
+     public void draw(android.graphics.Canvas p0) {
++        if (mWebp != null) {
++            drawWebp(p0);
++            return;
++        }
+         if (mMovie == null) return;
+         int duration = mMovie.duration();
+         long elapsed = mElapsed;
+@@ -61,8 +126,6 @@ public class AnimatedImageDrawable extends android.graphics.drawable.Drawable im
+         }
+         boolean atEnd = mRepeatCount != REPEAT_INFINITE && elapsed >= (long) duration * (mRepeatCount + 1);
+         mMovie.setTime(atEnd ? duration - 1 : (int) (elapsed % duration));
+-        int scaledWidth = mCrop == null ? mWidth : Math.max(mWidth, mCrop.right);
+-        int scaledHeight = mCrop == null ? mHeight : Math.max(mHeight, mCrop.bottom);
+         if (mFrame == null) {
+             mFrame = android.graphics.Bitmap.createBitmap(mMovie.width(), mMovie.height(),
+                     android.graphics.Bitmap.Config.ARGB_8888);
+@@ -73,16 +136,7 @@ public class AnimatedImageDrawable extends android.graphics.drawable.Drawable im
+         if (mPostProcessor != null) {
+             mPostProcessor.onPostProcess(frame);
+         }
+-        android.graphics.Rect bounds = getBounds();
+-        if (mCrop == null) {
+-            p0.drawBitmap(mFrame, null, bounds, mPaint);
+-        } else {
+-            float sx = (float) mFrame.getWidth() / scaledWidth;
+-            float sy = (float) mFrame.getHeight() / scaledHeight;
+-            android.graphics.Rect src = new android.graphics.Rect((int) (mCrop.left * sx), (int) (mCrop.top * sy),
+-                    (int) (mCrop.right * sx), (int) (mCrop.bottom * sy));
+-            p0.drawBitmap(mFrame, src, bounds, mPaint);
+-        }
++        blit(p0, mFrame);
+         if (finished) {
+             mRunning = false;
+             notifyAnimation(false);
+@@ -102,8 +156,13 @@ public class AnimatedImageDrawable extends android.graphics.drawable.Drawable im
+     public boolean isRunning() { return mRunning; }
+ 
+     public void start() {
+-        if (mMovie == null || mRunning) return;
+-        if (mRepeatCount != REPEAT_INFINITE && mElapsed >= (long) mMovie.duration() * (mRepeatCount + 1)) {
++        if ((mMovie == null && mWebp == null) || mRunning) return;
++        if (mWebp != null) {   // jbr [AC210]
++            if (mRepeatCount != REPEAT_INFINITE && mLoop >= mRepeatCount && mIndex == mWebp.frameCount() - 1) {
++                mIndex = mLoop = 0;
++            }
++            mNextAt = android.os.SystemClock.uptimeMillis() + mWebp.duration(mIndex);
++        } else if (mRepeatCount != REPEAT_INFINITE && mElapsed >= (long) mMovie.duration() * (mRepeatCount + 1)) {
+             mElapsed = 0;
+         }
+         mStart = android.os.SystemClock.uptimeMillis() - mElapsed;
+@@ -152,4 +211,179 @@ public class AnimatedImageDrawable extends android.graphics.drawable.Drawable im
+     }
+ 
+     public void clearAnimationCallbacks() { mCallbacks.clear(); }
++
++    /**
++     * jbr [AC210]: the RIFF container of animated WebP. libwebp 0.2 has no demuxer, so each ANMF frame is wrapped as a still
++     * file, decoded by BitmapFactory and composed here. The input is untrusted: every size is checked before use.
++     * @hide
++     */
++    public static final class JbrWebp {
++        /** Canvas limit: 8 MB per bitmap, two or three are alive. */
++        public static final int MAX_PIXELS = 1 << 21;
++        private static final int MAX_FRAMES = 2048;
++
++        private static final class Frame {
++            int x, y, width, height, duration, alphaAt, alphaLength, imageAt, imageLength;
++            boolean blend, dispose;
++        }
++
++        /** Canvas size. */
++        public final int width, height;
++        /** As Android: 0 plays once, -1 forever. */
++        public final int repeatCount;
++        private final byte[] mData;
++        private final java.util.ArrayList<Frame> mFrames = new java.util.ArrayList<Frame>();
++        private android.graphics.Bitmap mCanvas;
++        private int mComposed = -1;
++
++        private JbrWebp(byte[] data, int width, int height, int loops) {
++            mData = data;
++            this.width = width;
++            this.height = height;
++            repeatCount = loops == 0 ? REPEAT_INFINITE : loops - 1;
++        }
++
++        public static boolean isAnimated(byte[] d) {
++            return d.length > 30 && tag(d, 0, "RIFF") && tag(d, 8, "WEBP") && tag(d, 12, "VP8X") && (d[20] & 2) != 0;
++        }
++
++        /** Null if the data is not a well formed animation within the limits. */
++        public static JbrWebp parse(byte[] d) {
++            if (!isAnimated(d)) return null;
++            final int width = u24(d, 24) + 1;
++            final int height = u24(d, 27) + 1;
++            if ((long) width * height > MAX_PIXELS) return null;
++            JbrWebp webp = null;
++            for (int at = 12; at + 8 <= d.length; ) {
++                final int length = chunkLength(d, at, d.length);
++                if (length < 0) break;   // truncated: play what is complete
++                if (tag(d, at, "ANIM") && length >= 6 && webp == null) {
++                    webp = new JbrWebp(d, width, height, (d[at + 12] & 0xff) | (d[at + 13] & 0xff) << 8);
++                } else if (tag(d, at, "ANMF") && length >= 16 && webp != null && webp.mFrames.size() < MAX_FRAMES) {
++                    final Frame f = webp.readFrame(at + 8, length);
++                    if (f == null) return null;
++                    webp.mFrames.add(f);
++                }
++                at += 8 + length + (length & 1);
++            }
++            return webp == null || webp.mFrames.isEmpty() ? null : webp;
++        }
++
++        private Frame readFrame(int at, int length) {
++            final Frame f = new Frame();
++            f.x = 2 * u24(mData, at);
++            f.y = 2 * u24(mData, at + 3);
++            f.width = u24(mData, at + 6) + 1;
++            f.height = u24(mData, at + 9) + 1;
++            f.duration = u24(mData, at + 12);
++            if (f.duration <= 10) f.duration = 100;   // as browsers
++            f.blend = (mData[at + 15] & 2) == 0;
++            f.dispose = (mData[at + 15] & 1) != 0;
++            if (f.x + (long) f.width > width || f.y + (long) f.height > height) return null;
++            final int end = at + length;
++            for (int c = at + 16; c + 8 <= end; ) {
++                final int size = chunkLength(mData, c, end);
++                if (size < 0) return null;
++                if (tag(mData, c, "ALPH")) {
++                    f.alphaAt = c;
++                    f.alphaLength = 8 + size;
++                } else if (tag(mData, c, "VP8 ") || tag(mData, c, "VP8L")) {
++                    f.imageAt = c;
++                    f.imageLength = 8 + size;
++                }
++                c += 8 + size + (size & 1);
++            }
++            return f.imageLength == 0 ? null : f;
++        }
++
++        public int frameCount() { return mFrames.size(); }
++
++        public int duration(int index) { return mFrames.get(index).duration; }
++
++        /** The canvas as shown during frame index. The bitmap is reused by the next call; do not keep it. */
++        public android.graphics.Bitmap frame(int index) {
++            if (mCanvas == null) {
++                mCanvas = android.graphics.Bitmap.createBitmap(width, height, android.graphics.Bitmap.Config.ARGB_8888);
++            }
++            if (index < mComposed) {
++                mCanvas.eraseColor(0);
++                mComposed = -1;
++            }
++            final android.graphics.Canvas canvas = new android.graphics.Canvas(mCanvas);
++            while (mComposed < index) {
++                if (mComposed >= 0 && mFrames.get(mComposed).dispose) {
++                    final Frame old = mFrames.get(mComposed);
++                    final android.graphics.Paint clear = new android.graphics.Paint();
++                    clear.setXfermode(new android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.CLEAR));
++                    canvas.drawRect(old.x, old.y, old.x + old.width, old.y + old.height, clear);
++                }
++                final Frame f = mFrames.get(++mComposed);
++                final android.graphics.Bitmap image = decode(f);
++                if (image == null) continue;   // a broken frame leaves the last picture
++                final android.graphics.Paint paint = new android.graphics.Paint();
++                if (!f.blend) {
++                    paint.setXfermode(new android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SRC));
++                }
++                canvas.drawBitmap(image, f.x, f.y, paint);
++                image.recycle();
++            }
++            return mCanvas;
++        }
++
++        private android.graphics.Bitmap decode(Frame f) {
++            final int header = f.alphaLength > 0 ? 30 : 12;
++            final int alpha = f.alphaLength + (f.alphaLength & 1);
++            final byte[] still = new byte[header + alpha + f.imageLength + (f.imageLength & 1)];
++            put(still, 0, "RIFF");
++            le32(still, 4, still.length - 8);
++            put(still, 8, "WEBP");
++            if (f.alphaLength > 0) {
++                put(still, 12, "VP8X");
++                le32(still, 16, 10);
++                still[20] = 0x10;   // has alpha
++                le24(still, 24, f.width - 1);
++                le24(still, 27, f.height - 1);
++                System.arraycopy(mData, f.alphaAt, still, header, f.alphaLength);
++            }
++            System.arraycopy(mData, f.imageAt, still, header + alpha, f.imageLength);
++            // the image's own header may claim another size than the frame: look before allocating
++            final android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
++            o.inJustDecodeBounds = true;
++            android.graphics.BitmapFactory.decodeByteArray(still, 0, still.length, o);
++            if (o.outWidth != f.width || o.outHeight != f.height) return null;
++            o.inJustDecodeBounds = false;
++            return android.graphics.BitmapFactory.decodeByteArray(still, 0, still.length, o);
++        }
++
++        private static int chunkLength(byte[] d, int at, int end) {
++            final long length = u24(d, at + 4) | (long) (d[at + 7] & 0xff) << 24;
++            return length <= end - at - 8 ? (int) length : -1;
++        }
++
++        private static boolean tag(byte[] d, int at, String tag) {
++            for (int i = 0; i < 4; i++) {
++                if (d[at + i] != (byte) tag.charAt(i)) return false;
++            }
++            return true;
++        }
++
++        private static int u24(byte[] d, int at) {
++            return (d[at] & 0xff) | (d[at + 1] & 0xff) << 8 | (d[at + 2] & 0xff) << 16;
++        }
++
++        private static void put(byte[] d, int at, String tag) {
++            for (int i = 0; i < 4; i++) d[at + i] = (byte) tag.charAt(i);
++        }
++
++        private static void le24(byte[] d, int at, int v) {
++            d[at] = (byte) v;
++            d[at + 1] = (byte) (v >> 8);
++            d[at + 2] = (byte) (v >> 16);
++        }
++
++        private static void le32(byte[] d, int at, int v) {
++            le24(d, at, v);
++            d[at + 3] = (byte) (v >>> 24);
++        }
++    }
+ }
+diff --git a/core/java/android/graphics/drawable/AnimatedStateListDrawable.java b/core/java/android/graphics/drawable/AnimatedStateListDrawable.java
+index ef4155a7..6a514b50 100644
+--- a/core/java/android/graphics/drawable/AnimatedStateListDrawable.java
++++ b/core/java/android/graphics/drawable/AnimatedStateListDrawable.java
+@@ -1,13 +1,292 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
+ 
+ package android.graphics.drawable;
+ 
++import android.animation.ValueAnimator;
++import android.content.res.Resources;
++import android.util.AttributeSet;
++import android.util.Log;
++import android.util.SparseIntArray;
++import android.util.StateSet;
++
++import com.android.internal.R;
++
++import org.xmlpull.v1.XmlPullParser;
++import org.xmlpull.v1.XmlPullParserException;
++
++import java.io.IOException;
++import java.util.HashMap;
++
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [AC209]: hand-written after Android 10. A StateListDrawable whose state changes can play an AnimationDrawable,
++ * AnimatedVectorDrawable or other Animatable registered as a transition between two item ids.
+  * @hide
+  */
+-public class AnimatedStateListDrawable extends android.graphics.drawable.StateListDrawable {
+-    public AnimatedStateListDrawable() { }
+-    public void addState(int[] p0, android.graphics.drawable.Drawable p1, int p2) { addState(p0, p1); }
+-    public <T extends android.graphics.drawable.Drawable & android.graphics.drawable.Animatable> void addTransition(int p0, int p1, T p2, boolean p3) {  }
++public class AnimatedStateListDrawable extends StateListDrawable {
++    private static final String LOG_TAG = "AnimatedStateList";
++    // a state spec no state can match: transition children live in the container but are never picked by state
++    private static final int[] NEVER = { R.attr.state_pressed, -R.attr.state_pressed };
++    // public ids of android:fromId/toId/reversible (core/res public.xml); R.attr of this build does not list them
++    private static final int ATTR_TO_ID = 0x01010449;
++    private static final int ATTR_FROM_ID = 0x0101044a;
++    private static final int ATTR_REVERSIBLE = 0x0101044b;
++
++    private SparseIntArray mIds = new SparseIntArray();                     // child index -> item id
++    private HashMap<Long, int[]> mTransitions = new HashMap<Long, int[]>(); // (fromId, toId) -> {child index, reversed}
++    private boolean mMutated;
++    private AslState mState;  // kept: Resources holds constant states weakly
++    private int mKey = -1;    // item the states select (where the running transition goes to)
++    private int mFrom = -1;   // item the running transition comes from
++    private Running mRunning;
++
++    public AnimatedStateListDrawable() {
++    }
++
++    private AnimatedStateListDrawable(AslState state, Resources res) {
++        super((StateListDrawable.StateListState) state.mBase, res);
++        mIds = state.mIds;
++        mTransitions = state.mTransitions;
++        onStateChange(getState());
++    }
++
++    public void addState(int[] stateSet, Drawable drawable, int id) {
++        if (drawable == null) return;
++        jbrKeyframe(getStateListState().addStateSet(stateSet, drawable), id);
++        onStateChange(getState());
++    }
++
++    public <T extends Drawable & Animatable> void addTransition(int fromId, int toId, T transition, boolean reversible) {
++        if (transition != null) putTransition(fromId, toId, transition, reversible);
++    }
++
++    private void putTransition(int fromId, int toId, Drawable transition, boolean reversible) {
++        int index = getStateListState().addStateSet(NEVER, transition);
++        mTransitions.put(key(fromId, toId), new int[] { index, 0 });
++        if (reversible) mTransitions.put(key(toId, fromId), new int[] { index, 1 });
++    }
++
++    private static Long key(int fromId, int toId) {
++        return Long.valueOf(((long) fromId << 32) | (toId & 0xffffffffL));
++    }
++
++    @Override
++    void jbrKeyframe(int index, int id) {
++        if (id != 0) mIds.put(index, id);
++    }
++
++    @Override
++    protected boolean onStateChange(int[] stateSet) {
++        if (mIds == null) return false;   // called by the superclass constructor
++        int target = getStateDrawableIndex(stateSet);
++        if (target < 0) target = getStateDrawableIndex(StateSet.WILD_CARD);
++        boolean changed = (target != mKey || target < 0) && select(target);
++        Drawable current = getCurrent();
++        if (current != null) changed |= current.setState(stateSet);
++        return changed;
++    }
++
++    private boolean select(int target) {
++        int from = mKey;
++        mKey = target;
++        if (mRunning != null) {
++            if (target == mFrom && mRunning.reverse()) {   // toggled back half way: play on backwards
++                mFrom = from;
++                return true;
++            }
++            mRunning.stop();
++            mRunning = null;
++        }
++        mFrom = from;
++        if (from >= 0 && target >= 0 && mIds.get(from) != 0 && mIds.get(target) != 0) {
++            int[] transition = mTransitions.get(key(mIds.get(from), mIds.get(target)));
++            if (transition != null) {
++                selectDrawable(transition[0]);
++                Drawable d = getCurrent();
++                if (d instanceof Animatable) {
++                    mRunning = new Running(d);
++                    mRunning.start(transition[1] != 0);
++                    return true;
++                }
++            }
++        }
++        return selectDrawable(target);
++    }
++
++    @Override
++    public void jumpToCurrentState() {
++        if (mRunning != null) {
++            mRunning.stop();
++            mRunning = null;
++            selectDrawable(mKey);
++            Drawable current = getCurrent();
++            if (current != null) current.setState(getState());
++        }
++        super.jumpToCurrentState();
++    }
++
++    @Override
++    public boolean setVisible(boolean visible, boolean restart) {
++        boolean changed = super.setVisible(visible, restart);
++        if (mRunning != null && (changed || restart)) jumpToCurrentState();
++        return changed;
++    }
++
++    @Override
++    public Drawable mutate() {
++        if (!mMutated && super.mutate() == this) {
++            mIds = mIds.clone();
++            mTransitions = new HashMap<Long, int[]>(mTransitions);
++            mState = null;
++            mMutated = true;
++        }
++        return this;
++    }
++
++    @Override
++    public ConstantState getConstantState() {
++        ConstantState base = super.getConstantState();
++        if (base == null) return null;
++        if (mState == null) mState = new AslState(base, mIds, mTransitions);
++        return mState;
++    }
++
++    @Override
++    void jbrInflateChild(Resources r, XmlPullParser parser, AttributeSet attrs) throws IOException {
++        if (!"transition".equals(parser.getName())) return;
++        int fromId = 0;
++        int toId = 0;
++        int drawableId = 0;
++        boolean reversible = false;
++        for (int i = 0; i < attrs.getAttributeCount(); i++) {
++            int name = attrs.getAttributeNameResource(i);
++            if (name == 0) {   // no android namespace: a build against this platform cannot name these attributes
++                String plain = attrs.getAttributeName(i);
++                name = "fromId".equals(plain) ? ATTR_FROM_ID : "toId".equals(plain) ? ATTR_TO_ID
++                        : "reversible".equals(plain) ? ATTR_REVERSIBLE : 0;
++            }
++            if (name == ATTR_FROM_ID) fromId = attrs.getAttributeResourceValue(i, 0);
++            else if (name == ATTR_TO_ID) toId = attrs.getAttributeResourceValue(i, 0);
++            else if (name == R.attr.drawable) drawableId = attrs.getAttributeResourceValue(i, 0);
++            else if (name == ATTR_REVERSIBLE) reversible = attrs.getAttributeBooleanValue(i, false);
++        }
++        // a transition this platform cannot read is left out: the state change is then immediate
++        try {
++            Drawable d = null;
++            if (drawableId != 0) {
++                d = r.getDrawable(drawableId);
++            } else {
++                int type;
++                while ((type = parser.next()) == XmlPullParser.TEXT) {
++                }
++                if (type == XmlPullParser.START_TAG) d = Drawable.createFromXmlInner(r, parser, attrs);
++            }
++            if (d instanceof Animatable) putTransition(fromId, toId, d, reversible);
++        } catch (XmlPullParserException e) {
++            Log.w(LOG_TAG, "transition not read", e);
++        } catch (RuntimeException e) {
++            Log.w(LOG_TAG, "transition not read", e);
++        }
++    }
++
++    /** One playing transition; the child is the current drawable of the container. */
++    private static final class Running {
++        private final Drawable mDrawable;
++        private final ValueAnimator mFrames;   // drives an AnimationDrawable, whose own clock cannot run backwards
++
++        Running(Drawable d) {
++            mDrawable = d;
++            mFrames = d instanceof AnimationDrawable ? frames((AnimationDrawable) d) : null;
++        }
++
++        private static ValueAnimator frames(final AnimationDrawable ad) {
++            int sum = 0;
++            for (int i = 0; i < ad.getNumberOfFrames(); i++) sum += Math.max(0, ad.getDuration(i));
++            ValueAnimator animator = ValueAnimator.ofInt(0, sum);
++            animator.setDuration(sum);
++            animator.setInterpolator(null);
++            animator.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
++                public void onAnimationUpdate(ValueAnimator animation) {
++                    int left = ((Integer) animation.getAnimatedValue()).intValue();
++                    int frame = 0;
++                    while (frame < ad.getNumberOfFrames() - 1 && left >= ad.getDuration(frame)) left -= ad.getDuration(frame++);
++                    ad.selectDrawable(frame);
++                }
++            });
++            return animator;
++        }
++
++        void start(boolean reversed) {
++            if (mFrames != null) {
++                ((AnimationDrawable) mDrawable).stop();   // showing it scheduled its own playback
++                ((AnimationDrawable) mDrawable).selectDrawable(reversed ? ((AnimationDrawable) mDrawable).getNumberOfFrames() - 1 : 0);
++                if (reversed) mFrames.reverse();
++                else mFrames.start();
++            } else if (mDrawable instanceof AnimatedVectorDrawable) {
++                AnimatedVectorDrawable avd = (AnimatedVectorDrawable) mDrawable;
++                if (reversed && avd.canReverse()) {
++                    avd.reverse();
++                } else {
++                    avd.reset();
++                    avd.start();
++                }
++            } else {
++                ((Animatable) mDrawable).start();
++            }
++        }
++
++        /**
++         * Turns around a transition that is still moving. A finished one is not replayed backwards: the transition
++         * registered for that direction (reversed for reversible="true") is.
++         */
++        boolean reverse() {
++            if (mFrames != null) {
++                if (mFrames.getCurrentPlayTime() == 0) return false;   // no frame yet, or finished
++                mFrames.reverse();
++                return true;
++            }
++            if (!(mDrawable instanceof AnimatedVectorDrawable)) return false;
++            AnimatedVectorDrawable avd = (AnimatedVectorDrawable) mDrawable;
++            if (!avd.isRunning() || !avd.canReverse()) return false;
++            avd.reverse();
++            return true;
++        }
++
++        void stop() {
++            if (mFrames == null) ((Animatable) mDrawable).stop();
++            else if (mFrames.isStarted()) mFrames.end();
++        }
++    }
++
++    private static final class AslState extends ConstantState {
++        private final ConstantState mBase;
++        private final SparseIntArray mIds;
++        private final HashMap<Long, int[]> mTransitions;
++
++        AslState(ConstantState base, SparseIntArray ids, HashMap<Long, int[]> transitions) {
++            mBase = base;
++            mIds = ids;
++            mTransitions = transitions;
++        }
++
++        @Override
++        public Drawable newDrawable() {
++            return new AnimatedStateListDrawable(this, null);
++        }
++
++        @Override
++        public Drawable newDrawable(Resources res) {
++            return new AnimatedStateListDrawable(this, res);
++        }
++
++        @Override
++        public int getChangingConfigurations() {
++            return mBase.getChangingConfigurations();
++        }
++    }
+ }
+diff --git a/core/java/android/graphics/drawable/AnimatedVectorDrawable.java b/core/java/android/graphics/drawable/AnimatedVectorDrawable.java
+index 374b28f8..3a3bc9a8 100644
+--- a/core/java/android/graphics/drawable/AnimatedVectorDrawable.java
++++ b/core/java/android/graphics/drawable/AnimatedVectorDrawable.java
+@@ -13,6 +13,7 @@ import android.animation.AnimatorInflater;
+ import android.animation.AnimatorListenerAdapter;
+ import android.animation.AnimatorSet;
+ import android.animation.ObjectAnimator;
++import android.animation.ValueAnimator;
+ import android.content.Context;
+ import android.content.ContextWrapper;
+ import android.content.res.Resources;
+@@ -46,6 +47,13 @@ public class AnimatedVectorDrawable extends Drawable implements Animatable {
+     private final ArrayList<Animator> mAnimators = new ArrayList<Animator>();
+     private ArrayList<Animatable2.AnimationCallback> mCallbacks;
+     private int mPending;   // animators started and not yet ended
++    // jbr [AC209]: what a constant state needs to build an equal copy
++    private Resources mRes;
++    private Resources.Theme mTheme;
++    private int mDrawableId;
++    private State mState;
++    private final ArrayList<String> mTargetNames = new ArrayList<String>();
++    private final ArrayList<Integer> mTargetAnimations = new ArrayList<Integer>();
+     private final Animator.AnimatorListener mListener = new AnimatorListenerAdapter() {
+         @Override
+         public void onAnimationEnd(Animator animation) {
+@@ -75,20 +83,108 @@ public class AnimatedVectorDrawable extends Drawable implements Animatable {
+         TypedArray a = obtainAttributes(r, theme, attrs, R.styleable.AnimatedVectorDrawable);
+         int id = a.getResourceId(R.styleable.AnimatedVectorDrawable_drawable, 0);
+         a.recycle();
+-        if (id != 0) {
+-            mDrawable = r.getDrawable(id, theme);
+-            if (mDrawable != null) mDrawable = mDrawable.mutate();
+-        }
++        mRes = r;
++        mTheme = theme;
++        mDrawableId = id;
++        loadDrawable();
+         int depth = parser.getDepth();
+         int type;
+         while ((type = parser.next()) != XmlPullParser.END_DOCUMENT && (type != XmlPullParser.END_TAG || parser.getDepth() > depth)) {
+             if (type == XmlPullParser.START_TAG && "target".equals(parser.getName())) {
+-                addTarget(r, theme, attrs.getAttributeValue(ANDROID_NS, "name"),
+-                        attrs.getAttributeResourceValue(ANDROID_NS, "animation", 0));
++                String name = attrs.getAttributeValue(ANDROID_NS, "name");
++                int animation = attrs.getAttributeResourceValue(ANDROID_NS, "animation", 0);
++                mTargetNames.add(name);
++                mTargetAnimations.add(animation);
++                addTarget(r, theme, name, animation);
++            }
++        }
++    }
++
++    private void loadDrawable() {
++        if (mDrawableId == 0) return;
++        mDrawable = mRes.getDrawable(mDrawableId, mTheme);
++        if (mDrawable != null) mDrawable = mDrawable.mutate();
++    }
++
++    // jbr [AC209]: Android 10 has a constant state; callers do getConstantState().newDrawable()
++    @Override
++    public ConstantState getConstantState() {
++        if (mRes == null) return null;
++        if (mState == null) mState = new State(this);   // kept: Resources holds constant states weakly
++        return mState;
++    }
++
++    private static final class State extends ConstantState {
++        private final AnimatedVectorDrawable mFirst;
++
++        State(AnimatedVectorDrawable first) {
++            mFirst = first;
++        }
++
++        @Override
++        public Drawable newDrawable() {
++            return newDrawable(mFirst.mRes);
++        }
++
++        @Override
++        public Drawable newDrawable(Resources res) {
++            AnimatedVectorDrawable copy = new AnimatedVectorDrawable();
++            copy.mRes = res;
++            copy.mTheme = res == mFirst.mRes ? mFirst.mTheme : null;
++            copy.mDrawableId = mFirst.mDrawableId;
++            copy.loadDrawable();
++            for (int i = 0; i < mFirst.mTargetNames.size(); i++) {
++                String name = mFirst.mTargetNames.get(i);
++                int animation = mFirst.mTargetAnimations.get(i);
++                copy.mTargetNames.add(name);
++                copy.mTargetAnimations.add(animation);
++                copy.addTarget(res, copy.mTheme, name, animation);
+             }
++            return copy;
++        }
++
++        @Override
++        public int getChangingConfigurations() {
++            return 0;
+         }
+     }
+ 
++    /**
++     * jbr [AC209]: hidden in Android too.
++     * @hide
++     */
++    public boolean canReverse() {
++        for (Animator animator : mAnimators) {
++            if (animator instanceof AnimatorSet) {
++                if (((AnimatorSet) animator).getTotalDuration() == -1) return false;
++            } else if (!(animator instanceof ValueAnimator)) {
++                return false;
++            }
++        }
++        return !mAnimators.isEmpty();
++    }
++
++    /**
++     * jbr [AC209]: play backwards from the end, or turn a running animation around.
++     * @hide
++     */
++    public void reverse() {
++        if (!canReverse()) return;
++        boolean running = mPending > 0;
++        mPending = 0;   // AnimatorSet.reverse() cancels first; those end notifications do not count
++        for (Animator animator : mAnimators) {
++            if (animator instanceof AnimatorSet) ((AnimatorSet) animator).reverse();
++            else {
++                ValueAnimator value = (ValueAnimator) animator;
++                if (value.isStarted() && value.getCurrentPlayTime() == 0) value.cancel();   // no first frame yet
++                value.reverse();
++            }
++        }
++        mPending = mAnimators.size();
++        if (!running) notifyCallbacks(true);
++        invalidateSelf();
++    }
++
+     private static final String ANDROID_NS = "http://schemas.android.com/apk/res/android";
+ 
+     private void addTarget(final Resources r, final Resources.Theme theme, String name, int animationId) {
+@@ -219,6 +315,8 @@ public class AnimatedVectorDrawable extends Drawable implements Animatable {
+ 
+     private static void rewind(Animator animator) {
+         if (animator instanceof ObjectAnimator) {
++            ((ObjectAnimator) animator).start();   // jbr [AC209]: forget a reverse() direction, else 0 is the end value
++            ((ObjectAnimator) animator).cancel();
+             ((ObjectAnimator) animator).setCurrentPlayTime(0);
+             ((ObjectAnimator) animator).cancel();   // setCurrentPlayTime leaves a stopped animator seeking
+         } else if (animator instanceof AnimatorSet) {
+diff --git a/core/java/android/os/storage/StorageVolume.java b/core/java/android/os/storage/StorageVolume.java
+index fa39cf30..e9eb60bf 100644
+--- a/core/java/android/os/storage/StorageVolume.java
++++ b/core/java/android/os/storage/StorageVolume.java
+@@ -121,16 +121,42 @@ public class StorageVolume implements Parcelable {
+                 && !android.os.Environment.MEDIA_BAD_REMOVAL.equals(state);
+     }
+ 
+-    /** jbr compat API 24: no volume UUIDs on this platform (the primary volume answers null like on A10). */
+-    public String getUuid() { return null; }
++    /**
++     * jbr [AC209]: the FAT/exFAT volume id that vold publishes when it mounts a card or drive; null for the primary
++     * volume (as Android 10) and while nothing was mounted.
++     */
++    public String getUuid() {
++        if (isPrimary()) return null;
++        String id = android.os.SystemProperties.get("vold.uuid." + mPath.getName());
++        return id.length() == 0 ? null : id;
++    }
+ 
+     /** jbr compat API 29: lets the user pick a directory on this volume with the document tree picker. */
+     public android.content.Intent createOpenDocumentTreeIntent() {
+         return new android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT_TREE);
+     }
+ 
+-    /** jbr compat API 24: directory access requests were replaced by the document tree picker. */
+-    public android.content.Intent createAccessIntent(String directoryName) { return null; }
++    /**
++     * jbr [AC209]: directory access requests go to the document tree picker (the user may pick another directory than
++     * the requested one). Null in the same cases as Android 10.
++     */
++    public android.content.Intent createAccessIntent(String directoryName) {
++        if (directoryName == null ? isPrimary() : !jbrStandardDirectory(directoryName)) return null;
++        return createOpenDocumentTreeIntent();
++    }
++
++    private static boolean jbrStandardDirectory(String name) {
++        return android.os.Environment.DIRECTORY_MUSIC.equals(name)
++                || android.os.Environment.DIRECTORY_PODCASTS.equals(name)
++                || android.os.Environment.DIRECTORY_RINGTONES.equals(name)
++                || android.os.Environment.DIRECTORY_ALARMS.equals(name)
++                || android.os.Environment.DIRECTORY_NOTIFICATIONS.equals(name)
++                || android.os.Environment.DIRECTORY_PICTURES.equals(name)
++                || android.os.Environment.DIRECTORY_MOVIES.equals(name)
++                || android.os.Environment.DIRECTORY_DOWNLOADS.equals(name)
++                || android.os.Environment.DIRECTORY_DCIM.equals(name)
++                || "Documents".equals(name);
++    }
+ 
+     public String getPath() {
+         return mPath.toString();
+diff --git a/core/java/android/provider/MediaStore.java b/core/java/android/provider/MediaStore.java
+index 1b5c5624..5273e969 100644
+--- a/core/java/android/provider/MediaStore.java
++++ b/core/java/android/provider/MediaStore.java
+@@ -2317,10 +2317,9 @@ public final class MediaStore {
+      * @hide
+      */
+     public static java.util.Set<java.lang.String> getExternalVolumeNames(android.content.Context p0) {
+-        // shortcut: one primary external volume; names as Android 10 uses them
++        // shortcut: one primary external volume, named as Android 10 does ("external" is the merged view, not a volume)
+         java.util.Set<java.lang.String> names = new java.util.HashSet<java.lang.String>();
+-        names.add("external");
+-        names.add("external_primary");
++        names.add("external_primary");   // jbr [AC210]
+         return names;
+     }
+     /**
+diff --git a/core/java/android/service/notification/NotificationListenerService.java b/core/java/android/service/notification/NotificationListenerService.java
+index 3dbd66b8..c0856ce0 100644
+--- a/core/java/android/service/notification/NotificationListenerService.java
++++ b/core/java/android/service/notification/NotificationListenerService.java
+@@ -45,6 +45,11 @@ public abstract class NotificationListenerService extends android.app.Service {
+     public static final int JBR_CONNECTED = 1, JBR_POSTED = 2, JBR_REMOVED = 3;
+     /** @hide listener to system */
+     public static final int JBR_CANCEL = 1, JBR_CANCEL_ALL = 2;
++    /** @hide jbr [AC209] */
++    public static final int JBR_UNBIND = 3, JBR_HINTS = 4, JBR_SNOOZE = 5;
++    /** @hide jbr [AC209] */
++    public static final int JBR_HINTS_CHANGED = 4, JBR_DISCONNECTED = 5;
++    private int mJbrHints;   // what all listeners together ask for
+ 
+     private final java.util.LinkedHashMap<String, android.service.notification.StatusBarNotification> mActive =
+             new java.util.LinkedHashMap<String, android.service.notification.StatusBarNotification>();
+@@ -55,6 +60,14 @@ public abstract class NotificationListenerService extends android.app.Service {
+ 
+     private void jbrHandle(android.os.Message m) {
+         mSystem = m.replyTo;
++        if (m.what == JBR_HINTS_CHANGED) {
++            if (mJbrHints != m.arg1) onListenerHintsChanged(mJbrHints = m.arg1);
++            return;
++        }
++        if (m.what == JBR_DISCONNECTED) {
++            onListenerDisconnected();
++            return;
++        }
+         if (m.what == JBR_CONNECTED) {
+             onListenerConnected();
+             return;
+@@ -96,7 +109,7 @@ public abstract class NotificationListenerService extends android.app.Service {
+         if (p0 == null) cancelAllNotifications();
+         else for (String key : p0) cancelNotification(key);
+     }
+-    public void clearRequestedListenerHints() {  }
++    public void clearRequestedListenerHints() { jbrSend(JBR_HINTS, null, null, 0); }
+     public android.service.notification.StatusBarNotification[] getActiveNotifications() {
+         return mActive.values().toArray(new android.service.notification.StatusBarNotification[mActive.size()]);
+     }
+@@ -111,7 +124,7 @@ public abstract class NotificationListenerService extends android.app.Service {
+         android.app.NotificationManager nm = (android.app.NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+         return nm != null ? nm.getCurrentInterruptionFilter() : 0;
+     }
+-    public int getCurrentListenerHints() { return 0; }
++    public int getCurrentListenerHints() { return mJbrHints; }
+     public android.service.notification.NotificationListenerService.RankingMap getCurrentRanking() {
+         // jbr [compat API 24]: rank by importance, newest first; importance is the legacy one from the priority
+         java.util.ArrayList<android.service.notification.StatusBarNotification> sorted =
+@@ -166,11 +179,38 @@ public abstract class NotificationListenerService extends android.app.Service {
+     public void onNotificationRemoved(android.service.notification.StatusBarNotification p0, android.service.notification.NotificationListenerService.RankingMap p1, int p2) { onNotificationRemoved(p0, p1); }
+     public void onSilentStatusBarIconsVisibilityChanged(boolean p0) {  }
+     public void requestInterruptionFilter(int p0) {  }
+-    public void requestListenerHints(int p0) {  }
+-    public static void requestRebind(android.content.ComponentName p0) {  }
+-    public void requestUnbind() {  }
++    public void requestListenerHints(int p0) { jbrSend(JBR_HINTS, null, null, p0); }   // jbr [AC209]
++    public static void requestRebind(android.content.ComponentName p0) {
++        // jbr [AC209]: undoes requestUnbind(); only for the caller's own package
++        if (p0 == null) return;
++        android.os.Bundle arg = new android.os.Bundle();
++        arg.putParcelable("component", p0);
++        try {
++            android.app.INotificationManager.Stub.asInterface(android.os.ServiceManager.getService("notification"))
++                    .jbrChannels(p0.getPackageName(), android.os.UserHandle.myUserId(),
++                            android.app.NotificationManager.JBR_LISTENER_REBIND, arg);
++        } catch (android.os.RemoteException e) {
++            android.util.Log.w("NotificationListener", "system is gone", e);
++        }
++    }
++    public void requestUnbind() { jbrSend(JBR_UNBIND, null, null, 0); }   // jbr [AC209]
+     public void setNotificationsShown(String[] p0) {  }
+-    public void snoozeNotification(String p0, long p1) {  }
++    public void snoozeNotification(String p0, long p1) {
++        // jbr [AC209]: the system takes it away and posts it again after p1 ms
++        android.service.notification.StatusBarNotification n = mActive.get(p0);
++        if (n == null || p1 <= 0 || mSystem == null) return;
++        android.os.Message m = android.os.Message.obtain(null, JBR_SNOOZE, n.getId(), 0);
++        android.os.Bundle data = new android.os.Bundle();
++        data.putString("pkg", n.getPackageName());
++        data.putString("tag", n.getTag());
++        data.putLong("ms", p1);
++        m.setData(data);
++        try {
++            mSystem.send(m);
++        } catch (android.os.RemoteException e) {
++            android.util.Log.w("NotificationListener", "system is gone", e);
++        }
++    }
+     public void updateNotificationChannel(String p0, android.os.UserHandle p1, android.app.NotificationChannel p2) {  }
+     /**
+      * jbr [compat API 24]: filled by RankingMap.getRanking; the constants are what a device without
+diff --git a/core/java/android/view/TouchDelegate.java b/core/java/android/view/TouchDelegate.java
+index f72f8955..d020a2df 100644
+--- a/core/java/android/view/TouchDelegate.java
++++ b/core/java/android/view/TouchDelegate.java
+@@ -205,7 +205,17 @@ public class TouchDelegate {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.view.accessibility.AccessibilityNodeInfo.TouchDelegateInfo getTouchDelegateInfo() { return null; }
++    public android.view.accessibility.AccessibilityNodeInfo.TouchDelegateInfo getTouchDelegateInfo() {
++        // jbr [AC209]: as Android 10, one region (the delegate bounds) for the delegate view
++        if (mJbrInfo == null) {
++            java.util.HashMap<android.graphics.Region, View> target = new java.util.HashMap<android.graphics.Region, View>();
++            target.put(new android.graphics.Region(mBounds == null ? new Rect() : new Rect(mBounds)), mDelegateView);
++            mJbrInfo = new android.view.accessibility.AccessibilityNodeInfo.TouchDelegateInfo(target);
++        }
++        return mJbrInfo;
++    }
++
++    private android.view.accessibility.AccessibilityNodeInfo.TouchDelegateInfo mJbrInfo;
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/view/Window.java b/core/java/android/view/Window.java
+index e3c0629a..58327fd4 100644
+--- a/core/java/android/view/Window.java
++++ b/core/java/android/view/Window.java
+@@ -1474,7 +1474,11 @@ public abstract class Window {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.transition.Transition getSharedElementEnterTransition() { return mJbrSharedEnterTransition; }
++    public android.transition.Transition getSharedElementEnterTransition() {
++        // jbr [AC209]: never null by default, as with Android's theme; apps add listeners to it
++        if (mJbrSharedEnterTransition == null) mJbrSharedEnterTransition = android.app.JbrSceneTransition.defaultMove();
++        return mJbrSharedEnterTransition;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -1489,7 +1493,7 @@ public abstract class Window {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.transition.Transition getSharedElementReturnTransition() { return mJbrSharedReturnTransition; }
++    public android.transition.Transition getSharedElementReturnTransition() { return mJbrSharedReturnTransition != null ? mJbrSharedReturnTransition : getSharedElementEnterTransition(); }   // jbr [AC209]
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/com/android/internal/app/JbrCompanionActivity.java b/core/java/com/android/internal/app/JbrCompanionActivity.java
+new file mode 100644
+index 00000000..447888fd
+--- /dev/null
++++ b/core/java/com/android/internal/app/JbrCompanionActivity.java
+@@ -0,0 +1,255 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package com.android.internal.app;
++
++import android.app.AppGlobals;
++import android.bluetooth.BluetoothAdapter;
++import android.bluetooth.BluetoothDevice;
++import android.bluetooth.le.BluetoothLeScanner;
++import android.bluetooth.le.ScanCallback;
++import android.bluetooth.le.ScanRecord;
++import android.companion.AssociationRequest;
++import android.companion.BluetoothDeviceFilter;
++import android.companion.BluetoothLeDeviceFilter;
++import android.companion.CompanionDeviceManager;
++import android.companion.DeviceFilter;
++import android.companion.WifiDeviceFilter;
++import android.content.BroadcastReceiver;
++import android.content.Context;
++import android.content.DialogInterface;
++import android.content.Intent;
++import android.content.IntentFilter;
++import android.content.pm.PackageManager;
++import android.net.wifi.WifiManager;
++import android.os.Bundle;
++import android.os.ParcelUuid;
++import android.os.Parcelable;
++import android.os.RemoteException;
++import android.os.UserHandle;
++import android.util.Log;
++import android.widget.ArrayAdapter;
++
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.List;
++import java.util.regex.Pattern;
++
++/**
++ * jbr [AC210]: the chooser of CompanionDeviceManager.associate(). Runs in the :ui process. The request comes from an app and
++ * is untrusted; the package to associate is the one Android says is waiting for the result, never an extra.
++ * shortcut: English-only strings.
++ * @hide
++ */
++public class JbrCompanionActivity extends AlertActivity implements DialogInterface.OnClickListener {
++    private static final String TAG = "JbrCompanion";
++    private static final int MAX_DEVICES = 50;
++
++    private final List<String> mAddresses = new ArrayList<String>();
++    private final List<Parcelable> mDevices = new ArrayList<Parcelable>();
++    private ArrayAdapter<String> mNames;
++    private AssociationRequest mRequest;
++    private String mPackage;
++    private BluetoothAdapter mBluetooth;
++    private BluetoothLeScanner mLeScanner;
++    private WifiManager mWifi;
++    private boolean mReceiving;
++
++    private final BroadcastReceiver mReceiver = new BroadcastReceiver() {
++        @Override
++        public void onReceive(Context context, Intent intent) {
++            if (BluetoothDevice.ACTION_FOUND.equals(intent.getAction())
++                    || BluetoothDevice.ACTION_NAME_CHANGED.equals(intent.getAction())) {
++                classic((BluetoothDevice) intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE));
++            } else if (WifiManager.SCAN_RESULTS_AVAILABLE_ACTION.equals(intent.getAction())) {
++                wifiResults();
++            }
++        }
++    };
++
++    private final ScanCallback mLeCallback = new ScanCallback() {
++        @Override
++        public void onScanResult(int callbackType, android.bluetooth.le.ScanResult result) {
++            le(result);
++        }
++    };
++
++    @Override
++    protected void onCreate(Bundle savedInstanceState) {
++        super.onCreate(savedInstanceState);
++        mPackage = getCallingPackage();
++        try {
++            final Intent intent = getIntent();
++            intent.setExtrasClassLoader(AssociationRequest.class.getClassLoader());   // framework classes only
++            mRequest = intent.getParcelableExtra("request");
++        } catch (RuntimeException e) {   // unknown class, bad pattern
++            Log.w(TAG, "bad request from " + mPackage, e);
++        }
++        if (mPackage == null || mRequest == null) {   // not started for a result: nobody to tell
++            finish();
++            return;
++        }
++        CharSequence label = mPackage;
++        try {
++            final PackageManager pm = getPackageManager();
++            label = pm.getApplicationLabel(pm.getApplicationInfo(mPackage, 0));
++        } catch (PackageManager.NameNotFoundException e) {
++            finish();
++            return;
++        }
++        mNames = new ArrayAdapter<String>(this, com.android.internal.R.layout.simple_list_item_1);
++        mAlertParams.mTitle = "Pair a device with " + label;
++        mAlertParams.mAdapter = mNames;
++        mAlertParams.mOnClickListener = this;
++        mAlertParams.mNegativeButtonText = getString(android.R.string.cancel);
++        mAlertParams.mNegativeButtonListener = this;
++        setupAlert();
++        startScans();
++    }
++
++    private boolean wants(Class<?> type) {
++        final List<DeviceFilter<?>> filters = mRequest.getDeviceFilters();
++        if (filters.isEmpty()) return true;
++        for (DeviceFilter<?> filter : filters) {
++            if (type.isInstance(filter)) return true;
++        }
++        return false;
++    }
++
++    private void startScans() {
++        final IntentFilter actions = new IntentFilter();
++        mBluetooth = BluetoothAdapter.getDefaultAdapter();
++        final boolean bluetooth = wants(BluetoothDeviceFilter.class) || wants(BluetoothLeDeviceFilter.class);
++        if (bluetooth && (mBluetooth == null || !mBluetooth.isEnabled())) {
++            mAlert.setTitle("Turn Bluetooth on, then try again");
++        }
++        if (mBluetooth != null && mBluetooth.isEnabled()) {
++            if (wants(BluetoothDeviceFilter.class)) {
++                actions.addAction(BluetoothDevice.ACTION_FOUND);
++                actions.addAction(BluetoothDevice.ACTION_NAME_CHANGED);
++                for (BluetoothDevice device : mBluetooth.getBondedDevices()) classic(device);
++                mBluetooth.startDiscovery();
++            }
++            if (wants(BluetoothLeDeviceFilter.class)) {
++                mLeScanner = mBluetooth.getBluetoothLeScanner();
++                if (mLeScanner != null) mLeScanner.startScan(mLeCallback);
++            }
++        }
++        if (wants(WifiDeviceFilter.class)) {
++            mWifi = (WifiManager) getSystemService(Context.WIFI_SERVICE);
++            actions.addAction(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION);
++        }
++        registerReceiver(mReceiver, actions);
++        mReceiving = true;
++        if (mWifi != null) {
++            wifiResults();
++            mWifi.startScan();
++        }
++    }
++
++    private static boolean named(Pattern pattern, String name) {
++        return pattern == null || (name != null && pattern.matcher(name).find());
++    }
++
++    private void classic(BluetoothDevice device) {
++        if (device == null) return;
++        boolean match = mRequest.getDeviceFilters().isEmpty();
++        for (DeviceFilter<?> f : mRequest.getDeviceFilters()) {
++            if (!(f instanceof BluetoothDeviceFilter)) continue;
++            final BluetoothDeviceFilter filter = (BluetoothDeviceFilter) f;
++            if (filter.getAddress() != null && !filter.getAddress().equals(device.getAddress())) continue;
++            if (!named(filter.getNamePattern(), device.getName())) continue;
++            match |= uuidsMatch(filter.getServiceUuids(), filter.getServiceUuidMasks(), device.getUuids());
++        }
++        if (match) add(device.getAddress(), device.getName(), device);
++    }
++
++    /** Every wanted service (under its mask) is among those the device offers. */
++    private static boolean uuidsMatch(List<ParcelUuid> wanted, List<ParcelUuid> masks, ParcelUuid[] has) {
++        for (int i = 0; i < wanted.size(); i++) {
++            final ParcelUuid uuid = wanted.get(i);
++            if (uuid == null) continue;
++            final ParcelUuid mask = i < masks.size() ? masks.get(i) : null;
++            final long high = mask == null ? -1L : mask.getUuid().getMostSignificantBits();
++            final long low = mask == null ? -1L : mask.getUuid().getLeastSignificantBits();
++            boolean found = false;
++            for (int j = 0; has != null && j < has.length; j++) {
++                found |= ((has[j].getUuid().getMostSignificantBits() ^ uuid.getUuid().getMostSignificantBits()) & high) == 0
++                        && ((has[j].getUuid().getLeastSignificantBits() ^ uuid.getUuid().getLeastSignificantBits()) & low) == 0;
++            }
++            if (!found) return false;
++        }
++        return true;
++    }
++
++    private void le(android.bluetooth.le.ScanResult result) {
++        if (result == null || result.getDevice() == null) return;
++        final ScanRecord record = result.getScanRecord();
++        final String name = record != null && record.getDeviceName() != null ? record.getDeviceName()
++                : result.getDevice().getName();
++        boolean match = mRequest.getDeviceFilters().isEmpty();
++        for (DeviceFilter<?> f : mRequest.getDeviceFilters()) {
++            if (!(f instanceof BluetoothLeDeviceFilter)) continue;
++            final BluetoothLeDeviceFilter filter = (BluetoothLeDeviceFilter) f;
++            if (!named(filter.getNamePattern(), name) || !filter.getScanFilter().matches(result)) continue;
++            match |= rawMatches(filter.getRawDataFilter(), filter.getRawDataFilterMask(),
++                    record == null ? null : record.getBytes());
++        }
++        if (match) add(result.getDevice().getAddress(), name, result);
++    }
++
++    private static boolean rawMatches(byte[] wanted, byte[] mask, byte[] data) {
++        if (wanted == null) return true;
++        if (data == null || data.length < wanted.length) return false;
++        for (int i = 0; i < wanted.length; i++) {
++            final int m = mask != null && i < mask.length ? mask[i] : -1;
++            if (((wanted[i] ^ data[i]) & m) != 0) return false;
++        }
++        return true;
++    }
++
++    private void wifiResults() {
++        final List<android.net.wifi.ScanResult> results = mWifi == null ? null : mWifi.getScanResults();
++        if (results == null) return;
++        for (android.net.wifi.ScanResult result : results) {
++            boolean match = mRequest.getDeviceFilters().isEmpty();
++            for (DeviceFilter<?> f : mRequest.getDeviceFilters()) {
++                if (f instanceof WifiDeviceFilter) match |= named(((WifiDeviceFilter) f).getNamePattern(), result.SSID);
++            }
++            if (match && result.BSSID != null) add(result.BSSID, result.SSID, result);
++        }
++    }
++
++    private void add(String address, String name, Parcelable device) {
++        address = address.toUpperCase(java.util.Locale.US);
++        if (mAddresses.contains(address) || mAddresses.size() >= (mRequest.isSingleDevice() ? 1 : MAX_DEVICES)) return;
++        mAddresses.add(address);
++        mDevices.add(device);
++        mNames.add(name == null || name.length() == 0 ? address : name + "\n" + address);
++    }
++
++    @Override
++    public void onClick(DialogInterface dialog, int which) {
++        if (which >= 0 && which < mAddresses.size()) {
++            try {
++                AppGlobals.getPackageManager().jbrAssociate(mPackage, mAddresses.get(which), UserHandle.myUserId());
++                setResult(RESULT_OK, new Intent().putExtra(CompanionDeviceManager.EXTRA_DEVICE, mDevices.get(which)));
++            } catch (RemoteException e) {
++                Log.w(TAG, "associate", e);
++            }
++        }
++        finish();
++    }
++
++    @Override
++    protected void onDestroy() {
++        if (mReceiving) unregisterReceiver(mReceiver);
++        if (mLeScanner != null) mLeScanner.stopScan(mLeCallback);
++        if (mBluetooth != null && mBluetooth.isEnabled() && mReceiving) mBluetooth.cancelDiscovery();
++        super.onDestroy();
++    }
++}
+diff --git a/core/java/com/android/internal/content/JbrAssetLinks.java b/core/java/com/android/internal/content/JbrAssetLinks.java
+new file mode 100644
+index 00000000..59df2bc8
+--- /dev/null
++++ b/core/java/com/android/internal/content/JbrAssetLinks.java
+@@ -0,0 +1,73 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package com.android.internal.content;
++
++import org.json.JSONArray;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++/**
++ * jbr [AC210]: the Digital Asset Links rules of Android 6 App Links. All input (manifest hosts, server file) is untrusted.
++ * shortcut: "include" statements are not followed; add them if a real app needs it.
++ * @hide
++ */
++public final class JbrAssetLinks {
++    private static final String HANDLE_ALL_URLS = "delegate_permission/common.handle_all_urls";
++
++    /** The host to ask for a manifest host ("*.example.com" asks example.com), or null for what is not a public DNS name. */
++    public static String rootHost(String host) {
++        if (host == null) return null;
++        if (host.startsWith("*.")) host = host.substring(2);
++        if (host.length() > 253 || !host.matches("([a-zA-Z0-9_-]{1,63}\\.)+[a-zA-Z0-9-]*[a-zA-Z][a-zA-Z0-9-]*")) return null;
++        return host.toLowerCase(java.util.Locale.US);
++    }
++
++    /** True if the manifest host (may start with "*.") covers the host of a link. */
++    public static boolean covers(String declared, String host) {
++        if (declared.startsWith("*.")) {
++            final String suffix = declared.substring(1);
++            return host.regionMatches(true, host.length() - suffix.length(), suffix, 0, suffix.length());
++        }
++        return declared.equalsIgnoreCase(host);
++    }
++
++    /** True if the file lets this package, signed with all these certificates (SHA-256, "AA:BB:.."), open all URLs. */
++    public static boolean grants(String json, String packageName, String[] certs) {
++        if (certs == null || certs.length == 0) return false;
++        try {
++            final JSONArray statements = new JSONArray(json);
++            for (int i = 0; i < statements.length(); i++) {
++                final JSONObject statement = statements.optJSONObject(i);
++                if (statement == null) continue;
++                final JSONObject target = statement.optJSONObject("target");
++                if (target == null || !contains(statement.optJSONArray("relation"), HANDLE_ALL_URLS)
++                        || !"android_app".equals(target.optString("namespace"))
++                        || !packageName.equals(target.optString("package_name"))) {
++                    continue;
++                }
++                final JSONArray listed = target.optJSONArray("sha256_cert_fingerprints");
++                boolean all = true;
++                for (String cert : certs) all &= contains(listed, cert);
++                if (all) return true;
++            }
++        } catch (JSONException e) {
++            return false;
++        } catch (StackOverflowError e) {   // deeply nested input
++            return false;
++        }
++        return false;
++    }
++
++    private static boolean contains(JSONArray array, String value) {
++        if (array == null) return false;
++        for (int i = 0; i < array.length(); i++) {
++            if (value.equalsIgnoreCase(array.optString(i))) return true;
++        }
++        return false;
++    }
++}
+diff --git a/core/res/AndroidManifest.xml b/core/res/AndroidManifest.xml
+index d7c6ff3d..72caac4e 100644
+--- a/core/res/AndroidManifest.xml
++++ b/core/res/AndroidManifest.xml
+@@ -2253,6 +2253,14 @@
+                 android:exported="true"
+                 android:process=":ui">
+         </activity>
++        <!-- jbr [AC210]: chooser of CompanionDeviceManager.associate(), started by the app for a result -->
++        <activity android:name="com.android.internal.app.JbrCompanionActivity"
++                android:theme="@style/Theme.Holo.Dialog.Alert"
++                android:finishOnCloseSystemDialogs="true"
++                android:excludeFromRecents="true"
++                android:exported="true"
++                android:process=":ui">
++        </activity>
+         <activity android:name="com.android.internal.app.HeavyWeightSwitcherActivity"
+                 android:theme="@style/Theme.Holo.Dialog"
+                 android:label="@string/heavy_weight_switcher_title"
+diff --git a/core/res/res/anim/jbr_scene_fade_in.xml b/core/res/res/anim/jbr_scene_fade_in.xml
+new file mode 100644
+index 00000000..baa26178
+--- /dev/null
++++ b/core/res/res/anim/jbr_scene_fade_in.xml
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- jbr [AC209]: window cross-fade of scene transitions -->
++<alpha xmlns:android="http://schemas.android.com/apk/res/android"
++        android:fromAlpha="0.0" android:toAlpha="1.0"
++        android:duration="250" />
+diff --git a/core/res/res/anim/jbr_scene_fade_out.xml b/core/res/res/anim/jbr_scene_fade_out.xml
+new file mode 100644
+index 00000000..ef1a098d
+--- /dev/null
++++ b/core/res/res/anim/jbr_scene_fade_out.xml
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- jbr [AC209]: window cross-fade of scene transitions -->
++<alpha xmlns:android="http://schemas.android.com/apk/res/android"
++        android:fromAlpha="1.0" android:toAlpha="0.0"
++        android:duration="250" />
+diff --git a/core/res/res/anim/jbr_scene_hold.xml b/core/res/res/anim/jbr_scene_hold.xml
+new file mode 100644
+index 00000000..82cb9c96
+--- /dev/null
++++ b/core/res/res/anim/jbr_scene_hold.xml
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- jbr [AC209]: window cross-fade of scene transitions -->
++<alpha xmlns:android="http://schemas.android.com/apk/res/android"
++        android:fromAlpha="1.0" android:toAlpha="1.0"
++        android:duration="250" />
+diff --git a/core/res/res/layout/notification_template_jbr_message.xml b/core/res/res/layout/notification_template_jbr_message.xml
+new file mode 100644
+index 00000000..90b10b18
+--- /dev/null
++++ b/core/res/res/layout/notification_template_jbr_message.xml
+@@ -0,0 +1,40 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- jbr [AC210]: one line of an expanded MessagingStyle notification: sender picture, text, picture attachment. -->
++<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
++    android:layout_width="match_parent"
++    android:layout_height="wrap_content"
++    android:paddingTop="2dp"
++    android:orientation="horizontal"
++    >
++    <ImageView android:id="@+id/jbr_message_face"
++        android:layout_width="24dp"
++        android:layout_height="24dp"
++        android:layout_marginEnd="6dp"
++        android:scaleType="centerCrop"
++        android:importantForAccessibility="no"
++        />
++    <LinearLayout
++        android:layout_width="0dp"
++        android:layout_height="wrap_content"
++        android:layout_weight="1"
++        android:orientation="vertical"
++        >
++        <TextView android:id="@+id/jbr_message_text"
++            android:textAppearance="@style/TextAppearance.StatusBar.EventContent"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:minHeight="24dp"
++            android:gravity="center_vertical"
++            android:maxLines="1"
++            android:ellipsize="end"
++            />
++        <ImageView android:id="@+id/jbr_message_image"
++            android:layout_width="wrap_content"
++            android:layout_height="wrap_content"
++            android:maxHeight="72dp"
++            android:adjustViewBounds="true"
++            android:scaleType="fitStart"
++            android:visibility="gone"
++            />
++    </LinearLayout>
++</LinearLayout>
+diff --git a/core/res/res/layout/notification_template_jbr_messaging.xml b/core/res/res/layout/notification_template_jbr_messaging.xml
+new file mode 100644
+index 00000000..26046b2d
+--- /dev/null
++++ b/core/res/res/layout/notification_template_jbr_messaging.xml
+@@ -0,0 +1,181 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- Copyright (C) 2012 The Android Open Source Project; jbr [AC210]: MessagingStyle, from notification_template_big_text
++
++     Licensed under the Apache License, Version 2.0 (the "License");
++     you may not use this file except in compliance with the License.
++     You may obtain a copy of the License at
++
++          http://www.apache.org/licenses/LICENSE-2.0
++
++     Unless required by applicable law or agreed to in writing, software
++     distributed under the License is distributed on an "AS IS" BASIS,
++     WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++     See the License for the specific language governing permissions and
++     limitations under the License.
++-->
++<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
++    xmlns:internal="http://schemas.android.com/apk/prv/res/android"
++    android:background="@android:drawable/notification_bg"
++    android:id="@+id/status_bar_latest_event_content"
++    android:layout_width="match_parent"
++    android:layout_height="wrap_content"
++    internal:layout_minHeight="65dp"
++    internal:layout_maxHeight="unbounded"
++    >
++    <ImageView android:id="@+id/icon"
++        android:layout_width="@dimen/notification_large_icon_width"
++        android:layout_height="@dimen/notification_large_icon_height"
++        android:background="@android:drawable/notification_template_icon_bg"
++        android:scaleType="center"
++        />
++    <LinearLayout
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:layout_gravity="fill_vertical"
++        android:layout_marginStart="@dimen/notification_large_icon_width"
++        android:orientation="vertical"
++        android:paddingTop="0dp"
++        android:paddingBottom="2dp"
++        android:gravity="top"
++        >
++        <LinearLayout
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:minHeight="@dimen/notification_large_icon_height"
++            android:orientation="vertical"
++            android:layout_marginStart="8dp"
++            android:layout_marginEnd="8dp"
++            android:layout_weight="1"
++            >
++            <LinearLayout
++                android:id="@+id/line1"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:paddingTop="8dp"
++                android:orientation="horizontal"
++                android:layout_gravity="top"
++                android:layout_weight="0"
++                >
++                <TextView android:id="@+id/title"
++                    android:textAppearance="@style/TextAppearance.StatusBar.EventContent.Title"
++                    android:layout_width="match_parent"
++                    android:layout_height="wrap_content"
++                    android:singleLine="true"
++                    android:ellipsize="marquee"
++                    android:fadingEdge="horizontal"
++                    android:layout_weight="1"
++                    />
++                <ViewStub android:id="@+id/time"
++                    android:layout_width="wrap_content"
++                    android:layout_height="wrap_content"
++                    android:layout_weight="0"
++                    android:visibility="gone"
++                    android:layout="@layout/notification_template_part_time"
++                    />
++                <ViewStub android:id="@+id/chronometer"
++                    android:layout_width="wrap_content"
++                    android:layout_height="wrap_content"
++                    android:layout_weight="0"
++                    android:visibility="gone"
++                    android:layout="@layout/notification_template_part_chronometer"
++                    />
++            </LinearLayout>
++            <TextView android:id="@+id/text2"
++                android:textAppearance="@style/TextAppearance.StatusBar.EventContent.Line2"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:layout_marginTop="-2dp"
++                android:layout_marginBottom="-2dp"
++                android:layout_marginEnd="8dp"
++                android:singleLine="true"
++                android:fadingEdge="horizontal"
++                android:ellipsize="marquee"
++                android:layout_weight="0"
++                android:visibility="gone"
++                />
++            <ProgressBar
++                android:id="@android:id/progress"
++                android:layout_width="match_parent"
++                android:layout_height="12dp"
++                android:layout_marginBottom="8dp"
++                android:layout_marginEnd="8dp"
++                android:visibility="gone"
++                android:layout_weight="0"
++                style="?android:attr/progressBarStyleHorizontal"
++                />
++            <!-- jbr [AC210]: one notification_template_jbr_message per message, newest last -->
++            <LinearLayout
++                android:id="@+id/jbr_messages"
++                android:layout_width="match_parent"
++                android:layout_height="0dp"
++                android:layout_marginBottom="6dp"
++                android:layout_marginEnd="8dp"
++                android:orientation="vertical"
++                android:layout_weight="1"
++                />
++        </LinearLayout>
++        <ImageView
++            android:layout_width="match_parent"
++            android:layout_height="1dip"
++            android:layout_marginTop="-1px"
++            android:id="@+id/action_divider"
++            android:visibility="gone"
++            android:background="?android:attr/dividerHorizontal" />
++        <include
++            layout="@layout/notification_action_list"
++            android:layout_width="match_parent"
++            android:layout_height="0dp"
++            android:visibility="gone"
++            android:layout_weight="1"
++            />
++        <ImageView
++            android:layout_width="match_parent"
++            android:layout_height="1px"
++            android:id="@+id/overflow_divider"
++            android:layout_marginBottom="8dp"
++            android:visibility="visible"
++            android:background="?android:attr/dividerHorizontal" />
++        <LinearLayout
++            android:id="@+id/line3"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:layout_marginStart="8dp"
++            android:layout_marginBottom="8dp"
++            android:layout_marginEnd="8dp"
++            android:orientation="horizontal"
++            android:layout_weight="0"
++            android:gravity="center_vertical"
++            >
++            <TextView android:id="@+id/text"
++                android:textAppearance="@style/TextAppearance.StatusBar.EventContent"
++                android:layout_width="0dp"
++                android:layout_height="wrap_content"
++                android:layout_weight="1"
++                android:layout_gravity="center"
++                android:singleLine="true"
++                android:ellipsize="marquee"
++                android:fadingEdge="horizontal"
++                />
++            <TextView android:id="@+id/info"
++                android:textAppearance="@style/TextAppearance.StatusBar.EventContent.Info"
++                android:layout_width="wrap_content"
++                android:layout_height="wrap_content"
++                android:layout_gravity="center"
++                android:layout_weight="0"
++                android:singleLine="true"
++                android:gravity="center"
++                android:paddingStart="8dp"
++                />
++            <ImageView android:id="@+id/right_icon"
++                android:layout_width="16dp"
++                android:layout_height="16dp"
++                android:layout_gravity="center"
++                android:layout_weight="0"
++                android:layout_marginStart="8dp"
++                android:scaleType="centerInside"
++                android:visibility="gone"
++                android:drawableAlpha="153"
++                />
++        </LinearLayout>
++    </LinearLayout>
++</FrameLayout>
+diff --git a/core/res/res/values/symbols.xml b/core/res/res/values/symbols.xml
+index 892ca894..88d22e1d 100644
+--- a/core/res/res/values/symbols.xml
++++ b/core/res/res/values/symbols.xml
+@@ -1106,6 +1106,13 @@
+   <java-symbol type="layout" name="notification_template_big_base" />
+   <java-symbol type="layout" name="notification_template_big_picture" />
+   <java-symbol type="layout" name="notification_template_big_text" />
++  <!-- jbr [AC210] -->
++  <java-symbol type="layout" name="notification_template_jbr_messaging" />
++  <java-symbol type="layout" name="notification_template_jbr_message" />
++  <java-symbol type="id" name="jbr_messages" />
++  <java-symbol type="id" name="jbr_message_face" />
++  <java-symbol type="id" name="jbr_message_text" />
++  <java-symbol type="id" name="jbr_message_image" />
+   <java-symbol type="layout" name="notification_template_media" />
+   <java-symbol type="layout" name="notification_media_action" />
+   <java-symbol type="layout" name="notification_template_part_time" />
+@@ -1827,4 +1834,9 @@
+ 
+   <!-- From PinyinIME(!!!) -->
+   <java-symbol type="string" name="inputMethod" />
++
++  <!-- jbr [AC209] -->
++  <java-symbol type="anim" name="jbr_scene_fade_in" />
++  <java-symbol type="anim" name="jbr_scene_fade_out" />
++  <java-symbol type="anim" name="jbr_scene_hold" />
+ </resources>
+diff --git a/graphics/java/android/graphics/drawable/Drawable.java b/graphics/java/android/graphics/drawable/Drawable.java
+index f7b3cc07..7d059fa8 100644
+--- a/graphics/java/android/graphics/drawable/Drawable.java
++++ b/graphics/java/android/graphics/drawable/Drawable.java
+@@ -943,7 +943,7 @@ public abstract class Drawable {
+         } else if (name.equals("ripple")) {
+             drawable = new RippleDrawable();   // jbr [compat API 21]: static pass-through
+         } else if (name.equals("animated-selector")) {
+-            drawable = new StateListDrawable();    // jbr [compat API 21]: item states only; <transition> children are skipped
++            drawable = new AnimatedStateListDrawable();   // jbr [AC209]
+         } else if (name.equals("animated-vector")) {
+             drawable = new AnimatedVectorDrawable();   // jbr [compat API 21]: static pass-through of the vector
+         } else if (name.equals("adaptive-icon")) {
+diff --git a/graphics/java/android/graphics/drawable/StateListDrawable.java b/graphics/java/android/graphics/drawable/StateListDrawable.java
+index 8efe03db..a011e950 100644
+--- a/graphics/java/android/graphics/drawable/StateListDrawable.java
++++ b/graphics/java/android/graphics/drawable/StateListDrawable.java
+@@ -145,11 +145,16 @@ public class StateListDrawable extends DrawableContainer {
+                 continue;
+             }
+ 
+-            if (depth > innerDepth || !parser.getName().equals("item")) {
++            if (depth > innerDepth) {
++                continue;
++            }
++            if (!parser.getName().equals("item")) {
++                jbrInflateChild(r, parser, attrs);   // jbr [AC209]
+                 continue;
+             }
+ 
+             int drawableRes = 0;
++            int keyframeId = 0;
+ 
+             int i;
+             int j = 0;
+@@ -160,6 +165,8 @@ public class StateListDrawable extends DrawableContainer {
+                 if (stateResId == 0) break;
+                 if (stateResId == com.android.internal.R.attr.drawable) {
+                     drawableRes = attrs.getAttributeResourceValue(i, 0);
++                } else if (stateResId == com.android.internal.R.attr.id) {
++                    keyframeId = attrs.getAttributeResourceValue(i, 0);   // jbr [AC209]: not a state
+                 } else {
+                     states[j++] = attrs.getAttributeBooleanValue(i, false)
+                             ? stateResId
+@@ -183,12 +190,20 @@ public class StateListDrawable extends DrawableContainer {
+                 dr = Drawable.createFromXmlInner(r, parser, attrs);
+             }
+ 
+-            mStateListState.addStateSet(states, dr);
++            jbrKeyframe(mStateListState.addStateSet(states, dr), keyframeId);
+         }
+ 
+         onStateChange(getState());
+     }
+ 
++    // jbr [AC209]: hooks of AnimatedStateListDrawable
++    void jbrKeyframe(int index, int id) {
++    }
++
++    void jbrInflateChild(Resources r, XmlPullParser parser, AttributeSet attrs)
++            throws XmlPullParserException, IOException {
++    }
++
+     StateListState getStateListState() {
+         return mStateListState;
+     }
+@@ -320,7 +335,7 @@ public class StateListDrawable extends DrawableContainer {
+         }
+     }
+ 
+-    private StateListDrawable(StateListState state, Resources res) {
++    StateListDrawable(StateListState state, Resources res) {
+         StateListState as = new StateListState(state, this, res);
+         mStateListState = as;
+         setConstantState(as);
+diff --git a/jbr-compat-classes.list b/jbr-compat-classes.list
+index 7256f1bd..05e73e8a 100644
+--- a/jbr-compat-classes.list
++++ b/jbr-compat-classes.list
+@@ -76,6 +76,8 @@ android/app/RemoteInput$Builder.class
+ android/app/RemoteInput$*.class
+ android/app/RemoteInput.class
+ android/app/SharedElementCallback$OnSharedElementsReadyListener.class
++android/app/JbrSceneTransition$*.class
++android/app/JbrSceneTransition.class
+ android/app/SharedElementCallback.class
+ android/app/TaskInfo.class
+ android/app/UiAutomation$AccessibilityEventFilter.class
+@@ -306,6 +308,7 @@ android/graphics/drawable/AdaptiveIconDrawable.class
+ android/graphics/drawable/Animatable2$*.class
+ android/graphics/drawable/Animatable2.class
+ android/graphics/drawable/AnimatedImageDrawable.class
++android/graphics/drawable/AnimatedStateListDrawable$*.class
+ android/graphics/drawable/AnimatedStateListDrawable.class
+ android/graphics/drawable/ColorStateListDrawable.class
+ android/graphics/drawable/Icon$*.class
+diff --git a/services/java/com/android/server/JbrNotificationListeners.java b/services/java/com/android/server/JbrNotificationListeners.java
+index 53f86c21..84407a6c 100644
+--- a/services/java/com/android/server/JbrNotificationListeners.java
++++ b/services/java/com/android/server/JbrNotificationListeners.java
+@@ -48,6 +48,7 @@ final class JbrNotificationListeners {
+         List<StatusBarNotification> jbrActive();
+         void jbrDismiss(String pkg, String tag, int id);
+         void jbrDismissAll();
++        void jbrSnooze(String pkg, String tag, int id, long durationMs);
+         Object jbrLock();
+     }
+ 
+@@ -57,10 +58,13 @@ final class JbrNotificationListeners {
+     // guarded by mHost.jbrLock(), the same lock as the notification list, so events cannot overtake the initial list
+     private final HashMap<ComponentName, Listener> mListeners = new HashMap<ComponentName, Listener>();
+     private boolean mBooted;
++    // jbr [AC209]: services that called requestUnbind(); main thread only
++    private final HashSet<ComponentName> mUnbound = new HashSet<ComponentName>();
+ 
+     private final class Listener implements ServiceConnection {
+         final ComponentName component;
+         Messenger remote;
++        int hints;   // jbr [AC209]: requestListenerHints, guarded by jbrLock
+ 
+         final Messenger local = new Messenger(new Handler() {
+             @Override
+@@ -74,6 +78,21 @@ final class JbrNotificationListeners {
+                     if (pkg != null) mHost.jbrDismiss(pkg, b.getString("tag"), m.arg1);
+                 } else if (m.what == NotificationListenerService.JBR_CANCEL_ALL) {
+                     mHost.jbrDismissAll();
++                } else if (m.what == NotificationListenerService.JBR_SNOOZE) {
++                    Bundle b = m.getData();
++                    String pkg = b.getString("pkg");
++                    if (pkg != null) mHost.jbrSnooze(pkg, b.getString("tag"), m.arg1, b.getLong("ms"));
++                } else if (m.what == NotificationListenerService.JBR_HINTS) {
++                    synchronized (mHost.jbrLock()) {
++                        hints = m.arg1;
++                        sendHints();
++                    }
++                } else if (m.what == NotificationListenerService.JBR_UNBIND) {
++                    synchronized (mHost.jbrLock()) {
++                        send(NotificationListenerService.JBR_DISCONNECTED, null, 0);
++                    }
++                    mUnbound.add(component);
++                    update(null);
+                 }
+             }
+         });
+@@ -88,12 +107,15 @@ final class JbrNotificationListeners {
+                 remote = new Messenger(service);
+                 for (StatusBarNotification n : mHost.jbrActive()) send(NotificationListenerService.JBR_POSTED, n, 1);
+                 send(NotificationListenerService.JBR_CONNECTED, null, 0);
++                if (hints() != 0) send(NotificationListenerService.JBR_HINTS_CHANGED, null, hints());
+             }
+         }
+ 
+         public void onServiceDisconnected(ComponentName name) {
+             synchronized (mHost.jbrLock()) {
+                 remote = null;
++                hints = 0;
++                sendHints();
+             }
+         }
+ 
+@@ -155,6 +177,27 @@ final class JbrNotificationListeners {
+         for (Listener l : mListeners.values()) l.send(NotificationListenerService.JBR_REMOVED, n, 0);
+     }
+ 
++    /** jbr [AC209]: what the listeners together ask for. Called with mHost.jbrLock() held. */
++    int hints() {
++        int all = 0;
++        for (Listener l : mListeners.values()) all |= l.hints;
++        return all;
++    }
++
++    private void sendHints() {
++        int all = hints();
++        for (Listener l : mListeners.values()) l.send(NotificationListenerService.JBR_HINTS_CHANGED, null, all);
++    }
++
++    /** jbr [AC209]: requestRebind(); any thread. */
++    void rebind(final ComponentName component) {
++        mHandler.post(new Runnable() {
++            public void run() {
++                if (mUnbound.remove(component)) update(null);
++            }
++        });
++    }
++
+     boolean any() {
+         return !mListeners.isEmpty();
+     }
+@@ -180,6 +223,11 @@ final class JbrNotificationListeners {
+                 if (c != null && allowed(c)) wanted.add(c);
+             }
+         }
++        // jbr [AC209]: switching access off or updating the app forgets a requestUnbind()
++        for (ComponentName c : new ArrayList<ComponentName>(mUnbound)) {
++            if (!wanted.contains(c) || c.getPackageName().equals(changedPackage)) mUnbound.remove(c);
++        }
++        wanted.removeAll(mUnbound);
+         // The map only changes here (main thread). ActivityManager is called without the notification lock.
+         ArrayList<Listener> dropped = new ArrayList<Listener>();
+         ArrayList<Listener> added = new ArrayList<Listener>();
+@@ -187,6 +235,7 @@ final class JbrNotificationListeners {
+             for (ComponentName c : new ArrayList<ComponentName>(mListeners.keySet())) {
+                 if (!wanted.contains(c) || c.getPackageName().equals(changedPackage)) dropped.add(mListeners.remove(c));
+             }
++            if (!dropped.isEmpty()) sendHints();
+             for (ComponentName c : wanted) {
+                 if (mListeners.containsKey(c)) continue;
+                 Listener l = new Listener(c);
+diff --git a/services/java/com/android/server/NotificationManagerService.java b/services/java/com/android/server/NotificationManagerService.java
+index 32ad383d..b61d9a45 100755
+--- a/services/java/com/android/server/NotificationManagerService.java
++++ b/services/java/com/android/server/NotificationManagerService.java
+@@ -319,6 +319,11 @@ public class NotificationManagerService extends INotificationManager.Stub
+         }
+         final Bundle out = new Bundle();
+         if (pkg == null || arg == null) return out;
++        if (op == NotificationManager.JBR_LISTENER_REBIND) {   // jbr [AC209]
++            android.content.ComponentName component = arg.getParcelable("component");
++            if (component != null && pkg.equals(component.getPackageName())) mJbrListeners.rebind(component);
++            return out;
++        }
+         final String id = arg.getString("id");
+         switch (op) {
+             case NotificationManager.JBR_CHANNEL_CREATE:
+@@ -422,11 +427,62 @@ public class NotificationManagerService extends INotificationManager.Stub
+         public void jbrDismissAll() {
+             cancelAll(UserHandle.USER_OWNER);
+         }
++        public void jbrSnooze(String pkg, String tag, int id, long durationMs) {
++            jbrSnoozeNotification(pkg, tag, id, durationMs);
++        }
+         public Object jbrLock() {
+             return mNotificationList;
+         }
+     };
+ 
++    // jbr [AC209]: snoozed by a listener, waiting to be posted again; guarded by mNotificationList
++    private final HashMap<String, JbrHeld> mJbrHeld = new HashMap<String, JbrHeld>();
++
++    private final class JbrHeld implements Runnable {
++        final String key;
++        final NotificationRecord record;
++        Notification notification;   // the app may update it while it is away
++
++        JbrHeld(String key, NotificationRecord record) {
++            this.key = key;
++            this.record = record;
++            this.notification = record.notification;
++        }
++
++        public void run() {
++            synchronized (mNotificationList) {
++                if (mJbrHeld.get(key) != this) return;   // cancelled meanwhile
++                mJbrHeld.remove(key);
++            }
++            try {
++                enqueueNotificationInternal(record.pkg, record.uid, record.initialPid, record.tag, record.id,
++                        notification, new int[1], record.userId);
++            } catch (RuntimeException e) {
++                Slog.w(TAG, "cannot post a snoozed notification of " + record.pkg, e);
++            }
++        }
++    }
++
++    private static String jbrHeldKey(String pkg, String tag, int id) {
++        return pkg + "|" + id + "|" + tag;   // shortcut: one user, as the listeners
++    }
++
++    private void jbrSnoozeNotification(String pkg, String tag, int id, long durationMs) {
++        synchronized (mNotificationList) {
++            int index = indexOfNotificationLocked(pkg, tag, id, UserHandle.USER_OWNER);
++            if (index < 0 || durationMs <= 0) return;
++            NotificationRecord r = mNotificationList.get(index);
++            if ((r.notification.flags & Notification.FLAG_FOREGROUND_SERVICE) != 0) return;
++            String key = jbrHeldKey(pkg, tag, id);
++            JbrHeld held = new JbrHeld(key, r);
++            mJbrHeld.put(key, held);
++            mNotificationList.remove(index);
++            cancelNotificationLocked(r, false);
++            updateLightsLocked();
++            mHandler.postDelayed(held, durationMs);   // shortcut: uptime, so deep sleep delays it
++        }
++    }
++
+     // jbr: Android 8.1 alert rate limit (opt-in): at most one sound or vibration per second per app
+     private final HashMap<String, Long> mJbrLastAlert = new HashMap<String, Long>();
+ 
+@@ -1286,6 +1342,13 @@ public class NotificationManagerService extends INotificationManager.Stub
+                     notification);
+             NotificationRecord old = null;
+ 
++            JbrHeld held = mJbrHeld.get(jbrHeldKey(pkg, tag, id));   // jbr [AC209]
++            if (held != null) {
++                held.notification = notification;
++                idOut[0] = id;
++                return;
++            }
++
+             int index = indexOfNotificationLocked(pkg, tag, id, userId);
+             if (index < 0) {
+                 mNotificationList.add(r);
+@@ -1376,6 +1439,8 @@ public class NotificationManagerService extends INotificationManager.Stub
+                         (r.userId == userId && r.userId == currentUser))
+                     && canInterrupt
+                     && mSystemReady
++                    // jbr [AC209]: a listener asked for silence (HINT_HOST_DISABLE_[NOTIFICATION_]EFFECTS)
++                    && (mJbrListeners.hints() & 3) == 0
+                     && !jbrAlertTooSoon(pkg)) {   // jbr
+ 
+                 if (!mScreenOn && !mInCall) mJbrAmbient.alert(notification);   // jbr
+@@ -1587,6 +1652,7 @@ public class NotificationManagerService extends INotificationManager.Stub
+                 mustHaveFlags, mustNotHaveFlags);
+ 
+         synchronized (mNotificationList) {
++            mJbrHeld.remove(jbrHeldKey(pkg, tag, id));   // jbr [AC209]: cancelled while snoozed
+             int index = indexOfNotificationLocked(pkg, tag, id, userId);
+             if (index >= 0) {
+                 NotificationRecord r = mNotificationList.get(index);
+@@ -1630,6 +1696,11 @@ public class NotificationManagerService extends INotificationManager.Stub
+                 mustHaveFlags, mustNotHaveFlags);
+ 
+         synchronized (mNotificationList) {
++            if (pkg != null && doit) {   // jbr [AC209]: the app cancelled all, or was stopped or removed
++                for (java.util.Iterator<String> i = mJbrHeld.keySet().iterator(); i.hasNext(); ) {
++                    if (i.next().startsWith(pkg + "|")) i.remove();
++                }
++            }
+             final int N = mNotificationList.size();
+             boolean canceledSomething = false;
+             for (int i = N-1; i >= 0; --i) {
+diff --git a/services/java/com/android/server/am/ActivityManagerService.java b/services/java/com/android/server/am/ActivityManagerService.java
+index ff049626..c7f2ec61 100644
+--- a/services/java/com/android/server/am/ActivityManagerService.java
++++ b/services/java/com/android/server/am/ActivityManagerService.java
+@@ -2389,6 +2389,30 @@ public final class ActivityManagerService extends ActivityManagerNative
+     void reportResumedActivityLocked(ActivityRecord r) {
+         //Slog.i(TAG, "**** REPORT RESUME: " + r);
+         updateUsageStats(r, true);
++        jbrUsageResumedLocked(r);   // jbr [AC209]
++    }
++
++    // jbr [AC209]: the usage time report of the resumed activity
++    private JbrUsageTime mJbrUsageTime;
++
++    /**
++     * A start with requestUsageTimeReport: the activity now on top carries the report.
++     * shortcut: in a reused task only that activity counts, older ones below it end the report.
++     */
++    void jbrTrackUsageLocked(Bundle options, String packageName) {
++        JbrUsageTime tracker = JbrUsageTime.from(options);
++        if (tracker == null) return;
++        ActivityRecord top = mMainStack.topRunningActivityLocked(null);
++        if (top == null || !top.packageName.equals(packageName)) return;
++        top.jbrUsageTime = tracker;
++        if (top == mMainStack.mResumedActivity) jbrUsageResumedLocked(top);
++    }
++
++    private void jbrUsageResumedLocked(ActivityRecord r) {
++        JbrUsageTime now = r.jbrUsageTime;
++        if (mJbrUsageTime != null && mJbrUsageTime != now) mJbrUsageTime.deliver(mContext, mHandler);
++        mJbrUsageTime = now;
++        if (now != null) now.start(r.packageName);
+     }
+ 
+     private void dispatchProcessesChanged() {
+@@ -7454,6 +7478,7 @@ public final class ActivityManagerService extends ActivityManagerNative
+ 
+             if (!mSleeping) {
+                 mSleeping = true;
++                if (mJbrUsageTime != null) mJbrUsageTime.stop();   // jbr [AC209]: asleep is not used
+                 mMainStack.stopIfSleepingLocked();
+ 
+                 // Initialize the wake times of all processes.
+diff --git a/services/java/com/android/server/am/ActivityRecord.java b/services/java/com/android/server/am/ActivityRecord.java
+index de0f9ca3..6b41e524 100644
+--- a/services/java/com/android/server/am/ActivityRecord.java
++++ b/services/java/com/android/server/am/ActivityRecord.java
+@@ -98,6 +98,7 @@ final class ActivityRecord {
+     HashSet<WeakReference<PendingIntentRecord>> pendingResults; // all pending intents for this act
+     ArrayList newIntents;   // any pending new intents for single-top mode
+     ActivityOptions pendingOptions; // most recently given options
++    JbrUsageTime jbrUsageTime; // jbr [AC209]: who wants to know how long this activity is used
+     HashSet<ConnectionRecord> connections; // All ConnectionRecord we hold
+     UriPermissionOwner uriPermissions; // current special URI access perms.
+     ProcessRecord app;      // if non-null, hosting application
+diff --git a/services/java/com/android/server/am/ActivityStack.java b/services/java/com/android/server/am/ActivityStack.java
+index 888156c4..00f162f4 100755
+--- a/services/java/com/android/server/am/ActivityStack.java
++++ b/services/java/com/android/server/am/ActivityStack.java
+@@ -2627,6 +2627,7 @@ final class ActivityStack {
+         ActivityRecord r = new ActivityRecord(mService, this, callerApp, callingUid,
+                 intent, resolvedType, aInfo, mService.mConfiguration,
+                 resultRecord, resultWho, requestCode, componentSpecified);
++        if (sourceRecord != null) r.jbrUsageTime = sourceRecord.jbrUsageTime;   // jbr [AC209]
+         if (outActivity != null) {
+             outActivity[0] = r;
+         }
+@@ -2662,6 +2663,7 @@ final class ActivityStack {
+         
+         err = startActivityUncheckedLocked(r, sourceRecord,
+                 startFlags, true, options);
++        if (err >= 0 && mMainStack) mService.jbrTrackUsageLocked(options, r.packageName);   // jbr [AC209]
+         if (mDismissKeyguardOnNextActivity && mPausingActivity == null) {
+             // Someone asked to have the keyguard dismissed on the next
+             // activity start, but we are not actually doing an activity
+diff --git a/services/java/com/android/server/am/JbrUsageTime.java b/services/java/com/android/server/am/JbrUsageTime.java
+new file mode 100644
+index 00000000..17b633c1
+--- /dev/null
++++ b/services/java/com/android/server/am/JbrUsageTime.java
+@@ -0,0 +1,80 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++
++package com.android.server.am;
++
++import android.app.PendingIntent;
++import android.content.Context;
++import android.content.Intent;
++import android.os.Bundle;
++import android.os.Handler;
++import android.os.SystemClock;
++
++import java.util.HashMap;
++import java.util.Map;
++
++/**
++ * jbr [AC209]: ActivityOptions.requestUsageTimeReport, after Android 10's AppTimeTracker. Guarded by the
++ * ActivityManagerService lock.
++ */
++final class JbrUsageTime {
++    // Android 10 bundle key and report extras
++    private static final String KEY_OPTION = "android:activity.usageTimeReport";
++    private static final String EXTRA_TIME = "android.activity.usage_time";
++    private static final String EXTRA_PACKAGES = "android.usage_time_packages";
++
++    private final PendingIntent mReceiver;
++    private final HashMap<String, Long> mTimes = new HashMap<String, Long>();
++    private String mPackage;   // the package being timed, null while stopped
++    private long mSince;
++
++    private JbrUsageTime(PendingIntent receiver) {
++        mReceiver = receiver;
++    }
++
++    static JbrUsageTime from(Bundle options) {
++        if (options == null || !options.containsKey(KEY_OPTION)) return null;
++        Object receiver = options.getParcelable(KEY_OPTION);
++        return receiver instanceof PendingIntent ? new JbrUsageTime((PendingIntent) receiver) : null;
++    }
++
++    void start(String packageName) {
++        stop();
++        mPackage = packageName;
++        mSince = SystemClock.elapsedRealtime();
++    }
++
++    void stop() {
++        if (mPackage == null) return;
++        Long before = mTimes.get(mPackage);
++        mTimes.put(mPackage, (before == null ? 0 : before) + SystemClock.elapsedRealtime() - mSince);
++        mPackage = null;
++    }
++
++    /** The user left: send the totals so far. */
++    void deliver(final Context context, Handler handler) {
++        stop();
++        long total = 0;
++        Bundle packages = new Bundle();
++        for (Map.Entry<String, Long> entry : mTimes.entrySet()) {
++            packages.putLong(entry.getKey(), entry.getValue());
++            total += entry.getValue();
++        }
++        final Intent report = new Intent();
++        report.putExtra(EXTRA_TIME, total);
++        report.putExtra(EXTRA_PACKAGES, packages);
++        handler.post(new Runnable() {
++            public void run() {
++                try {
++                    mReceiver.send(context, 0, report);
++                } catch (PendingIntent.CanceledException e) {
++                }
++            }
++        });
++    }
++}
+diff --git a/services/java/com/android/server/pm/JbrAppLinks.java b/services/java/com/android/server/pm/JbrAppLinks.java
+new file mode 100644
+index 00000000..9d699536
+--- /dev/null
++++ b/services/java/com/android/server/pm/JbrAppLinks.java
+@@ -0,0 +1,428 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package com.android.server.pm;
++
++import android.content.BroadcastReceiver;
++import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
++import android.content.pm.ResolveInfo;
++import android.content.pm.PackageParser;
++import android.content.pm.Signature;
++import android.net.ConnectivityManager;
++import android.net.NetworkInfo;
++import android.net.Uri;
++import android.os.Handler;
++import android.os.HandlerThread;
++import android.os.Process;
++import android.util.Slog;
++
++import com.android.internal.content.JbrAssetLinks;
++import com.android.internal.os.AtomicFile;
++
++import java.io.ByteArrayOutputStream;
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.net.HttpURLConnection;
++import java.net.URL;
++import java.security.MessageDigest;
++import java.security.NoSuchAlgorithmException;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.LinkedHashSet;
++import java.util.List;
++import java.util.Map;
++
++/**
++ * jbr [AC210]: App Links of Android 6, opt-in (Settings > JB-Reborn) because it talks to the network. A package with
++ * android:autoVerify="true" whose web hosts all name it in /.well-known/assetlinks.json opens its links without the chooser.
++ * Lock order: PackageManagerService.mPackages, then this. Never take mPackages while holding this.
++ * shortcut: one choice per package for all users.
++ */
++final class JbrAppLinks extends BroadcastReceiver {
++    private static final String TAG = "JbrAppLinks";
++
++    /** The user's "Open by default" choice. */
++    static final int CHOICE_AUTO = 0, CHOICE_OPEN = 1, CHOICE_ASK = 2, CHOICE_NEVER = 3;
++    private static final int NONE = 0, PENDING = 1, VERIFIED = 2, FAILED = 3;
++
++    private static final int MAX_HOSTS = 32;
++    private static final int MAX_TRIES = 5;
++    private static final int MAX_BYTES = 1024 * 1024;   // as Android 6
++    private static final int TIMEOUT_MS = 5000;
++
++    private static final class State {
++        int choice, status, tries;
++        String[] hosts;   // as declared when verified: an update that adds hosts does not inherit the verdict
++    }
++
++    private final PackageManagerService mPm;
++    private final AtomicFile mFile;
++    private final HashMap<String, State> mStates = new HashMap<String, State>();   // guarded by this
++    private volatile boolean mEnabled;
++    private Handler mHandler;   // guarded by this
++
++    JbrAppLinks(PackageManagerService pm, File file) {
++        mPm = pm;
++        mFile = new AtomicFile(file);
++        load();
++    }
++
++    /** From PackageManagerService.systemReady(). */
++    void systemReady(Context context) {
++        final IntentFilter packages = new IntentFilter(Intent.ACTION_PACKAGE_ADDED);
++        packages.addAction(Intent.ACTION_PACKAGE_REMOVED);
++        packages.addDataScheme("package");
++        context.registerReceiver(this, packages);
++        context.registerReceiver(this, new IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION));
++    }
++
++    @Override
++    public void onReceive(Context context, Intent intent) {
++        final String action = intent.getAction();
++        if (ConnectivityManager.CONNECTIVITY_ACTION.equals(action)) {
++            if (mEnabled && connected()) verifyPending();
++            return;
++        }
++        final Uri data = intent.getData();
++        if (data == null) return;
++        final String name = data.getSchemeSpecificPart();
++        final boolean replacing = intent.getBooleanExtra(Intent.EXTRA_REPLACING, false);
++        if (Intent.ACTION_PACKAGE_REMOVED.equals(action)) {
++            if (replacing) return;
++            mPm.mJbrCompanions.forget(name);
++            synchronized (this) {
++                if (mStates.remove(name) != null) save();
++            }
++        } else if (mEnabled) {
++            post(name);
++        }
++    }
++
++    boolean isEnabled() {
++        return mEnabled;
++    }
++
++    void setEnabled(boolean enabled) {
++        synchronized (this) {
++            if (mEnabled == enabled) return;
++            mEnabled = enabled;
++            save();
++        }
++        if (!enabled) return;
++        final List<String> names = new ArrayList<String>();
++        synchronized (mPm.mPackages) {
++            for (PackageParser.Package pkg : mPm.mPackages.values()) {
++                if (declared(pkg, true) != null) names.add(pkg.packageName);
++            }
++        }
++        for (String name : names) post(name);
++    }
++
++    /** choice | verdict << 4, or -1 if the package has no web links. */
++    int getState(String name) {
++        synchronized (mPm.mPackages) {
++            final PackageParser.Package pkg = mPm.mPackages.get(name);
++            if (pkg == null || declared(pkg, false) == null) return -1;
++        }
++        synchronized (this) {
++            final State s = mStates.get(name);
++            return s == null ? 0 : s.choice | s.status << 4;
++        }
++    }
++
++    String[] getHosts(String name) {
++        synchronized (mPm.mPackages) {
++            final PackageParser.Package pkg = mPm.mPackages.get(name);
++            final String[] hosts = pkg == null ? null : declared(pkg, false);
++            return hosts == null ? new String[0] : hosts;
++        }
++    }
++
++    void setChoice(String name, int choice) {
++        if (choice < CHOICE_AUTO || choice > CHOICE_NEVER) throw new IllegalArgumentException("choice " + choice);
++        synchronized (mPm.mPackages) {
++            if (!mPm.mPackages.containsKey(name)) return;
++        }
++        synchronized (this) {
++            stateLocked(name).choice = choice;
++            save();
++        }
++    }
++
++    private static boolean isWeb(Intent intent) {
++        if (!Intent.ACTION_VIEW.equals(intent.getAction())) return false;
++        final Uri data = intent.getData();
++        if (data == null || data.getHost() == null) return false;
++        return "http".equalsIgnoreCase(data.getScheme()) || "https".equalsIgnoreCase(data.getScheme());
++    }
++
++    private static boolean matchedHost(ResolveInfo ri) {
++        return (ri.match & IntentFilter.MATCH_CATEGORY_MASK) >= IntentFilter.MATCH_CATEGORY_HOST;
++    }
++
++    /** Takes out "Don't open in this app" packages. */
++    List<ResolveInfo> filter(Intent intent, List<ResolveInfo> query) {
++        if (!mEnabled || query == null || !isWeb(intent)) return query;
++        synchronized (this) {
++            for (int i = query.size() - 1; i >= 0; i--) {
++                final ResolveInfo ri = query.get(i);
++                final State s = mStates.get(ri.activityInfo.packageName);
++                if (s != null && s.choice == CHOICE_NEVER && matchedHost(ri)) query.remove(i);
++            }
++        }
++        return query;
++    }
++
++    /** The activity that opens this link without asking, or null. Two such packages: the chooser. */
++    ResolveInfo pick(Intent intent, List<ResolveInfo> query) {
++        if (!mEnabled || !isWeb(intent)) return null;
++        final String host = intent.getData().getHost();
++        ResolveInfo best = null;
++        synchronized (this) {
++            for (ResolveInfo ri : query) {
++                final State s = mStates.get(ri.activityInfo.packageName);
++                if (s == null || !matchedHost(ri) || !opens(s, host)) continue;
++                if (best == null) {
++                    best = ri;
++                } else if (!best.activityInfo.packageName.equals(ri.activityInfo.packageName)) {
++                    return null;
++                }
++            }
++        }
++        return best;
++    }
++
++    private static boolean opens(State s, String host) {
++        if (s.choice == CHOICE_OPEN) return true;
++        if (s.choice != CHOICE_AUTO || s.status != VERIFIED || s.hosts == null) return false;
++        for (String declared : s.hosts) {
++            if (JbrAssetLinks.covers(declared, host)) return true;
++        }
++        return false;
++    }
++
++    /** Hosts of the browsable http(s) filters, or null. With autoVerifyOnly: null unless one of them asks for it. */
++    private static String[] declared(PackageParser.Package pkg, boolean autoVerifyOnly) {
++        final LinkedHashSet<String> hosts = new LinkedHashSet<String>();
++        boolean autoVerify = false;
++        for (PackageParser.Activity activity : pkg.activities) {
++            for (PackageParser.ActivityIntentInfo filter : activity.intents) {
++                if (!filter.hasAction(Intent.ACTION_VIEW) || !filter.hasCategory(Intent.CATEGORY_BROWSABLE)
++                        || !(filter.hasDataScheme("http") || filter.hasDataScheme("https"))) {
++                    continue;
++                }
++                autoVerify |= filter.jbrAutoVerify;
++                for (int i = filter.countDataAuthorities() - 1; i >= 0; i--) {
++                    final String host = filter.getDataAuthority(i).getHost();
++                    if (host != null) hosts.add(host);
++                }
++            }
++        }
++        if (hosts.isEmpty() || (autoVerifyOnly && !autoVerify)) return null;
++        return hosts.toArray(new String[hosts.size()]);
++    }
++
++    private State stateLocked(String name) {
++        State s = mStates.get(name);
++        if (s == null) mStates.put(name, s = new State());
++        return s;
++    }
++
++    private synchronized Handler handlerLocked() {
++        if (mHandler == null) {
++            final HandlerThread thread = new HandlerThread(TAG, Process.THREAD_PRIORITY_BACKGROUND);
++            thread.start();
++            mHandler = new Handler(thread.getLooper());
++        }
++        return mHandler;
++    }
++
++    /** A new or updated package: the old verdict goes, the user's choice stays. */
++    private void post(final String name) {
++        synchronized (this) {
++            final State s = mStates.get(name);
++            if (s != null) {
++                s.status = NONE;
++                s.tries = 0;
++                s.hosts = null;
++                save();
++            }
++        }
++        handlerLocked().post(new Runnable() {
++            public void run() {
++                verify(name);
++            }
++        });
++    }
++
++    private void verifyPending() {
++        final List<String> names = new ArrayList<String>();
++        synchronized (this) {
++            for (Map.Entry<String, State> e : mStates.entrySet()) {
++                if (e.getValue().status == PENDING && e.getValue().tries < MAX_TRIES) names.add(e.getKey());
++            }
++        }
++        for (final String name : names) {
++            handlerLocked().post(new Runnable() {
++                public void run() {
++                    verify(name);
++                }
++            });
++        }
++    }
++
++    private boolean connected() {
++        final ConnectivityManager cm = (ConnectivityManager) mPm.mContext.getSystemService(Context.CONNECTIVITY_SERVICE);
++        final NetworkInfo info = cm == null ? null : cm.getActiveNetworkInfo();
++        return info != null && info.isConnected();
++    }
++
++    /** On the background thread. */
++    private void verify(String name) {
++        final String[] hosts;
++        final Signature[] signatures;
++        synchronized (mPm.mPackages) {
++            final PackageParser.Package pkg = mPm.mPackages.get(name);
++            if (pkg == null) return;
++            hosts = declared(pkg, true);
++            signatures = pkg.mSignatures;
++        }
++        if (hosts == null || signatures == null || !mEnabled) return;
++        synchronized (this) {
++            if (stateLocked(name).status == VERIFIED) return;
++        }
++        int status = hosts.length > MAX_HOSTS ? FAILED : VERIFIED;
++        final boolean connected = connected();
++        if (status == VERIFIED && !connected) status = PENDING;
++        if (status == VERIFIED) {
++            final String[] certs = fingerprints(signatures);
++            final LinkedHashSet<String> roots = new LinkedHashSet<String>();
++            for (String host : hosts) roots.add(JbrAssetLinks.rootHost(host));
++            for (String root : roots) {
++                try {
++                    final String json = root == null ? null : fetch(root);
++                    if (json == null || !JbrAssetLinks.grants(json, name, certs)) status = FAILED;
++                } catch (IOException e) {
++                    status = PENDING;
++                } catch (RuntimeException e) {
++                    Slog.w(TAG, "verifying " + name, e);
++                    status = FAILED;
++                }
++                if (status != VERIFIED) break;
++            }
++        }
++        Slog.i(TAG, name + ": " + (status == VERIFIED ? "verified" : status == PENDING ? "pending" : "not verified"));
++        synchronized (this) {
++            final State s = stateLocked(name);
++            s.status = status;
++            s.hosts = status == VERIFIED ? hosts : null;
++            if (status == PENDING && connected) s.tries++;
++            save();
++        }
++    }
++
++    /** The file, or null if the host does not serve one. IOException: try again later. */
++    private static String fetch(String host) throws IOException {
++        final HttpURLConnection c = (HttpURLConnection)
++                new URL("https", host, "/.well-known/assetlinks.json").openConnection();
++        try {
++            c.setInstanceFollowRedirects(false);
++            c.setConnectTimeout(TIMEOUT_MS);
++            c.setReadTimeout(TIMEOUT_MS);
++            c.setUseCaches(false);
++            final int code = c.getResponseCode();
++            if (code >= 500) throw new IOException("HTTP " + code);
++            final String type = c.getContentType();
++            if (code != 200 || type == null || !type.toLowerCase(java.util.Locale.US).startsWith("application/json")) {
++                return null;
++            }
++            final long deadline = android.os.SystemClock.elapsedRealtime() + 4 * TIMEOUT_MS;
++            final InputStream in = c.getInputStream();
++            try {
++                final ByteArrayOutputStream out = new ByteArrayOutputStream();
++                final byte[] buffer = new byte[8192];
++                for (int n; (n = in.read(buffer)) > 0; ) {
++                    if (out.size() + n > MAX_BYTES) return null;
++                    if (android.os.SystemClock.elapsedRealtime() > deadline) throw new IOException("too slow");
++                    out.write(buffer, 0, n);
++                }
++                return out.toString("UTF-8");
++            } finally {
++                in.close();
++            }
++        } finally {
++            c.disconnect();
++        }
++    }
++
++    private static String[] fingerprints(Signature[] signatures) {
++        final String[] certs = new String[signatures.length];
++        try {
++            final MessageDigest sha = MessageDigest.getInstance("SHA-256");
++            for (int i = 0; i < signatures.length; i++) {
++                final StringBuilder sb = new StringBuilder();
++                for (byte b : sha.digest(signatures[i].toByteArray())) {
++                    if (sb.length() > 0) sb.append(':');
++                    sb.append(Character.forDigit((b >> 4) & 15, 16)).append(Character.forDigit(b & 15, 16));
++                }
++                certs[i] = sb.toString();   // compared ignoring case
++            }
++        } catch (NoSuchAlgorithmException e) {
++            throw new IllegalStateException(e);
++        }
++        return certs;
++    }
++
++    // Lines: "enabled", then package TAB choice TAB verdict TAB tries TAB hosts. Neither names nor valid hosts hold tabs.
++    private void load() {
++        try {
++            for (String line : new String(mFile.readFully(), "UTF-8").split("\n")) {
++                if (line.equals("enabled")) mEnabled = true;
++                final String[] f = line.split("\t", -1);
++                if (f.length != 5) continue;
++                final State s = new State();
++                s.choice = Integer.parseInt(f[1]);
++                s.status = Integer.parseInt(f[2]);
++                s.tries = Integer.parseInt(f[3]);
++                if (f[4].length() > 0) s.hosts = f[4].split(",");
++                mStates.put(f[0], s);
++            }
++        } catch (IOException e) {
++            // no file: never switched on
++        } catch (RuntimeException e) {
++            Slog.w(TAG, "bad " + mFile.getBaseFile(), e);
++        }
++    }
++
++    private synchronized void save() {
++        final StringBuilder sb = new StringBuilder(mEnabled ? "enabled\n" : "");
++        for (Map.Entry<String, State> e : mStates.entrySet()) {
++            final State s = e.getValue();
++            sb.append(e.getKey()).append('\t').append(s.choice).append('\t').append(s.status).append('\t')
++                    .append(s.tries).append('\t');
++            if (s.hosts != null) {
++                for (int i = 0; i < s.hosts.length; i++) {
++                    if (JbrAssetLinks.rootHost(s.hosts[i]) != null) sb.append(i > 0 ? "," : "").append(s.hosts[i]);
++                }
++            }
++            sb.append('\n');
++        }
++        FileOutputStream out = null;
++        try {
++            out = mFile.startWrite();
++            out.write(sb.toString().getBytes("UTF-8"));
++            mFile.finishWrite(out);
++        } catch (IOException e) {
++            Slog.w(TAG, "cannot save app link state", e);
++            if (out != null) mFile.failWrite(out);
++        }
++    }
++}
+diff --git a/services/java/com/android/server/pm/JbrCompanionStore.java b/services/java/com/android/server/pm/JbrCompanionStore.java
+new file mode 100644
+index 00000000..0abf74bb
+--- /dev/null
++++ b/services/java/com/android/server/pm/JbrCompanionStore.java
+@@ -0,0 +1,92 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package com.android.server.pm;
++
++import android.util.Slog;
++
++import com.android.internal.os.AtomicFile;
++
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.util.HashMap;
++import java.util.LinkedHashSet;
++import java.util.Map;
++
++/** jbr [AC210]: CompanionDeviceManager associations. One line per association: user TAB package TAB address. */
++final class JbrCompanionStore {
++    private static final String TAG = "JbrCompanionStore";
++    private static final int MAX_PER_PACKAGE = 32;
++
++    private final AtomicFile mFile;
++    private final HashMap<String, LinkedHashSet<String>> mMap = new HashMap<String, LinkedHashSet<String>>();
++
++    JbrCompanionStore(File file) {
++        mFile = new AtomicFile(file);
++        try {
++            for (String line : new String(mFile.readFully(), "UTF-8").split("\n")) {
++                final int cut = line.lastIndexOf('\t');
++                if (cut > 0) setLocked(line.substring(0, cut)).add(line.substring(cut + 1));
++            }
++        } catch (IOException e) {
++            // no file yet
++        }
++    }
++
++    private LinkedHashSet<String> setLocked(String key) {
++        LinkedHashSet<String> set = mMap.get(key);
++        if (set == null) mMap.put(key, set = new LinkedHashSet<String>());
++        return set;
++    }
++
++    synchronized String[] get(String packageName, int userId) {
++        final LinkedHashSet<String> set = mMap.get(userId + "\t" + packageName);
++        return set == null ? new String[0] : set.toArray(new String[set.size()]);
++    }
++
++    synchronized void add(String packageName, int userId, String address) {
++        if (address == null || !address.matches("([0-9A-F]{2}:){5}[0-9A-F]{2}")) {
++            throw new IllegalArgumentException("not a device address");
++        }
++        final LinkedHashSet<String> set = setLocked(userId + "\t" + packageName);
++        if (set.size() < MAX_PER_PACKAGE && set.add(address)) save();
++    }
++
++    synchronized void remove(String packageName, int userId, String address) {
++        final LinkedHashSet<String> set = mMap.get(userId + "\t" + packageName);
++        if (set != null && address != null && set.remove(address.toUpperCase(java.util.Locale.US))) save();
++    }
++
++    /** The package was uninstalled. */
++    synchronized void forget(String packageName) {
++        boolean changed = false;
++        for (java.util.Iterator<String> i = mMap.keySet().iterator(); i.hasNext(); ) {
++            if (i.next().endsWith("\t" + packageName)) {
++                i.remove();
++                changed = true;
++            }
++        }
++        if (changed) save();
++    }
++
++    private void save() {
++        final StringBuilder sb = new StringBuilder();
++        for (Map.Entry<String, LinkedHashSet<String>> e : mMap.entrySet()) {
++            for (String address : e.getValue()) sb.append(e.getKey()).append('\t').append(address).append('\n');
++        }
++        FileOutputStream out = null;
++        try {
++            out = mFile.startWrite();
++            out.write(sb.toString().getBytes("UTF-8"));
++            mFile.finishWrite(out);
++        } catch (IOException e) {
++            Slog.w(TAG, "cannot save associations", e);
++            if (out != null) mFile.failWrite(out);
++        }
++    }
++}
+diff --git a/services/java/com/android/server/pm/PackageManagerService.java b/services/java/com/android/server/pm/PackageManagerService.java
+index a8b4329f..25121223 100644
+--- a/services/java/com/android/server/pm/PackageManagerService.java
++++ b/services/java/com/android/server/pm/PackageManagerService.java
+@@ -337,6 +337,14 @@ public class PackageManagerService extends IPackageManager.Stub {
+ 
+     final Settings mSettings;
+     // jbr [AC200]: opt-in runtime permissions, guarded by mPackages. Loaded here, before the first permission check.
++    // jbr [AC210]: opt-in verified App Links
++    private final JbrAppLinks mJbrAppLinks = new JbrAppLinks(this,
++            new File(Environment.getDataDirectory(), "system/jbr-app-links.txt"));
++
++    // jbr [AC210]: CompanionDeviceManager associations
++    final JbrCompanionStore mJbrCompanions = new JbrCompanionStore(
++            new File(Environment.getDataDirectory(), "system/jbr-companions.txt"));
++
+     private final JbrRuntimePermissions mJbrPerms = new JbrRuntimePermissions(
+             new File(Environment.getDataDirectory(), "system/jbr-runtime-permissions.xml"));
+     boolean mRestoredSettings;
+@@ -1029,7 +1037,8 @@ public class PackageManagerService extends IPackageManager.Stub {
+ 
+             readPermissions();
+             for (String name : new String[] { "android.software.webview", "android.software.app_widgets",
+-                    "android.software.input_methods", "android.hardware.audio.output" }) {   // jbr [sBEHS]
++                    "android.software.input_methods", "android.hardware.audio.output",   // jbr [sBEHS]
++                    "android.software.companion_device_setup" }) {   // jbr [AC210]
+                 if (!mAvailableFeatures.containsKey(name)) {
+                     final FeatureInfo feature = new FeatureInfo();
+                     feature.name = name;
+@@ -2509,6 +2518,10 @@ public class PackageManagerService extends IPackageManager.Stub {
+                 if (ri != null) {
+                     return ri;
+                 }
++                ri = mJbrAppLinks.pick(intent.getSelector() != null ? intent.getSelector() : intent, query);
++                if (ri != null) {   // jbr [AC210]
++                    return ri;
++                }
+                 if (userId != 0) {
+                     ri = new ResolveInfo(mResolveInfo);
+                     ri.activityInfo = new ActivityInfo(ri.activityInfo);
+@@ -2650,7 +2663,8 @@ public class PackageManagerService extends IPackageManager.Stub {
+         synchronized (mPackages) {
+             final String pkgName = intent.getPackage();
+             if (pkgName == null) {
+-                return mActivities.queryIntent(intent, resolvedType, flags, userId);
++                return mJbrAppLinks.filter(intent,   // jbr [AC210]
++                        mActivities.queryIntent(intent, resolvedType, flags, userId));
+             }
+             final PackageParser.Package pkg = mPackages.get(pkgName);
+             if (pkg != null) {
+@@ -9336,6 +9350,7 @@ public class PackageManagerService extends IPackageManager.Stub {
+ 
+     public void systemReady() {
+         mSystemReady = true;
++        mJbrAppLinks.systemReady(mContext);   // jbr [AC210]
+ 
+         // Read the compatibilty setting when the system is ready.
+         boolean compatibilityModeEnabled = android.provider.Settings.Global.getInt(
+@@ -10597,6 +10612,79 @@ public class PackageManagerService extends IPackageManager.Stub {
+         jbrKill(restricted);
+     }
+ 
++    // jbr [AC210]: verified App Links
++    @Override
++    public boolean jbrAppLinksEnabled() {
++        return mJbrAppLinks.isEnabled();
++    }
++
++    private void jbrEnforceAppLinks(String what) {
++        mContext.enforceCallingOrSelfPermission(android.Manifest.permission.SET_PREFERRED_APPLICATIONS, null);
++        enforceCrossUserPermission(Binder.getCallingUid(), UserHandle.USER_OWNER, true, what);
++    }
++
++    @Override
++    public void jbrSetAppLinksEnabled(boolean enabled) {
++        jbrEnforceAppLinks("jbrSetAppLinksEnabled");
++        final long token = Binder.clearCallingIdentity();
++        try {
++            mJbrAppLinks.setEnabled(enabled);
++        } finally {
++            Binder.restoreCallingIdentity(token);
++        }
++    }
++
++    @Override
++    public int jbrGetAppLinkState(String packageName) {
++        jbrEnforceAppLinks("jbrGetAppLinkState");
++        return mJbrAppLinks.getState(packageName);
++    }
++
++    @Override
++    public String[] jbrGetAppLinkHosts(String packageName) {
++        jbrEnforceAppLinks("jbrGetAppLinkHosts");
++        return mJbrAppLinks.getHosts(packageName);
++    }
++
++    @Override
++    public void jbrSetAppLinkChoice(String packageName, int choice) {
++        jbrEnforceAppLinks("jbrSetAppLinkChoice");
++        mJbrAppLinks.setChoice(packageName, choice);
++    }
++
++    // jbr [AC210]: CompanionDeviceManager
++    private void jbrEnforceOwnPackage(String packageName, int userId) {
++        final int uid = Binder.getCallingUid();
++        if (UserHandle.getAppId(uid) == Process.SYSTEM_UID) return;
++        synchronized (mPackages) {
++            final PackageSetting ps = mSettings.mPackages.get(packageName);
++            if (ps == null || UserHandle.getAppId(uid) != ps.appId || UserHandle.getUserId(uid) != userId) {
++                throw new SecurityException(packageName + " is not a package of uid " + uid);
++            }
++        }
++    }
++
++    @Override
++    public String[] jbrGetAssociations(String packageName, int userId) {
++        jbrEnforceOwnPackage(packageName, userId);
++        return mJbrCompanions.get(packageName, userId);
++    }
++
++    @Override
++    public void jbrDisassociate(String packageName, String address, int userId) {
++        jbrEnforceOwnPackage(packageName, userId);
++        mJbrCompanions.remove(packageName, userId, address);
++    }
++
++    @Override
++    public void jbrAssociate(String packageName, String address, int userId) {
++        mContext.enforceCallingOrSelfPermission(android.Manifest.permission.SET_PREFERRED_APPLICATIONS, null);
++        synchronized (mPackages) {
++            if (!mPackages.containsKey(packageName)) return;
++        }
++        mJbrCompanions.add(packageName, userId, address);
++    }
++
+     @Override
+     public int jbrGetPermissionState(String packageName, String group, int userId) {
+         final int uid = Binder.getCallingUid();
+-- 
+2.56.1
+

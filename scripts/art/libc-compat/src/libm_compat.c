@@ -157,3 +157,20 @@ int feenableexcept(int e) { (void) e; return -1; }      /* trapping exceptions a
 int fedisableexcept(int e) { (void) e; return 0; }
 int fegetexcept(void) { return 0; }
 
+
+/* jbr [AC213]: the classification functions (A10 libc exports them as functions, not only macros) that neither libc nor libm has here. */
+#undef isinf
+#undef isfinite
+#undef isnormal
+int isinf(double x) { return __builtin_isinf(x); }
+int isinff(float x) { return __builtin_isinf(x); }
+int isinfl(LD x) { return __builtin_isinf(x); }
+int isfinite(double x) { return __builtin_isfinite(x); }
+int isfinitef(float x) { return __builtin_isfinite(x); }
+int isfinitel(LD x) { return __builtin_isfinite(x); }
+int isnormal(double x) { return __builtin_isnormal(x); }
+int isnormalf(float x) { return __builtin_isnormal(x); }
+int isnormall(LD x) { return __builtin_isnormal(x); }
+int isnanl(LD x) { return __builtin_isnan(x); }
+int __isnan(double x) { return __builtin_isnan(x); }
+int __isnanf(float x) { return __builtin_isnan(x); }

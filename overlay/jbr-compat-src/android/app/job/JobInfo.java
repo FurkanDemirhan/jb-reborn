@@ -116,6 +116,13 @@ public class JobInfo implements Parcelable {
         out.writeInt(isPersisted ? 1 : 0);
         out.writeLong(initialBackoffMillis);
         out.writeInt(backoffPolicy);
+        // jbr [AC214]: the rest of the job, for JbrJobScheduler's file (transient extras and clip are not kept)
+        out.writeInt((requireCharging ? 1 : 0) | (requireDeviceIdle ? 2 : 0) | (requireBatteryNotLow ? 4 : 0)
+                | (requireStorageNotLow ? 8 : 0) | (importantWhileForeground ? 16 : 0) | (prefetch ? 32 : 0));
+        out.writeParcelable(extras, 0);
+        out.writeTypedArray(mJbrTriggerUris, 0);
+        out.writeLong(mJbrTriggerUpdateDelay);
+        out.writeLong(mJbrTriggerMaxDelay);
     }
 
     public static final Parcelable.Creator<JobInfo> CREATOR = new Parcelable.Creator<JobInfo>() {
@@ -131,7 +138,21 @@ public class JobInfo implements Parcelable {
             b.mIsPersisted = in.readInt() == 1;
             b.mInitialBackoffMillis = in.readLong();
             b.mBackoffPolicy = in.readInt();
-            return b.build();
+            final int bits = in.readInt();
+            b.mRequiresCharging = (bits & 1) != 0;
+            b.mRequiresDeviceIdle = (bits & 2) != 0;
+            b.mRequiresBatteryNotLow = (bits & 4) != 0;
+            b.mRequiresStorageNotLow = (bits & 8) != 0;
+            b.mImportantWhileForeground = (bits & 16) != 0;
+            b.mIsPrefetch = (bits & 32) != 0;
+            final PersistableBundle extras = (PersistableBundle) in.readParcelable(null);
+            if (extras != null) b.mExtras = extras;
+            final TriggerContentUri[] uris = in.createTypedArray(TriggerContentUri.CREATOR);
+            final JobInfo job = b.build();
+            job.mJbrTriggerUris = uris;
+            job.mJbrTriggerUpdateDelay = in.readLong();
+            job.mJbrTriggerMaxDelay = in.readLong();
+            return job;
         }
 
         @Override

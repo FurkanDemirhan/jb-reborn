@@ -52,19 +52,29 @@ public class JobParameters implements Parcelable {
     private android.net.Network mNetwork;
     void setNetwork(android.net.Network network) { mNetwork = network; }
     public android.net.Network getNetwork() { return mNetwork; }
-    public int getStopReason() { return REASON_CANCELED; }
+    // jbr [AC214]: the run of the scheduler
+    private int mStopReason = REASON_CANCELED;
+    private int mSerial;
+    private boolean mOver;
+    private android.content.Context mContext;
+    void setRun(android.content.Context context, int serial) { mContext = context; mSerial = serial; }
+    int getSerial() { return mSerial; }
+    void setStopReason(int reason) { mStopReason = reason; }
+    boolean isOver() { return mOver; }
+    void setOver() { mOver = true; }
+    public int getStopReason() { return mStopReason; }
     private Runnable mFinisher;   // jbr [compat API 26]: ends the job once its work queue is drained
     void setFinisher(Runnable finisher) { mFinisher = finisher; }
     public JobWorkItem dequeueWork() {
         final Runnable finisher = mFinisher;
-        return JbrJobScheduler.dequeue(jobId, finisher == null ? null : new Runnable() {
+        return JbrJobScheduler.dequeue(mContext, jobId, finisher == null ? null : new Runnable() {
             public void run() {
                 mFinisher = null;
                 finisher.run();
             }
         });
     }
-    public void completeWork(JobWorkItem work) { JbrJobScheduler.complete(jobId, work); }
+    public void completeWork(JobWorkItem work) { JbrJobScheduler.complete(mContext, jobId, work); }
     public boolean isExpeditedJob() { return false; }
     private android.content.ClipData clipData;
     private int clipGrantFlags;

@@ -53,6 +53,12 @@ public final class AudioAttributes implements Parcelable {
         return stream == AudioManager.STREAM_DTMF || stream == 6 /* BLUETOOTH_SCO */ ? AudioManager.STREAM_VOICE_CALL : stream;
     }
 
+    /** @hide jbr [AC208]: the TTS stream while it has its own volume (AudioService), else music as before */
+    public static int jbrAccessibilityStream() {
+        return android.os.SystemProperties.getBoolean("sys.jbr.a11y_volume", false)
+                ? 9 /* STREAM_TTS */ : AudioManager.STREAM_MUSIC;
+    }
+
     /** @hide */
     public static int toLegacyStreamType(AudioAttributes aa) {
         if ((aa.mFlags & FLAG_SCO) != 0) return 6;   // jbr [AC204]: STREAM_BLUETOOTH_SCO
@@ -64,6 +70,7 @@ public final class AudioAttributes implements Parcelable {
             case USAGE_NOTIFICATION: case USAGE_NOTIFICATION_COMMUNICATION_REQUEST: case USAGE_NOTIFICATION_COMMUNICATION_INSTANT:
             case USAGE_NOTIFICATION_COMMUNICATION_DELAYED: case USAGE_NOTIFICATION_EVENT: return AudioManager.STREAM_NOTIFICATION;
             case USAGE_ASSISTANCE_SONIFICATION: return AudioManager.STREAM_SYSTEM;
+            case USAGE_ASSISTANCE_ACCESSIBILITY: return jbrAccessibilityStream();
             default: return AudioManager.STREAM_MUSIC;
         }
     }

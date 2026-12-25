@@ -1,0 +1,139 @@
+From 7cc9850a26c366752028a6e36cccc130090d0b71 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 03:54:24 +0300
+Subject: [PATCH] jbr: scene transitions, animated state lists, listener
+ snooze, SD card id (AC209); App Links, animated WebP, chat notifications,
+ companion pairing (AC210)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I2e305ebff805c724c40e3d8a5cfdfefd0b3166d1
+---
+ res/layout/installed_app_details.xml          |  6 +++
+ src/com/android/settings/JbrFeaturePrefs.java | 26 ++++++++++++
+ .../applications/InstalledAppDetails.java     | 42 +++++++++++++++++++
+ 3 files changed, 74 insertions(+)
+
+diff --git a/res/layout/installed_app_details.xml b/res/layout/installed_app_details.xml
+index 9f5805c..0118822 100644
+--- a/res/layout/installed_app_details.xml
++++ b/res/layout/installed_app_details.xml
+@@ -383,6 +383,12 @@
+             </LinearLayout>
+         </RelativeLayout>
+ 
++        <!-- jbr [AC210]: App Links, shown for apps with web links when verification is on -->
++        <Button android:id="@+id/jbr_open_links"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:visibility="gone" />
++
+         <!-- Screen compatibility section -->
+         <LinearLayout android:id="@+id/screen_compatibility_section"
+                 android:layout_width="match_parent"
+diff --git a/src/com/android/settings/JbrFeaturePrefs.java b/src/com/android/settings/JbrFeaturePrefs.java
+index e92c35a..ded1de2 100644
+--- a/src/com/android/settings/JbrFeaturePrefs.java
++++ b/src/com/android/settings/JbrFeaturePrefs.java
+@@ -64,6 +64,31 @@ final class JbrFeaturePrefs {
+         new JbrFeaturePrefs(activity, screen).addAll();
+     }
+ 
++    /** jbr [AC210]: off by default, checking a link asks the website. */
++    private void appLinks(PreferenceCategory c) {
++        CheckBoxPreference p = new CheckBoxPreference(mActivity);
++        p.setTitle("Verified app links");
++        p.setSummary("Open a website's links directly in its app when the website confirms the app (Android 6 App Links). "
++                + "The phone connects to those websites to check. Change it per app in App info.");
++        p.setPersistent(false);
++        try {
++            p.setChecked(AppGlobals.getPackageManager().jbrAppLinksEnabled());
++        } catch (RemoteException e) {
++            return;
++        }
++        p.setOnPreferenceChangeListener(new Preference.OnPreferenceChangeListener() {
++            public boolean onPreferenceChange(Preference pref, Object value) {
++                try {
++                    AppGlobals.getPackageManager().jbrSetAppLinksEnabled(Boolean.TRUE.equals(value));
++                    return true;
++                } catch (Exception e) {   // only the owner may change it
++                    return false;
++                }
++            }
++        });
++        c.addPreference(p);
++    }
++
+     /** jbr [AC200]: the switch lives in the package manager, so that only system apps can change it. */
+     private void runtimePermissions(PreferenceCategory c) {
+         CheckBoxPreference p = new CheckBoxPreference(mActivity);
+@@ -120,6 +145,7 @@ final class JbrFeaturePrefs {
+         sources.setIntent(new Intent("android.settings.MANAGE_UNKNOWN_APP_SOURCES"));
+         c.addPreference(sources);
+         runtimePermissions(c);
++        appLinks(c);   // jbr [AC210]
+         Preference printing = new Preference(mActivity);   // jbr [AC195]
+         printing.setTitle(R.string.jbr_print_services_title);
+         printing.setSummary(R.string.jbr_print_services_summary);
+diff --git a/src/com/android/settings/applications/InstalledAppDetails.java b/src/com/android/settings/applications/InstalledAppDetails.java
+index 4e395aa..0a03112 100644
+--- a/src/com/android/settings/applications/InstalledAppDetails.java
++++ b/src/com/android/settings/applications/InstalledAppDetails.java
+@@ -381,6 +381,46 @@ public class InstalledAppDetails extends Fragment
+         }
+     }
+ 
++    // jbr [AC210]: "Open by default" for web links (Android 6)
++    private void jbrInitOpenLinks() {
++        final Button button = (Button) mRootView.findViewById(R.id.jbr_open_links);
++        final String pkg = mAppEntry.info.packageName;
++        final android.content.pm.IPackageManager pm = android.app.AppGlobals.getPackageManager();
++        final CharSequence[] choices = { "Verified links only", "Open in this app", "Ask every time",
++                "Don't open in this app" };
++        final int state;
++        final String[] hosts;
++        try {
++            state = pm.jbrAppLinksEnabled() ? pm.jbrGetAppLinkState(pkg) : -1;
++            hosts = state < 0 ? null : pm.jbrGetAppLinkHosts(pkg);
++        } catch (RemoteException e) {
++            return;
++        }
++        button.setVisibility(state < 0 ? View.GONE : View.VISIBLE);
++        if (state < 0) return;
++        final String verdict = (state >> 4) == 2 ? " (verified)" : (state >> 4) == 1 ? " (not checked yet)"
++                : (state >> 4) == 3 ? " (not verified)" : "";
++        button.setText("Supported links: " + choices[state & 15] + verdict);
++        button.setOnClickListener(new View.OnClickListener() {
++            public void onClick(View v) {
++                new AlertDialog.Builder(getActivity())
++                        .setTitle(TextUtils.join(", ", hosts))
++                        .setSingleChoiceItems(choices, state & 15, new DialogInterface.OnClickListener() {
++                            public void onClick(DialogInterface dialog, int which) {
++                                try {
++                                    pm.jbrSetAppLinkChoice(pkg, which);
++                                } catch (RemoteException e) {
++                                    Log.w(TAG, "jbrSetAppLinkChoice", e);
++                                }
++                                dialog.dismiss();
++                                jbrInitOpenLinks();
++                            }
++                        })
++                        .show();
++            }
++        });
++    }
++
+     // jbr [AC192]: the channels of this app, on their own screen
+     private void jbrInitChannelsButton(INotificationManager nm) {
+         final String pkg = mAppEntry.info.packageName;
+@@ -731,6 +771,8 @@ public class InstalledAppDetails extends Fragment
+             mActivitiesButton.setOnClickListener(this);
+         }
+ 
++        jbrInitOpenLinks();   // jbr [AC210]
++
+         // Screen compatibility section.
+         ActivityManager am = (ActivityManager)
+                 getActivity().getSystemService(Context.ACTIVITY_SERVICE);
+-- 
+2.56.1
+

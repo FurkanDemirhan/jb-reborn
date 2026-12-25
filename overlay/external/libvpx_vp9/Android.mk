@@ -98,6 +98,9 @@ LOCAL_C_INCLUDES := \
 # vpx_ports uses C11 static_assert, which 4.2 assert.h lacks (GCC 4.6 has _Static_assert)
 LOCAL_CFLAGS := -std=gnu99 -Dstatic_assert=_Static_assert -fvisibility=hidden -fno-strict-aliasing -w
 
+# jbr [AC191]: NEON is chosen for these files whatever the board says (the QEMU board is plain armv7-a)
+LOCAL_CFLAGS += -mfpu=neon
+
 LOCAL_MODULE := libvpx_vp9
 LOCAL_MODULE_TAGS := optional
 

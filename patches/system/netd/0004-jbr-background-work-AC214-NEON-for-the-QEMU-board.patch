@@ -1,0 +1,89 @@
+From 71a4c3a386e7790e9af48043c47a3ecc15b4a5f1 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 05:08:56 +0300
+Subject: [PATCH] jbr: background work (AC214), NEON for the QEMU board
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I20d40519f11974dd22e37620b4d57521190a3be1
+---
+ CommandListener.cpp    | 10 ++++++++++
+ FirewallController.cpp | 15 +++++++++++++++
+ FirewallController.h   |  4 ++++
+ 3 files changed, 29 insertions(+)
+
+diff --git a/CommandListener.cpp b/CommandListener.cpp
+index 54a2f30..fe6cb13 100644
+--- a/CommandListener.cpp
++++ b/CommandListener.cpp
+@@ -77,6 +77,7 @@ static const char* FILTER_FORWARD[] = {
+ static const char* FILTER_OUTPUT[] = {
+         OEM_IPTABLES_FILTER_OUTPUT,
+         FirewallController::LOCAL_OUTPUT,
++        FirewallController::LOCAL_JBR,
+         BandwidthController::LOCAL_OUTPUT,
+         NULL,
+ };
+@@ -1439,6 +1440,15 @@ int CommandListener::FirewallCmd::runCommand(SocketClient *cli, int argc,
+         return sendGenericOkFail(cli, res);
+     }
+ 
++    if (!strcmp(argv[1], "jbr_block")) {   // jbr [AC214]
++        if (argc != 3) {
++            cli->sendMsg(ResponseCode::CommandSyntaxError, "Usage: firewall jbr_block <uid|clear>", false);
++            return 0;
++        }
++        int res = sFirewallCtrl->jbrBlockUid(!strcmp(argv[2], "clear") ? -1 : atoi(argv[2]));
++        return sendGenericOkFail(cli, res);
++    }
++
+     if (!strcmp(argv[1], "set_uid_rule")) {
+         if (argc != 4) {
+             cli->sendMsg(ResponseCode::CommandSyntaxError,
+diff --git a/FirewallController.cpp b/FirewallController.cpp
+index 0746316..697288d 100644
+--- a/FirewallController.cpp
++++ b/FirewallController.cpp
+@@ -27,6 +27,7 @@
+ #include "NetdConstants.h"
+ #include "FirewallController.h"
+ 
++const char* FirewallController::LOCAL_JBR = "fw_jbr";
+ const char* FirewallController::LOCAL_INPUT = "fw_INPUT";
+ const char* FirewallController::LOCAL_OUTPUT = "fw_OUTPUT";
+ const char* FirewallController::LOCAL_FORWARD = "fw_FORWARD";
+@@ -147,3 +148,17 @@ int FirewallController::setUidRule(int uid, FirewallRule rule) {
+             "-j", "RETURN", NULL);
+     return res;
+ }
++
++int FirewallController::jbrBlockUid(int uid) {
++    if (uid < 0) {
++        int res = 0;
++        res |= execIptables(V4V6, "-F", LOCAL_JBR, NULL);
++        res |= execIptables(V4V6, "-A", LOCAL_JBR, "-o", "lo", "-j", "RETURN", NULL);
++        return res;
++    }
++    if (uid < 10000) return -1;   // only apps, never system users
++    char uidStr[16];
++    sprintf(uidStr, "%d", uid);
++    return execIptables(V4V6, "-A", LOCAL_JBR, "-m", "owner", "--uid-owner", uidStr,
++            "-j", "REJECT", NULL);
++}
+diff --git a/FirewallController.h b/FirewallController.h
+index 158e0fa..25166be 100644
+--- a/FirewallController.h
++++ b/FirewallController.h
+@@ -47,6 +47,10 @@ public:
+     /* Match traffic owned by given UID. */
+     int setUidRule(int, FirewallRule);
+ 
++    /* jbr [AC214]: apps held back by device idle. uid < 0 empties the chain, else that uid is rejected. */
++    int jbrBlockUid(int);
++
++    static const char* LOCAL_JBR;
+     static const char* LOCAL_INPUT;
+     static const char* LOCAL_OUTPUT;
+     static const char* LOCAL_FORWARD;
+-- 
+2.56.1
+

@@ -1,0 +1,281 @@
+From a3f100d64bca75810116507f00a93304a7b36c42 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 05:08:56 +0300
+Subject: [PATCH] jbr: background work (AC214), NEON for the QEMU board
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I04dcb49d7468114dcc648824911632754d3fc82e
+---
+ AndroidManifest.xml                           |   1 +
+ res/layout/installed_app_details.xml          |   7 ++
+ src/com/android/settings/JbrSettings.java     |  15 +++
+ src/com/android/settings/JbrZenSettings.java  | 113 ++++++++++++++++++
+ .../applications/InstalledAppDetails.java     |  36 ++++++
+ 5 files changed, 172 insertions(+)
+
+diff --git a/AndroidManifest.xml b/AndroidManifest.xml
+index a092bda..6d0ee51 100644
+--- a/AndroidManifest.xml
++++ b/AndroidManifest.xml
+@@ -1580,6 +1580,7 @@
+             <intent-filter>
+                 <action android:name="android.settings.ZEN_MODE_SETTINGS" />
+                 <action android:name="android.settings.ZEN_MODE_PRIORITY_SETTINGS" />
++                <action android:name="android.settings.NOTIFICATION_POLICY_ACCESS_SETTINGS" />
+                 <category android:name="android.intent.category.DEFAULT" />
+             </intent-filter>
+         </activity>
+diff --git a/res/layout/installed_app_details.xml b/res/layout/installed_app_details.xml
+index 0118822..a7f64bd 100644
+--- a/res/layout/installed_app_details.xml
++++ b/res/layout/installed_app_details.xml
+@@ -389,6 +389,13 @@
+             android:layout_height="wrap_content"
+             android:visibility="gone" />
+ 
++        <!-- jbr [AC214]: Android 9 "Restrict background activity" -->
++        <CheckBox android:id="@+id/jbr_restrict_background"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:text="Restrict background activity (messages and updates may stop until you open the app)"
++            android:visibility="gone" />
++
+         <!-- Screen compatibility section -->
+         <LinearLayout android:id="@+id/screen_compatibility_section"
+                 android:layout_width="match_parent"
+diff --git a/src/com/android/settings/JbrSettings.java b/src/com/android/settings/JbrSettings.java
+index 12e1544..d886919 100644
+--- a/src/com/android/settings/JbrSettings.java
++++ b/src/com/android/settings/JbrSettings.java
+@@ -219,6 +219,21 @@ public class JbrSettings extends PreferenceFragment implements Preference.OnPref
+         mDoze.setPersistent(false);
+         mDoze.setOnPreferenceChangeListener(this);
+         power.addPreference(mDoze);
++        // jbr [AC214]: part of device idle, its own switch: apps without push messages receive nothing while cut off
++        final CheckBoxPreference dozeNetwork = new CheckBoxPreference(getActivity());
++        dozeNetwork.setTitle("No network for apps in deep sleep");
++        dozeNetwork.setSummary("From 5 minutes after the screen goes off, apps that are not exempt are offline between "
++                + "maintenance windows. Messages may arrive much later.");
++        dozeNetwork.setPersistent(false);
++        dozeNetwork.setChecked(Settings.Global.getInt(getActivity().getContentResolver(), "jbr_doze_network", 0) == 1);
++        dozeNetwork.setOnPreferenceChangeListener(new Preference.OnPreferenceChangeListener() {
++            public boolean onPreferenceChange(Preference preference, Object value) {
++                Settings.Global.putInt(getActivity().getContentResolver(), "jbr_doze_network",
++                        Boolean.TRUE.equals(value) ? 1 : 0);
++                return true;
++            }
++        });
++        power.addPreference(dozeNetwork);
+         power.addPreference(appControl("Apps exempt from deep sleep", null,
+                 "android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS"));
+ 
+diff --git a/src/com/android/settings/JbrZenSettings.java b/src/com/android/settings/JbrZenSettings.java
+index c5ae1a8..ad5a8fa 100644
+--- a/src/com/android/settings/JbrZenSettings.java
++++ b/src/com/android/settings/JbrZenSettings.java
+@@ -7,8 +7,15 @@
+  */
+ package com.android.settings;
+ 
++import android.app.AutomaticZenRule;
++import android.app.INotificationManager;
+ import android.app.NotificationManager;
++import android.content.pm.PackageInfo;
++import android.content.pm.PackageManager;
++import android.net.Uri;
+ import android.os.Bundle;
++import android.os.RemoteException;
++import android.os.ServiceManager;
+ import android.preference.CheckBoxPreference;
+ import android.preference.ListPreference;
+ import android.preference.Preference;
+@@ -16,6 +23,10 @@ import android.preference.PreferenceActivity;
+ import android.preference.PreferenceCategory;
+ import android.preference.PreferenceScreen;
+ import android.provider.Settings;
++import android.text.TextUtils;
++
++import java.util.Arrays;
++import java.util.LinkedHashSet;
+ 
+ /**
+  * jbr [AC192]: Do not disturb. The mode (Settings.Global zen_mode, also on the Quick Settings tile and under the volume
+@@ -34,6 +45,8 @@ public class JbrZenSettings extends PreferenceActivity implements Preference.OnP
+     private static final String[] SUMMARIES = { "When off, calls show without ringing", null, null, null,
+             "When off, the alarm volume is muted: alarms make no sound", "When off, music, video and games are muted" };
+ 
++    private PreferenceCategory mRules;   // jbr [AC214]
++    private PreferenceCategory mAccess;
+     private ListPreference mMode;
+     private final CheckBoxPreference[] mBoxes = new CheckBoxPreference[CATEGORIES.length];
+ 
+@@ -62,12 +75,112 @@ public class JbrZenSettings extends PreferenceActivity implements Preference.OnP
+             mBoxes[i].setOnPreferenceChangeListener(this);
+             allowed.addPreference(mBoxes[i]);
+         }
++        mRules = new PreferenceCategory(this);   // jbr [AC214]
++        mRules.setTitle("Automatic rules of apps");
++        screen.addPreference(mRules);
++        mAccess = new PreferenceCategory(this);
++        mAccess.setTitle("Apps that may change Do not disturb");
++        screen.addPreference(mAccess);
++    }
++
++    // jbr [AC214]: rules are kept by NotificationManagerService; unchecking one disables it
++    private void showRules() {
++        mRules.removeAll();
++        final Bundle all = zen(NotificationManager.JBR_ZEN_LIST, null, null);
++        if (all != null) {
++            all.setClassLoader(AutomaticZenRule.class.getClassLoader());
++            for (final String id : all.keySet()) {
++                final Bundle one = all.getBundle(id);
++                one.setClassLoader(AutomaticZenRule.class.getClassLoader());
++                final AutomaticZenRule rule = (AutomaticZenRule) one.getParcelable("rule");
++                final CheckBoxPreference p = new CheckBoxPreference(this);
++                p.setPersistent(false);
++                p.setTitle(rule.getName());
++                p.setSummary(label(one.getString("pkg")) + times(rule.getConditionId()));
++                p.setChecked(rule.isEnabled());
++                p.setOnPreferenceChangeListener(new Preference.OnPreferenceChangeListener() {
++                    public boolean onPreferenceChange(Preference preference, Object value) {
++                        rule.setEnabled((Boolean) value);
++                        final Bundle arg = new Bundle();
++                        arg.putParcelable("rule", rule);
++                        return zen(NotificationManager.JBR_ZEN_UPDATE, id, arg) != null;
++                    }
++                });
++                mRules.addPreference(p);
++            }
++        }
++        if (mRules.getPreferenceCount() == 0) none(mRules);
++    }
++
++    private void showAccess() {
++        mAccess.removeAll();
++        final PackageManager pm = getPackageManager();
++        for (PackageInfo info : pm.getInstalledPackages(PackageManager.GET_PERMISSIONS)) {
++            if (info.requestedPermissions == null || !Arrays.asList(info.requestedPermissions)
++                    .contains("android.permission.ACCESS_NOTIFICATION_POLICY")) continue;
++            final String pkg = info.packageName;
++            final CheckBoxPreference p = new CheckBoxPreference(this);
++            p.setPersistent(false);
++            p.setTitle(label(pkg));
++            p.setChecked(granted().contains(pkg));
++            p.setOnPreferenceChangeListener(new Preference.OnPreferenceChangeListener() {
++                public boolean onPreferenceChange(Preference preference, Object value) {
++                    final LinkedHashSet<String> list = granted();
++                    if ((Boolean) value) list.add(pkg);
++                    else list.remove(pkg);
++                    Settings.Secure.putString(getContentResolver(), "jbr_dnd_access", TextUtils.join(",", list));
++                    return true;
++                }
++            });
++            mAccess.addPreference(p);
++        }
++        if (mAccess.getPreferenceCount() == 0) none(mAccess);
++    }
++
++    private void none(PreferenceCategory category) {
++        final Preference p = new Preference(this);
++        p.setTitle("None");
++        p.setSelectable(false);
++        category.addPreference(p);
++    }
++
++    private LinkedHashSet<String> granted() {
++        final String list = Settings.Secure.getString(getContentResolver(), "jbr_dnd_access");
++        return list == null || list.length() == 0 ? new LinkedHashSet<String>()
++                : new LinkedHashSet<String>(Arrays.asList(list.split(",")));
++    }
++
++    private CharSequence label(String pkg) {
++        try {
++            return getPackageManager().getApplicationInfo(pkg, 0).loadLabel(getPackageManager());
++        } catch (PackageManager.NameNotFoundException e) {
++            return pkg;
++        }
++    }
++
++    private static String times(Uri id) {
++        return AutomaticZenRule.jbrIsSchedule(id) && id.getQueryParameter("start") != null
++                        && id.getQueryParameter("end") != null
++                ? ", " + id.getQueryParameter("start").replace('.', ':') + " to "
++                        + id.getQueryParameter("end").replace('.', ':')
++                : "";
++    }
++
++    private Bundle zen(int op, String id, Bundle arg) {
++        try {
++            return INotificationManager.Stub.asInterface(ServiceManager.getService(NOTIFICATION_SERVICE))
++                    .jbrZen(getPackageName(), op, id, arg);
++        } catch (RemoteException e) {
++            return null;
++        }
+     }
+ 
+     @Override
+     protected void onResume() {
+         super.onResume();
+         showMode(Settings.Global.getInt(getContentResolver(), "zen_mode", 0));
++        showRules();
++        showAccess();
+         final int allowed = allowed();
+         for (int i = 0; i < CATEGORIES.length; i++) mBoxes[i].setChecked((allowed & CATEGORIES[i]) != 0);
+     }
+diff --git a/src/com/android/settings/applications/InstalledAppDetails.java b/src/com/android/settings/applications/InstalledAppDetails.java
+index 0a03112..dc5b527 100644
+--- a/src/com/android/settings/applications/InstalledAppDetails.java
++++ b/src/com/android/settings/applications/InstalledAppDetails.java
+@@ -381,6 +381,41 @@ public class InstalledAppDetails extends Fragment
+         }
+     }
+ 
++    // jbr [AC214]: the list in Settings.Global "jbr_bg_restricted" is enforced by the system (JbrDoze, ActiveServices).
++    // Not offered for system apps and alarm clocks, which the system never restricts.
++    private void jbrInitRestrictBackground() {
++        final CheckBox box = (CheckBox) mRootView.findViewById(R.id.jbr_restrict_background);
++        final ApplicationInfo info = mAppEntry.info;
++        final Intent alarm = new Intent("android.intent.action.SET_ALARM").setPackage(info.packageName);
++        final boolean offered = (info.flags & ApplicationInfo.FLAG_SYSTEM) == 0
++                && getActivity().getPackageManager().queryIntentActivities(alarm, 0).isEmpty();
++        box.setVisibility(offered ? View.VISIBLE : View.GONE);
++        if (!offered) return;
++        box.setOnCheckedChangeListener(null);
++        box.setChecked(jbrRestricted().contains(info.packageName));
++        box.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
++            public void onCheckedChanged(CompoundButton button, boolean checked) {
++                final java.util.LinkedHashSet<String> list = jbrRestricted();
++                if (checked) list.add(info.packageName);
++                else list.remove(info.packageName);
++                android.provider.Settings.Global.putString(getActivity().getContentResolver(), "jbr_bg_restricted",
++                        TextUtils.join(",", list));
++            }
++        });
++    }
++
++    private java.util.LinkedHashSet<String> jbrRestricted() {
++        final String list = android.provider.Settings.Global.getString(getActivity().getContentResolver(),
++                "jbr_bg_restricted");
++        final java.util.LinkedHashSet<String> set = new java.util.LinkedHashSet<String>();
++        if (list != null) {
++            for (String name : list.split(",")) {
++                if (name.length() > 0) set.add(name);
++            }
++        }
++        return set;
++    }
++
+     // jbr [AC210]: "Open by default" for web links (Android 6)
+     private void jbrInitOpenLinks() {
+         final Button button = (Button) mRootView.findViewById(R.id.jbr_open_links);
+@@ -772,6 +807,7 @@ public class InstalledAppDetails extends Fragment
+         }
+ 
+         jbrInitOpenLinks();   // jbr [AC210]
++        jbrInitRestrictBackground();   // jbr [AC214]
+ 
+         // Screen compatibility section.
+         ActivityManager am = (ActivityManager)
+-- 
+2.56.1
+

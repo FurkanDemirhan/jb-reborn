@@ -1,0 +1,123 @@
+From 3b1df26ceeb7117a0521e08dde086964bc4cd9b5 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 04:51:37 +0300
+Subject: [PATCH] jbr: setNextOutputFile, codec surfaces answer clearly (AC213)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I5c0c99576684782b34e119f58f39822fa1017ae1
+---
+ media/java/android/media/MediaCodec.java    | 15 +++++---
+ media/java/android/media/MediaRecorder.java | 38 +++++++++++++++++----
+ 2 files changed, 43 insertions(+), 10 deletions(-)
+
+diff --git a/media/java/android/media/MediaCodec.java b/media/java/android/media/MediaCodec.java
+index dcbf10e5..bf2124d4 100644
+--- a/media/java/android/media/MediaCodec.java
++++ b/media/java/android/media/MediaCodec.java
+@@ -1118,10 +1118,12 @@ final public class MediaCodec {
+         }
+     }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [AC213]: createPersistentInputSurface() returns null here, so no surface is a persistent one.
+      * @hide
+      */
+-    public void setInputSurface(android.view.Surface p0) {  }
++    public void setInputSurface(android.view.Surface p0) {
++        throw new IllegalArgumentException("not a PersistentSurface");
++    }
+     /**
+      * jbr [compat API 23]: 4.2.2 has no render events, so a frame counts as rendered when it is queued to the
+      * surface; nanoTime is that moment.
+@@ -1161,10 +1163,15 @@ final public class MediaCodec {
+         });
+     }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [AC213]: not supported. The 4.2 BufferQueue cannot move buffers to another surface, and the decoder's output buffers
++     * belong to the surface given to configure(). Apps must reconfigure the codec, as before API 23.
+      * @hide
+      */
+-    public void setOutputSurface(android.view.Surface p0) {  }
++    public void setOutputSurface(android.view.Surface p0) {
++        if (p0 == null) throw new IllegalArgumentException("null surface");
++        // lenient (D-028): an exception would end the playback; the codec keeps drawing on the old surface
++        android.util.Log.w("MediaCodec", "setOutputSurface is not supported, keeping the old surface");
++    }
+     /**
+      * jbr [compat API 19]: "video-bitrate" and "request-sync" for encoders; other keys are ignored.
+      * @hide
+diff --git a/media/java/android/media/MediaRecorder.java b/media/java/android/media/MediaRecorder.java
+index fea520d8..d01b44d0 100644
+--- a/media/java/android/media/MediaRecorder.java
++++ b/media/java/android/media/MediaRecorder.java
+@@ -683,6 +683,10 @@ public class MediaRecorder implements AudioRouting
+             throw new IOException("No valid output file");
+         }
+ 
++        // jbr [AC213]: only apps built for API 26 get the writer that can switch files
++        android.content.Context app = android.app.ActivityThread.currentApplication();
++        if (app != null && app.getApplicationInfo().targetSdkVersion >= 26) setParameter("jbr-file-switch=1");
++
+         _prepare();
+     }
+ 
+@@ -817,6 +821,16 @@ public class MediaRecorder implements AudioRouting
+      * @see android.media.MediaRecorder.OnInfoListener
+      */
+     public static final int MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED = 801;
++    /**
++     * jbr [AC213]
++     * @hide
++     */
++    public static final int MEDIA_RECORDER_INFO_MAX_FILESIZE_APPROACHING = 802;
++    /**
++     * jbr [AC213]
++     * @hide
++     */
++    public static final int MEDIA_RECORDER_INFO_NEXT_OUTPUT_FILE_STARTED = 803;
+ 
+     /** informational events for individual tracks, for testing purpose.
+      * The track informational event usually contains two parts in the ext1
+@@ -1207,20 +1221,32 @@ public class MediaRecorder implements AudioRouting
+      */
+     public void resume() throws java.lang.IllegalStateException { jbrPauseResume("jbr-resume=1"); }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [AC213]: there are no persistent input surfaces here.
+      * @hide
+      */
+-    public void setInputSurface(android.view.Surface p0) {  }
++    public void setInputSurface(android.view.Surface p0) {
++        throw new IllegalArgumentException("not a PersistentSurface");
++    }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [AC213]: MPEG-4 / 3GPP with setMaxFileSize(), after prepare(); the switch happens at the next video key frame.
+      * @hide
+      */
+-    public void setNextOutputFile(java.io.FileDescriptor p0) throws java.io.IOException {  }
++    public void setNextOutputFile(java.io.FileDescriptor p0) throws java.io.IOException {
++        _setOutputFile(p0, -1, 0);
++    }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [AC213]: see setNextOutputFile(FileDescriptor).
+      * @hide
+      */
+-    public void setNextOutputFile(java.io.File p0) throws java.io.IOException {  }
++    public void setNextOutputFile(java.io.File p0) throws java.io.IOException {
++        java.io.RandomAccessFile file = new java.io.RandomAccessFile(p0, "rw");
++        try {
++            file.setLength(0);
++            _setOutputFile(file.getFD(), -1, 0);
++        } finally {
++            file.close();
++        }
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+-- 
+2.56.1
+

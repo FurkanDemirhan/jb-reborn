@@ -33,7 +33,21 @@ public final class UsageStatsManager {
 
     private static final long DAY = 24 * 60 * 60 * 1000;
 
-    public int getAppStandbyBucket() { return STANDBY_BUCKET_ACTIVE; }
+    public int getAppStandbyBucket() {   // jbr [AC214]: ACTIVE unless app standby is switched on
+        try {
+            return service().jbrGetAppBucket();
+        } catch (RemoteException e) {
+            return STANDBY_BUCKET_ACTIVE;
+        }
+    }
+
+    /** jbr [AC214]: Android 10's elapsed time thresholds, by the time since the app was last used. @hide */
+    public static int jbrBucket(long idleMillis) {
+        if (idleMillis < DAY / 2) return STANDBY_BUCKET_ACTIVE;
+        if (idleMillis < DAY) return STANDBY_BUCKET_WORKING_SET;
+        if (idleMillis < 2 * DAY) return STANDBY_BUCKET_FREQUENT;
+        return STANDBY_BUCKET_RARE;
+    }
     public boolean isAppInactive(String p0) {
         try {
             return service().jbrIsAppInactive(p0);

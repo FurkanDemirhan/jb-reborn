@@ -3,24 +3,24 @@
 Generated 2026-12-25 by scripts/api-tracker.py from the built jars (newest: 2026-12-25).
 Percentages are of members (methods, constructors, fields, constants); absent constants are counted apart.
 'implemented' means the code exists, not that it was verified against Android 10 behaviour. Overloads share one row.
-Behaviour check (BEHAVIOUR.md): match 12092, untested 1225, ran 797, differs 416, lenient 173, tostring 139, timeout 4.
+Behaviour check (BEHAVIOUR.md): match 12139, untested 1226, ran 793, differs 376, lenient 170, tostring 139, timeout 4.
 
 | area | members | base | done | partial | stub | missing | % implemented | % stubbed | % missing | missing constants (harmless) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| ALL Android 10 public API | 54270 | 30748 | 23078 | 1 | 254 | 189 | 99.2 | 0.5 | 0.3 | 3035 |
-| IN SCOPE only | 43458 | 27152 | 16121 | 1 | 163 | 21 | 99.6 | 0.4 | 0.0 | 2108 |
-| in scope, used by a corpus app | 16331 | 11176 | 5100 | 1 | 52 | 2 | 99.7 | 0.3 | 0.0 | 0 |
+| ALL Android 10 public API | 54271 | 30748 | 23091 | 1 | 242 | 189 | 99.2 | 0.4 | 0.3 | 3034 |
+| IN SCOPE only | 43459 | 27152 | 16134 | 1 | 151 | 21 | 99.6 | 0.3 | 0.0 | 2107 |
+| in scope, used by a corpus app | 16331 | 11176 | 5112 | 1 | 40 | 2 | 99.7 | 0.3 | 0.0 | 0 |
 | decision needed (resource ids) | 2172 | 1805 | 367 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 372 |
 | out of scope | 8640 | 1791 | 6590 | 0 | 91 | 168 | 97.0 | 1.1 | 1.9 | 555 |
-| added after 4.2.2 (in scope) | 16306 | 0 | 16121 | 1 | 163 | 21 | 98.9 | 1.0 | 0.1 | 2108 |
+| added after 4.2.2 (in scope) | 16307 | 0 | 16134 | 1 | 151 | 21 | 98.9 | 0.9 | 0.1 | 2107 |
 
 ## In scope, by package (most work left first)
 
 | area | members | base | done | partial | stub | missing | % implemented | % stubbed | % missing | missing constants (harmless) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| android.media | 2077 | 1042 | 1010 | 0 | 24 | 1 | 98.8 | 1.2 | 0.0 | 475 |
-| android.view | 2648 | 1989 | 635 | 0 | 22 | 2 | 99.1 | 0.8 | 0.1 | 191 |
-| android.app | 2191 | 1267 | 905 | 0 | 17 | 2 | 99.1 | 0.8 | 0.1 | 85 |
+| android.media | 2077 | 1042 | 1011 | 0 | 23 | 1 | 98.8 | 1.1 | 0.0 | 475 |
+| android.view | 2648 | 1989 | 636 | 0 | 21 | 2 | 99.1 | 0.8 | 0.1 | 191 |
+| android.app | 2191 | 1267 | 908 | 0 | 14 | 2 | 99.3 | 0.6 | 0.1 | 85 |
 | android.telephony | 969 | 303 | 651 | 0 | 10 | 5 | 98.5 | 1.0 | 0.5 | 112 |
 | android.content.pm | 816 | 433 | 373 | 0 | 10 | 0 | 98.8 | 1.2 | 0.0 | 150 |
 | android.service.voice | 22 | 0 | 14 | 0 | 8 | 0 | 63.6 | 36.4 | 0.0 | 0 |
@@ -31,12 +31,10 @@ Behaviour check (BEHAVIOUR.md): match 12092, untested 1225, ran 797, differs 416
 | android.graphics | 1026 | 622 | 400 | 0 | 4 | 0 | 99.6 | 0.4 | 0.0 | 25 |
 | android.hardware | 413 | 314 | 95 | 0 | 4 | 0 | 99.0 | 1.0 | 0.0 | 48 |
 | android.provider | 1973 | 1507 | 462 | 0 | 4 | 0 | 99.8 | 0.2 | 0.0 | 299 |
-| android.service.notification | 196 | 0 | 192 | 0 | 4 | 0 | 98.0 | 2.0 | 0.0 | 0 |
 | android.webkit | 546 | 378 | 164 | 1 | 3 | 0 | 99.3 | 0.7 | 0.0 | 19 |
 | android.content | 1295 | 1068 | 224 | 0 | 1 | 2 | 99.8 | 0.1 | 0.2 | 120 |
 | android.media.session | 189 | 0 | 186 | 0 | 3 | 0 | 98.4 | 1.6 | 0.0 | 0 |
 | android.os | 990 | 722 | 265 | 0 | 2 | 1 | 99.7 | 0.2 | 0.1 | 107 |
-| android.os.storage | 42 | 14 | 25 | 0 | 3 | 0 | 92.9 | 7.1 | 0.0 | 3 |
 | android.view.accessibility | 406 | 187 | 216 | 0 | 3 | 0 | 99.3 | 0.7 | 0.0 | 33 |
 | java.lang.reflect | 169 | 134 | 32 | 0 | 0 | 3 | 98.2 | 0.0 | 1.8 | 0 |
 | android.app.admin | 163 | 40 | 121 | 0 | 0 | 2 | 98.8 | 0.0 | 1.2 | 9 |
@@ -48,17 +46,17 @@ Behaviour check (BEHAVIOUR.md): match 12092, untested 1225, ran 797, differs 416
 | android.accounts | 123 | 100 | 22 | 0 | 1 | 0 | 99.2 | 0.8 | 0.0 | 11 |
 | android.appwidget | 102 | 87 | 14 | 0 | 1 | 0 | 99.0 | 1.0 | 0.0 | 9 |
 | android.bluetooth | 603 | 335 | 267 | 0 | 1 | 0 | 99.8 | 0.2 | 0.0 | 151 |
-| android.graphics.drawable | 431 | 226 | 204 | 0 | 1 | 0 | 99.8 | 0.2 | 0.0 | 1 |
 | android.mtp | 175 | 108 | 66 | 0 | 1 | 0 | 99.4 | 0.6 | 0.0 | 38 |
 | android.net.wifi.hotspot2.omadm | 1 | 0 | 0 | 0 | 1 | 0 | 0.0 | 100.0 | 0.0 | 0 |
 | android.net.wifi.p2p | 118 | 96 | 21 | 0 | 1 | 0 | 99.2 | 0.8 | 0.0 | 2 |
+| android.os.storage | 42 | 14 | 27 | 0 | 1 | 0 | 97.6 | 2.4 | 0.0 | 3 |
 | android.print | 238 | 0 | 237 | 0 | 1 | 0 | 99.6 | 0.4 | 0.0 | 0 |
 | android.renderscript | 682 | 462 | 219 | 0 | 1 | 0 | 99.9 | 0.1 | 0.0 | 0 |
+| android.service.notification | 196 | 0 | 195 | 0 | 1 | 0 | 99.5 | 0.5 | 0.0 | 0 |
 | android.widget | 1976 | 1595 | 380 | 0 | 1 | 0 | 99.9 | 0.1 | 0.0 | 4 |
 | java.lang | 1236 | 909 | 326 | 0 | 0 | 1 | 99.9 | 0.0 | 0.1 | 7 |
-| java.net | 566 | 539 | 26 | 0 | 1 | 0 | 99.8 | 0.2 | 0.0 | 0 |
 | java.nio.file.spi | 29 | 0 | 28 | 0 | 1 | 0 | 96.6 | 3.4 | 0.0 | 0 |
-| android | 119 | 109 | 10 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 53 |
+| android | 120 | 109 | 11 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 52 |
 | android.accessibilityservice | 135 | 60 | 75 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 10 |
 | android.animation | 203 | 158 | 45 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 1 |
 | android.app.assist | 94 | 0 | 94 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
@@ -71,6 +69,7 @@ Behaviour check (BEHAVIOUR.md): match 12092, untested 1225, ran 797, differs 416
 | android.database.sqlite | 177 | 145 | 32 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | android.drm | 139 | 138 | 1 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | android.gesture | 127 | 127 | 0 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
+| android.graphics.drawable | 431 | 226 | 205 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 1 |
 | android.graphics.drawable.shapes | 24 | 21 | 3 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | android.graphics.fonts | 39 | 0 | 39 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | android.graphics.pdf | 27 | 0 | 27 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
@@ -140,6 +139,7 @@ Behaviour check (BEHAVIOUR.md): match 12092, untested 1225, ran 797, differs 416
 | java.lang.annotation | 27 | 22 | 5 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | java.lang.ref | 11 | 10 | 1 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | java.math | 111 | 111 | 0 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
+| java.net | 566 | 539 | 27 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | java.nio | 140 | 140 | 0 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | java.nio.channels | 198 | 120 | 78 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |
 | java.nio.channels.spi | 43 | 38 | 5 | 0 | 0 | 0 | 100.0 | 0.0 | 0.0 | 0 |

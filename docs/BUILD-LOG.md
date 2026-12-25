@@ -894,3 +894,6 @@ A new public method or class whose types are `@hide` (Image, BitmapParams) needs
 
 ### 2026-12-25 — r134: libmediaplayerservice does not link
 `GraphicBuffer::lock/unlock` need `libui` in LOCAL_SHARED_LIBRARIES (a stage's object-file check does not link). Stopping a chain: kill `chain.sh` AND `scripts/art/build-device-image.sh`, then its container; the latter retries `make` three times and would write into the same out volume as the next chain.
+
+### 2026-12-25 — qemu_arm image: libhevc and libvpx_vp9 assembly refuses NEON
+The QEMU board is plain armv7-a. Both modules now add `-mfpu=neon` themselves (vexpress-a9 has NEON). The QEMU product had not been built since AC191 (r130), so nobody saw it: build it after every native import.

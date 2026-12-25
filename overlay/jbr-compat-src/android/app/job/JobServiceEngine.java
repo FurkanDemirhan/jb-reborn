@@ -38,7 +38,10 @@ public abstract class JobServiceEngine {
 
     public void jobFinished(JobParameters params, boolean wantsReschedule) {
         if (params == null) return;
-        JbrJobScheduler.jobFinished(mService, params.getJobId(), wantsReschedule);
+        // jbr [AC214]: once per run; the old run of a replaced or cancelled job must not end the run that is there now
+        if (params.isOver()) return;
+        params.setOver();
+        JbrJobScheduler.jobFinished(mService, params.getJobId(), params.getSerial(), wantsReschedule);
         done(params.getJobId());
     }
 
@@ -54,21 +57,25 @@ public abstract class JobServiceEngine {
         }
         JobServiceEngine engine = ref == null ? null : ref.get();
         if (engine == null) return false;
-        engine.run(intent.getIntExtra(JbrJobScheduler.EXTRA_JOB_ID, -1));
+        engine.run(intent.getIntExtra(JbrJobScheduler.EXTRA_JOB_ID, -1),
+                intent.getBooleanExtra(JbrJobScheduler.EXTRA_RESTRICTED, false));
         return true;
     }
 
-    private void run(int jobId) {
+    private void run(int jobId, boolean restricted) {
         final boolean running;
         synchronized (mRunning) {
             running = mRunning.contains(jobId);
         }
-        if (running && JbrJobScheduler.hasWork(jobId)) return;
-        if (!JbrJobScheduler.readyOrRetry(mService, jobId)) {
+        if (running) {
+            if (!JbrJobScheduler.hasWork(jobId)) JbrJobScheduler.stillRunning(mService, jobId);
+            return;
+        }
+        final JobParameters params = JbrJobScheduler.start(mService, jobId, restricted);
+        if (params == null) {
             done(jobId);
             return;
         }
-        final JobParameters params = JbrJobScheduler.paramsFor(mService, jobId);
         params.setFinisher(new Runnable() {
             public void run() {
                 jobFinished(params, false);
@@ -93,6 +100,7 @@ public abstract class JobServiceEngine {
 
     /** jbr [compat API 26]: a job that never calls jobFinished() is stopped after 10 minutes, as on Android. */
     private void limit(final int jobId, final JobParameters params) {
+        final Runnable started;
         synchronized (mRunning) {
             if (!mRunning.contains(jobId)) return;   // already finished inside onStartJob()
             if (mJbrMain == null) mJbrMain = new Handler(Looper.getMainLooper());
@@ -101,6 +109,8 @@ public abstract class JobServiceEngine {
                     synchronized (mRunning) {
                         if (mLimits.get(jobId) != this) return;
                     }
+                    params.setStopReason(JbrJobScheduler.isPending(params)
+                            ? JobParameters.REASON_TIMEOUT : JobParameters.REASON_CANCELED);
                     boolean again = false;
                     try {
                         again = onStopJob(params);
@@ -113,10 +123,13 @@ public abstract class JobServiceEngine {
             final Runnable old = mLimits.put(jobId, stop);
             if (old != null) mJbrMain.removeCallbacks(old);
             mJbrMain.postDelayed(stop, JbrJobScheduler.MAX_RUN_MILLIS);
+            started = stop;
         }
+        JbrJobScheduler.running(jobId, started);
     }
 
     private void done(int jobId) {
+        JbrJobScheduler.stopped(jobId);
         boolean empty;
         synchronized (mRunning) {
             mRunning.remove(jobId);

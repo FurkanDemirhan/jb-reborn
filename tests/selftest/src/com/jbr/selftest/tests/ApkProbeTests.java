@@ -37,7 +37,7 @@ public class ApkProbeTests {
     public void testComposeAndroidUiFrameClockKeyFirstAccess() throws Exception {
         ClassLoader cl = loader("dockeep.apk");
         if (cl == null) return;
-        if (android.os.Looper.myLooper() == null) android.os.Looper.prepare();
+        if (android.os.Looper.getMainLooper() == null) android.os.Looper.prepareMainLooper();   // one thread runs all tests
         Class<?> c = Class.forName("androidx.compose.ui.platform.AndroidUiFrameClock", false, cl);
         Object inst = c.getConstructors()[0].newInstance(android.view.Choreographer.getInstance());
         Object key = c.getMethod("getKey").invoke(inst);

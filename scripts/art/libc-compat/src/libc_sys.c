@@ -128,8 +128,8 @@ int fstatfs64(int fd, struct statfs* s) { return fstatfs(fd, s); }
 int futimes(int fd, const struct timeval tv[2]) { char p[64]; snprintf(p, sizeof(p), "/proc/self/fd/%d", fd); return utimes(p, tv); }
 int lutimes(const char* p, const struct timeval tv[2]) { return utimes(p, tv); }
 int futimesat(int d, const char* p, const struct timeval tv[2]) { (void) d; return utimes(p, tv); }
-int open64(const char* p, int flags, ...) { va_list ap; va_start(ap, flags); mode_t m = (flags & O_CREAT) ? va_arg(ap, mode_t) : 0; va_end(ap); return open(p, flags | 0x20000 /* O_LARGEFILE */, m); }
-int openat64(int d, const char* p, int flags, ...) { va_list ap; va_start(ap, flags); mode_t m = (flags & O_CREAT) ? va_arg(ap, mode_t) : 0; va_end(ap); return openat(d, p, flags | 0x20000, m); }
+int open64(const char* p, int flags, ...) { va_list ap; va_start(ap, flags); mode_t m = (flags & O_CREAT) ? va_arg(ap, int) /* jbr [AC213]: mode_t is 16 bit, va_arg(mode_t) traps */ : 0; va_end(ap); return open(p, flags | 0x20000 /* O_LARGEFILE */, m); }
+int openat64(int d, const char* p, int flags, ...) { va_list ap; va_start(ap, flags); mode_t m = (flags & O_CREAT) ? va_arg(ap, int) /* jbr [AC213]: mode_t is 16 bit, va_arg(mode_t) traps */ : 0; va_end(ap); return openat(d, p, flags | 0x20000, m); }
 int creat64(const char* p, mode_t m) { return open64(p, O_WRONLY | O_CREAT | O_TRUNC, m); }
 int lockf(int fd, int cmd, off_t len) {
     struct flock fl; memset(&fl, 0, sizeof(fl)); fl.l_whence = SEEK_CUR; fl.l_start = 0; fl.l_len = len;

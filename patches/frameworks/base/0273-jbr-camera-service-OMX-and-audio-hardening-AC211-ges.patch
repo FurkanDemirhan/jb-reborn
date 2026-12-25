@@ -1,0 +1,1726 @@
+From 6f03606b908fa6c21bede5699c3f60de9ce50c24 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 04:34:04 +0300
+Subject: [PATCH] jbr: camera service, OMX and audio hardening (AC211); gesture
+ navigation, Quick Settings editing, old downloads (AC212)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ifee1baa448f3b6af580a396150cb712d7f92c61e
+---
+ core/java/android/app/Activity.java           |   1 +
+ .../android/app/JbrKeyboardShortcuts.java     |  39 +-
+ core/java/android/view/IWindowSession.aidl    |   3 +
+ core/java/android/view/View.java              |  15 +-
+ core/java/android/view/ViewRootImpl.java      |  71 ++++
+ core/java/android/view/Window.java            |   2 +-
+ core/java/android/view/WindowInsets.java      |  28 +-
+ .../android/view/WindowManagerPolicy.java     |   6 +
+ .../android/internal/view/JbrGestureNav.java  |  69 ++++
+ .../internal/view/JbrOldDownloads.java        |  28 ++
+ jbr-compat-classes.list                       |   2 +
+ .../res/menu/notification_popup_menu.xml      |   1 +
+ packages/SystemUI/res/values/strings.xml      |   2 +
+ .../android/systemui/JbrDownloadCleaner.java  | 152 ++++++++
+ .../com/android/systemui/SystemUIService.java |   1 +
+ .../systemui/statusbar/BaseStatusBar.java     |  18 +
+ .../statusbar/phone/QuickSettings.java        | 121 +++++-
+ .../phone/QuickSettingsContainerView.java     | 189 +++++++++-
+ .../policy/impl/JbrGestureNavController.java  | 349 ++++++++++++++++++
+ .../policy/impl/PhoneWindowManager.java       |  95 ++++-
+ .../server/NotificationManagerService.java    |   7 +
+ .../java/com/android/server/wm/Session.java   |  12 +-
+ .../server/wm/WindowManagerService.java       |   5 +
+ .../com/android/server/wm/WindowState.java    |   3 +
+ .../bridge/android/BridgeWindowSession.java   |   3 +
+ 25 files changed, 1199 insertions(+), 23 deletions(-)
+ create mode 100644 core/java/com/android/internal/view/JbrGestureNav.java
+ create mode 100644 core/java/com/android/internal/view/JbrOldDownloads.java
+ create mode 100644 packages/SystemUI/src/com/android/systemui/JbrDownloadCleaner.java
+ create mode 100644 policy/src/com/android/internal/policy/impl/JbrGestureNavController.java
+
+diff --git a/core/java/android/app/Activity.java b/core/java/android/app/Activity.java
+index d254cb7b..20682785 100644
+--- a/core/java/android/app/Activity.java
++++ b/core/java/android/app/Activity.java
+@@ -3242,6 +3242,7 @@ public class Activity extends ContextThemeWrapper
+         final java.util.ArrayList<android.view.KeyboardShortcutGroup> groups =
+                 new java.util.ArrayList<android.view.KeyboardShortcutGroup>();
+         onProvideKeyboardShortcuts(groups, mJbrOptionsMenu, deviceId);
++        JbrKeyboardShortcuts.addSystem(this, groups);   // jbr [AC212]
+         final String text = JbrKeyboardShortcuts.describe(groups);
+         if (isFinishing() || mDestroyed) return;
+         mJbrShortcutsDialog = new AlertDialog.Builder(this)
+diff --git a/core/java/android/app/JbrKeyboardShortcuts.java b/core/java/android/app/JbrKeyboardShortcuts.java
+index 3e79c6a7..939cbac1 100644
+--- a/core/java/android/app/JbrKeyboardShortcuts.java
++++ b/core/java/android/app/JbrKeyboardShortcuts.java
+@@ -17,7 +17,7 @@ import java.util.List;
+ 
+ /**
+  * jbr [compat API 24]: the list behind the keyboard shortcuts helper (Meta+/). Android shows it from SystemUI; here the
+- * activity shows it itself, so it has no system shortcuts.
++ * activity shows it itself.
+  * shortcut: English-only key names and title.
+  * @hide
+  */
+@@ -37,6 +37,43 @@ public final class JbrKeyboardShortcuts {
+         if (group != null) data.add(group);
+     }
+ 
++    /** jbr [AC212]: what the window policy and Generic.kcm of this build handle, then the app launch bookmarks. */
++    static void addSystem(android.content.Context context, List<KeyboardShortcutGroup> data) {
++        final KeyboardShortcutGroup system = new KeyboardShortcutGroup("System");
++        add(system, "This list", KeyEvent.KEYCODE_SLASH, KeyEvent.META_META_ON);
++        add(system, "Recent apps (also Meta+Tab)", KeyEvent.KEYCODE_TAB, KeyEvent.META_ALT_ON);
++        add(system, "Home", KeyEvent.KEYCODE_ESCAPE, KeyEvent.META_META_ON);
++        add(system, "Back", KeyEvent.KEYCODE_ESCAPE, 0);
++        add(system, "Menu", KeyEvent.KEYCODE_ESCAPE, KeyEvent.META_CTRL_ON);
++        add(system, "Search", KeyEvent.KEYCODE_SPACE, KeyEvent.META_META_ON);
++        add(system, "Next keyboard layout (with Shift: previous)", KeyEvent.KEYCODE_SPACE, KeyEvent.META_CTRL_ON);
++        data.add(system);
++
++        final KeyboardShortcutGroup apps = new KeyboardShortcutGroup("Applications");
++        android.database.Cursor c = null;
++        try {
++            c = context.getContentResolver().query(android.provider.Settings.Bookmarks.CONTENT_URI,
++                    new String[] { android.provider.Settings.Bookmarks.SHORTCUT, android.provider.Settings.Bookmarks.TITLE,
++                            android.provider.Settings.Bookmarks.INTENT }, null, null, null);
++            while (c != null && c.moveToNext()) {
++                final char key = (char) c.getInt(0);
++                final CharSequence title = android.provider.Settings.Bookmarks.getTitle(context, c);
++                if (key != 0 && title != null && title.length() > 0) {
++                    apps.addItem(new KeyboardShortcutInfo(title, key, KeyEvent.META_META_ON));
++                }
++            }
++        } catch (RuntimeException e) {
++            android.util.Log.w("JbrKeyboardShortcuts", "no app shortcuts", e);
++        } finally {
++            if (c != null) c.close();
++        }
++        data.add(apps);   // left out by describe() when empty
++    }
++
++    private static void add(KeyboardShortcutGroup group, String label, int keyCode, int modifiers) {
++        group.addItem(new KeyboardShortcutInfo(label, keyCode, modifiers));
++    }
++
+     /** One line per shortcut, keys first; empty groups are left out. */
+     public static String describe(List<KeyboardShortcutGroup> groups) {
+         final StringBuilder out = new StringBuilder();
+diff --git a/core/java/android/view/IWindowSession.aidl b/core/java/android/view/IWindowSession.aidl
+index f4a129c7..918e1bb3 100644
+--- a/core/java/android/view/IWindowSession.aidl
++++ b/core/java/android/view/IWindowSession.aidl
+@@ -193,4 +193,7 @@ interface IWindowSession {
+ 
+     /** jbr [AC203]: IWindowId binder of one of the caller's windows, or null. */
+     IBinder getWindowId(IBinder window);
++
++    /** jbr [AC212]: left, top, right, bottom per rect of the window's gesture exclusion rects. */
++    void jbrSetGestureExclusion(IBinder window, in int[] rects);
+ }
+diff --git a/core/java/android/view/View.java b/core/java/android/view/View.java
+index e54b4a56..e763cdc4 100644
+--- a/core/java/android/view/View.java
++++ b/core/java/android/view/View.java
+@@ -5754,6 +5754,12 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+         return false;
+     }
+ 
++    private WindowInsets jbrWindowInsets(Rect insets) {
++        WindowInsets result = new WindowInsets(new Rect(insets));
++        if (mAttachInfo != null && mAttachInfo.mViewRootImpl != null) mAttachInfo.mViewRootImpl.jbrAddGestureInsets(result);   // jbr [AC212]
++        return result;
++    }
++
+     /**
+      * Called by the view hierarchy when the content insets for a window have
+      * changed, to allow it to adjust its content to fit within those windows.
+@@ -5815,13 +5821,13 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+     protected boolean fitSystemWindows(Rect insets) {
+         // jbr [C48]: the root records the window insets (getRootWindowInsets) ...
+         if (mAttachInfo != null && mParent instanceof ViewRootImpl) {
+-            mAttachInfo.mJbrRootInsets = new WindowInsets(new Rect(insets));
++            mAttachInfo.mJbrRootInsets = jbrWindowInsets(insets);
+         }
+         // ... and an API 20 OnApplyWindowInsetsListener (AndroidX edge-to-edge) gets the insets first
+         if (mJbrInsetsListener != null && !mJbrInInsetsListener) {
+             mJbrInInsetsListener = true;
+             try {
+-                WindowInsets r = mJbrInsetsListener.onApplyWindowInsets(this, new WindowInsets(new Rect(insets)));
++                WindowInsets r = mJbrInsetsListener.onApplyWindowInsets(this, jbrWindowInsets(insets));
+                 if (r == null || r.isConsumed()) {
+                     return true;
+                 }
+@@ -12176,6 +12182,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+         //System.out.println("Attached! " + this);
+         mAttachInfo = info;
+         if (mJbrRunQueue != null) mJbrRunQueue.executeActions(info.mHandler);   // jbr [sBEHS]
++        if (mJbrExtras != null && mJbrExtras.mSystemGestureExclusionRects != null) {
++            info.mViewRootImpl.jbrAddExclusionView(this);   // jbr [AC212]
++        }
+         mWindowAttachCount++;
+         // We will need to evaluate the drawable state at least once.
+         mPrivateFlags |= PFLAG_DRAWABLE_STATE_DIRTY;
+@@ -20183,7 +20192,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setSystemGestureExclusionRects(java.util.List<android.graphics.Rect> p0) { jbrExtras().mSystemGestureExclusionRects = p0 != null ? new java.util.ArrayList<android.graphics.Rect>(p0) : null; }
++    public void setSystemGestureExclusionRects(java.util.List<android.graphics.Rect> p0) { jbrExtras().mSystemGestureExclusionRects = p0 != null ? new java.util.ArrayList<android.graphics.Rect>(p0) : null; if (mAttachInfo != null) mAttachInfo.mViewRootImpl.jbrAddExclusionView(this); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/view/ViewRootImpl.java b/core/java/android/view/ViewRootImpl.java
+index 0987394f..3cb57774 100644
+--- a/core/java/android/view/ViewRootImpl.java
++++ b/core/java/android/view/ViewRootImpl.java
+@@ -334,6 +334,76 @@ public final class ViewRootImpl implements ViewParent,
+         int localChanges;
+     }
+     
++    // jbr [AC212]: views that set gesture exclusion rects, and what the window manager was last told
++    private java.util.ArrayList<View> mJbrExclusionViews;
++    private int[] mJbrSentExclusion;
++
++    void jbrAddExclusionView(View view) {
++        if (mJbrExclusionViews == null) mJbrExclusionViews = new java.util.ArrayList<View>(2);
++        if (!mJbrExclusionViews.contains(view)) mJbrExclusionViews.add(view);
++        scheduleTraversals();
++    }
++
++    private void jbrReportExclusion() {
++        java.util.ArrayList<Rect> all = new java.util.ArrayList<Rect>();
++        final int[] location = new int[2];
++        for (int i = mJbrExclusionViews.size() - 1; i >= 0; i--) {
++            View view = mJbrExclusionViews.get(i);
++            if (view.mAttachInfo != mAttachInfo) {
++                mJbrExclusionViews.remove(i);
++                continue;
++            }
++            if (!view.isShown()) continue;
++            view.getLocationInWindow(location);
++            for (Rect r : view.getSystemGestureExclusionRects()) {
++                Rect clipped = new Rect(r);   // as Android 10, only what lies inside the view counts
++                if (clipped.intersect(0, 0, view.getWidth(), view.getHeight())) {
++                    clipped.offset(location[0], location[1]);
++                    all.add(clipped);
++                }
++            }
++        }
++        int[] flat = new int[Math.min(all.size(), 100) * 4];
++        for (int i = 0; i < flat.length / 4; i++) {
++            Rect r = all.get(i);
++            flat[i * 4] = r.left;
++            flat[i * 4 + 1] = r.top;
++            flat[i * 4 + 2] = r.right;
++            flat[i * 4 + 3] = r.bottom;
++        }
++        if (java.util.Arrays.equals(flat, mJbrSentExclusion) || mJbrSentExclusion == null && flat.length == 0) return;
++        mJbrSentExclusion = flat;
++        try {
++            mWindowSession.jbrSetGestureExclusion(mWindow, flat);
++        } catch (RemoteException e) {
++        }
++    }
++
++    /** jbr [AC212]: with gesture navigation on, the areas the system takes swipes from, as Android 10 reports them. */
++    void jbrAddGestureInsets(WindowInsets insets) {
++        if (mView == null) return;
++        final Context context = mView.getContext();
++        try {
++            if (android.provider.Settings.System.getInt(context.getContentResolver(),
++                    com.android.internal.view.JbrGestureNav.KEY, 0) == 0) {
++                return;
++            }
++        } catch (RuntimeException e) {
++            return;   // a system window before the settings provider is up
++        }
++        final android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
++        mAttachInfo.mDisplay.getRealMetrics(dm);
++        final int back = (int) (com.android.internal.view.JbrGestureNav.BACK_EDGE_DP * dm.density + 0.5f);
++        final int bottomArea = (int) (com.android.internal.view.JbrGestureNav.BOTTOM_DP * dm.density + 0.5f);
++        final int statusBar = context.getResources().getDimensionPixelSize(com.android.internal.R.dimen.status_bar_height);
++        final int top = Math.max(0, statusBar - mAttachInfo.mWindowTop);
++        final int bottom = Math.max(0, bottomArea - (dm.heightPixels - mAttachInfo.mWindowTop - mHeight));
++        insets.jbrSetGestureInsets(
++                new Rect(Math.max(0, back - mAttachInfo.mWindowLeft), top,
++                        Math.max(0, back - (dm.widthPixels - mAttachInfo.mWindowLeft - mWidth)), bottom),
++                new Rect(0, top, 0, bottom));
++    }
++
+     public ViewRootImpl(Context context, Display display) {
+         super();
+ 
+@@ -999,6 +1069,7 @@ public final class ViewRootImpl implements ViewParent,
+             Trace.traceBegin(Trace.TRACE_TAG_VIEW, "performTraversals");
+             try {
+                 performTraversals();
++                if (mJbrExclusionViews != null) jbrReportExclusion();   // jbr [AC212]
+             } finally {
+                 Trace.traceEnd(Trace.TRACE_TAG_VIEW);
+             }
+diff --git a/core/java/android/view/Window.java b/core/java/android/view/Window.java
+index 58327fd4..12e0d2bf 100644
+--- a/core/java/android/view/Window.java
++++ b/core/java/android/view/Window.java
+@@ -1695,7 +1695,7 @@ public abstract class Window {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setSystemGestureExclusionRects(java.util.List<android.graphics.Rect> p0) { mJbrSysGestureRects = p0 != null ? new java.util.ArrayList<android.graphics.Rect>(p0) : null; }
++    public void setSystemGestureExclusionRects(java.util.List<android.graphics.Rect> p0) { mJbrSysGestureRects = p0 != null ? new java.util.ArrayList<android.graphics.Rect>(p0) : null; View d = peekDecorView(); if (d != null) d.setSystemGestureExclusionRects(getSystemGestureExclusionRects()); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/view/WindowInsets.java b/core/java/android/view/WindowInsets.java
+index 2769ad9d..202bbf9c 100644
+--- a/core/java/android/view/WindowInsets.java
++++ b/core/java/android/view/WindowInsets.java
+@@ -17,6 +17,21 @@ public final class WindowInsets {
+ 
+     public static final WindowInsets CONSUMED = new WindowInsets(new Rect(), new Rect(), false, true, true);
+ 
++    private static final Rect JBR_NO_INSETS = new Rect();   // never written
++    private Rect mGestureInsets = JBR_NO_INSETS;           // jbr [AC212]: zero unless gesture navigation is on
++    private Rect mMandatoryGestureInsets = JBR_NO_INSETS;
++
++    /** jbr [AC212]. @hide */
++    void jbrSetGestureInsets(Rect gesture, Rect mandatory) {
++        mGestureInsets = gesture;
++        mMandatoryGestureInsets = mandatory;
++    }
++
++    private WindowInsets jbrKeepGesture(WindowInsets copy) {
++        copy.jbrSetGestureInsets(mGestureInsets, mMandatoryGestureInsets);
++        return copy;
++    }
++
+     private WindowInsets(Rect system, Rect stable, boolean round, boolean systemConsumed, boolean stableConsumed) {
+         mSystemWindowInsets = system != null ? new Rect(system) : new Rect();
+         mStableInsets = stable != null ? new Rect(stable) : new Rect();
+@@ -33,6 +48,7 @@ public final class WindowInsets {
+     public WindowInsets(WindowInsets src) {
+         this(src.mSystemWindowInsets, src.mStableInsets, src.mIsRound, src.mSystemWindowInsetsConsumed,
+                 src.mStableInsetsConsumed);
++        jbrSetGestureInsets(src.mGestureInsets, src.mMandatoryGestureInsets);
+     }
+ 
+     /** @hide Rect form used inside the platform (API 20-28 returned android.graphics.Insets, see below). */
+@@ -58,11 +74,11 @@ public final class WindowInsets {
+     /**
+      * jbr [compat]. @hide
+      */
+-    public Insets getSystemGestureInsets() { return Insets.NONE; }
++    public Insets getSystemGestureInsets() { return Insets.of(mGestureInsets); }
+     /**
+      * jbr [compat]. @hide
+      */
+-    public Insets getMandatorySystemGestureInsets() { return Insets.NONE; }
++    public Insets getMandatorySystemGestureInsets() { return Insets.of(mMandatoryGestureInsets); }
+     /**
+      * jbr [compat]. @hide
+      */
+@@ -86,15 +102,15 @@ public final class WindowInsets {
+     public boolean isRound() { return mIsRound; }
+ 
+     public WindowInsets consumeSystemWindowInsets() {
+-        return new WindowInsets(new Rect(), mStableInsets, mIsRound, true, mStableInsetsConsumed);
++        return jbrKeepGesture(new WindowInsets(new Rect(), mStableInsets, mIsRound, true, mStableInsetsConsumed));
+     }
+ 
+     public WindowInsets replaceSystemWindowInsets(int left, int top, int right, int bottom) {
+-        return new WindowInsets(new Rect(left, top, right, bottom), mStableInsets, mIsRound, false, mStableInsetsConsumed);
++        return jbrKeepGesture(new WindowInsets(new Rect(left, top, right, bottom), mStableInsets, mIsRound, false, mStableInsetsConsumed));
+     }
+ 
+     public WindowInsets replaceSystemWindowInsets(Rect systemWindowInsets) {
+-        return new WindowInsets(systemWindowInsets, mStableInsets, mIsRound, false, mStableInsetsConsumed);
++        return jbrKeepGesture(new WindowInsets(systemWindowInsets, mStableInsets, mIsRound, false, mStableInsetsConsumed));
+     }
+ 
+     public int getStableInsetLeft() { return mStableInsets.left; }
+@@ -107,7 +123,7 @@ public final class WindowInsets {
+     }
+ 
+     public WindowInsets consumeStableInsets() {
+-        return new WindowInsets(mSystemWindowInsets, new Rect(), mIsRound, mSystemWindowInsetsConsumed, true);
++        return jbrKeepGesture(new WindowInsets(mSystemWindowInsets, new Rect(), mIsRound, mSystemWindowInsetsConsumed, true));
+     }
+ 
+     /**
+diff --git a/core/java/android/view/WindowManagerPolicy.java b/core/java/android/view/WindowManagerPolicy.java
+index b7803e5e..1ed3093e 100644
+--- a/core/java/android/view/WindowManagerPolicy.java
++++ b/core/java/android/view/WindowManagerPolicy.java
+@@ -134,6 +134,9 @@ public interface WindowManagerPolicy {
+      * to prepareAddWindow() until removeWindow().
+      */
+     public interface WindowState {
++        /** jbr [AC212]: left, top, right, bottom of the window's gesture exclusion rects in window pixels, or null. */
++        public int[] jbrGetGestureExclusion();
++
+         /**
+          * Perform standard frame computation.  The result can be obtained with
+          * getFrame() if so desired.  Must be called with the window manager
+@@ -372,6 +375,9 @@ public interface WindowManagerPolicy {
+          */
+         public void reevaluateStatusBarVisibility();
+ 
++        /** jbr [AC212]: move the touch that {@code from} is receiving to {@code to}; {@code from} gets a cancel. */
++        public boolean jbrTransferTouch(WindowState from, WindowState to);
++
+         /**
+          * Add a fake window to the window manager.  This window sits
+          * at the top of the other windows and consumes events.
+diff --git a/core/java/com/android/internal/view/JbrGestureNav.java b/core/java/com/android/internal/view/JbrGestureNav.java
+new file mode 100644
+index 00000000..c3edfa49
+--- /dev/null
++++ b/core/java/com/android/internal/view/JbrGestureNav.java
+@@ -0,0 +1,69 @@
++package com.android.internal.view;
++
++/**
++ * jbr [AC212]: the screen-free parts of gesture navigation (Settings.System jbr_gesture_nav, 0 = off).
++ * Sizes are Android 10's gestural overlay: 24dp back edge, 16dp bar, 32dp bottom gesture area, 200dp exclusion limit.
++ * @hide
++ */
++public final class JbrGestureNav {
++    public static final String KEY = "jbr_gesture_nav";
++
++    public static final int BACK_EDGE_DP = 24;
++    public static final int STRIP_DP = 16;
++    public static final int BOTTOM_DP = 32;
++    public static final int EXCLUSION_LIMIT_DP = 200;
++    public static final int BACK_CLAIM_DP = 16;   // the app's touch is cancelled from here
++    public static final int BACK_DP = 40;         // released past this: Back
++    public static final int BOTTOM_CLAIM_DP = 12;
++    public static final int HOME_DP = 48;
++    public static final int QUICK_DP = 64;
++    public static final long QUICK_MS = 600;
++    public static final long HOLD_MS = 200;
++
++    public static final int NONE = 0;
++    public static final int HOME = 1;
++    public static final int RECENTS = 2;   // decided while the finger rests, not on release
++    public static final int PREVIOUS = 3;
++
++    private JbrGestureNav() { }
++
++    /**
++     * What a finger lifted after starting in the bottom gesture area means.
++     * @param dx pixels moved right, up pixels moved up, inBar true when it started on the bar itself
++     */
++    public static int bottomRelease(float dx, float up, long ms, boolean inBar, float density) {
++        if (inBar && Math.abs(dx) >= QUICK_DP * density && Math.abs(dx) > 2 * Math.abs(up) && ms <= QUICK_MS) {
++            return PREVIOUS;
++        }
++        return up >= HOME_DP * density && up > Math.abs(dx) ? HOME : NONE;
++    }
++
++    /**
++     * Android 10's exclusion rule for one edge: of the rects that reach into the edge zone, only {@code limit} pixels
++     * of height count, taken from the bottom up.
++     * @param rects left, top, right, bottom per rect, in screen pixels
++     * @return true if a back swipe starting at (x, y) belongs to the app
++     */
++    public static boolean excluded(int[] rects, int x, int y, int zoneLeft, int zoneRight, int limit) {
++        if (rects == null) return false;
++        final int n = rects.length / 4;
++        final boolean[] used = new boolean[n];
++        int floor = Integer.MAX_VALUE;   // everything at or below this row has been counted
++        while (limit > 0) {
++            int best = -1;
++            for (int i = 0; i < n; i++) {
++                if (used[i] || rects[i * 4] >= zoneRight || rects[i * 4 + 2] <= zoneLeft) continue;
++                if (best < 0 || rects[i * 4 + 3] > rects[best * 4 + 3]) best = i;
++            }
++            if (best < 0) return false;
++            used[best] = true;
++            final int bottom = Math.min(rects[best * 4 + 3], floor);
++            final int top = Math.max(rects[best * 4 + 1], bottom - limit);
++            if (bottom <= top) continue;
++            if (y >= top && y < bottom && x >= rects[best * 4] && x < rects[best * 4 + 2]) return true;
++            limit -= bottom - top;
++            floor = top;
++        }
++        return false;
++    }
++}
+diff --git a/core/java/com/android/internal/view/JbrOldDownloads.java b/core/java/com/android/internal/view/JbrOldDownloads.java
+new file mode 100644
+index 00000000..e3c96b17
+--- /dev/null
++++ b/core/java/com/android/internal/view/JbrOldDownloads.java
+@@ -0,0 +1,28 @@
++package com.android.internal.view;
++
++/**
++ * jbr [AC212]: which files of the Download folder the automatic clean-up (Android 8 storage manager) may remove.
++ * @hide
++ */
++public final class JbrOldDownloads {
++    public static final String KEY = "jbr_downloads_days";   // Settings.System: 0 = off, else 30, 60 or 90
++
++    private static final String[] KEPT = { "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif", "avif", "tif",
++            "tiff", "dng", "arw", "cr2", "nef", "raw", "svg", "mp4", "m4v", "3gp", "3g2", "mkv", "mov", "webm", "avi",
++            "mpo", "insp" };
++
++    private JbrOldDownloads() { }
++
++    /**
++     * @param lastUse the newest of: file times, recorded opens and the moment the clean-up was switched on
++     * @return true if a file of this name, unused since lastUse, may be removed
++     */
++    public static boolean expired(String name, long lastUse, long now, int days) {
++        if (days < 30 || name == null || name.startsWith(".")) return false;
++        final String ext = name.substring(name.lastIndexOf('.') + 1).toLowerCase(java.util.Locale.ROOT);
++        for (String kept : KEPT) {
++            if (kept.equals(ext)) return false;   // never photos or videos
++        }
++        return lastUse > 0 && now - lastUse >= days * 86400000L;
++    }
++}
+diff --git a/jbr-compat-classes.list b/jbr-compat-classes.list
+index 05e73e8a..ce33d0df 100644
+--- a/jbr-compat-classes.list
++++ b/jbr-compat-classes.list
+@@ -1992,3 +1992,5 @@ android/view/IWindowFocusObserver$*.class
+ android/view/IWindowFocusObserver.class
+ android/view/IWindowId$*.class
+ android/view/IWindowId.class
++com/android/internal/view/JbrGestureNav.class
++com/android/internal/view/JbrOldDownloads.class
+diff --git a/packages/SystemUI/res/menu/notification_popup_menu.xml b/packages/SystemUI/res/menu/notification_popup_menu.xml
+index 6588be27..136a7447 100644
+--- a/packages/SystemUI/res/menu/notification_popup_menu.xml
++++ b/packages/SystemUI/res/menu/notification_popup_menu.xml
+@@ -25,6 +25,7 @@
+         <item android:id="@+id/jbr_channel_allow_item" android:title="@string/jbr_channel_allow" android:visible="false" />
+         <item android:id="@+id/jbr_channel_block_item" android:title="@string/jbr_channel_block" android:visible="false" />
+     </group>
++    <item android:id="@+id/jbr_channel_settings_item" android:title="@string/jbr_channel_settings" android:visible="false" />
+     <item android:id="@+id/notification_inspect_item" android:title="@string/status_bar_notification_inspect_item_title" />
+     <!-- jbr [compat API 26]: shown only with jbr_notification_menu on -->
+     <group android:id="@+id/jbr_importance_group" android:checkableBehavior="single">
+diff --git a/packages/SystemUI/res/values/strings.xml b/packages/SystemUI/res/values/strings.xml
+index 2b9ca71e..e1016cd3 100644
+--- a/packages/SystemUI/res/values/strings.xml
++++ b/packages/SystemUI/res/values/strings.xml
+@@ -551,6 +551,8 @@
+     <!-- jbr [AC192]: notification channel in the long press menu -->
+     <string name="jbr_channel_allow">Allow</string>
+     <string name="jbr_channel_block">Block this category</string>
++    <!-- jbr [AC212] -->
++    <string name="jbr_channel_settings">Category settings</string>
+     <string name="jbr_channel_block_confirm">Block the category \"%1$s\" of %2$s? You can allow it again in the app\'s notification settings.</string>
+     <string name="jbr_notification_snooze_15">Snooze 15 minutes</string>
+     <string name="jbr_notification_snooze_60">Snooze 1 hour</string>
+diff --git a/packages/SystemUI/src/com/android/systemui/JbrDownloadCleaner.java b/packages/SystemUI/src/com/android/systemui/JbrDownloadCleaner.java
+new file mode 100644
+index 00000000..a5139aeb
+--- /dev/null
++++ b/packages/SystemUI/src/com/android/systemui/JbrDownloadCleaner.java
+@@ -0,0 +1,152 @@
++package com.android.systemui;
++
++import android.app.DownloadManager;
++import android.app.Notification;
++import android.app.NotificationManager;
++import android.app.PendingIntent;
++import android.content.BroadcastReceiver;
++import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
++import android.content.SharedPreferences;
++import android.database.ContentObserver;
++import android.net.Uri;
++import android.os.Environment;
++import android.os.FileObserver;
++import android.os.Handler;
++import android.os.UserHandle;
++import android.provider.Settings;
++import android.util.Log;
++
++import com.android.internal.view.JbrOldDownloads;
++
++import android.system.ErrnoException;
++import android.system.Os;
++import android.system.OsConstants;
++import android.system.StructStat;
++
++import java.io.File;
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * jbr [AC212]: removes old files from the Download folder (Settings.System jbr_downloads_days, off by default) and says
++ * which. Phone storage keeps no usable "last opened" time, so while the switch is on the folder is watched for opens,
++ * and nothing is removed until it has been on that many days. Only files directly in Download, never pictures or videos.
++ */
++public class JbrDownloadCleaner extends SystemUI {
++    private static final String TAG = "JbrDownloadCleaner";
++    private static final String SINCE = "since", RUN = "run", DAY = "day", OPENED = "opened:";
++    // DAY counts clean() runs, at most one a day, and OPENED holds that count: a file goes only after the chosen number of
++    // days the phone really lived through, so a clock set ahead cannot remove anything early
++
++    private SharedPreferences mPrefs;
++    private FileObserver mWatch;
++    private BroadcastReceiver mIdle;
++
++    private static File folder() {
++        return Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
++    }
++
++    private int days() {
++        return Settings.System.getInt(mContext.getContentResolver(), JbrOldDownloads.KEY, 0);
++    }
++
++    @Override
++    public void start() {
++        mContext.getContentResolver().registerContentObserver(Settings.System.getUriFor(JbrOldDownloads.KEY), false,
++                new ContentObserver(new Handler()) {
++                    @Override public void onChange(boolean selfChange) { apply(); }
++                });
++        apply();
++    }
++
++    private SharedPreferences prefs() {
++        if (mPrefs == null) mPrefs = mContext.getSharedPreferences("jbr_downloads", Context.MODE_PRIVATE);
++        return mPrefs;
++    }
++
++    /** Off: no watch, no receiver, the record of opens forgotten. */
++    private void apply() {
++        final boolean on = days() > 0;
++        if (on == (mIdle != null)) return;
++        if (!on) {
++            mContext.unregisterReceiver(mIdle);
++            mIdle = null;
++            if (mWatch != null) mWatch.stopWatching();
++            mWatch = null;
++            prefs().edit().clear().commit();
++            return;
++        }
++        if (!prefs().contains(SINCE)) prefs().edit().putLong(SINCE, System.currentTimeMillis()).commit();
++        // once a day at most, when the screen goes off; no alarm and nothing keeps running
++        mIdle = new BroadcastReceiver() {
++            @Override public void onReceive(Context c, Intent i) {
++                watch();   // the storage may not have been there at start
++                if (Math.abs(System.currentTimeMillis() - prefs().getLong(RUN, 0)) < 86400000L) return;
++                new Thread("jbr-downloads") {
++                    @Override public void run() { clean(); }
++                }.start();
++            }
++        };
++        mContext.registerReceiver(mIdle, new IntentFilter(Intent.ACTION_SCREEN_OFF));
++        watch();
++    }
++
++    private void watch() {
++        if (mWatch != null || !folder().isDirectory()) return;
++        mWatch = new FileObserver(folder().getPath(), FileObserver.OPEN | FileObserver.MOVED_TO) {
++            @Override public void onEvent(int event, String path) {
++                if (path != null) prefs().edit().putLong(OPENED + path, prefs().getLong(DAY, 0)).apply();
++            }
++        };
++        mWatch.startWatching();
++    }
++
++    private void clean() {
++        final int days = days();
++        final File[] files = folder().listFiles();
++        if (days <= 0 || mWatch == null || files == null) return;   // without the watch we do not know what is used
++        final long now = System.currentTimeMillis();
++        final long since = prefs().getLong(SINCE, now);
++        final List<String> removed = new ArrayList<String>();
++        final SharedPreferences.Editor edit = prefs().edit().putLong(RUN, now);
++        final long day = prefs().getLong(DAY, 0) + 1;
++        edit.putLong(DAY, day);
++        for (File file : files) {
++            final String name = file.getName();
++            try {
++                final StructStat stat = Os.lstat(file.getPath());
++                if (!OsConstants.S_ISREG(stat.st_mode)) continue;   // no folders, no links
++                if (!prefs().contains(OPENED + name)) edit.putLong(OPENED + name, day);   // seen for the first time
++                final long used = Math.max(since, Math.max(stat.st_mtime, Math.max(stat.st_atime, stat.st_ctime)) * 1000L);
++                if (day - prefs().getLong(OPENED + name, day) >= days
++                        && JbrOldDownloads.expired(name, used, now, days) && file.delete()) {
++                    removed.add(name);
++                    edit.remove(OPENED + name);
++                    mContext.sendBroadcastAsUser(new Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, Uri.fromFile(file)),
++                            UserHandle.OWNER);
++                }
++            } catch (ErrnoException e) {
++                Log.w(TAG, "skipped a file", e);
++            }
++        }
++        edit.commit();
++        if (!removed.isEmpty()) tell(removed, days);
++    }
++
++    private void tell(List<String> removed, int days) {
++        final Notification.InboxStyle list = new Notification.InboxStyle(new Notification.Builder(mContext)
++                .setSmallIcon(android.R.drawable.stat_sys_download_done)
++                .setContentTitle(removed.size() + (removed.size() == 1 ? " old download removed" : " old downloads removed"))
++                .setContentText("Not opened for " + days + " days")
++                .setAutoCancel(true)
++                .setContentIntent(PendingIntent.getActivityAsUser(mContext, 0,
++                        new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), 0,
++                        null, UserHandle.CURRENT)));
++        for (int i = 0; i < removed.size() && i < 7; i++) list.addLine(removed.get(i));
++        list.setSummaryText(removed.size() > 7 ? "and " + (removed.size() - 7) + " more" : "Not opened for " + days + " days");
++        ((NotificationManager) mContext.getSystemService(Context.NOTIFICATION_SERVICE))
++                .notifyAsUser(TAG, 0, list.build(), UserHandle.OWNER);
++    }
++}
+diff --git a/packages/SystemUI/src/com/android/systemui/SystemUIService.java b/packages/SystemUI/src/com/android/systemui/SystemUIService.java
+index be4acb0a..2bccc65a 100644
+--- a/packages/SystemUI/src/com/android/systemui/SystemUIService.java
++++ b/packages/SystemUI/src/com/android/systemui/SystemUIService.java
+@@ -49,6 +49,7 @@ public class SystemUIService extends Service {
+             com.android.systemui.JbrHeadsUp.class,   // jbr [C107]
+             com.android.systemui.JbrSchedule.class,
+             com.android.systemui.JbrLockNotifications.class,   // jbr [r12]
++            com.android.systemui.JbrDownloadCleaner.class,   // jbr [AC212]
+         };
+ 
+     /**
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/BaseStatusBar.java b/packages/SystemUI/src/com/android/systemui/statusbar/BaseStatusBar.java
+index 258c9689..4c138390 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/BaseStatusBar.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/BaseStatusBar.java
+@@ -389,6 +389,9 @@ public abstract class BaseStatusBar extends SystemUI implements
+                         if (item.getItemId() == R.id.notification_inspect_item) {
+                             startApplicationDetailsActivity(packageNameF);
+                             animateCollapsePanels(CommandQueue.FLAG_EXCLUDE_NONE);
++                        } else if (item.getItemId() == R.id.jbr_channel_settings_item) {   // jbr [AC212]
++                            jbrOpenChannelSettings(jbrEntry.notification.pkg, jbrChannel.getId());
++                            animateCollapsePanels(CommandQueue.FLAG_EXCLUDE_NONE);
+                         } else if (item.getItemId() == R.id.jbr_channel_silent_item) {
+                             jbrSetImportance(jbrEntry, jbrChannel, NotificationManager.IMPORTANCE_LOW);
+                         } else if (item.getItemId() == R.id.jbr_channel_allow_item) {
+@@ -495,6 +498,7 @@ public abstract class BaseStatusBar extends SystemUI implements
+         menu.findItem(R.id.jbr_channel_silent_item).setVisible(true);
+         menu.findItem(R.id.jbr_channel_allow_item).setVisible(true);
+         menu.findItem(R.id.jbr_channel_block_item).setVisible(true);
++        menu.findItem(R.id.jbr_channel_settings_item).setVisible(true);   // jbr [AC212]
+         menu.findItem(checked).setChecked(true);
+         // one set of Silent/Allow choices: the app-wide one stays only as the way back for a silenced app
+         if (!jbrSilentPackages().contains(pkg)) {
+@@ -505,6 +509,20 @@ public abstract class BaseStatusBar extends SystemUI implements
+                 !"android".equals(pkg) && !mContext.getPackageName().equals(pkg));
+     }
+ 
++    // jbr [AC212]: the channel on the app's notification page in Settings
++    private void jbrOpenChannelSettings(String pkg, String channel) {
++        Intent intent = new Intent("android.settings.CHANNEL_NOTIFICATION_SETTINGS")
++                .setPackage("com.android.settings")
++                .putExtra("android.provider.extra.APP_PACKAGE", pkg)
++                .putExtra("android.provider.extra.CHANNEL_ID", channel)
++                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
++        try {
++            mContext.startActivityAsUser(intent, UserHandle.CURRENT);
++        } catch (android.content.ActivityNotFoundException e) {
++            Slog.w(TAG, "no notification settings", e);
++        }
++    }
++
+     private void jbrSetImportance(NotificationData.Entry entry, NotificationChannel channel, int importance) {
+         final int old = channel.getImportance();
+         // choosing what already applies must not pin it (a MIN channel stays MIN, a HIGH one stays HIGH)
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/QuickSettings.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/QuickSettings.java
+index 99f84c67..1f429195 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/QuickSettings.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/QuickSettings.java
+@@ -274,10 +274,11 @@ class QuickSettings {
+                 new android.database.ContentObserver(mHandler) {
+                     @Override public void onChange(boolean selfChange) { mJbrCustom.apply(); }
+                 });
+-        mContext.getContentResolver().registerContentObserver(Settings.System.getUriFor("jbr_qs_tiles"), false,
+-                new android.database.ContentObserver(mHandler) {
+-                    @Override public void onChange(boolean selfChange) { jbrApplyTiles(); }
+-                });
++        android.database.ContentObserver tiles = new android.database.ContentObserver(mHandler) {
++            @Override public void onChange(boolean selfChange) { jbrApplyTiles(); }
++        };
++        mContext.getContentResolver().registerContentObserver(Settings.System.getUriFor("jbr_qs_tiles"), false, tiles);
++        mContext.getContentResolver().registerContentObserver(Settings.System.getUriFor("jbr_qs_edit"), false, tiles);
+ 
+         queryForUserInformation();
+         mTilesSetUp = true;
+@@ -413,7 +414,118 @@ class QuickSettings {
+         return View.GONE;
+     }
+ 
++    // jbr [AC212]: tile edit mode, entered from an "Edit" tile that exists only with jbr_qs_edit on. It edits the
++    // jbr_qs_tiles list; the tiles of apps stay where they are.
++    private QuickSettingsTileView mJbrEditTile;
++    private ArrayList<View> mJbrShown;   // non-null while editing: the chosen tiles, in order
++    private int[] mJbrVisibility;
++    private ArrayList<View> mJbrBefore;   // nothing is saved unless it differs
++
++    private final QuickSettingsContainerView.JbrEditor mJbrEditor = new QuickSettingsContainerView.JbrEditor() {
++        public boolean jbrMovable(View tile) {
++            return mJbrShown != null && mJbrShown.contains(tile);
++        }
++
++        public void jbrTap(View tile) {
++            if (tile == mJbrEditTile) {
++                jbrDone();
++                return;
++            }
++            if (!mJbrTiles.contains(tile)) return;   // an app's tile
++            if (!mJbrShown.remove(tile)) {
++                mJbrShown.add(tile);
++            } else if (mJbrShown.isEmpty()) {
++                mJbrShown.add(tile);   // an empty list would mean "all tiles" again
++            }
++            jbrShowEditing();
++        }
++
++        public void jbrMove(View dragged, View onto) {
++            if (dragged != onto) {
++                int to = mJbrShown.indexOf(onto);
++                mJbrShown.remove(dragged);
++                mJbrShown.add(to, dragged);
++            }
++            jbrShowEditing();
++        }
++
++        public void jbrDone() {
++            if (mJbrShown == null) return;
++            StringBuilder list = new StringBuilder();
++            for (View v : mJbrShown) {
++                if (list.length() > 0) list.append(',');
++                list.append(mJbrTileIds.get(mJbrTiles.indexOf(v)));
++            }
++            final boolean changed = !mJbrShown.equals(mJbrBefore);
++            jbrEndEditing();
++            if (changed) Settings.System.putString(mContext.getContentResolver(), "jbr_qs_tiles", list.toString());
++            jbrApplyTiles();
++        }
++    };
++
++    private void jbrStartEditing() {
++        mJbrShown = new ArrayList<View>();
++        mJbrVisibility = new int[mJbrTiles.size()];
++        for (int i = 0; i < mJbrTiles.size(); i++) mJbrVisibility[i] = mJbrTiles.get(i).getVisibility();
++        for (int i = 0; i < mContainerView.getChildCount(); i++) {
++            View v = mContainerView.getChildAt(i);
++            if (v.getVisibility() == View.VISIBLE && mJbrTiles.contains(v)) mJbrShown.add(v);
++        }
++        mJbrBefore = new ArrayList<View>(mJbrShown);
++        ((TextView) mJbrEditTile.findViewById(R.id.airplane_mode_textview)).setText("Done");
++        ((QuickSettingsContainerView) mContainerView).jbrSetEditor(mJbrEditor);
++        jbrShowEditing();
++    }
++
++    /** Chosen tiles, then "Done", then the rest faded; tap to add or remove, drag to reorder. */
++    private void jbrShowEditing() {
++        ArrayList<View> order = new ArrayList<View>(mJbrShown);
++        order.add(mJbrEditTile);
++        for (View v : mJbrTiles) if (!mJbrShown.contains(v)) order.add(v);
++        for (int i = 0; i < order.size(); i++) {
++            View v = order.get(i);
++            v.setVisibility(View.VISIBLE);
++            v.setAlpha(v == mJbrEditTile || mJbrShown.contains(v) ? 1f : 0.35f);
++            // moved in place: a dragged tile keeps its translation
++            if (mContainerView.indexOfChild(v) != i) {
++                if (v.getParent() != null) mContainerView.removeView(v);
++                mContainerView.addView(v, i);
++            }
++        }
++    }
++
++    private void jbrEndEditing() {
++        for (int i = 0; i < mJbrTiles.size(); i++) {
++            View v = mJbrTiles.get(i);
++            v.setAlpha(1f);
++            v.setTranslationX(0);
++            v.setTranslationY(0);
++            v.setVisibility(mJbrVisibility[i]);
++        }
++        mJbrShown = null;
++        ((TextView) mJbrEditTile.findViewById(R.id.airplane_mode_textview)).setText("Edit");
++        ((QuickSettingsContainerView) mContainerView).jbrSetEditor(null);
++    }
++
++    private void jbrAddEditTile() {
++        if (!((QuickSettingsContainerView) mContainerView).jbrEnabled()) return;
++        if (mJbrEditTile == null) {
++            LayoutInflater inflater = LayoutInflater.from(mContext);
++            mJbrEditTile = (QuickSettingsTileView)
++                    inflater.inflate(R.layout.quick_settings_tile, mContainerView, false);
++            mJbrEditTile.setContent(R.layout.quick_settings_tile_airplane, inflater);
++            TextView tv = (TextView) mJbrEditTile.findViewById(R.id.airplane_mode_textview);
++            tv.setText("Edit");
++            tv.setCompoundDrawablesWithIntrinsicBounds(0, R.drawable.ic_qs_settings, 0, 0);
++            mJbrEditTile.setOnClickListener(new View.OnClickListener() {
++                public void onClick(View v) { jbrStartEditing(); }
++            });
++        }
++        mContainerView.addView(mJbrEditTile);
++    }
++
+     private void jbrApplyTiles() {
++        if (mJbrShown != null) jbrEndEditing();   // the list was changed elsewhere
+         String list = Settings.System.getString(mContext.getContentResolver(), "jbr_qs_tiles");
+         mJbrList = list != null && list.trim().length() > 0 ? list : null;   // jbr [C69]
+         for (int i = 0; i < mJbrTiles.size(); i++) {
+@@ -430,6 +542,7 @@ class QuickSettings {
+                 }
+             }
+         }
++        jbrAddEditTile();   // jbr [AC212]
+         mJbrCustom.apply();   // jbr [compat API 24]: third party tiles go last
+     }
+ 
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/QuickSettingsContainerView.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/QuickSettingsContainerView.java
+index 4e8339e7..e690b711 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/QuickSettingsContainerView.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/QuickSettingsContainerView.java
+@@ -19,7 +19,11 @@ package com.android.systemui.statusbar.phone;
+ import android.animation.LayoutTransition;
+ import android.content.Context;
+ import android.content.res.Resources;
++import android.graphics.Canvas;
++import android.graphics.Paint;
+ import android.util.AttributeSet;
++import android.view.MotionEvent;
++import android.view.ViewConfiguration;
+ import android.view.View;
+ import android.view.ViewGroup;
+ import android.widget.FrameLayout;
+@@ -37,6 +41,166 @@ class QuickSettingsContainerView extends FrameLayout {
+     // The gap between tiles in the QuickSettings grid
+     private float mCellGap;
+ 
++    // jbr [AC212]: with Settings.System jbr_qs_edit on: pages when the tiles do not fit, and a tile edit mode.
++    interface JbrEditor {
++        boolean jbrMovable(View tile);
++        void jbrTap(View tile);
++        void jbrMove(View dragged, View onto);
++        void jbrDone();
++    }
++
++    private JbrEditor mJbrEditor;            // set while editing
++    private int mJbrPages = 1, mJbrPage;
++    private float mJbrDownX, mJbrDownY;
++    private int mJbrDownScroll;
++    private boolean mJbrPaging, mJbrDragging;
++    private View mJbrPressed;
++    private long mJbrFlipped;
++
++    boolean jbrEnabled() {
++        return android.provider.Settings.System.getInt(getContext().getContentResolver(), "jbr_qs_edit", 0) != 0;
++    }
++
++    void jbrSetEditor(JbrEditor editor) {
++        mJbrEditor = editor;
++        mJbrPressed = null;
++        mJbrDragging = false;
++    }
++
++    private int jbrDp(int dp) {
++        return (int) (dp * getResources().getDisplayMetrics().density + 0.5f);
++    }
++
++    /** Rows of one page: what fits under the status bar, above the panel's handle. */
++    private int jbrRowsPerPage(int cellHeight) {
++        int bar = getResources().getDimensionPixelSize(com.android.internal.R.dimen.status_bar_height);
++        int free = getResources().getDisplayMetrics().heightPixels - 2 * bar - jbrDp(48)
++                - getPaddingTop() - getPaddingBottom();
++        return Math.max(1, (int) ((free + mCellGap) / (cellHeight + mCellGap)));
++    }
++
++    private int mJbrRows = Integer.MAX_VALUE;   // rows per page while paged
++
++    private void jbrShowPage(int page, boolean animate) {
++        mJbrPage = Math.max(0, Math.min(page, mJbrPages - 1));
++        if (animate) {
++            android.animation.ObjectAnimator.ofInt(this, "scrollX", mJbrPage * getWidth()).setDuration(200).start();
++        } else {
++            setScrollX(mJbrPage * getWidth());
++        }
++        invalidate();
++    }
++
++    private View jbrChildAt(float x, float y, View except) {
++        for (int i = getChildCount() - 1; i >= 0; i--) {
++            View v = getChildAt(i);
++            if (v != except && v.getVisibility() != View.GONE && x + getScrollX() >= v.getLeft()
++                    && x + getScrollX() < v.getRight() && y >= v.getTop() && y < v.getBottom()) {
++                return v;
++            }
++        }
++        return null;
++    }
++
++    @Override
++    public boolean onInterceptTouchEvent(MotionEvent ev) {
++        if (mJbrEditor != null) {
++            return true;
++        }
++        if (mJbrPages < 2) {
++            return false;
++        }
++        if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
++            mJbrDownX = ev.getX();
++            mJbrDownY = ev.getY();
++            mJbrDownScroll = getScrollX();
++            mJbrPaging = false;
++        } else if (ev.getActionMasked() == MotionEvent.ACTION_MOVE) {
++            float dx = Math.abs(ev.getX() - mJbrDownX);
++            if (dx > ViewConfiguration.get(getContext()).getScaledTouchSlop() && dx > Math.abs(ev.getY() - mJbrDownY)) {
++                mJbrPaging = true;
++                getParent().requestDisallowInterceptTouchEvent(true);
++            }
++        }
++        return mJbrPaging;
++    }
++
++    @Override
++    public boolean onTouchEvent(MotionEvent ev) {
++        if (mJbrEditor == null && mJbrPages < 2) {
++            return super.onTouchEvent(ev);
++        }
++        final int action = ev.getActionMasked();
++        final float x = ev.getX(), y = ev.getY();
++        final int slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
++        if (action == MotionEvent.ACTION_DOWN) {
++            mJbrDownX = x;
++            mJbrDownY = y;
++            mJbrDownScroll = getScrollX();
++            mJbrPaging = mJbrDragging = false;
++            mJbrPressed = mJbrEditor != null ? jbrChildAt(x, y, null) : null;
++            if (mJbrEditor != null) getParent().requestDisallowInterceptTouchEvent(true);
++        } else if (action == MotionEvent.ACTION_MOVE) {
++            boolean moved = Math.abs(x - mJbrDownX) > slop || Math.abs(y - mJbrDownY) > slop;
++            if (!mJbrDragging && !mJbrPaging && moved) {
++                if (mJbrPressed != null && mJbrEditor.jbrMovable(mJbrPressed)) {
++                    mJbrDragging = true;
++                    mJbrPressed.setAlpha(0.7f);
++                } else {
++                    mJbrPaging = mJbrPages > 1;
++                    mJbrPressed = null;
++                }
++            }
++            if (mJbrPaging) {
++                setScrollX(mJbrDownScroll + (int) (mJbrDownX - x));
++            } else if (mJbrDragging) {
++                // at a side edge: on to the next page
++                if (mJbrPages > 1 && (x < jbrDp(20) || x > getWidth() - jbrDp(20))
++                        && ev.getEventTime() - mJbrFlipped > 700) {
++                    mJbrFlipped = ev.getEventTime();
++                    jbrShowPage(mJbrPage + (x < jbrDp(20) ? -1 : 1), false);
++                }
++                View onto = jbrChildAt(x, y, mJbrPressed);
++                if (onto != null && mJbrEditor.jbrMovable(onto)) mJbrEditor.jbrMove(mJbrPressed, onto);
++                mJbrPressed.setTranslationX(x + getScrollX() - mJbrPressed.getLeft() - mJbrPressed.getWidth() / 2);
++                mJbrPressed.setTranslationY(y - mJbrPressed.getTop() - mJbrPressed.getHeight() / 2);
++            }
++        } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
++            if (mJbrPaging) {
++                float dx = x - mJbrDownX;
++                jbrShowPage(mJbrPage + (dx > getWidth() / 5 ? -1 : dx < -getWidth() / 5 ? 1 : 0), true);
++            } else if (mJbrDragging) {
++                mJbrPressed.setTranslationX(0);
++                mJbrPressed.setTranslationY(0);
++                mJbrEditor.jbrMove(mJbrPressed, mJbrPressed);   // back to its usual look
++            } else if (action == MotionEvent.ACTION_UP && mJbrPressed != null
++                    && mJbrPressed == jbrChildAt(x, y, null)) {
++                mJbrEditor.jbrTap(mJbrPressed);
++            }
++            mJbrPressed = null;
++            mJbrPaging = mJbrDragging = false;
++        }
++        return true;
++    }
++
++    @Override
++    protected void onVisibilityChanged(View changed, int visibility) {
++        super.onVisibilityChanged(changed, visibility);
++        if (visibility != VISIBLE && mJbrEditor != null) mJbrEditor.jbrDone();   // the panel was closed
++    }
++
++    @Override
++    protected void dispatchDraw(Canvas canvas) {
++        super.dispatchDraw(canvas);
++        if (mJbrPages < 2) return;
++        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
++        float x = getScrollX() + getWidth() / 2f - (mJbrPages - 1) * jbrDp(6);
++        for (int i = 0; i < mJbrPages; i++, x += jbrDp(12)) {
++            paint.setColor(i == mJbrPage ? 0xff33b5e5 : 0x66ffffff);
++            canvas.drawCircle(x, getHeight() - jbrDp(7), jbrDp(3), paint);
++        }
++    }
++
+     public QuickSettingsContainerView(Context context, AttributeSet attrs) {
+         super(context, attrs);
+ 
+@@ -95,8 +259,19 @@ class QuickSettingsContainerView extends FrameLayout {
+         // Set the measured dimensions.  We always fill the tray width, but wrap to the height of
+         // all the tiles.
+         int numRows = (int) Math.ceil((float) cursor / mNumColumns);
++        // jbr [AC212]: pages instead of a longer grid
++        mJbrRows = cellHeight > 0 && jbrEnabled() ? jbrRowsPerPage(cellHeight) : Integer.MAX_VALUE;
++        mJbrPages = mJbrRows < numRows ? (numRows + mJbrRows - 1) / mJbrRows : 1;
++        int dots = 0;
++        if (mJbrPages > 1) {
++            numRows = mJbrRows;
++            dots = jbrDp(14);
++        } else {
++            mJbrRows = Integer.MAX_VALUE;
++        }
++        if (mJbrPage >= mJbrPages) mJbrPage = mJbrPages - 1;
+         int newHeight = (int) ((numRows * cellHeight) + ((numRows - 1) * mCellGap)) +
+-                getPaddingTop() + getPaddingBottom();
++                getPaddingTop() + getPaddingBottom() + dots;
+         setMeasuredDimension(width, newHeight);
+     }
+ 
+@@ -122,7 +297,14 @@ class QuickSettingsContainerView extends FrameLayout {
+                 }
+ 
+                 // Layout the container
+-                v.layout(x, y, x + lp.width, y + lp.height);
++                if (mJbrRows == Integer.MAX_VALUE) {
++                    v.layout(x, y, x + lp.width, y + lp.height);
++                } else {   // jbr [AC212]: row r is row r % rows of page r / rows
++                    int page = row / mJbrRows;
++                    int pageX = x + page * (right - left);
++                    int pageY = (int) (y - page * mJbrRows * (lp.height + mCellGap));
++                    v.layout(pageX, pageY, pageX + lp.width, pageY + lp.height);
++                }
+ 
+                 // Offset the position by the cell gap or reset the position and cursor when we
+                 // reach the end of the row
+@@ -135,5 +317,8 @@ class QuickSettingsContainerView extends FrameLayout {
+                 }
+             }
+         }
++        if (!mJbrPaging && !mJbrDragging && getScrollX() != mJbrPage * (right - left)) {
++            setScrollX(mJbrPage * (right - left));   // jbr [AC212]
++        }
+     }
+ }
+\ No newline at end of file
+diff --git a/policy/src/com/android/internal/policy/impl/JbrGestureNavController.java b/policy/src/com/android/internal/policy/impl/JbrGestureNavController.java
+new file mode 100644
+index 00000000..44ba2068
+--- /dev/null
++++ b/policy/src/com/android/internal/policy/impl/JbrGestureNavController.java
+@@ -0,0 +1,349 @@
++package com.android.internal.policy.impl;
++
++import android.content.Context;
++import android.graphics.Canvas;
++import android.graphics.Paint;
++import android.graphics.Path;
++import android.graphics.PixelFormat;
++import android.graphics.Rect;
++import android.hardware.input.InputManager;
++import android.os.Handler;
++import android.os.Looper;
++import android.os.SystemClock;
++import android.util.DisplayMetrics;
++import android.util.Slog;
++import android.view.Gravity;
++import android.view.HapticFeedbackConstants;
++import android.view.InputChannel;
++import android.view.InputDevice;
++import android.view.InputEvent;
++import android.view.InputEventReceiver;
++import android.view.KeyCharacterMap;
++import android.view.KeyEvent;
++import android.view.MotionEvent;
++import android.view.View;
++import android.view.ViewConfiguration;
++import android.view.WindowManager;
++import android.view.WindowManagerPolicy.WindowState;
++
++import com.android.internal.view.JbrGestureNav;
++
++/**
++ * jbr [AC212]: gesture navigation. The bar with its handle is a window in the navigation bar's place, so the policy
++ * lays out apps and the keyboard above it; a passive input monitor reads the swipes. Once a swipe is recognised the
++ * app's touch is moved to the bar, which cancels it in the app. Lives on the policy thread.
++ */
++final class JbrGestureNavController {
++    private static final String TAG = "JbrGestureNav";
++    private static final int IDLE = 0, BACK = 1, BOTTOM = 2;
++
++    private final PhoneWindowManager mPolicy;
++    private final Context mContext;
++    private final float mDensity;
++    final int stripPx;
++
++    private final Handler mHandler = new Handler();
++    private Bar mBar;
++    private Arrow mArrow;
++    private InputChannel mChannel;
++    private InputEventReceiver mReceiver;
++
++    private int mTracking = IDLE;
++    private boolean mClaimed, mFromLeft, mInBar;
++    private float mDownX, mDownY, mStillX, mStillY;
++    private long mDownTime;
++
++    private final Runnable mHold = new Runnable() {
++        public void run() {
++            if (mTracking == BOTTOM && mClaimed) {
++                mTracking = IDLE;
++                feedback();
++                mPolicy.jbrGestureAction(JbrGestureNav.RECENTS);
++            }
++        }
++    };
++
++    JbrGestureNavController(PhoneWindowManager policy, Context context) {
++        mPolicy = policy;
++        mContext = context;
++        mDensity = context.getResources().getDisplayMetrics().density;
++        stripPx = dp(JbrGestureNav.STRIP_DP);
++    }
++
++    private int dp(int dp) {
++        return (int) (dp * mDensity + 0.5f);
++    }
++
++    /** Called once, on the policy thread. A failure leaves the phone as without the switch. */
++    void start() {
++        try {
++            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
++                    WindowManager.LayoutParams.MATCH_PARENT, stripPx, WindowManager.LayoutParams.TYPE_NAVIGATION_BAR,
++                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
++                            | WindowManager.LayoutParams.FLAG_SPLIT_TOUCH, PixelFormat.OPAQUE);
++            lp.gravity = Gravity.BOTTOM;
++            lp.setTitle("JbrGestureBar");
++            lp.windowAnimations = 0;
++            Bar bar = new Bar(mContext);
++            wm().addView(bar, lp);
++            mBar = bar;
++            mChannel = mPolicy.mWindowManagerFuncs.monitorInput("JbrGestureNav");
++            mReceiver = new InputEventReceiver(mChannel, Looper.myLooper()) {
++                @Override
++                public void onInputEvent(InputEvent event) {
++                    try {
++                        if (event instanceof MotionEvent && (event.getSource() & InputDevice.SOURCE_CLASS_POINTER) != 0) {
++                            handle((MotionEvent) event);
++                        }
++                    } catch (RuntimeException e) {
++                        Slog.w(TAG, "gesture dropped", e);
++                        reset();
++                    } finally {
++                        finishInputEvent(event, false);
++                    }
++                }
++            };
++        } catch (RuntimeException e) {
++            Slog.e(TAG, "gesture navigation not started", e);
++            stop();
++        }
++    }
++
++    void stop() {
++        reset();
++        if (mReceiver != null) {
++            mReceiver.dispose();
++            mReceiver = null;
++        }
++        if (mChannel != null) {
++            mChannel.dispose();
++            mChannel = null;
++        }
++        if (mBar != null) {
++            wm().removeViewImmediate(mBar);   // or switching on again finds the old bar
++            mBar = null;
++        }
++    }
++
++    private WindowManager wm() {
++        return (WindowManager) mContext.getSystemService(Context.WINDOW_SERVICE);
++    }
++
++    private void reset() {
++        mTracking = IDLE;
++        mHandler.removeCallbacks(mHold);
++        if (mArrow != null) {
++            wm().removeView(mArrow);
++            mArrow = null;
++        }
++    }
++
++    private void handle(MotionEvent ev) {
++        final int action = ev.getActionMasked();
++        final float x = ev.getRawX();
++        final float y = ev.getRawY();
++        if (action == MotionEvent.ACTION_DOWN) {
++            reset();
++            down(x, y, ev.getEventTime());
++            return;
++        }
++        if (mTracking == IDLE) return;
++        if (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_CANCEL) {
++            reset();
++            return;
++        }
++        final float up = mDownY - y;
++        if (mTracking == BACK) {
++            final float in = mFromLeft ? x - mDownX : mDownX - x;
++            if (!mClaimed) {
++                // a long press or a vertical scroll belongs to the app
++                if (ev.getEventTime() - mDownTime > ViewConfiguration.getLongPressTimeout()
++                        || Math.abs(up) > dp(JbrGestureNav.BACK_CLAIM_DP) && Math.abs(up) > in) {
++                    reset();
++                    return;
++                }
++                if (in > dp(JbrGestureNav.BACK_CLAIM_DP) && in > Math.abs(up) * 1.5f) {
++                    claim();
++                    showArrow();
++                }
++            }
++            if (mClaimed) {
++                final boolean armed = in >= dp(JbrGestureNav.BACK_DP);
++                if (mArrow != null) mArrow.arm(armed);
++                if (action == MotionEvent.ACTION_UP) {
++                    reset();
++                    if (armed) injectBack();
++                    return;
++                }
++            }
++        } else {
++            final float dx = x - mDownX;
++            if (!mClaimed && (up > dp(JbrGestureNav.BOTTOM_CLAIM_DP) && up > Math.abs(dx)
++                    || mInBar && Math.abs(dx) > dp(JbrGestureNav.BOTTOM_CLAIM_DP))) {
++                claim();
++                mStillX = x;
++                mStillY = y;
++            }
++            if (action == MotionEvent.ACTION_UP) {
++                final int what = JbrGestureNav.bottomRelease(dx, up, ev.getEventTime() - mDownTime, mInBar, mDensity);
++                final boolean claimed = mClaimed;
++                reset();
++                if (claimed && what != JbrGestureNav.NONE) {
++                    feedback();
++                    mPolicy.jbrGestureAction(what);
++                }
++                return;
++            }
++            // swipe up and rest the finger: recents. Restarted as long as it moves.
++            if (mClaimed && up >= dp(JbrGestureNav.HOME_DP) && up > Math.abs(dx)) {
++                if (Math.abs(x - mStillX) > dp(4) || Math.abs(y - mStillY) > dp(4)) {
++                    mStillX = x;
++                    mStillY = y;
++                    mHandler.removeCallbacks(mHold);
++                    mHandler.postDelayed(mHold, JbrGestureNav.HOLD_MS);
++                }
++            } else {
++                mHandler.removeCallbacks(mHold);
++                mStillX = mStillY = -1000;
++            }
++        }
++        if (action == MotionEvent.ACTION_UP) reset();
++    }
++
++    private void down(float x, float y, long time) {
++        final WindowState bar = mPolicy.mNavigationBar;
++        // bar hidden by an immersive app: the first swipe only brings it back (the policy's immersive watcher)
++        if (bar == null || !bar.isVisibleLw() || mPolicy.jbrGesturesBlocked()) return;
++        final DisplayMetrics dm = new DisplayMetrics();
++        wm().getDefaultDisplay().getRealMetrics(dm);
++        final WindowState ime = mPolicy.mLastInputMethodWindow;
++        final int imeTop = ime != null && ime.isVisibleLw()
++                ? ime.getContentFrameLw().top + ime.getGivenContentInsetsLw().top : Integer.MAX_VALUE;
++        mDownX = x;
++        mDownY = y;
++        mDownTime = time;
++        mClaimed = false;
++        mInBar = y >= dm.heightPixels - stripPx;
++        // above the bar the keyboard keeps every touch
++        if (mInBar || imeTop == Integer.MAX_VALUE && y >= dm.heightPixels - dp(JbrGestureNav.BOTTOM_DP)) {
++            mTracking = BOTTOM;
++            mStillX = mStillY = -1000;
++            return;
++        }
++        final int edge = dp(JbrGestureNav.BACK_EDGE_DP);
++        final boolean left = x < edge;
++        if ((left || x >= dm.widthPixels - edge) && y < imeTop && y > dp(25) && !excluded(x, y, left, edge, dm)) {
++            mTracking = BACK;
++            mFromLeft = left;
++        }
++    }
++
++    private boolean excluded(float x, float y, boolean left, int edge, DisplayMetrics dm) {
++        final WindowState win = mPolicy.mFocusedWindow;
++        if (win == null) return false;
++        int[] r = win.jbrGetGestureExclusion();
++        if (r == null) return false;
++        final Rect frame = win.getFrameLw();
++        final int[] screen = new int[r.length];
++        for (int i = 0; i + 3 < r.length; i += 4) {
++            screen[i] = r[i] + frame.left;
++            screen[i + 1] = r[i + 1] + frame.top;
++            screen[i + 2] = r[i + 2] + frame.left;
++            screen[i + 3] = r[i + 3] + frame.top;
++        }
++        return JbrGestureNav.excluded(screen, (int) x, (int) y, left ? 0 : dm.widthPixels - edge,
++                left ? edge : dm.widthPixels, dp(JbrGestureNav.EXCLUSION_LIMIT_DP));
++    }
++
++    private void claim() {
++        mClaimed = true;
++        final WindowState win = mPolicy.mFocusedWindow, bar = mPolicy.mNavigationBar;
++        // false when the touch started on a window without focus, or on the bar itself
++        if (win != null && bar != null) mPolicy.mWindowManagerFuncs.jbrTransferTouch(win, bar);
++    }
++
++    private void showArrow() {
++        final int size = dp(40);
++        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(size, size,
++                WindowManager.LayoutParams.TYPE_SECURE_SYSTEM_OVERLAY,
++                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
++                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN, PixelFormat.TRANSLUCENT);
++        lp.gravity = Gravity.TOP | (mFromLeft ? Gravity.LEFT : Gravity.RIGHT);
++        lp.y = Math.max(0, (int) mDownY - size / 2);
++        lp.setTitle("JbrBackArrow");
++        final Arrow arrow = new Arrow(mContext);
++        wm().addView(arrow, lp);
++        mArrow = arrow;
++    }
++
++    private void feedback() {
++        if (mBar != null) mPolicy.performHapticFeedbackLw(null, HapticFeedbackConstants.VIRTUAL_KEY, false);
++    }
++
++    private void injectBack() {
++        feedback();
++        final long now = SystemClock.uptimeMillis();
++        final int flags = KeyEvent.FLAG_FROM_SYSTEM | KeyEvent.FLAG_VIRTUAL_HARD_KEY;
++        for (int action = KeyEvent.ACTION_DOWN; action <= KeyEvent.ACTION_UP; action++) {
++            InputManager.getInstance().injectInputEvent(new KeyEvent(now, now, action, KeyEvent.KEYCODE_BACK, 0, 0,
++                    KeyCharacterMap.VIRTUAL_KEYBOARD, 0, flags, InputDevice.SOURCE_KEYBOARD),
++                    InputManager.INJECT_INPUT_EVENT_MODE_ASYNC);
++        }
++    }
++
++    /** The bar: black with the handle. It takes its own touches so nothing behind it gets them. */
++    private final class Bar extends View {
++        private final Paint mPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
++
++        Bar(Context context) {
++            super(context);
++            setBackgroundColor(0xff000000);
++        }
++
++        @Override
++        public boolean onTouchEvent(MotionEvent event) {
++            return true;
++        }
++
++        @Override
++        protected void onDraw(Canvas canvas) {
++            mPaint.setColor(0xb3ffffff);
++            final float w = dp(72), h = dp(3), left = (getWidth() - w) / 2, top = (getHeight() - h) / 2;
++            canvas.drawRoundRect(new android.graphics.RectF(left, top, left + w, top + h), h / 2, h / 2, mPaint);
++        }
++    }
++
++    /** The back hint: a dark disc with a chevron, Holo blue once releasing goes back. */
++    private final class Arrow extends View {
++        private final Paint mPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
++        private final Path mChevron = new Path();
++        private boolean mArmed;
++
++        Arrow(Context context) {
++            super(context);
++        }
++
++        void arm(boolean armed) {
++            if (armed != mArmed) {
++                mArmed = armed;
++                invalidate();
++            }
++        }
++
++        @Override
++        protected void onDraw(Canvas canvas) {
++            final float c = getWidth() / 2f, a = getWidth() / 8f;
++            mPaint.setStyle(Paint.Style.FILL);
++            mPaint.setColor(mArmed ? 0xff33b5e5 : 0xcc222222);
++            canvas.drawCircle(c, c, c - 1, mPaint);
++            mChevron.rewind();
++            mChevron.moveTo(c + a / 2, c - a);
++            mChevron.lineTo(c - a / 2, c);
++            mChevron.lineTo(c + a / 2, c + a);
++            mPaint.setStyle(Paint.Style.STROKE);
++            mPaint.setStrokeWidth(dp(2));
++            mPaint.setColor(0xffffffff);
++            canvas.drawPath(mChevron, mPaint);
++        }
++    }
++}
+diff --git a/policy/src/com/android/internal/policy/impl/PhoneWindowManager.java b/policy/src/com/android/internal/policy/impl/PhoneWindowManager.java
+index 610b8022..31b99ee0 100755
+--- a/policy/src/com/android/internal/policy/impl/PhoneWindowManager.java
++++ b/policy/src/com/android/internal/policy/impl/PhoneWindowManager.java
+@@ -457,6 +457,9 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+         }
+     }
+ 
++    volatile JbrGestureNavController mJbrGestureNav;   // jbr [AC212]: null = switch off
++    private int mJbrGestureNavMode;   // jbr [AC212]: guarded by mLock
++
+     JbrGestureBackInputEventReceiver mGestureBackInputEventReceiver;
+     InputChannel mGestureBackInputChannel;
+ 
+@@ -594,6 +597,7 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+     private static final int MSG_ENABLE_GESTURE_BACK = 5;
+     private static final int MSG_DISABLE_GESTURE_BACK = 6;
+     private static final int MSG_SYNC_FORCE_DARK = 7;
++    private static final int MSG_JBR_GESTURE_NAV = 9701;   // jbr [AC212]
+ 
+     private class PolicyHandler extends Handler {
+         @Override
+@@ -614,6 +618,9 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+                 case MSG_ENABLE_GESTURE_BACK:
+                     enableGestureBack();
+                     break;
++                case MSG_JBR_GESTURE_NAV:   // jbr [AC212]
++                    jbrSetGestureNav(msg.arg1 != 0);
++                    break;
+                 case MSG_DISABLE_GESTURE_BACK:
+                     disableGestureBack();
+                     break;
+@@ -666,6 +673,9 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+             resolver.registerContentObserver(Settings.System.getUriFor(
+                     JBR_GESTURE_BACK), false, this,
+                     UserHandle.USER_ALL);
++            resolver.registerContentObserver(Settings.System.getUriFor(
++                    com.android.internal.view.JbrGestureNav.KEY), false, this,   // jbr [AC212]
++                    UserHandle.USER_ALL);
+             resolver.registerContentObserver(Settings.System.getUriFor(
+                     JBR_FORCE_DARK), false, this,
+                     UserHandle.USER_ALL);
+@@ -1270,7 +1280,15 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+                     mHandler.sendEmptyMessage(pointerLocation != 0 ?
+                             MSG_ENABLE_POINTER_LOCATION : MSG_DISABLE_POINTER_LOCATION);
+                 }
+-                int gestureBack = Settings.System.getIntForUser(resolver,
++                // jbr [AC212]: gesture navigation has its own back edges, the plain edge swipe rests meanwhile
++                int gestureNav = Settings.System.getIntForUser(resolver,
++                        com.android.internal.view.JbrGestureNav.KEY, 0, UserHandle.USER_CURRENT);
++                if (mHasNavigationBar || mHasSystemNavBar) gestureNav = 0;
++                if (mJbrGestureNavMode != gestureNav) {
++                    mJbrGestureNavMode = gestureNav;
++                    mHandler.sendMessage(mHandler.obtainMessage(MSG_JBR_GESTURE_NAV, gestureNav, 0));
++                }
++                int gestureBack = gestureNav != 0 ? 0 : Settings.System.getIntForUser(resolver,
+                         JBR_GESTURE_BACK, 0, UserHandle.USER_CURRENT);
+                 if (mGestureBackMode != gestureBack) {
+                     mGestureBackMode = gestureBack;
+@@ -1365,6 +1383,67 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+         }
+     }
+ 
++    // jbr [AC212]: the gesture bar takes the navigation bar's place (this phone has none). Apps get its height in their
++    // configuration from the next rotation or configuration change.
++    private void jbrSetGestureNav(boolean on) {
++        if (on && mJbrGestureNav == null) {
++            JbrGestureNavController nav = new JbrGestureNavController(this, mContext);
++            mJbrGestureNav = nav;
++            mCanHideNavigationBar = true;
++            nav.start();
++        } else if (!on && mJbrGestureNav != null) {
++            mJbrGestureNav.stop();
++            mJbrGestureNav = null;
++            mCanHideNavigationBar = false;
++        }
++    }
++
++    /** jbr [AC212]: no gestures on the lock screen. */
++    boolean jbrGesturesBlocked() {
++        return mKeyguardMediator != null && mKeyguardMediator.isShowingAndNotHidden();
++    }
++
++    /** jbr [AC212]: a recognised bottom swipe (JbrGestureNav.HOME, RECENTS or PREVIOUS), on the policy thread. */
++    void jbrGestureAction(int what) {
++        if (what == com.android.internal.view.JbrGestureNav.PREVIOUS) {
++            if (!mJbrScreenPinned && isDeviceProvisioned()) jbrPreviousApp();
++        } else if (mJbrScreenPinned || !isDeviceProvisioned()) {
++            return;   // pinned and during setup, as the keys
++        } else if (what == com.android.internal.view.JbrGestureNav.HOME) {
++            launchHomeFromHotKey();
++        } else {
++            sendCloseSystemWindows(SYSTEM_DIALOG_REASON_RECENT_APPS);
++            try {
++                IStatusBarService statusbar = getStatusBarService();
++                if (statusbar != null) statusbar.toggleRecentApps();
++            } catch (RemoteException e) {
++                Slog.e(TAG, "RemoteException when showing recent apps", e);
++                mStatusBarService = null;
++            }
++        }
++    }
++
++    /** jbr [AC212]: the task used before this one; from Home, the last app. */
++    private void jbrPreviousApp() {
++        ActivityManager am = (ActivityManager) mContext.getSystemService(Context.ACTIVITY_SERVICE);
++        java.util.List<ActivityManager.RecentTaskInfo> tasks = am.getRecentTasksForUser(10,
++                ActivityManager.RECENT_WITH_EXCLUDED | ActivityManager.RECENT_IGNORE_UNAVAILABLE,
++                UserHandle.USER_CURRENT);
++        boolean first = true;
++        for (ActivityManager.RecentTaskInfo task : tasks) {
++            Intent intent = task.baseIntent;
++            boolean current = first;
++            first = false;
++            // the first entry is what is on screen: skip it (Home may not be listed at all)
++            if (current || task.id < 0 || intent.hasCategory(Intent.CATEGORY_HOME)
++                    || (intent.getFlags() & Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS) != 0) {
++                continue;
++            }
++            am.moveTaskToFront(task.id, ActivityManager.MOVE_TASK_WITH_HOME);
++            return;
++        }
++    }
++
+     private void enableGestureBack() {
+         if (mGestureBackInputEventReceiver == null) {
+             mGestureBackInputChannel = mWindowManagerFuncs.monitorInput("JbrEdgeBack");
+@@ -1711,6 +1790,8 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+     }
+ 
+     public int getNonDecorDisplayHeight(int fullWidth, int fullHeight, int rotation) {
++        final JbrGestureNavController jbrNav = mJbrGestureNav;
++        if (jbrNav != null) return fullHeight - jbrNav.stripPx;   // jbr [AC212]
+         if (mHasSystemNavBar) {
+             // For the system navigation bar, we always place it at the bottom.
+             return fullHeight - mNavigationBarHeightForRotation[rotation];
+@@ -2613,7 +2694,8 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+                 final float density = mContext.getResources().getDisplayMetrics().density;
+                 final float edge = 24 * density;
+                 final float travel = 32 * density;
+-                final boolean navBelow = mHasNavigationBar && mNavigationBarOnBottom;
++                final boolean navBelow = (mHasNavigationBar || mJbrGestureNav != null)   // jbr [AC212]
++                        && mNavigationBarOnBottom;
+                 final boolean navRight = mHasNavigationBar && !mNavigationBarOnBottom;
+                 if (motion.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                     final boolean nearEdge = y <= edge
+@@ -2822,10 +2904,12 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+                 // size.  We need to do this directly, instead of relying on
+                 // it to bubble up from the nav bar, because this needs to
+                 // change atomically with screen rotations.
+-                mNavigationBarOnBottom = (!mNavigationBarCanMove || displayWidth < displayHeight);
++                final JbrGestureNavController jbrNav = mJbrGestureNav;   // jbr [AC212]: the bar stays below
++                mNavigationBarOnBottom = (jbrNav != null || !mNavigationBarCanMove || displayWidth < displayHeight);
+                 if (mNavigationBarOnBottom) {
+                     // It's a system nav bar or a portrait screen; nav bar goes on bottom.
+-                    int top = displayHeight - mNavigationBarHeightForRotation[displayRotation];
++                    int top = displayHeight - (jbrNav != null ? jbrNav.stripPx   // jbr [AC212]
++                            : mNavigationBarHeightForRotation[displayRotation]);
+                     mTmpNavigationFrame.set(0, top, displayWidth, displayHeight);
+                     mStableBottom = mStableFullscreenBottom = mTmpNavigationFrame.top;
+                     if (navVisible) {
+@@ -2884,6 +2968,7 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+                 pf.top = df.top = mUnrestrictedScreenTop;
+                 pf.right = df.right = mUnrestrictedScreenWidth - mUnrestrictedScreenLeft;
+                 pf.bottom = df.bottom = mUnrestrictedScreenHeight - mUnrestrictedScreenTop;
++                if (mJbrGestureNav != null) pf.bottom = df.bottom = mDockBottom;   // jbr [AC212]: shade above the bar
+                 vf.left = mStableLeft;
+                 vf.top = mStableTop;
+                 vf.right = mStableRight;
+@@ -3031,7 +3116,7 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+         final Rect cf = mTmpContentFrame;
+         final Rect vf = mTmpVisibleFrame;
+ 
+-        final boolean hasNavBar = (isDefaultDisplay && mHasNavigationBar
++        final boolean hasNavBar = (isDefaultDisplay && (mHasNavigationBar || mJbrGestureNav != null)   // jbr [AC212]
+                 && mNavigationBar != null && mNavigationBar.isVisibleLw());
+ 
+         final int adjust = sim & SOFT_INPUT_MASK_ADJUST;
+diff --git a/services/java/com/android/server/NotificationManagerService.java b/services/java/com/android/server/NotificationManagerService.java
+index b61d9a45..ff70685c 100755
+--- a/services/java/com/android/server/NotificationManagerService.java
++++ b/services/java/com/android/server/NotificationManagerService.java
+@@ -1303,6 +1303,13 @@ public class NotificationManagerService extends INotificationManager.Stub
+             idOut[0] = id;
+             return;
+         }
++        if (channel != null) {   // jbr [AC212]: a channel may hide more on the lock screen than the notification asks
++            final int lock = channel.getLockscreenVisibility();
++            if (lock == Notification.VISIBILITY_SECRET
++                    || lock == Notification.VISIBILITY_PRIVATE && notification.visibility == Notification.VISIBILITY_PUBLIC) {
++                notification.visibility = lock;
++            }
++        }
+         // Migrate notification flags to scores
+         if (0 != (notification.flags & Notification.FLAG_HIGH_PRIORITY)) {
+             if (notification.priority < Notification.PRIORITY_MAX) notification.priority = Notification.PRIORITY_MAX;
+diff --git a/services/java/com/android/server/wm/Session.java b/services/java/com/android/server/wm/Session.java
+index ae6c0552..6fd72186 100644
+--- a/services/java/com/android/server/wm/Session.java
++++ b/services/java/com/android/server/wm/Session.java
+@@ -517,4 +517,14 @@ final class Session extends IWindowSession.Stub
+     public String toString() {
+         return mStringName;
+     }
+-}
+\ No newline at end of file
++
++    public void jbrSetGestureExclusion(IBinder window, int[] rects) {   // jbr [AC212]
++        synchronized (mService.mWindowMap) {
++            WindowState win = mService.mWindowMap.get(window);
++            // only the owner, and not more than a window can use (the limit itself is applied at the swipe)
++            if (win != null && win.mSession == this && (rects == null || rects.length <= 400)) {
++                win.mJbrGestureExclusion = rects;
++            }
++        }
++    }
++}
+diff --git a/services/java/com/android/server/wm/WindowManagerService.java b/services/java/com/android/server/wm/WindowManagerService.java
+index 96260e03..62c7c547 100755
+--- a/services/java/com/android/server/wm/WindowManagerService.java
++++ b/services/java/com/android/server/wm/WindowManagerService.java
+@@ -5443,6 +5443,11 @@ public class WindowManagerService extends IWindowManager.Stub
+ 
+     // Called by window manager policy.  Not exposed externally.
+     @Override
++    public boolean jbrTransferTouch(WindowManagerPolicy.WindowState from, WindowManagerPolicy.WindowState to) {
++        InputChannel a = ((WindowState) from).mInputChannel, b = ((WindowState) to).mInputChannel;   // jbr [AC212]
++        return a != null && b != null && a != b && mInputManager.transferTouchFocus(a, b);
++    }
++
+     public InputChannel monitorInput(String inputChannelName) {
+         return mInputManager.monitorInput(inputChannelName);
+     }
+diff --git a/services/java/com/android/server/wm/WindowState.java b/services/java/com/android/server/wm/WindowState.java
+index e4ed9a5e..c860ff20 100644
+--- a/services/java/com/android/server/wm/WindowState.java
++++ b/services/java/com/android/server/wm/WindowState.java
+@@ -60,6 +60,9 @@ class WindowList extends ArrayList<WindowState> {
+  * A window in the window manager.
+  */
+ final class WindowState implements WindowManagerPolicy.WindowState {
++    volatile int[] mJbrGestureExclusion;   // jbr [AC212]
++    public int[] jbrGetGestureExclusion() { return mJbrGestureExclusion; }
++
+     static final String TAG = "WindowState";
+     
+     static final boolean DEBUG_VISIBILITY = WindowManagerService.DEBUG_VISIBILITY;
+diff --git a/tools/layoutlib/bridge/src/com/android/layoutlib/bridge/android/BridgeWindowSession.java b/tools/layoutlib/bridge/src/com/android/layoutlib/bridge/android/BridgeWindowSession.java
+index 1a987f9b..af558445 100644
+--- a/tools/layoutlib/bridge/src/com/android/layoutlib/bridge/android/BridgeWindowSession.java
++++ b/tools/layoutlib/bridge/src/com/android/layoutlib/bridge/android/BridgeWindowSession.java
+@@ -208,4 +208,7 @@ public final class BridgeWindowSession implements IWindowSession {
+     public IBinder getWindowId(IBinder window) {
+         return null;
+     }
++
++    public void jbrSetGestureExclusion(android.os.IBinder window, int[] rects) {   // jbr [AC212]
++    }
+ }
+-- 
+2.56.1
+

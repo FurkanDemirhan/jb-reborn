@@ -1,0 +1,2517 @@
+From aaa68fb1a725c7deee63ac27b41edeae8a30fefe Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 05:08:56 +0300
+Subject: [PATCH] jbr: background work (AC214), NEON for the QEMU board
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Id428ab0a20d3dba8ea4310245fefed4080ff75ab
+---
+ core/java/android/app/ActivityManager.java    |   6 +-
+ core/java/android/app/AlarmManager.java       |   6 +-
+ core/java/android/app/AutomaticZenRule.java   |  54 ++
+ core/java/android/app/IAlarmManager.aidl      |   3 +
+ .../android/app/INotificationManager.aidl     |   2 +
+ .../java/android/app/NotificationManager.java |  80 ++-
+ .../java/android/app/job/JbrJobScheduler.java | 659 +++++++++++++-----
+ core/java/android/app/job/JobInfo.java        |  23 +-
+ core/java/android/app/job/JobParameters.java  |  16 +-
+ core/java/android/app/job/JobService.java     |  37 +-
+ .../android/app/job/JobServiceEngine.java     |  25 +-
+ .../android/app/usage/UsageStatsManager.java  |  16 +-
+ .../com/android/internal/app/IUsageStats.aidl |   2 +
+ .../android/server/AlarmManagerService.java   |  47 +-
+ .../java/com/android/server/JbrBootJobs.java  | 142 ++++
+ services/java/com/android/server/JbrDoze.java | 282 +++++++-
+ .../java/com/android/server/JbrZenRules.java  | 270 +++++++
+ .../server/NetworkManagementService.java      |   8 +
+ .../server/NotificationManagerService.java    |   7 +
+ .../com/android/server/am/ActiveServices.java |  26 +
+ .../server/am/PendingIntentRecord.java        |   7 +
+ .../android/server/am/UsageStatsService.java  |   4 +
+ 22 files changed, 1500 insertions(+), 222 deletions(-)
+ create mode 100644 services/java/com/android/server/JbrBootJobs.java
+ create mode 100644 services/java/com/android/server/JbrZenRules.java
+
+diff --git a/core/java/android/app/ActivityManager.java b/core/java/android/app/ActivityManager.java
+index 11eb68a1..b7014347 100644
+--- a/core/java/android/app/ActivityManager.java
++++ b/core/java/android/app/ActivityManager.java
+@@ -2344,7 +2344,11 @@ public class ActivityManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean isBackgroundRestricted() { return false; }
++    // jbr [AC214]: the user's choice in App info; mContext is this app's
++    public boolean isBackgroundRestricted() {
++        final String list = android.provider.Settings.Global.getString(mContext.getContentResolver(), "jbr_bg_restricted");
++        return list != null && ("," + list + ",").contains("," + mContext.getPackageName() + ",");
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/app/AlarmManager.java b/core/java/android/app/AlarmManager.java
+index dd0c94ad..34b68997 100644
+--- a/core/java/android/app/AlarmManager.java
++++ b/core/java/android/app/AlarmManager.java
+@@ -202,6 +202,8 @@ public class AlarmManager
+     public static final int JBR_ALLOW_WHILE_IDLE = 0x100;
+     /** jbr: added to the alarm type; the alarm is never moved by the opt-in alarm batching. @hide */
+     public static final int JBR_EXACT = 0x200;
++    /** jbr [AC214]: added by setAlarmClock; such an alarm is never rate limited. @hide */
++    public static final int JBR_ALARM_CLOCK = 0x400;
+ 
+     public static final long INTERVAL_FIFTEEN_MINUTES = 15 * 60 * 1000;
+     public static final long INTERVAL_HALF_HOUR = 2*INTERVAL_FIFTEEN_MINUTES;
+@@ -358,7 +360,7 @@ public class AlarmManager
+     /** @hide */
+     public void jbrSetAlarmClock(AlarmClockInfo info, PendingIntent operation) {
+         mJbrNextAlarmClock = info;
+-        set(RTC_WAKEUP | JBR_ALLOW_WHILE_IDLE, info.getTriggerTime(), operation);
++        set(RTC_WAKEUP | JBR_ALLOW_WHILE_IDLE | JBR_ALARM_CLOCK, info.getTriggerTime(), operation);
+     }
+ 
+     /** @hide */
+@@ -401,7 +403,7 @@ public class AlarmManager
+      * @hide
+      */
+     /** jbr [compat API 21]: an alarm clock is an exact RTC_WAKEUP alarm here (no clock UI indicator). */
+-    public void setAlarmClock(AlarmClockInfo info, android.app.PendingIntent operation) { mJbrNextAlarmClock = info; set(RTC_WAKEUP | JBR_ALLOW_WHILE_IDLE, info.getTriggerTime(), operation); }
++    public void setAlarmClock(AlarmClockInfo info, android.app.PendingIntent operation) { mJbrNextAlarmClock = info; set(RTC_WAKEUP | JBR_ALLOW_WHILE_IDLE | JBR_ALARM_CLOCK, info.getTriggerTime(), operation); }
+     /**
+      * jbr [r12]: implemented.
+      * @hide
+diff --git a/core/java/android/app/AutomaticZenRule.java b/core/java/android/app/AutomaticZenRule.java
+index 97658b0a..8b378f0e 100644
+--- a/core/java/android/app/AutomaticZenRule.java
++++ b/core/java/android/app/AutomaticZenRule.java
+@@ -70,4 +70,58 @@ public final class AutomaticZenRule implements android.os.Parcelable {
+         p0.writeLong(mCreationTime);
+         p0.writeParcelable(mZenPolicy, 0);
+     }
++
++    // jbr [AC214]: time rules, "condition://android/schedule?days=1.2.3&start=22.0&end=7.0" (ZenModeConfig's form)
++
++    /** @hide */
++    public static boolean jbrIsSchedule(android.net.Uri id) {
++        return id != null && "condition".equals(id.getScheme()) && "android".equals(id.getAuthority())
++                && "/schedule".equals(id.getPath());
++    }
++
++    /** Minutes of the day, or -1. */
++    private static int jbrMinute(String value) {
++        if (value == null) return -1;
++        final int dot = value.indexOf('.');
++        try {
++            final int h = Integer.parseInt(value.substring(0, dot));
++            final int m = Integer.parseInt(value.substring(dot + 1));
++            return h >= 0 && h < 24 && m >= 0 && m < 60 ? h * 60 + m : -1;
++        } catch (RuntimeException e) {
++            return -1;
++        }
++    }
++
++    /** By the wall clock, so daylight saving moves nothing; an end at or before the start is on the next day. @hide */
++    public static boolean jbrScheduleActive(android.net.Uri id, java.util.Calendar now) {
++        final int start = jbrMinute(id.getQueryParameter("start"));
++        final int end = jbrMinute(id.getQueryParameter("end"));
++        final String days = id.getQueryParameter("days");
++        if (start < 0 || end < 0 || days == null) return false;
++        final String list = "." + days + ".";
++        final int today = now.get(java.util.Calendar.DAY_OF_WEEK);
++        final int minute = now.get(java.util.Calendar.HOUR_OF_DAY) * 60 + now.get(java.util.Calendar.MINUTE);
++        final boolean startedToday = list.contains("." + today + ".") && minute >= start;
++        if (start < end) return startedToday && minute < end;
++        final int yesterday = today == 1 ? 7 : today - 1;
++        return startedToday || (list.contains("." + yesterday + ".") && minute < end);
++    }
++
++    /** The next start or end time of day after now (any day), or 0. @hide */
++    public static long jbrNextBoundary(android.net.Uri id, java.util.Calendar now) {
++        long next = 0;
++        final String[] names = { "start", "end" };
++        for (String name : names) {
++            final int minute = jbrMinute(id.getQueryParameter(name));
++            if (minute < 0) return 0;
++            final java.util.Calendar at = (java.util.Calendar) now.clone();
++            at.set(java.util.Calendar.HOUR_OF_DAY, minute / 60);
++            at.set(java.util.Calendar.MINUTE, minute % 60);
++            at.set(java.util.Calendar.SECOND, 0);
++            at.set(java.util.Calendar.MILLISECOND, 0);
++            if (at.getTimeInMillis() <= now.getTimeInMillis()) at.add(java.util.Calendar.DAY_OF_MONTH, 1);
++            if (next == 0 || at.getTimeInMillis() < next) next = at.getTimeInMillis();
++        }
++        return next;
++    }
+ }
+diff --git a/core/java/android/app/IAlarmManager.aidl b/core/java/android/app/IAlarmManager.aidl
+index edb40ed7..d0819bb1 100755
+--- a/core/java/android/app/IAlarmManager.aidl
++++ b/core/java/android/app/IAlarmManager.aidl
+@@ -17,6 +17,7 @@
+ package android.app;
+ 
+ import android.app.PendingIntent;
++import android.content.ComponentName;
+ 
+ /**
+  * System private API for talking with the alarm manager service.
+@@ -30,6 +31,8 @@ interface IAlarmManager {
+     void setTime(long millis);
+     void setTimeZone(String zone);
+     void remove(in PendingIntent operation);
++    // jbr [AC214]: start this job service once after each boot (persisted jobs)
++    void jbrKeepBootJob(in ComponentName service, boolean keep);
+ }
+ 
+ 
+diff --git a/core/java/android/app/INotificationManager.aidl b/core/java/android/app/INotificationManager.aidl
+index b276bb66..53369a8b 100644
+--- a/core/java/android/app/INotificationManager.aidl
++++ b/core/java/android/app/INotificationManager.aidl
+@@ -38,5 +38,7 @@ interface INotificationManager
+ 
+     // jbr [AC192]: notification channels; op is NotificationManager.JBR_CHANNEL_*
+     Bundle jbrChannels(String pkg, int userId, int op, in Bundle arg);
++    // jbr [AC214]: Do not disturb access and automatic rules; op is NotificationManager.JBR_ZEN_*
++    Bundle jbrZen(String pkg, int op, String id, in Bundle arg);
+ }
+ 
+diff --git a/core/java/android/app/NotificationManager.java b/core/java/android/app/NotificationManager.java
+index d01ee214..2deb048b 100644
+--- a/core/java/android/app/NotificationManager.java
++++ b/core/java/android/app/NotificationManager.java
+@@ -562,13 +562,12 @@ public class NotificationManager
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public String addAutomaticZenRule(android.app.AutomaticZenRule p0) {
++    public String addAutomaticZenRule(android.app.AutomaticZenRule p0) {   // jbr [AC214]
+         if (p0 == null) return null;
+-        String id = java.util.UUID.randomUUID().toString();
+-        synchronized (sJbrChannelLock) {
+-            sJbrZenRules.put(id, p0);
+-        }
+-        return id;
++        final android.os.Bundle arg = new android.os.Bundle();
++        arg.putParcelable("rule", p0);
++        final android.os.Bundle result = jbrZen(JBR_ZEN_ADD, null, arg);
++        return result == null ? null : result.getString("id");
+     }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+@@ -714,12 +713,28 @@ public class NotificationManager
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.app.AutomaticZenRule getAutomaticZenRule(String p0) { if (p0 == null) return null; synchronized (sJbrChannelLock) { return sJbrZenRules.get(p0); } }
++    public android.app.AutomaticZenRule getAutomaticZenRule(String p0) {   // jbr [AC214]
++        final android.os.Bundle result = p0 == null ? null : jbrZen(JBR_ZEN_GET, p0, null);
++        if (result == null) return null;
++        result.setClassLoader(AutomaticZenRule.class.getClassLoader());
++        return (AutomaticZenRule) result.getParcelable("rule");
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public java.util.Map<java.lang.String,android.app.AutomaticZenRule> getAutomaticZenRules() { synchronized (sJbrChannelLock) { return new HashMap<String, AutomaticZenRule>(sJbrZenRules); } }
++    public java.util.Map<java.lang.String,android.app.AutomaticZenRule> getAutomaticZenRules() {   // jbr [AC214]
++        final HashMap<String, AutomaticZenRule> rules = new HashMap<String, AutomaticZenRule>();
++        final android.os.Bundle result = jbrZen(JBR_ZEN_LIST, null, null);
++        if (result == null) return rules;
++        result.setClassLoader(AutomaticZenRule.class.getClassLoader());
++        for (String id : result.keySet()) {
++            final android.os.Bundle one = result.getBundle(id);
++            one.setClassLoader(AutomaticZenRule.class.getClassLoader());
++            rules.put(id, (AutomaticZenRule) one.getParcelable("rule"));
++        }
++        return rules;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -747,8 +762,17 @@ public class NotificationManager
+     /** @hide jbr [compat API 26] */ public static final int IMPORTANCE_MAX = 5;
+ 
+     private static final Object sJbrChannelLock = new Object();
+-    private static final LinkedHashMap<String, AutomaticZenRule> sJbrZenRules =
+-            new LinkedHashMap<String, AutomaticZenRule>();
++    /** @hide jbr [AC214]: ops of INotificationManager.jbrZen */
++    public static final int JBR_ZEN_ACCESS = 0, JBR_ZEN_ADD = 1, JBR_ZEN_GET = 2, JBR_ZEN_LIST = 3,
++            JBR_ZEN_UPDATE = 4, JBR_ZEN_REMOVE = 5, JBR_ZEN_STATE = 6, JBR_ZEN_FILTER = 7;
++
++    private android.os.Bundle jbrZen(int op, String id, android.os.Bundle arg) {
++        try {
++            return getService().jbrZen(mContext.getPackageName(), op, id, arg);
++        } catch (RemoteException e) {
++            return null;
++        }
++    }
+     private static Policy sJbrPolicy = new Policy(0, 0, 0, 0);
+     private static String sJbrNotificationDelegate;
+ 
+@@ -828,7 +852,9 @@ public class NotificationManager
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean isNotificationPolicyAccessGranted() { return false; }
++    public boolean isNotificationPolicyAccessGranted() {   // jbr [AC214]: Settings, Do not disturb
++        return jbrZen(JBR_ZEN_ACCESS, null, null) != null;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -838,23 +864,27 @@ public class NotificationManager
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean removeAutomaticZenRule(String p0) { if (p0 == null) return false; synchronized (sJbrChannelLock) { return sJbrZenRules.remove(p0) != null; } }
++    public boolean removeAutomaticZenRule(String p0) {   // jbr [AC214]
++        return p0 != null && jbrZen(JBR_ZEN_REMOVE, p0, null) != null;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setAutomaticZenRuleState(String p0, android.service.notification.Condition p1) {  }
++    public void setAutomaticZenRuleState(String p0, android.service.notification.Condition p1) {   // jbr [AC214]
++        if (p0 == null || p1 == null) return;
++        final android.os.Bundle arg = new android.os.Bundle();
++        arg.putBoolean("on", p1.state == android.service.notification.Condition.STATE_TRUE);
++        jbrZen(JBR_ZEN_STATE, p0, arg);
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void setInterruptionFilter(int filter) {   // jbr [C91]: needs WRITE_SECURE_SETTINGS, otherwise ignored
+-        if (filter < 1 || filter > 4) return;
+-        try {
+-            android.provider.Settings.Global.putInt(mContext.getContentResolver(), "zen_mode", filter - 1);
+-        } catch (RuntimeException e) {
+-            Log.w(TAG, "setInterruptionFilter ignored: " + e);
+-        }
++    public void setInterruptionFilter(int filter) {   // jbr [C91, AC214]: needs Do not disturb access, else ignored
++        final android.os.Bundle arg = new android.os.Bundle();
++        arg.putInt("filter", filter);
++        jbrZen(JBR_ZEN_FILTER, null, arg);
+     }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+@@ -875,13 +905,11 @@ public class NotificationManager
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean updateAutomaticZenRule(String p0, android.app.AutomaticZenRule p1) {
++    public boolean updateAutomaticZenRule(String p0, android.app.AutomaticZenRule p1) {   // jbr [AC214]
+         if (p0 == null || p1 == null) return false;
+-        synchronized (sJbrChannelLock) {
+-            if (!sJbrZenRules.containsKey(p0)) return false;
+-            sJbrZenRules.put(p0, p1);
+-            return true;
+-        }
++        final android.os.Bundle arg = new android.os.Bundle();
++        arg.putParcelable("rule", p1);
++        return jbrZen(JBR_ZEN_UPDATE, p0, arg) != null;
+     }
+     // jbr-stubgen end
+ }
+diff --git a/core/java/android/app/job/JbrJobScheduler.java b/core/java/android/app/job/JbrJobScheduler.java
+index fece52ca..ef014aaf 100644
+--- a/core/java/android/app/job/JbrJobScheduler.java
++++ b/core/java/android/app/job/JbrJobScheduler.java
+@@ -9,7 +9,10 @@
+ package android.app.job;
+ 
+ import android.app.AlarmManager;
++import android.app.IAlarmManager;
+ import android.app.PendingIntent;
++import android.app.usage.UsageStatsManager;
++import android.content.ComponentName;
+ import android.content.Context;
+ import android.content.Intent;
+ import android.content.IntentFilter;
+@@ -20,34 +23,68 @@ import android.net.Uri;
+ import android.os.BatteryManager;
+ import android.os.Handler;
+ import android.os.Looper;
++import android.os.Parcel;
+ import android.os.PowerManager;
++import android.os.Process;
++import android.os.RemoteException;
++import android.os.ServiceManager;
+ import android.os.SystemClock;
++import android.util.Log;
+ 
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.FileOutputStream;
++import java.io.IOException;
+ import java.util.ArrayList;
+ import java.util.HashMap;
++import java.util.LinkedHashMap;
+ import java.util.List;
+ 
+ /**
+  * JobScheduler for a platform that has none (jbr [compat API 21], hand-written).
+- * shortcut: jobs are timed with AlarmManager and run by starting the JobService in the app's own process; constraints
+- * (network, charging, idle, battery, storage) are checked when the alarm fires and retried every few minutes, content
+- * triggers are observers in this process, and the pending-job table is process-local (a job whose process died still
+- * fires, with empty parameters).  Upgrade path: a system-side scheduler in system_server.
++ * jbr [AC214]: the job table lives in a file in the app's data directory, so it survives the process (and, for persisted
++ * jobs, a reboot: AlarmManagerService starts the job service once after boot and the alarms are set again).
++ * shortcut: jobs are timed with AlarmManager and run by starting the JobService in the app's own process; constraints are
++ * checked when the alarm fires and retried every few minutes; content triggers are observers in this process, so changes
++ * made while the app is dead are missed.  Upgrade path: a system-side scheduler in system_server.
+  * @hide
+  */
+ public final class JbrJobScheduler extends JobScheduler {
+     static final String EXTRA_JOB_ID = "jbr_job_id";
+     static final String ACTION_JOB = "jbr.intent.action.RUN_JOB";
+-    // jbr [compat API 26]: work items by job id, waiting and handed out. shortcut: lost if the process dies
+-    private static final HashMap<Integer, ArrayList<JobWorkItem>> sWork = new HashMap<Integer, ArrayList<JobWorkItem>>();
+-    private static final HashMap<Integer, ArrayList<JobWorkItem>> sExecuting = new HashMap<Integer, ArrayList<JobWorkItem>>();
+-    private static int sNextWorkId = 1;
+-    private static final HashMap<Integer, JobInfo> sPending = new HashMap<Integer, JobInfo>();
+-    private static final HashMap<Integer, Integer> sFailures = new HashMap<Integer, Integer>();
+-    private static final HashMap<Integer, Long> sDeadlines = new HashMap<Integer, Long>();
+-    private static final HashMap<Integer, Trigger> sTriggers = new HashMap<Integer, Trigger>();
++    /** Set by the activity manager on a job start of a background restricted app that is not in the foreground. */
++    static final String EXTRA_RESTRICTED = "jbr_restricted";
++    private static final String TAG = "JbrJobScheduler";
++    private static final String FILE = "jbr-jobs";
++    private static final int FILE_VERSION = 1;
+     private static final long CONSTRAINT_RETRY_MILLIS = 5 * 60 * 1000;
+     static final long MAX_RUN_MILLIS = 10 * 60 * 1000;   // jbr [compat API 21]: Android's limit for one run
++    private static final int MAX_JOBS = 100;   // Android 10 MAX_JOBS_PER_APP
++    private static final long MIN_BACKOFF_MILLIS = 10 * 1000;
++    private static final long EARLY_SLACK_MILLIS = 5 * 1000;
++    private static final long BATCH_MILLIS = 10 * 60 * 1000;
++
++    private static final class Entry {
++        JobInfo job;
++        long due;           // wall clock; Long.MAX_VALUE: waits for a content change
++        long deadline;      // wall clock, 0 for none
++        long periodStart;
++        int failures;
++        int serial;         // changes when the job is scheduled anew: an older run may no longer touch it
++        ArrayList<JobWorkItem> work = new ArrayList<JobWorkItem>();        // jbr [compat API 26]
++        ArrayList<JobWorkItem> executing = new ArrayList<JobWorkItem>();
++    }
++
++    private static final Object LOCK = new Object();
++    // all guarded by LOCK
++    private static LinkedHashMap<Integer, Entry> sJobs = new LinkedHashMap<Integer, Entry>();
++    private static int sNextSerial = 1;
++    private static int sNextWorkId = 1;
++    private static long sLastRun;
++    private static boolean sSynced;
++    private static boolean sUnsaved;   // the last write failed: memory is newer than the file
++    private static final HashMap<Integer, Trigger> sTriggers = new HashMap<Integer, Trigger>();
++    private static final HashMap<Integer, Runnable> sStoppers = new HashMap<Integer, Runnable>();
+ 
+     private final Context mContext;
+ 
+@@ -58,144 +95,216 @@ public final class JbrJobScheduler extends JobScheduler {
+ 
+     @Override
+     public int schedule(JobInfo job) {
+-        synchronized (sPending) {
+-            sWork.remove(job.getId());   // a plain schedule() replaces the job and its queued work
+-            sExecuting.remove(job.getId());
++        Runnable stopper;
++        synchronized (LOCK) {
++            load();
++            if (!sJobs.containsKey(job.getId()) && sJobs.size() >= MAX_JOBS) return RESULT_FAILURE;
++            stopper = sStoppers.remove(job.getId());
++            submit(job, null);
+         }
+-        return submit(job);
++        if (stopper != null) post(stopper);   // Android stops a running job that is replaced
++        return RESULT_SUCCESS;
+     }
+ 
+-    private int submit(JobInfo job) {
+-        synchronized (sPending) {
+-            sPending.put(job.getId(), job);
+-            sFailures.remove(job.getId());
+-            dropTrigger(job.getId());
+-            if (job.getMaxExecutionDelayMillis() > 0) {
+-                sDeadlines.put(job.getId(), SystemClock.elapsedRealtime() + job.getMaxExecutionDelayMillis());
++    @Override
++    public int enqueue(JobInfo job, JobWorkItem work) {
++        if (work == null) throw new NullPointerException("work is null");
++        synchronized (LOCK) {
++            load();
++            Entry e = sJobs.get(job.getId());
++            if (e == null && sJobs.size() >= MAX_JOBS) return RESULT_FAILURE;
++            work.setWorkId(sNextWorkId++);
++            if (e != null && (sStoppers.containsKey(job.getId()) || !(e.work.isEmpty() && e.executing.isEmpty()))) {
++                // more work for the same job: a running one takes it through dequeueWork()
++                e.job = job;
++                e.work.add(work);
++                e.due = System.currentTimeMillis() + Math.max(0L, job.getMinLatencyMillis());
++                save();
++                arm(e);
+             } else {
+-                sDeadlines.remove(job.getId());
++                submit(job, work);
+             }
+         }
+-        if (job.getTriggerContentUris() != null) {
+-            watch(job);   // runs when the content changes, not now
+-        } else {
+-            arm(job, firstDelay(job));
+-        }
+         return RESULT_SUCCESS;
+     }
+ 
+-    @Override
+-    public int enqueue(JobInfo job, JobWorkItem work) {
+-        if (work == null) throw new NullPointerException("work is null");
+-        synchronized (sPending) {
+-            ArrayList<JobWorkItem> queue = sWork.get(job.getId());
+-            if (queue == null) {
+-                queue = new ArrayList<JobWorkItem>();
+-                sWork.put(job.getId(), queue);
+-            }
+-            work.setWorkId(sNextWorkId++);
+-            queue.add(work);
++    /** Caller holds LOCK and has loaded. */
++    private void submit(JobInfo job, JobWorkItem work) {
++        final long now = System.currentTimeMillis();
++        final Entry old = sJobs.get(job.getId());
++        final Entry e = new Entry();
++        e.job = job;
++        e.serial = sNextSerial++;
++        e.periodStart = now;
++        if (work != null) e.work.add(work);
++        dropTrigger(job.getId());
++        if (job.getTriggerContentUris() != null) {
++            e.due = Long.MAX_VALUE;   // runs when the content changes, not now
++        } else if (job.isPeriodic()) {
++            e.due = now + job.getIntervalMillis() - flex(job.getIntervalMillis(), job.getFlexMillis());
++        } else {
++            e.due = now + Math.max(0L, job.getMinLatencyMillis());
++            if (job.getMaxExecutionDelayMillis() > 0) e.deadline = now + job.getMaxExecutionDelayMillis();
++        }
++        sJobs.put(job.getId(), e);
++        save();
++        if (job.getTriggerContentUris() != null) {
++            alarm().cancel(pendingIntent(e));
++            watch(job);
++        } else {
++            arm(e);
+         }
+-        return submit(job);
++        if (job.isPersisted() || (old != null && old.job.isPersisted())) keepBoot(job.getService());
+     }
+ 
+     @Override
+     public void cancel(int jobId) {
+-        JobInfo job;
+-        synchronized (sPending) {
+-            job = sPending.remove(jobId);
+-            sFailures.remove(jobId);
+-            sDeadlines.remove(jobId);
+-            sWork.remove(jobId);
+-            sExecuting.remove(jobId);
+-            dropTrigger(jobId);
++        Runnable stopper;
++        synchronized (LOCK) {
++            load();
++            Entry e = sJobs.remove(jobId);
++            stopper = sStoppers.remove(jobId);
++            if (e != null) {
++                save();
++                forget(e);
++            }
+         }
+-        if (job != null) alarm().cancel(pendingIntent(job));
++        if (stopper != null) post(stopper);
+     }
+ 
+     @Override
+     public void cancelAll() {
+-        List<JobInfo> all;
+-        synchronized (sPending) {
+-            all = new ArrayList<JobInfo>(sPending.values());
+-            sPending.clear();
+-            sFailures.clear();
+-            sDeadlines.clear();
+-            sWork.clear();
+-            sExecuting.clear();
+-            for (JobInfo job : all) dropTrigger(job.getId());
++        final ArrayList<Runnable> stoppers;
++        synchronized (LOCK) {
++            load();
++            final ArrayList<Entry> all = new ArrayList<Entry>(sJobs.values());
++            sJobs.clear();
++            stoppers = new ArrayList<Runnable>(sStoppers.values());
++            sStoppers.clear();
++            save();
++            for (Entry e : all) forget(e);
+         }
+-        for (JobInfo job : all) alarm().cancel(pendingIntent(job));
++        for (Runnable stopper : stoppers) post(stopper);
+     }
+ 
+     @Override
+     public List<JobInfo> getAllPendingJobs() {
+-        synchronized (sPending) {
+-            return new ArrayList<JobInfo>(sPending.values());
++        synchronized (LOCK) {
++            load();
++            ArrayList<JobInfo> jobs = new ArrayList<JobInfo>(sJobs.size());
++            for (Entry e : sJobs.values()) jobs.add(e.job);
++            return jobs;
+         }
+     }
+ 
+     @Override
+     public JobInfo getPendingJob(int jobId) {
+-        synchronized (sPending) {
+-            return sPending.get(jobId);
++        synchronized (LOCK) {
++            load();
++            Entry e = sJobs.get(jobId);
++            return e == null ? null : e.job;
+         }
+     }
+ 
+-    // ---- used by JobService
++    // ---- used by JobService and JobServiceEngine
+ 
+     static boolean hasWork(int jobId) {
+-        synchronized (sPending) {
+-            return sWork.containsKey(jobId) || sExecuting.containsKey(jobId);
++        synchronized (LOCK) {
++            Entry e = sJobs.get(jobId);
++            return e != null && !(e.work.isEmpty() && e.executing.isEmpty());
+         }
+     }
+ 
+     /** Next work item; when nothing is queued or handed out, runs {@code finisher} (Android ends the job then). */
+-    static JobWorkItem dequeue(int jobId, Runnable finisher) {
+-        synchronized (sPending) {
+-            ArrayList<JobWorkItem> queue = sWork.get(jobId);
+-            ArrayList<JobWorkItem> out = sExecuting.get(jobId);
+-            if (queue != null && !queue.isEmpty()) {
+-                if (out == null) {
+-                    out = new ArrayList<JobWorkItem>();
+-                    sExecuting.put(jobId, out);
+-                }
+-                JobWorkItem work = queue.remove(0);
++    static JobWorkItem dequeue(Context context, int jobId, Runnable finisher) {
++        synchronized (LOCK) {
++            new JbrJobScheduler(context).load();
++            Entry e = sJobs.get(jobId);
++            if (e != null && !e.work.isEmpty()) {
++                JobWorkItem work = e.work.remove(0);
+                 work.bumpDeliveryCount();
+-                out.add(work);
++                e.executing.add(work);
++                new JbrJobScheduler(context).save();
+                 return work;
+             }
+             // under the lock, so a concurrent enqueue() submits a new run
+-            if ((out == null || out.isEmpty()) && finisher != null) finisher.run();
++            if ((e == null || e.executing.isEmpty()) && finisher != null) finisher.run();
+             return null;
+         }
+     }
+ 
+-    static void complete(int jobId, JobWorkItem work) {
+-        synchronized (sPending) {
+-            ArrayList<JobWorkItem> out = sExecuting.get(jobId);
+-            if (out != null) out.remove(work);
++    static void complete(Context context, int jobId, JobWorkItem work) {
++        synchronized (LOCK) {
++            new JbrJobScheduler(context).load();
++            Entry e = sJobs.get(jobId);
++            if (e == null) return;
++            for (int i = e.executing.size() - 1; i >= 0; i--) {
++                if (e.executing.get(i).getWorkId() == work.getWorkId()) e.executing.remove(i);
++            }
++            new JbrJobScheduler(context).save();
+         }
+     }
+ 
+-    static JobParameters paramsFor(Context context, int jobId) {
+-        JobInfo job;
+-        boolean expired;
+-        synchronized (sPending) {
+-            // jbr [compat API 26]: a new run; redeliver what a destroyed service never completed
+-            ArrayList<JobWorkItem> stale = sExecuting.remove(jobId);
+-            if (stale != null) {
+-                ArrayList<JobWorkItem> queue = sWork.get(jobId);
+-                if (queue != null) stale.addAll(queue);
+-                if (!stale.isEmpty()) sWork.put(jobId, stale);
++    /** The job's service is running it already: look again later, unless the run finishes first. */
++    static void stillRunning(Context context, int jobId) {
++        synchronized (LOCK) {
++            JbrJobScheduler s = new JbrJobScheduler(context);
++            s.load();
++            Entry e = sJobs.get(jobId);
++            if (e != null && e.due <= System.currentTimeMillis()) {
++                e.due = System.currentTimeMillis() + 60 * 1000;
++                s.save();
++                s.arm(e);
+             }
+-            job = sPending.get(jobId);
+-            Long deadline = sDeadlines.get(jobId);
+-            expired = deadline != null && SystemClock.elapsedRealtime() >= deadline;
+         }
+-        JobParameters params = new JobParameters(jobId, job != null ? job.getExtras() : null, job != null ? job.getTransientExtras() : null, expired);
+-        if (job != null) params.setClip(job.getClipData(), job.getClipGrantFlags());
+-        if (job != null && job.getNetworkType() != JobInfo.NETWORK_TYPE_NONE) {   // jbr [compat API 28]
++    }
++
++    /** The parameters of a run starting now, or null: no such job, not due, or put back for a later try. */
++    static JobParameters start(Context context, int jobId, boolean restricted) {
++        final JbrJobScheduler s = new JbrJobScheduler(context);
++        final JobInfo job;
++        final int serial;
++        final boolean expired;
++        synchronized (LOCK) {
++            s.load();
++            final Entry e = sJobs.get(jobId);
++            if (e == null) return null;
++            job = e.job;
++            serial = e.serial;
++            final long now = System.currentTimeMillis();
++            if (e.due > now + EARLY_SLACK_MILLIS) {
++                if (e.due != Long.MAX_VALUE) s.arm(e);
++                return null;
++            }
++            expired = e.deadline != 0 && now >= e.deadline;
++            long wait = restricted ? 12 * CONSTRAINT_RETRY_MILLIS : s.bucketDelay(now);   // restricted: hourly
++            if (wait == 0 && !expired && !constraintsMet(context, job)) {
++                wait = CONSTRAINT_RETRY_MILLIS;
++                if (e.deadline != 0) wait = Math.min(wait, e.deadline - now);
++            }
++            if (wait > 0) {
++                e.due = now + wait;
++                s.save();
++                s.arm(e);
++                return null;
++            }
++            // counted now and the alarm set beyond the time limit: a run that dies with its process comes back, later each time
++            e.failures++;
++            e.due = now + MAX_RUN_MILLIS + Math.max(60 * 1000, backoff(job.getInitialBackoffMillis(),
++                    job.getBackoffPolicy(), e.failures));
++            if (!e.executing.isEmpty()) {   // redeliver what a destroyed service never completed, first
++                e.executing.addAll(e.work);
++                e.work = e.executing;
++                e.executing = new ArrayList<JobWorkItem>();
++            }
++            if (now - sLastRun >= BATCH_MILLIS) sLastRun = now;
++            s.save();
++            s.arm(e);
++        }
++        final JobParameters params = new JobParameters(jobId, job.getExtras(), job.getTransientExtras(), expired);
++        params.setRun(context, serial);
++        params.setClip(job.getClipData(), job.getClipGrantFlags());
++        if (job.getNetworkType() != JobInfo.NETWORK_TYPE_NONE) {   // jbr [compat API 28]
+             try {
+                 params.setNetwork(((ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE))
+                         .getActiveNetwork());
+@@ -203,7 +312,7 @@ public final class JbrJobScheduler extends JobScheduler {
+                 // no ACCESS_NETWORK_STATE
+             }
+         }
+-        synchronized (sPending) {
++        synchronized (LOCK) {
+             Trigger trigger = sTriggers.get(jobId);
+             if (trigger != null && !trigger.mChanged.isEmpty()) {
+                 Uri[] uris = trigger.mChanged.toArray(new Uri[trigger.mChanged.size()]);
+@@ -216,60 +325,111 @@ public final class JbrJobScheduler extends JobScheduler {
+         return params;
+     }
+ 
+-    static void jobFinished(Context context, int jobId, boolean wantsReschedule) {
+-        JobInfo job;
+-        long delay = -1;
+-        synchronized (sPending) {
+-            job = sPending.get(jobId);
+-            if (job == null) return;
+-            ArrayList<JobWorkItem> out = sExecuting.remove(jobId);
+-            if (!wantsReschedule) {
+-                sWork.remove(jobId);
+-            } else if (out != null) {   // redeliver what was not completed, first
+-                ArrayList<JobWorkItem> queue = sWork.get(jobId);
+-                if (queue != null) out.addAll(queue);
+-                sWork.put(jobId, out);
+-            }
++    /** Still the scheduled job this run belongs to (not cancelled, not replaced). */
++    static boolean isPending(JobParameters params) {
++        synchronized (LOCK) {
++            Entry e = sJobs.get(params.getJobId());
++            return e != null && e.serial == params.getSerial();
++        }
++    }
++
++    static void running(int jobId, Runnable stopper) {
++        synchronized (LOCK) {
++            sStoppers.put(jobId, stopper);
++        }
++    }
++
++    static void stopped(int jobId) {
++        synchronized (LOCK) {
++            sStoppers.remove(jobId);
++        }
++    }
++
++    /** serial 0: whatever is there now. */
++    static void jobFinished(Context context, int jobId, int serial, boolean wantsReschedule) {
++        final JbrJobScheduler s = new JbrJobScheduler(context);
++        synchronized (LOCK) {
++            s.load();
++            final Entry e = sJobs.get(jobId);
++            if (e == null || (serial != 0 && e.serial != serial)) return;   // cancelled or scheduled anew meanwhile
++            final long now = System.currentTimeMillis();
++            final JobInfo job = e.job;
+             if (wantsReschedule) {
+-                Integer n = sFailures.get(jobId);
+-                int fails = (n == null ? 0 : n) + 1;
+-                sFailures.put(jobId, fails);
+-                long base = job.getInitialBackoffMillis();
+-                delay = job.getBackoffPolicy() == JobInfo.BACKOFF_POLICY_LINEAR ? base * fails : base << Math.min(fails - 1, 20);
+-                if (delay > JobInfo.MAX_BACKOFF_DELAY_MILLIS) delay = JobInfo.MAX_BACKOFF_DELAY_MILLIS;
+-            } else if (job.isPeriodic()) {
+-                sFailures.remove(jobId);
+-                delay = job.getIntervalMillis();
++                e.executing.addAll(e.work);   // redeliver what was not completed, first
++                e.work = e.executing;
++                e.due = now + backoff(job.getInitialBackoffMillis(), job.getBackoffPolicy(), e.failures);
+             } else {
+-                sPending.remove(jobId);
+-                sFailures.remove(jobId);
+-                sDeadlines.remove(jobId);
+-                new JbrJobScheduler(context).dropTrigger(jobId);
++                e.work.clear();
++                if (job.isPeriodic()) {
++                    final long[] next = nextPeriod(e.periodStart, job.getIntervalMillis(), job.getFlexMillis(), now);
++                    e.periodStart = next[0];
++                    e.due = next[1];
++                    e.failures = 0;
++                } else {
++                    sJobs.remove(jobId);
++                    s.save();
++                    s.forget(e);
++                    return;
++                }
+             }
++            e.executing = new ArrayList<JobWorkItem>();
++            s.save();
++            s.arm(e);
+         }
+-        if (delay >= 0) new JbrJobScheduler(context).arm(job, delay);
+     }
+ 
+-    /** True to run now; otherwise the job has been put back for a later try. */
+-    static boolean readyOrRetry(Context context, int jobId) {
+-        JobInfo job;
+-        Long deadline;
+-        synchronized (sPending) {
+-            job = sPending.get(jobId);
+-            deadline = sDeadlines.get(jobId);
+-        }
+-        if (job == null || (deadline != null && SystemClock.elapsedRealtime() >= deadline)
+-                || constraintsMet(context, job)) {
+-            return true;
++    // ---- pure rules (tests/selftest)
++
++    /** Delay after the n-th failed run (n from 1), as Android 10. */
++    public static long backoff(long initialMillis, int policy, int failures) {
++        final long base = Math.max(initialMillis, MIN_BACKOFF_MILLIS);
++        final int n = Math.max(failures, 1);
++        final long delay = policy == JobInfo.BACKOFF_POLICY_LINEAR ? base * n : base << Math.min(n - 1, 20);
++        return delay <= 0 || delay > JobInfo.MAX_BACKOFF_DELAY_MILLIS ? JobInfo.MAX_BACKOFF_DELAY_MILLIS : delay;
++    }
++
++    private static long flex(long interval, long flex) {
++        return Math.min(interval, Math.max(flex, Math.max(JobInfo.MIN_FLEX_MILLIS, interval / 20)));
++    }
++
++    /** {start of the next period, when the job becomes due in it}. */
++    public static long[] nextPeriod(long start, long interval, long flexMillis, long now) {
++        long next = start + interval;
++        if (next + interval <= now || next > now + interval) next = now;   // long asleep, or the clock was set
++        return new long[] { next, next + interval - flex(interval, flexMillis) };
++    }
++
++    /** jbr [AC214]: how long the app's standby bucket holds jobs back; 0 = run now. */
++    private long bucketDelay(long now) {
++        try {
++            final UsageStatsManager stats = (UsageStatsManager) mContext.getSystemService("usagestats");
++            final long window = stats == null ? 0 : bucketWindow(stats.getAppStandbyBucket());
++            final long left = sLastRun + window - now;
++            if (window > 0 && left > 0 && left <= window && now - sLastRun >= BATCH_MILLIS && !plugged(mContext)) {
++                return left;
++            }
++        } catch (RuntimeException e) {
++            Log.w(TAG, "cannot read the standby bucket", e);
+         }
+-        long delay = CONSTRAINT_RETRY_MILLIS;
+-        if (deadline != null) delay = Math.min(delay, deadline - SystemClock.elapsedRealtime());
+-        new JbrJobScheduler(context).arm(job, Math.max(0L, delay));
+-        return false;
++        return 0;
++    }
++
++    /** Jobs of an app in this bucket run in one batch per window (Android 9's documented deferrals). */
++    public static long bucketWindow(int bucket) {
++        if (bucket >= UsageStatsManager.STANDBY_BUCKET_RARE) return 24 * 60 * 60 * 1000L;
++        if (bucket >= UsageStatsManager.STANDBY_BUCKET_FREQUENT) return 8 * 60 * 60 * 1000L;
++        if (bucket >= UsageStatsManager.STANDBY_BUCKET_WORKING_SET) return 2 * 60 * 60 * 1000L;
++        return 0;
+     }
+ 
+     // ---- internals
+ 
++    private static boolean plugged(Context context) {
++        Intent battery = context.getApplicationContext()
++                .registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
++        return battery != null && battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
++    }
++
+     private static boolean constraintsMet(Context context, JobInfo job) {
+         int type = job.getNetworkType();
+         if (type != JobInfo.NETWORK_TYPE_NONE) {
+@@ -311,17 +471,19 @@ public final class JbrJobScheduler extends JobScheduler {
+ 
+     private void watch(final JobInfo job) {
+         Trigger trigger = new Trigger(job);
+-        synchronized (sPending) {
+-            sTriggers.put(job.getId(), trigger);
+-        }
++        sTriggers.put(job.getId(), trigger);
+         for (JobInfo.TriggerContentUri uri : job.getTriggerContentUris()) {
+-            mContext.getContentResolver().registerContentObserver(uri.getUri(),
+-                    (uri.getFlags() & JobInfo.TriggerContentUri.FLAG_NOTIFY_FOR_DESCENDANTS) != 0,
+-                    trigger.observer(uri.getUri()));
++            try {
++                mContext.getContentResolver().registerContentObserver(uri.getUri(),
++                        (uri.getFlags() & JobInfo.TriggerContentUri.FLAG_NOTIFY_FOR_DESCENDANTS) != 0,
++                        trigger.observer(uri.getUri()));
++            } catch (SecurityException e) {
++                Log.w(TAG, "cannot watch " + uri.getUri(), e);
++            }
+         }
+     }
+ 
+-    /** Caller holds sPending. */
++    /** Caller holds LOCK. */
+     private void dropTrigger(int jobId) {
+         Trigger trigger = sTriggers.remove(jobId);
+         if (trigger == null) return;
+@@ -343,10 +505,15 @@ public final class JbrJobScheduler extends JobScheduler {
+             ContentObserver observer = new ContentObserver(new Handler(Looper.getMainLooper())) {
+                 @Override
+                 public void onChange(boolean selfChange, Uri changed) {
+-                    synchronized (sPending) {
++                    synchronized (LOCK) {
+                         mChanged.add(changed != null ? changed : uri);
++                        load();
++                        final Entry e = sJobs.get(mJob.getId());
++                        if (e == null) return;
++                        e.due = System.currentTimeMillis() + Math.max(1000L, mJob.getTriggerContentUpdateDelay());
++                        save();
++                        arm(e);
+                     }
+-                    arm(mJob, Math.max(1000L, mJob.getTriggerContentUpdateDelay()));
+                 }
+             };
+             mObservers.add(observer);
+@@ -354,20 +521,194 @@ public final class JbrJobScheduler extends JobScheduler {
+         }
+     }
+ 
+-    private static long firstDelay(JobInfo job) {
+-        return job.isPeriodic() ? job.getIntervalMillis() : Math.max(0L, job.getMinLatencyMillis());
++    /** Alarm and observers of a removed entry. Caller holds LOCK. */
++    private void forget(Entry e) {
++        alarm().cancel(pendingIntent(e));
++        dropTrigger(e.job.getId());
++        if (e.job.isPersisted()) keepBoot(e.job.getService());
++    }
++
++    /** Tells the system whether to start this service once after the next boot. */
++    private void keepBoot(ComponentName service) {
++        boolean keep = false;
++        for (Entry e : sJobs.values()) {
++            if (e.job.isPersisted() && service.equals(e.job.getService())) keep = true;
++        }
++        try {
++            IAlarmManager.Stub.asInterface(ServiceManager.getService(Context.ALARM_SERVICE))
++                    .jbrKeepBootJob(service, keep);
++        } catch (RemoteException e) {
++            Log.w(TAG, "cannot keep the job for the next boot", e);
++        } catch (SecurityException e) {
++            Log.w(TAG, "persisted job without RECEIVE_BOOT_COMPLETED", e);
++        }
++    }
++
++    private static void post(Runnable r) {
++        new Handler(Looper.getMainLooper()).post(r);
++    }
++
++    private File file() {
++        final String dir = mContext.getApplicationInfo() == null ? null : mContext.getApplicationInfo().dataDir;
++        return dir == null ? null : new File(dir, FILE);
++    }
++
++    private static String bootId() {
++        try {
++            final FileInputStream in = new FileInputStream("/proc/sys/kernel/random/boot_id");
++            try {
++                final byte[] b = new byte[64];
++                final int n = in.read(b);
++                return n > 0 ? new String(b, 0, n).trim() : "";
++            } finally {
++                in.close();
++            }
++        } catch (IOException e) {
++            return "";
++        }
++    }
++
++    /**
++     * Caller holds LOCK. Reads the table again (another process of the app may have changed it), keeping the job objects
++     * of this process where unchanged, as transient extras and clips are not written. On the first use every alarm is set
++     * again: force-stop, an update or a reboot removed them.
++     */
++    private void load() {
++        final File file = file();
++        if (file != null && !sUnsaved && file.exists()) {
++            final Parcel p = Parcel.obtain();
++            try {
++                final byte[] data = new byte[(int) file.length()];
++                final FileInputStream in = new FileInputStream(file);
++                try {
++                    int off = 0;
++                    for (int n; off < data.length && (n = in.read(data, off, data.length - off)) > 0; ) off += n;
++                } finally {
++                    in.close();
++                }
++                p.unmarshall(data, 0, data.length);
++                p.setDataPosition(0);
++                if (p.readInt() == FILE_VERSION) {
++                    final boolean sameBoot = p.readString().equals(bootId());
++                    sNextSerial = Math.max(sNextSerial, p.readInt());
++                    sNextWorkId = Math.max(sNextWorkId, p.readInt());
++                    sLastRun = p.readLong();
++                    final LinkedHashMap<Integer, Entry> jobs = new LinkedHashMap<Integer, Entry>();
++                    for (int i = p.readInt(); i > 0; i--) {
++                        final Entry e = new Entry();
++                        e.job = JobInfo.CREATOR.createFromParcel(p);
++                        e.due = p.readLong();
++                        e.deadline = p.readLong();
++                        e.periodStart = p.readLong();
++                        e.failures = p.readInt();
++                        e.serial = p.readInt();
++                        p.readTypedList(e.work, JobWorkItem.CREATOR);
++                        p.readTypedList(e.executing, JobWorkItem.CREATOR);
++                        if (!sameBoot && !e.job.isPersisted()) continue;   // gone with the reboot, as Android
++                        final Entry mine = sJobs.get(e.job.getId());
++                        if (mine != null && mine.serial == e.serial) {
++                            e.job = mine.job;
++                            keepObjects(e.work, mine);
++                            keepObjects(e.executing, mine);
++                        }
++                        jobs.put(e.job.getId(), e);
++                    }
++                    sJobs = jobs;
++                }
++            } catch (IOException e) {
++                Log.w(TAG, "cannot read the jobs", e);
++            } catch (RuntimeException e) {
++                Log.w(TAG, "damaged job file", e);
++            } finally {
++                p.recycle();
++            }
++        }
++        if (!sSynced) {
++            sSynced = true;
++            for (Entry e : sJobs.values()) {
++                if (e.job.getTriggerContentUris() != null) watch(e.job);
++                if (e.due != Long.MAX_VALUE) arm(e);
++            }
++        }
++    }
++
++    /** Work intents keep their class loader: the objects of this process replace the copies read back. */
++    private static void keepObjects(ArrayList<JobWorkItem> read, Entry mine) {
++        for (int i = 0; i < read.size(); i++) {
++            for (JobWorkItem w : mine.work) {
++                if (w.getWorkId() == read.get(i).getWorkId()) read.set(i, w);
++            }
++            for (JobWorkItem w : mine.executing) {
++                if (w.getWorkId() == read.get(i).getWorkId()) read.set(i, w);
++            }
++        }
++    }
++
++    /** Caller holds LOCK. */
++    private void save() {
++        final File file = file();
++        if (file == null) return;
++        byte[] data;
++        boolean complete = true;
++        try {
++            data = marshall(true);
++        } catch (RuntimeException e) {   // a work intent with a binder or a file descriptor: keep the jobs at least
++            data = marshall(false);
++            complete = false;
++        }
++        final File tmp = new File(file.getPath() + "." + Process.myPid());
++        try {
++            final FileOutputStream out = new FileOutputStream(tmp);
++            try {
++                out.write(data);
++            } finally {
++                out.close();
++            }
++            sUnsaved = !tmp.renameTo(file) || !complete;   // then memory stays the truth
++        } catch (IOException e) {
++            Log.w(TAG, "cannot write the jobs", e);
++            sUnsaved = true;
++            tmp.delete();
++        }
++    }
++
++    private static byte[] marshall(boolean withWork) {
++        final Parcel p = Parcel.obtain();
++        try {
++            p.writeInt(FILE_VERSION);
++            p.writeString(bootId());
++            p.writeInt(sNextSerial);
++            p.writeInt(sNextWorkId);
++            p.writeLong(sLastRun);
++            p.writeInt(sJobs.size());
++            final ArrayList<JobWorkItem> none = new ArrayList<JobWorkItem>();
++            for (Entry e : sJobs.values()) {
++                e.job.writeToParcel(p, 0);
++                p.writeLong(e.due);
++                p.writeLong(e.deadline);
++                p.writeLong(e.periodStart);
++                p.writeInt(e.failures);
++                p.writeInt(e.serial);
++                p.writeTypedList(withWork ? e.work : none);
++                p.writeTypedList(withWork ? e.executing : none);
++            }
++            return p.marshall();
++        } finally {
++            p.recycle();
++        }
+     }
+ 
+     private AlarmManager alarm() {
+         return (AlarmManager) mContext.getSystemService(Context.ALARM_SERVICE);
+     }
+ 
+-    private PendingIntent pendingIntent(JobInfo job) {
+-        Intent i = new Intent(ACTION_JOB).setComponent(job.getService()).putExtra(EXTRA_JOB_ID, job.getId());
+-        return PendingIntent.getService(mContext, job.getId(), i, PendingIntent.FLAG_UPDATE_CURRENT);
++    private PendingIntent pendingIntent(Entry e) {
++        final int id = e.job.getId();
++        Intent i = new Intent(ACTION_JOB).setComponent(e.job.getService()).putExtra(EXTRA_JOB_ID, id);
++        return PendingIntent.getService(mContext, id, i, PendingIntent.FLAG_UPDATE_CURRENT);
+     }
+ 
+-    private void arm(JobInfo job, long delayMillis) {
+-        alarm().set(AlarmManager.RTC, System.currentTimeMillis() + delayMillis, pendingIntent(job));
++    private void arm(Entry e) {
++        alarm().set(AlarmManager.RTC, Math.max(e.due, System.currentTimeMillis()), pendingIntent(e));
+     }
+ }
+diff --git a/core/java/android/app/job/JobInfo.java b/core/java/android/app/job/JobInfo.java
+index 7b745293..92beb6dc 100644
+--- a/core/java/android/app/job/JobInfo.java
++++ b/core/java/android/app/job/JobInfo.java
+@@ -116,6 +116,13 @@ public class JobInfo implements Parcelable {
+         out.writeInt(isPersisted ? 1 : 0);
+         out.writeLong(initialBackoffMillis);
+         out.writeInt(backoffPolicy);
++        // jbr [AC214]: the rest of the job, for JbrJobScheduler's file (transient extras and clip are not kept)
++        out.writeInt((requireCharging ? 1 : 0) | (requireDeviceIdle ? 2 : 0) | (requireBatteryNotLow ? 4 : 0)
++                | (requireStorageNotLow ? 8 : 0) | (importantWhileForeground ? 16 : 0) | (prefetch ? 32 : 0));
++        out.writeParcelable(extras, 0);
++        out.writeTypedArray(mJbrTriggerUris, 0);
++        out.writeLong(mJbrTriggerUpdateDelay);
++        out.writeLong(mJbrTriggerMaxDelay);
+     }
+ 
+     public static final Parcelable.Creator<JobInfo> CREATOR = new Parcelable.Creator<JobInfo>() {
+@@ -131,7 +138,21 @@ public class JobInfo implements Parcelable {
+             b.mIsPersisted = in.readInt() == 1;
+             b.mInitialBackoffMillis = in.readLong();
+             b.mBackoffPolicy = in.readInt();
+-            return b.build();
++            final int bits = in.readInt();
++            b.mRequiresCharging = (bits & 1) != 0;
++            b.mRequiresDeviceIdle = (bits & 2) != 0;
++            b.mRequiresBatteryNotLow = (bits & 4) != 0;
++            b.mRequiresStorageNotLow = (bits & 8) != 0;
++            b.mImportantWhileForeground = (bits & 16) != 0;
++            b.mIsPrefetch = (bits & 32) != 0;
++            final PersistableBundle extras = (PersistableBundle) in.readParcelable(null);
++            if (extras != null) b.mExtras = extras;
++            final TriggerContentUri[] uris = in.createTypedArray(TriggerContentUri.CREATOR);
++            final JobInfo job = b.build();
++            job.mJbrTriggerUris = uris;
++            job.mJbrTriggerUpdateDelay = in.readLong();
++            job.mJbrTriggerMaxDelay = in.readLong();
++            return job;
+         }
+ 
+         @Override
+diff --git a/core/java/android/app/job/JobParameters.java b/core/java/android/app/job/JobParameters.java
+index 35d5f728..efe17342 100644
+--- a/core/java/android/app/job/JobParameters.java
++++ b/core/java/android/app/job/JobParameters.java
+@@ -52,19 +52,29 @@ public class JobParameters implements Parcelable {
+     private android.net.Network mNetwork;
+     void setNetwork(android.net.Network network) { mNetwork = network; }
+     public android.net.Network getNetwork() { return mNetwork; }
+-    public int getStopReason() { return REASON_CANCELED; }
++    // jbr [AC214]: the run of the scheduler
++    private int mStopReason = REASON_CANCELED;
++    private int mSerial;
++    private boolean mOver;
++    private android.content.Context mContext;
++    void setRun(android.content.Context context, int serial) { mContext = context; mSerial = serial; }
++    int getSerial() { return mSerial; }
++    void setStopReason(int reason) { mStopReason = reason; }
++    boolean isOver() { return mOver; }
++    void setOver() { mOver = true; }
++    public int getStopReason() { return mStopReason; }
+     private Runnable mFinisher;   // jbr [compat API 26]: ends the job once its work queue is drained
+     void setFinisher(Runnable finisher) { mFinisher = finisher; }
+     public JobWorkItem dequeueWork() {
+         final Runnable finisher = mFinisher;
+-        return JbrJobScheduler.dequeue(jobId, finisher == null ? null : new Runnable() {
++        return JbrJobScheduler.dequeue(mContext, jobId, finisher == null ? null : new Runnable() {
+             public void run() {
+                 mFinisher = null;
+                 finisher.run();
+             }
+         });
+     }
+-    public void completeWork(JobWorkItem work) { JbrJobScheduler.complete(jobId, work); }
++    public void completeWork(JobWorkItem work) { JbrJobScheduler.complete(mContext, jobId, work); }
+     public boolean isExpeditedJob() { return false; }
+     private android.content.ClipData clipData;
+     private int clipGrantFlags;
+diff --git a/core/java/android/app/job/JobService.java b/core/java/android/app/job/JobService.java
+index 2a19b805..49fea58c 100644
+--- a/core/java/android/app/job/JobService.java
++++ b/core/java/android/app/job/JobService.java
+@@ -37,11 +37,15 @@ public abstract class JobService extends Service {
+     public abstract boolean onStopJob(JobParameters params);
+ 
+     public final void jobFinished(JobParameters params, boolean wantsReschedule) {
+-        JbrJobScheduler.jobFinished(this, params.getJobId(), wantsReschedule);
++        // jbr [AC214]: once per run; the old run of a replaced or cancelled job must not end the run that is there now
++        if (params.isOver()) return;
++        params.setOver();
++        JbrJobScheduler.jobFinished(this, params.getJobId(), params.getSerial(), wantsReschedule);
+         finish(params.getJobId());
+     }
+ 
+     private void finish(int jobId) {
++        JbrJobScheduler.stopped(jobId);
+         boolean empty;
+         synchronized (mRunning) {
+             mRunning.remove(jobId);
+@@ -60,21 +64,29 @@ public abstract class JobService extends Service {
+     @Override
+     public int onStartCommand(Intent intent, int flags, int startId) {
+         if (intent == null || !intent.hasExtra(JbrJobScheduler.EXTRA_JOB_ID)) {
++            // jbr [AC214]: started once after boot (JbrBootJobs): reading the table sets the alarms again
++            if (intent != null && JbrJobScheduler.ACTION_JOB.equals(intent.getAction())) {
++                JbrJobScheduler.start(this, -1, false);
++            }
+             stopSelf(startId);
+             return START_NOT_STICKY;
+         }
+         final int jobId = intent.getIntExtra(JbrJobScheduler.EXTRA_JOB_ID, -1);
+-        if (!JbrJobScheduler.readyOrRetry(this, jobId)) {
+-            finish(jobId);
+-            return START_NOT_STICKY;
+-        }
+         // jbr [compat API 26]: a running job takes newly queued work through dequeueWork(), not a second start
+         final boolean running;
+         synchronized (mRunning) {
+             running = mRunning.contains(jobId);
+         }
+-        if (running && JbrJobScheduler.hasWork(jobId)) return START_NOT_STICKY;
+-        final JobParameters params = JbrJobScheduler.paramsFor(this, jobId);
++        if (running) {
++            if (!JbrJobScheduler.hasWork(jobId)) JbrJobScheduler.stillRunning(this, jobId);
++            return START_NOT_STICKY;
++        }
++        final JobParameters params = JbrJobScheduler.start(this, jobId,
++                intent.getBooleanExtra(JbrJobScheduler.EXTRA_RESTRICTED, false));
++        if (params == null) {
++            finish(jobId);
++            return START_NOT_STICKY;
++        }
+         params.setFinisher(new Runnable() {
+             public void run() {
+                 jobFinished(params, false);
+@@ -91,8 +103,7 @@ public abstract class JobService extends Service {
+             stillRunning = false;
+         }
+         if (!stillRunning) {
+-            JbrJobScheduler.jobFinished(this, jobId, false);
+-            finish(jobId);
++            jobFinished(params, false);
+         } else {
+             limit(jobId, params);
+         }
+@@ -101,6 +112,7 @@ public abstract class JobService extends Service {
+ 
+     /** jbr [compat API 21]: a job that never calls jobFinished() is stopped after 10 minutes, as on Android. */
+     private void limit(final int jobId, final JobParameters params) {
++        final Runnable started;
+         synchronized (mRunning) {
+             if (!mRunning.contains(jobId)) return;   // already finished inside onStartJob()
+             if (mJbrMain == null) mJbrMain = new Handler(Looper.getMainLooper());
+@@ -109,19 +121,22 @@ public abstract class JobService extends Service {
+                     synchronized (mRunning) {
+                         if (mLimits.get(jobId) != this) return;
+                     }
++                    params.setStopReason(JbrJobScheduler.isPending(params)
++                            ? JobParameters.REASON_TIMEOUT : JobParameters.REASON_CANCELED);
+                     boolean again = false;
+                     try {
+                         again = onStopJob(params);
+                     } catch (RuntimeException e) {
+                         Log.e(TAG, "onStopJob failed for job " + jobId, e);
+                     }
+-                    JbrJobScheduler.jobFinished(JobService.this, jobId, again);
+-                    finish(jobId);
++                    jobFinished(params, again);
+                 }
+             };
+             final Runnable old = mLimits.put(jobId, stop);
+             if (old != null) mJbrMain.removeCallbacks(old);
+             mJbrMain.postDelayed(stop, JbrJobScheduler.MAX_RUN_MILLIS);
++            started = stop;
+         }
++        JbrJobScheduler.running(jobId, started);
+     }
+ }
+diff --git a/core/java/android/app/job/JobServiceEngine.java b/core/java/android/app/job/JobServiceEngine.java
+index 0abb94c9..03efce3d 100644
+--- a/core/java/android/app/job/JobServiceEngine.java
++++ b/core/java/android/app/job/JobServiceEngine.java
+@@ -38,7 +38,10 @@ public abstract class JobServiceEngine {
+ 
+     public void jobFinished(JobParameters params, boolean wantsReschedule) {
+         if (params == null) return;
+-        JbrJobScheduler.jobFinished(mService, params.getJobId(), wantsReschedule);
++        // jbr [AC214]: once per run; the old run of a replaced or cancelled job must not end the run that is there now
++        if (params.isOver()) return;
++        params.setOver();
++        JbrJobScheduler.jobFinished(mService, params.getJobId(), params.getSerial(), wantsReschedule);
+         done(params.getJobId());
+     }
+ 
+@@ -54,21 +57,25 @@ public abstract class JobServiceEngine {
+         }
+         JobServiceEngine engine = ref == null ? null : ref.get();
+         if (engine == null) return false;
+-        engine.run(intent.getIntExtra(JbrJobScheduler.EXTRA_JOB_ID, -1));
++        engine.run(intent.getIntExtra(JbrJobScheduler.EXTRA_JOB_ID, -1),
++                intent.getBooleanExtra(JbrJobScheduler.EXTRA_RESTRICTED, false));
+         return true;
+     }
+ 
+-    private void run(int jobId) {
++    private void run(int jobId, boolean restricted) {
+         final boolean running;
+         synchronized (mRunning) {
+             running = mRunning.contains(jobId);
+         }
+-        if (running && JbrJobScheduler.hasWork(jobId)) return;
+-        if (!JbrJobScheduler.readyOrRetry(mService, jobId)) {
++        if (running) {
++            if (!JbrJobScheduler.hasWork(jobId)) JbrJobScheduler.stillRunning(mService, jobId);
++            return;
++        }
++        final JobParameters params = JbrJobScheduler.start(mService, jobId, restricted);
++        if (params == null) {
+             done(jobId);
+             return;
+         }
+-        final JobParameters params = JbrJobScheduler.paramsFor(mService, jobId);
+         params.setFinisher(new Runnable() {
+             public void run() {
+                 jobFinished(params, false);
+@@ -93,6 +100,7 @@ public abstract class JobServiceEngine {
+ 
+     /** jbr [compat API 26]: a job that never calls jobFinished() is stopped after 10 minutes, as on Android. */
+     private void limit(final int jobId, final JobParameters params) {
++        final Runnable started;
+         synchronized (mRunning) {
+             if (!mRunning.contains(jobId)) return;   // already finished inside onStartJob()
+             if (mJbrMain == null) mJbrMain = new Handler(Looper.getMainLooper());
+@@ -101,6 +109,8 @@ public abstract class JobServiceEngine {
+                     synchronized (mRunning) {
+                         if (mLimits.get(jobId) != this) return;
+                     }
++                    params.setStopReason(JbrJobScheduler.isPending(params)
++                            ? JobParameters.REASON_TIMEOUT : JobParameters.REASON_CANCELED);
+                     boolean again = false;
+                     try {
+                         again = onStopJob(params);
+@@ -113,10 +123,13 @@ public abstract class JobServiceEngine {
+             final Runnable old = mLimits.put(jobId, stop);
+             if (old != null) mJbrMain.removeCallbacks(old);
+             mJbrMain.postDelayed(stop, JbrJobScheduler.MAX_RUN_MILLIS);
++            started = stop;
+         }
++        JbrJobScheduler.running(jobId, started);
+     }
+ 
+     private void done(int jobId) {
++        JbrJobScheduler.stopped(jobId);
+         boolean empty;
+         synchronized (mRunning) {
+             mRunning.remove(jobId);
+diff --git a/core/java/android/app/usage/UsageStatsManager.java b/core/java/android/app/usage/UsageStatsManager.java
+index c9dd24c5..df44cdee 100644
+--- a/core/java/android/app/usage/UsageStatsManager.java
++++ b/core/java/android/app/usage/UsageStatsManager.java
+@@ -33,7 +33,21 @@ public final class UsageStatsManager {
+ 
+     private static final long DAY = 24 * 60 * 60 * 1000;
+ 
+-    public int getAppStandbyBucket() { return STANDBY_BUCKET_ACTIVE; }
++    public int getAppStandbyBucket() {   // jbr [AC214]: ACTIVE unless app standby is switched on
++        try {
++            return service().jbrGetAppBucket();
++        } catch (RemoteException e) {
++            return STANDBY_BUCKET_ACTIVE;
++        }
++    }
++
++    /** jbr [AC214]: Android 10's elapsed time thresholds, by the time since the app was last used. @hide */
++    public static int jbrBucket(long idleMillis) {
++        if (idleMillis < DAY / 2) return STANDBY_BUCKET_ACTIVE;
++        if (idleMillis < DAY) return STANDBY_BUCKET_WORKING_SET;
++        if (idleMillis < 2 * DAY) return STANDBY_BUCKET_FREQUENT;
++        return STANDBY_BUCKET_RARE;
++    }
+     public boolean isAppInactive(String p0) {
+         try {
+             return service().jbrIsAppInactive(p0);
+diff --git a/core/java/com/android/internal/app/IUsageStats.aidl b/core/java/com/android/internal/app/IUsageStats.aidl
+index 514b934f..1e5ef443 100755
+--- a/core/java/com/android/internal/app/IUsageStats.aidl
++++ b/core/java/com/android/internal/app/IUsageStats.aidl
+@@ -30,4 +30,6 @@ interface IUsageStats {
+     Bundle jbrQueryEvents(long begin, long end);
+     /** jbr: held back by device idle or app standby (own package, or with usage access). */
+     boolean jbrIsAppInactive(String packageName);
++    /** jbr [AC214]: the caller's own app standby bucket. */
++    int jbrGetAppBucket();
+ }
+diff --git a/services/java/com/android/server/AlarmManagerService.java b/services/java/com/android/server/AlarmManagerService.java
+index cf2ecb27..ede86ba8 100644
+--- a/services/java/com/android/server/AlarmManagerService.java
++++ b/services/java/com/android/server/AlarmManagerService.java
+@@ -97,6 +97,8 @@ class AlarmManagerService extends IAlarmManager.Stub {
+     // jbr [r12]: device idle (JbrDoze). null = not idle; else the app ids whose alarms wait in mDozeHeld
+     private Set<Integer> mDozeAppIds;
+     private final ArrayList<Alarm> mDozeHeld = new ArrayList<Alarm>();
++    private static final long JBR_IDLE_ALARM_SPACING = 9 * 60 * 1000;   // jbr [AC214]
++    private final HashMap<Integer, Long> mJbrLastIdleAlarm = new HashMap<Integer, Long>();
+     
+     private int mDescriptor;
+     private int mBroadcastRefCount = 0;
+@@ -107,6 +109,7 @@ class AlarmManagerService extends IAlarmManager.Stub {
+     private ClockReceiver mClockReceiver;
+     private UninstallReceiver mUninstallReceiver;
+     private final ResultReceiver mResultReceiver = new ResultReceiver();
++    private final JbrBootJobs mBootJobs;   // jbr [AC214]
+     private final PendingIntent mTimeTickSender;
+     private final PendingIntent mDateChangeSender;
+ 
+@@ -195,6 +198,7 @@ class AlarmManagerService extends IAlarmManager.Stub {
+         mClockReceiver.scheduleTimeTickEvent();
+         mClockReceiver.scheduleDateChangedEvent();
+         mUninstallReceiver = new UninstallReceiver();
++        mBootJobs = new JbrBootJobs(context);   // jbr [AC214]
+         
+         if (mDescriptor != -1) {
+             mWaitThread.start();
+@@ -223,11 +227,14 @@ class AlarmManagerService extends IAlarmManager.Stub {
+         }
+         final boolean exact = (type & (AlarmManager.JBR_EXACT | AlarmManager.JBR_ALLOW_WHILE_IDLE)) != 0;   // jbr
+         final boolean allowWhileIdle = (type & AlarmManager.JBR_ALLOW_WHILE_IDLE) != 0;   // jbr [r12]
+-        type &= ~(AlarmManager.JBR_EXACT | AlarmManager.JBR_ALLOW_WHILE_IDLE);
++        final boolean alarmClock = (type & AlarmManager.JBR_ALARM_CLOCK) != 0;   // jbr [AC214]
++        type &= ~(AlarmManager.JBR_EXACT | AlarmManager.JBR_ALLOW_WHILE_IDLE | AlarmManager.JBR_ALARM_CLOCK);
+         if (!exact) triggerAtTime = jbrBatch(type, triggerAtTime, operation);   // jbr: outside mLock
++        if (!exact) triggerAtTime = jbrBucketAlign(triggerAtTime, operation);   // jbr [AC214]
+         synchronized (mLock) {
+             Alarm alarm = new Alarm();
+             alarm.allowWhileIdle = allowWhileIdle;
++            alarm.alarmClock = alarmClock;
+             alarm.type = type;
+             alarm.when = triggerAtTime;
+             alarm.repeatInterval = interval;
+@@ -371,6 +378,10 @@ class AlarmManagerService extends IAlarmManager.Stub {
+         }
+     }
+     
++    public void jbrKeepBootJob(ComponentName service, boolean keep) {   // jbr [AC214]: checks the caller
++        mBootJobs.keep(service, keep);
++    }
++
+     public void remove(PendingIntent operation) {
+         if (operation == null) {
+             return;
+@@ -471,6 +482,19 @@ class AlarmManagerService extends IAlarmManager.Stub {
+         return false;
+     }
+     
++    /** jbr [AC214]: app standby buckets, opt-in: ordinary alarms of a rarely used app fire on 6, 30 or 120 min marks. */
++    private long jbrBucketAlign(long when, PendingIntent operation) {
++        final long q = JbrDoze.alarmQuantum(operation.getCreatorUid());
++        if (q == 0 || when > Long.MAX_VALUE - q) return when;
++        try {   // as batching: before API 19 set() was exact, and apps rely on it
++            if (mContext.getPackageManager().getApplicationInfo(operation.getCreatorPackage(), 0)
++                    .targetSdkVersion < 19) return when;
++        } catch (android.content.pm.PackageManager.NameNotFoundException e) {
++            return when;
++        }
++        return (when + q - 1) / q * q;
++    }
++
+     private boolean isDozeHeld(Alarm alarm) {
+         return mDozeAppIds != null && !alarm.allowWhileIdle
+                 && mDozeAppIds.contains(UserHandle.getAppId(alarm.operation.getCreatorUid()));
+@@ -749,6 +773,7 @@ class AlarmManagerService extends IAlarmManager.Stub {
+     {
+         Iterator<Alarm> it = alarmList.iterator();
+         ArrayList<Alarm> repeats = new ArrayList<Alarm>();
++        ArrayList<Alarm> limited = new ArrayList<Alarm>();   // jbr [AC214]
+         
+         while (it.hasNext())
+         {
+@@ -774,6 +799,21 @@ class AlarmManagerService extends IAlarmManager.Stub {
+             // Recurring alarms may have passed several alarm intervals while the
+             // phone was asleep or off, so pass a trigger count when sending them.
+             if (localLOGV) Slog.v(TAG, "Alarm triggering: " + alarm);
++            // jbr [AC214]: while idle, a held app's *AndAllowWhileIdle alarms fire at most every 9 minutes (Android)
++            if (alarm.allowWhileIdle && !alarm.alarmClock && alarm.repeatInterval == 0 && mDozeAppIds != null) {
++                final int appId = UserHandle.getAppId(alarm.operation.getCreatorUid());
++                if (mDozeAppIds.contains(appId)) {
++                    final long elapsed = SystemClock.elapsedRealtime();
++                    final Long last = mJbrLastIdleAlarm.get(appId);
++                    if (last != null && elapsed - last < JBR_IDLE_ALARM_SPACING) {
++                        alarm.when = now + last + JBR_IDLE_ALARM_SPACING - elapsed;
++                        limited.add(alarm);
++                        it.remove();
++                        continue;
++                    }
++                    mJbrLastIdleAlarm.put(appId, elapsed);
++                }
++            }
+             alarm.count = 1;
+             if (alarm.repeatInterval > 0) {
+                 // this adjustment will be zero if we're late by
+@@ -791,6 +831,10 @@ class AlarmManagerService extends IAlarmManager.Stub {
+             }
+         }
+ 
++        for (Alarm alarm : limited) {   // jbr [AC214]
++            addAlarmLocked(alarm);
++        }
++
+         // reset any repeating alarms.
+         it = repeats.iterator();
+         while (it.hasNext()) {
+@@ -828,6 +872,7 @@ class AlarmManagerService extends IAlarmManager.Stub {
+         public long repeatInterval;
+         public PendingIntent operation;
+         boolean allowWhileIdle;   // jbr [r12]
++        boolean alarmClock;       // jbr [AC214]
+         
+         public Alarm() {
+             when = 0;
+diff --git a/services/java/com/android/server/JbrBootJobs.java b/services/java/com/android/server/JbrBootJobs.java
+new file mode 100644
+index 00000000..64666497
+--- /dev/null
++++ b/services/java/com/android/server/JbrBootJobs.java
+@@ -0,0 +1,142 @@
++package com.android.server;
++
++import android.app.AppGlobals;
++import android.content.BroadcastReceiver;
++import android.content.ComponentName;
++import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
++import android.content.pm.ApplicationInfo;
++import android.content.pm.IPackageManager;
++import android.content.pm.PackageManager;
++import android.os.Binder;
++import android.os.Handler;
++import android.os.UserHandle;
++import android.util.AtomicFile;
++import android.util.Slog;
++
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.util.ArrayList;
++import java.util.LinkedHashSet;
++
++/**
++ * jbr [AC214]: which job services hold persisted jobs (JobInfo.setPersisted). Alarms do not survive a reboot, so each is
++ * started once a minute or more after boot; JbrJobScheduler in the app then reads its file and sets the alarms again.
++ * Nothing else runs here: the jobs, their times and constraints stay in the app.
++ */
++final class JbrBootJobs extends BroadcastReceiver {
++    private static final String TAG = "JbrBootJobs";
++    private static final String ACTION_JOB = "jbr.intent.action.RUN_JOB";
++    private static final int MAX_PER_PACKAGE = 10;
++    private static final int MAX_ENTRIES = 100;
++    private static final long FIRST_DELAY = 60 * 1000;
++    private static final long STEP = 5 * 1000;
++
++    private final Context mContext;
++    private final AtomicFile mFile = new AtomicFile(new File("/data/system/jbr-boot-jobs"));
++    private final LinkedHashSet<String> mEntries = new LinkedHashSet<String>();   // "user package/class", guarded by itself
++
++    JbrBootJobs(Context context) {
++        mContext = context;
++        try {
++            for (String line : new String(mFile.readFully(), "UTF-8").split("\n")) {
++                if (line.length() > 0) mEntries.add(line);
++            }
++        } catch (IOException e) {
++            // none yet
++        }
++        context.registerReceiver(this, new IntentFilter(Intent.ACTION_BOOT_COMPLETED));
++    }
++
++    /** Binder call of the app itself: only its own services, and only with RECEIVE_BOOT_COMPLETED. */
++    void keep(ComponentName service, boolean keep) {
++        final int uid = Binder.getCallingUid();
++        if (service == null) return;
++        final String name = service.flattenToString();
++        if (name.length() > 512 || name.indexOf('\n') >= 0) return;
++        final String[] own = mContext.getPackageManager().getPackagesForUid(uid);
++        boolean mine = false;
++        if (own != null) {
++            for (String p : own) mine |= p.equals(service.getPackageName());
++        }
++        if (!mine) throw new SecurityException("uid " + uid + " does not own " + name);
++        if (keep) {
++            mContext.enforceCallingOrSelfPermission(android.Manifest.permission.RECEIVE_BOOT_COMPLETED, TAG);
++        }
++        final String entry = UserHandle.getUserId(uid) + " " + name;
++        synchronized (mEntries) {
++            if (keep) {
++                final String prefix = UserHandle.getUserId(uid) + " " + service.getPackageName() + "/";
++                int count = 0;
++                for (String e : mEntries) {
++                    if (e.startsWith(prefix)) count++;
++                }
++                if (count >= MAX_PER_PACKAGE || mEntries.size() >= MAX_ENTRIES || !mEntries.add(entry)) return;
++            } else if (!mEntries.remove(entry)) {
++                return;
++            }
++            save();
++        }
++    }
++
++    private void save() {
++        final StringBuilder text = new StringBuilder();
++        for (String e : mEntries) text.append(e).append('\n');
++        FileOutputStream out = null;
++        try {
++            out = mFile.startWrite();
++            out.write(text.toString().getBytes("UTF-8"));
++            mFile.finishWrite(out);
++        } catch (IOException e) {
++            Slog.w(TAG, "cannot write", e);
++            if (out != null) mFile.failWrite(out);
++        }
++    }
++
++    @Override
++    public void onReceive(Context context, Intent intent) {
++        if (intent.getIntExtra(Intent.EXTRA_USER_HANDLE, 0) != 0) return;   // once per boot
++        final ArrayList<String> entries;
++        synchronized (mEntries) {
++            entries = new ArrayList<String>(mEntries);
++        }
++        final Handler handler = new Handler(context.getMainLooper());
++        long delay = FIRST_DELAY;
++        for (final String entry : entries) {
++            handler.postDelayed(new Runnable() {
++                @Override
++                public void run() {
++                    start(entry);
++                }
++            }, delay);
++            delay += STEP;
++        }
++    }
++
++    private void start(String entry) {
++        try {
++            final int space = entry.indexOf(' ');
++            final int user = Integer.parseInt(entry.substring(0, space));
++            final ComponentName service = ComponentName.unflattenFromString(entry.substring(space + 1));
++            final IPackageManager pm = AppGlobals.getPackageManager();
++            final ApplicationInfo app = service == null ? null
++                    : pm.getApplicationInfo(service.getPackageName(), 0, user);
++            // removed, or force-stopped by the user: its jobs are gone, as on Android
++            if (app == null || (app.flags & ApplicationInfo.FLAG_STOPPED) != 0
++                    || pm.checkPermission(android.Manifest.permission.RECEIVE_BOOT_COMPLETED,
++                            app.packageName) != PackageManager.PERMISSION_GRANTED) {
++                synchronized (mEntries) {
++                    if (mEntries.remove(entry)) save();
++                }
++                return;
++            }
++            if (JbrDoze.isRestricted(app.uid)) return;   // the user's choice in App info
++            mContext.startServiceAsUser(new Intent(ACTION_JOB).setComponent(service)
++                    .addFlags(Intent.FLAG_FROM_BACKGROUND), new UserHandle(user));
++        } catch (Exception e) {
++            Slog.w(TAG, "cannot start " + entry, e);
++        }
++    }
++}
+diff --git a/services/java/com/android/server/JbrDoze.java b/services/java/com/android/server/JbrDoze.java
+index 2dc5a7bc..64454a15 100644
+--- a/services/java/com/android/server/JbrDoze.java
++++ b/services/java/com/android/server/JbrDoze.java
+@@ -5,6 +5,7 @@ import android.app.ActivityManager.RunningAppProcessInfo;
+ import android.app.ActivityManagerNative;
+ import android.app.AlarmManager;
+ import android.app.PendingIntent;
++import android.app.usage.UsageStatsManager;
+ import android.content.BroadcastReceiver;
+ import android.content.ContentResolver;
+ import android.content.Context;
+@@ -18,6 +19,9 @@ import android.content.SyncManager;
+ import android.database.ContentObserver;
+ import android.os.BatteryManager;
+ import android.os.Handler;
++import android.os.HandlerThread;
++import android.os.INetworkManagementService;
++import android.os.RemoteException;
+ import android.os.PowerManager;
+ import android.os.ServiceManager;
+ import android.os.SystemClock;
+@@ -31,8 +35,12 @@ import com.android.internal.os.PkgUsageStats;
+ 
+ import com.android.server.power.PowerManagerService;
+ 
++import java.util.Arrays;
++import java.util.Collections;
++import java.util.HashMap;
+ import java.util.HashSet;
+ import java.util.List;
++import java.util.Map;
+ import java.util.Set;
+ 
+ /**
+@@ -46,7 +54,11 @@ import java.util.Set;
+  * App standby (off unless Settings.System "jbr_app_standby" is 1): on battery, apps that nobody opened for two days are held
+  * the same way also while the device is in use; opening one releases it, and all are released for ten minutes a day.
+  * shortcut: apps with only a home screen widget are not exempt; put them in "jbr_doze_whitelist".
+- * shortcut: no network blocking; add when idle drain measurements show it matters.
++ *
++ * jbr [AC214]: light idle from five minutes after screen off (no motion condition) until deep idle: automatic syncs of held
++ * apps wait, with one minute windows after 5, 10, then 15 minutes; alarms and wake locks run as usual. With Settings.Global
++ * "jbr_doze_network" also 1, held apps have no network in light and deep idle outside the windows (netd chain fw_jbr).
++ * The bucket of each app (with app standby on) and the user's "Restrict background activity" list live here too.
+  */
+ public final class JbrDoze extends BroadcastReceiver {
+     private static final String TAG = "JbrDoze";
+@@ -63,6 +75,12 @@ public final class JbrDoze extends BroadcastReceiver {
+     private static final String ACTION_STANDBY_WINDOW = "com.android.server.JBR_STANDBY_WINDOW";
+     private static final long STANDBY_AFTER = 2 * AlarmManager.INTERVAL_DAY;
+     private static final long STANDBY_WINDOW = 10 * 60 * 1000;
++    private static final String NETWORK = "jbr_doze_network";   // jbr [AC214] from here
++    private static final String RESTRICTED = "jbr_bg_restricted";
++    private static final String NETBLOCK_PROPERTY = "sys.jbr.netblock";
++    private static final String ACTION_BUCKETS = "com.android.server.JBR_BUCKETS";
++    private static final long LIGHT_AFTER = 5 * 60 * 1000;
++    private static final long LIGHT_MAX_INTERVAL = 15 * 60 * 1000;
+ 
+     private final Context mContext;
+     private final AlarmManagerService mAlarms;
+@@ -77,6 +95,13 @@ public final class JbrDoze extends BroadcastReceiver {
+     private volatile Set<Integer> mHeld;         // never changed in place: the alarm and power services keep it
+     private boolean mInWindow;  // maintenance window between two idle periods
+     private long mInterval;
++    // jbr [AC214]
++    private volatile Set<Integer> mLightHeld;    // apps held by light idle only (network, syncs)
++    private volatile Set<Integer> mRestricted = Collections.<Integer>emptySet();
++    private volatile Map<Integer, Integer> mBuckets = Collections.<Integer, Integer>emptyMap();   // app id, not active
++    private long mDeepAt;
++    private long mLightInterval;
++    private Handler mNetwork;
+ 
+     static void start(Context context, AlarmManagerService alarms, PowerManagerService power) {
+         final JbrDoze doze = new JbrDoze(context, alarms, power);
+@@ -86,6 +111,7 @@ public final class JbrDoze extends BroadcastReceiver {
+         filter.addAction(Intent.ACTION_POWER_CONNECTED);
+         filter.addAction(Intent.ACTION_POWER_DISCONNECTED);
+         filter.addAction(ACTION_STANDBY_WINDOW);
++        filter.addAction(ACTION_BUCKETS);
+         context.registerReceiver(doze, filter, android.Manifest.permission.DEVICE_POWER, null);   // system senders only
+         context.getContentResolver().registerContentObserver(Settings.Global.getUriFor(ENABLED), false,
+                 new ContentObserver(doze.mHandler) {
+@@ -96,6 +122,49 @@ public final class JbrDoze extends BroadcastReceiver {
+                 });
+         SystemProperties.set("sys.jbr.doze", "0");
+         sInstance = doze;
++        // jbr [AC214]: rules of a system server that died stay in netd
++        if ("1".equals(SystemProperties.get(NETBLOCK_PROPERTY))) doze.block(new int[0]);
++        // an app id freed by a removed package may be given to another one
++        final IntentFilter packages = new IntentFilter(Intent.ACTION_PACKAGE_ADDED);
++        packages.addAction(Intent.ACTION_PACKAGE_REMOVED);
++        packages.addDataScheme("package");
++        context.registerReceiver(new BroadcastReceiver() {
++            @Override
++            public void onReceive(Context c, Intent intent) {
++                try {
++                    doze.readRestricted();
++                } catch (RuntimeException e) {
++                    Slog.e(TAG, "cannot read the restricted apps", e);
++                }
++            }
++        }, packages);
++        final ContentObserver changed = new ContentObserver(doze.mHandler) {
++            @Override
++            public void onChange(boolean selfChange) {
++                try {
++                    doze.readRestricted();
++                    doze.reset();
++                } catch (RuntimeException e) {
++                    Slog.e(TAG, "cannot apply the setting", e);
++                }
++            }
++        };
++        context.getContentResolver().registerContentObserver(Settings.Global.getUriFor(NETWORK), false, changed);
++        context.getContentResolver().registerContentObserver(Settings.Global.getUriFor(RESTRICTED), false, changed);
++        doze.mHandler.post(new Runnable() {
++            @Override
++            public void run() {
++                try {
++                    doze.readRestricted();
++                    doze.refreshBuckets();
++                } catch (RuntimeException e) {
++                    Slog.e(TAG, "cannot read the limits", e);
++                }
++            }
++        });
++        doze.alarmManager().setInexactRepeating(AlarmManager.ELAPSED_REALTIME,
++                SystemClock.elapsedRealtime() + AlarmManager.INTERVAL_HOUR, AlarmManager.INTERVAL_HOUR,
++                PendingIntent.getBroadcast(context, 0, new Intent(ACTION_BUCKETS), 0));
+         JbrAppTimers.start(context);   // jbr [compat API 28]: app timers and focus mode
+         context.getContentResolver().registerContentObserver(Settings.System.getUriFor(STANDBY), false,
+                 new ContentObserver(doze.mHandler) {
+@@ -112,10 +181,12 @@ public final class JbrDoze extends BroadcastReceiver {
+     /** The activity manager, holding its lock: this app has a foreground service (music, navigation). */
+     public static void foregroundService(int uid) {
+         final JbrDoze doze = sInstance;
+-        if (doze == null || (!doze.mIdle && doze.mHeld == null)) return;
++        if (doze == null || (!doze.mIdle && doze.mHeld == null && doze.mLightHeld == null)) return;
+         final Set<Integer> held = doze.mHeld;
++        final Set<Integer> light = doze.mLightHeld;
+         final int appId = UserHandle.getAppId(uid);
+-        if (held != null && !held.contains(appId)) return;   // null: the list is being built
++        if ((held != null || light != null) && (held == null || !held.contains(appId))
++                && (light == null || !light.contains(appId))) return;   // both null: the list is being built
+         doze.mHandler.post(new Runnable() {
+             @Override
+             public void run() {
+@@ -128,7 +199,7 @@ public final class JbrDoze extends BroadcastReceiver {
+     public static void appUsed(final String packageName) {
+         JbrAppTimers.resumed(packageName);   // jbr [compat API 28]: only posts, the caller holds a lock
+         final JbrDoze doze = sInstance;
+-        if (doze == null || doze.mHeld == null) return;
++        if (doze == null || (doze.mHeld == null && doze.mBuckets.isEmpty())) return;
+         doze.mHandler.post(new Runnable() {
+             @Override
+             public void run() {
+@@ -177,17 +248,175 @@ public final class JbrDoze extends BroadcastReceiver {
+     }
+ 
+     private void release(int appId) {
+-        if (mHeld == null || !mHeld.contains(appId)) return;
+-        final Set<Integer> held = new HashSet<Integer>(mHeld);
+-        held.remove(appId);
+-        apply(held);
++        if (mBuckets.containsKey(appId)) {   // used now: active again
++            final Map<Integer, Integer> buckets = new HashMap<Integer, Integer>(mBuckets);
++            buckets.remove(appId);
++            mBuckets = buckets;
++        }
++        final boolean held = mHeld != null && mHeld.contains(appId);
++        final boolean light = mLightHeld != null && mLightHeld.contains(appId);
++        if (!held && !light) return;
++        if (light) mLightHeld = without(mLightHeld, appId);
++        apply(held ? without(mHeld, appId) : mHeld);
++    }
++
++    private static Set<Integer> without(Set<Integer> set, int appId) {
++        final Set<Integer> copy = new HashSet<Integer>(set);
++        copy.remove(appId);
++        return copy;
+     }
+ 
+     private void apply(Set<Integer> held) {
+         mHeld = held;
+         mAlarms.jbrSetDozeAppIds(held);
+         mPower.jbrSetDozeAppIds(held);
+-        SyncManager.jbrSetHeldAppIds(held);
++        Set<Integer> syncs = held;
++        if (mLightHeld != null) {
++            syncs = new HashSet<Integer>(mLightHeld);
++            if (held != null) syncs.addAll(held);
++        }
++        SyncManager.jbrSetHeldAppIds(syncs);
++        // network: only device idle, never app standby alone
++        final Set<Integer> cut = mIdle ? held : mLightHeld;
++        if (cut != null && !cut.isEmpty() && Settings.Global.getInt(mContext.getContentResolver(), NETWORK, 0) == 1) {
++            final Set<Integer> vpn = vpnAppIds();
++            final int[] uids = new int[cut.size()];
++            int n = 0;
++            for (int appId : cut) {   // shortcut: the owner's apps only; secondary users keep their network
++                if (appId >= android.os.Process.FIRST_APPLICATION_UID && !vpn.contains(appId)) uids[n++] = appId;
++            }
++            block(Arrays.copyOf(uids, n));
++        } else if ("1".equals(SystemProperties.get(NETBLOCK_PROPERTY))) {
++            block(new int[0]);
++        }
++    }
++
++    /** A held VPN app would take everybody's network with it. */
++    private Set<Integer> vpnAppIds() {
++        final Set<Integer> ids = new HashSet<Integer>();
++        for (ResolveInfo ri : mContext.getPackageManager().queryIntentServices(new Intent("android.net.VpnService"), 0)) {
++            ids.add(UserHandle.getAppId(ri.serviceInfo.applicationInfo.uid));
++        }
++        return ids;
++    }
++
++    /** netd runs iptables once per uid: not on the main thread. One thread, so the last call wins. */
++    private void block(final int[] uids) {
++        if (mNetwork == null) {
++            final HandlerThread thread = new HandlerThread(TAG);
++            thread.start();
++            mNetwork = new Handler(thread.getLooper());
++        }
++        if (uids.length > 0) SystemProperties.set(NETBLOCK_PROPERTY, "1");   // before: a crash halfway is cleaned up
++        mNetwork.post(new Runnable() {
++            @Override
++            public void run() {
++                try {
++                    ((NetworkManagementService) INetworkManagementService.Stub.asInterface(
++                            ServiceManager.getService(Context.NETWORKMANAGEMENT_SERVICE))).jbrBlockUids(uids);
++                    if (uids.length == 0) SystemProperties.set(NETBLOCK_PROPERTY, "0");
++                } catch (Exception e) {
++                    Slog.w(TAG, "cannot set the network rules", e);
++                }
++            }
++        });
++    }
++
++    // ---- jbr [AC214]: buckets and restricted apps, read by binder threads
++
++    /** The app standby bucket (UsageStatsManager values); always active while app standby is off. */
++    public static int bucketOf(int uid) {
++        final JbrDoze doze = sInstance;
++        final Integer bucket = doze == null ? null : doze.mBuckets.get(UserHandle.getAppId(uid));
++        return bucket == null ? UsageStatsManager.STANDBY_BUCKET_ACTIVE : bucket;
++    }
++
++    /** Android 9's alarm deferral of a bucket. */
++    static long alarmQuantum(int uid) {
++        final int bucket = bucketOf(uid);
++        if (bucket >= UsageStatsManager.STANDBY_BUCKET_RARE) return 2 * AlarmManager.INTERVAL_HOUR;
++        if (bucket >= UsageStatsManager.STANDBY_BUCKET_FREQUENT) return AlarmManager.INTERVAL_HALF_HOUR;
++        if (bucket >= UsageStatsManager.STANDBY_BUCKET_WORKING_SET) return 6 * 60 * 1000;
++        return 0;
++    }
++
++    /** "Restrict background activity" is on for this app. */
++    public static boolean isRestricted(int uid) {
++        final JbrDoze doze = sInstance;
++        return doze != null && doze.mRestricted.contains(UserHandle.getAppId(uid));
++    }
++
++    private void readRestricted() {
++        final String list = Settings.Global.getString(mContext.getContentResolver(), RESTRICTED);
++        final Set<Integer> ids = new HashSet<Integer>();
++        if (list != null) {
++            final Set<Integer> exempt = neverRestricted();
++            for (String name : list.split(",")) {
++                try {
++                    final ApplicationInfo app = mContext.getPackageManager().getApplicationInfo(name, 0);
++                    final int appId = UserHandle.getAppId(app.uid);
++                    if (appId >= android.os.Process.FIRST_APPLICATION_UID && !exempt.contains(appId)) ids.add(appId);
++                } catch (PackageManager.NameNotFoundException e) {
++                    // removed since
++                }
++            }
++        }
++        mRestricted = ids;
++    }
++
++    /** System apps and alarm clocks. */
++    private Set<Integer> neverRestricted() {
++        final Set<Integer> exempt = new HashSet<Integer>();
++        for (ApplicationInfo app : mContext.getPackageManager().getInstalledApplications(0)) {
++            if ((app.flags & ApplicationInfo.FLAG_SYSTEM) != 0) exempt.add(UserHandle.getAppId(app.uid));
++        }
++        for (ResolveInfo ri : mContext.getPackageManager()
++                .queryIntentActivities(new Intent("android.intent.action.SET_ALARM"), 0)) {
++            exempt.add(UserHandle.getAppId(ri.activityInfo.applicationInfo.uid));
++        }
++        return exempt;
++    }
++
++    /** Hourly and on changes. Only apps that may be held (restrictedAppIds) leave the active bucket. */
++    private void refreshBuckets() {
++        final Map<Integer, Integer> buckets = new HashMap<Integer, Integer>();
++        if (Settings.System.getInt(mContext.getContentResolver(), STANDBY, 0) == 1 && !plugged()) {
++            try {
++                final long now = System.currentTimeMillis();
++                final Map<String, Long> used = lastUsed();
++                final Map<Integer, Long> newest = new HashMap<Integer, Long>();
++                final Set<Integer> held = restrictedAppIds();
++                for (PackageInfo p : mContext.getPackageManager().getInstalledPackages(0)) {
++                    final int appId = UserHandle.getAppId(p.applicationInfo.uid);
++                    if (!held.contains(appId)) continue;
++                    final Long u = used.get(p.packageName);
++                    long last = Math.max(p.firstInstallTime, u == null ? 0 : u);
++                    final Long other = newest.get(appId);   // shared uid: the most recent one counts
++                    if (other != null) last = Math.max(last, other);
++                    newest.put(appId, last);
++                }
++                for (Map.Entry<Integer, Long> e : newest.entrySet()) {
++                    final int bucket = UsageStatsManager.jbrBucket(now - e.getValue());
++                    if (bucket != UsageStatsManager.STANDBY_BUCKET_ACTIVE) buckets.put(e.getKey(), bucket);
++                }
++            } catch (Exception e) {
++                Slog.w(TAG, "cannot rate the apps", e);
++                buckets.clear();
++            }
++        }
++        mBuckets = buckets;
++    }
++
++    private Map<String, Long> lastUsed() throws RemoteException {
++        final Map<String, Long> used = new HashMap<String, Long>();
++        for (PkgUsageStats s : IUsageStats.Stub.asInterface(ServiceManager.getService("usagestats"))
++                .getAllPkgUsageStats()) {
++            if (s.componentResumeTimes == null) continue;
++            long last = 0;
++            for (Long t : s.componentResumeTimes.values()) last = Math.max(last, t);
++            used.put(s.packageName, last);
++        }
++        return used;
+     }
+ 
+     private JbrDoze(Context context, AlarmManagerService alarms, PowerManagerService power) {
+@@ -201,7 +430,9 @@ public final class JbrDoze extends BroadcastReceiver {
+     @Override
+     public void onReceive(Context context, Intent intent) {
+         try {
+-            if (ACTION_STEP.equals(intent.getAction())) {
++            if (ACTION_BUCKETS.equals(intent.getAction())) {
++                refreshBuckets();
++            } else if (ACTION_STEP.equals(intent.getAction())) {
+                 step();
+             } else if (ACTION_STANDBY_WINDOW.equals(intent.getAction())) {
+                 if (!mIdle && mHeld != null) {   // the daily window for apps in standby
+@@ -215,9 +446,16 @@ public final class JbrDoze extends BroadcastReceiver {
+                 }
+             } else {
+                 reset();
++                // jbr [AC214]: a new or updated package may be on the lists
++                if (Intent.ACTION_POWER_CONNECTED.equals(intent.getAction())
++                        || Intent.ACTION_POWER_DISCONNECTED.equals(intent.getAction())) {
++                    readRestricted();
++                    refreshBuckets();
++                }
+             }
+         } catch (RuntimeException e) {
+             Slog.e(TAG, "leaving idle after an error", e);
++            mLightHeld = null;
+             setIdle(false);
+         }
+     }
+@@ -228,14 +466,35 @@ public final class JbrDoze extends BroadcastReceiver {
+         setIdle(false);
+         mInWindow = false;
+         mInterval = FIRST_INTERVAL;
+-        if (mayIdle()) schedule(IDLE_AFTER);
++        setLight(false);
++        mLightInterval = LIGHT_AFTER;
++        mDeepAt = SystemClock.elapsedRealtime() + IDLE_AFTER;
++        if (mayIdle()) schedule(LIGHT_AFTER);
+         final Set<Integer> standby = standbyAppIds();
+         if (standby != null || mHeld != null) apply(standby);
++        if (mBuckets.isEmpty() == (standby != null)) refreshBuckets();
++    }
++
++    /** jbr [AC214]: light idle: network and syncs of the apps that deep idle would hold. */
++    private void setLight(boolean light) {
++        if (light == (mLightHeld != null)) return;
++        mLightHeld = light ? restrictedAppIds() : null;
++        apply(mHeld);
+     }
+ 
+     private void step() {
+         if (!mayIdle()) {
+             reset();
++        } else if (!mIdle && !mInWindow && SystemClock.elapsedRealtime() < mDeepAt - WINDOW) {   // jbr [AC214]
++            final long left = mDeepAt - SystemClock.elapsedRealtime();
++            if (mLightHeld == null) {
++                setLight(true);
++                schedule(Math.min(mLightInterval, left));
++                mLightInterval = Math.min(mLightInterval * 2, LIGHT_MAX_INTERVAL);
++            } else {
++                setLight(false);
++                schedule(WINDOW);
++            }
+         } else if (mIdle) {          // open a maintenance window
+             mInWindow = true;   // before setIdle: a window releases apps in standby too
+             setIdle(false);
+@@ -270,6 +529,7 @@ public final class JbrDoze extends BroadcastReceiver {
+     private void setIdle(boolean idle) {
+         if (idle == mIdle) return;
+         mIdle = idle;   // before listing, so that a service starting meanwhile is posted to release()
++        mLightHeld = null;   // jbr [AC214]
+         final Set<Integer> held = idle ? restrictedAppIds() : mInWindow ? null : standbyAppIds();
+         apply(held);
+         SystemProperties.set("sys.jbr.doze", idle ? "1" : "0");
+diff --git a/services/java/com/android/server/JbrZenRules.java b/services/java/com/android/server/JbrZenRules.java
+new file mode 100644
+index 00000000..a526a028
+--- /dev/null
++++ b/services/java/com/android/server/JbrZenRules.java
+@@ -0,0 +1,270 @@
++package com.android.server;
++
++import android.app.AlarmManager;
++import android.app.AutomaticZenRule;
++import android.app.NotificationManager;
++import android.app.PendingIntent;
++import android.content.BroadcastReceiver;
++import android.content.ContentResolver;
++import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
++import android.content.pm.PackageManager;
++import android.net.Uri;
++import android.os.Binder;
++import android.os.Bundle;
++import android.os.Parcel;
++import android.os.Process;
++import android.os.UserHandle;
++import android.provider.Settings;
++import android.util.AtomicFile;
++import android.util.Slog;
++
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.util.ArrayList;
++import java.util.Calendar;
++import java.util.LinkedHashMap;
++import java.util.Map;
++import java.util.UUID;
++
++/**
++ * jbr [AC214]: automatic Do not disturb rules of apps (Android 7-10). Rules with a schedule condition are on at their
++ * times; others while their app says so (setAutomaticZenRuleState). Rules only write Settings.Global zen_mode, which
++ * everything else already reads: priority or alarms only (a rule or an app never gets "no interruptions", so alarm clocks
++ * keep ringing), and only when the user has not set a mode by hand. Owner user only.
++ * shortcut: calendar event rules, ZenPolicy and ConditionProviderService binding are not done.
++ */
++final class JbrZenRules extends BroadcastReceiver {
++    private static final String TAG = "JbrZenRules";
++    private static final String ACTION = "com.android.server.JBR_ZEN_RULES";
++    static final String ACCESS = "jbr_dnd_access";   // Settings.Secure, written by Settings
++    private static final int MAX_PER_PACKAGE = 10;
++    private static final int MAX_RULES = 50;
++
++    private static final class Rule {
++        String pkg;
++        AutomaticZenRule rule;
++        boolean on;   // state given by the app
++    }
++
++    private final Context mContext;
++    private final AtomicFile mFile = new AtomicFile(new File("/data/system/jbr-zen-rules"));
++    private final LinkedHashMap<String, Rule> mRules = new LinkedHashMap<String, Rule>();   // guarded by itself
++    private int mApplied;   // the zen_mode written for the rules, 0: none
++
++    JbrZenRules(Context context) {
++        mContext = context;
++        load();
++        final IntentFilter filter = new IntentFilter(ACTION);
++        filter.addAction(Intent.ACTION_TIME_CHANGED);
++        filter.addAction(Intent.ACTION_TIMEZONE_CHANGED);
++        filter.addAction(Intent.ACTION_BOOT_COMPLETED);
++        context.registerReceiver(this, filter);
++        final IntentFilter removed = new IntentFilter(Intent.ACTION_PACKAGE_REMOVED);
++        removed.addDataScheme("package");
++        context.registerReceiver(this, removed);
++    }
++
++    @Override
++    public void onReceive(Context context, Intent intent) {
++        try {
++            synchronized (mRules) {
++                if (Intent.ACTION_PACKAGE_REMOVED.equals(intent.getAction())) {
++                    if (intent.getBooleanExtra(Intent.EXTRA_REPLACING, false) || intent.getData() == null) return;
++                    final String pkg = intent.getData().getSchemeSpecificPart();
++                    boolean any = false;
++                    for (java.util.Iterator<Rule> it = mRules.values().iterator(); it.hasNext();) {
++                        if (it.next().pkg.equals(pkg)) {
++                            it.remove();
++                            any = true;
++                        }
++                    }
++                    if (!any) return;
++                }
++                if (!mRules.isEmpty() || mApplied != 0) update();
++            }
++        } catch (RuntimeException e) {
++            Slog.w(TAG, "cannot apply the rules", e);
++        }
++    }
++
++    /** INotificationManager.jbrZen; checks the caller. null: refused or nothing. */
++    Bundle call(String pkg, int op, String id, Bundle arg) {
++        final int uid = Binder.getCallingUid();
++        if (UserHandle.getUserId(uid) != 0) return null;
++        final boolean system = UserHandle.getAppId(uid) == Process.SYSTEM_UID;
++        if (!system) {
++            final String[] own = mContext.getPackageManager().getPackagesForUid(uid);
++            boolean mine = false;
++            if (own != null) {
++                for (String p : own) mine |= p.equals(pkg);
++            }
++            if (!mine) throw new SecurityException("uid " + uid + " does not own " + pkg);
++        }
++        final boolean secure = system || mContext.checkCallingPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS)
++                == PackageManager.PERMISSION_GRANTED;
++        final long ident = Binder.clearCallingIdentity();
++        try {
++            final String list = Settings.Secure.getString(mContext.getContentResolver(), ACCESS);
++            final boolean granted = secure || (list != null && ("," + list + ",").contains("," + pkg + ","));
++            final Bundle result = new Bundle();
++            if (!granted) return null;
++            synchronized (mRules) {
++                if (op == NotificationManager.JBR_ZEN_ACCESS) {
++                    return result;
++                } else if (op == NotificationManager.JBR_ZEN_FILTER) {
++                    final int filter = arg.getInt("filter");
++                    if (filter < 1 || filter > 4) return null;
++                    final int zen = !secure && filter == 3 ? 3 : filter - 1;
++                    Settings.Global.putInt(mContext.getContentResolver(), "zen_mode", zen);
++                } else if (op == NotificationManager.JBR_ZEN_LIST) {
++                    for (Map.Entry<String, Rule> e : mRules.entrySet()) {
++                        if (system || e.getValue().pkg.equals(pkg)) {
++                            final Bundle one = new Bundle();
++                            one.putParcelable("rule", e.getValue().rule);
++                            one.putString("pkg", e.getValue().pkg);
++                            result.putBundle(e.getKey(), one);
++                        }
++                    }
++                } else if (op == NotificationManager.JBR_ZEN_ADD) {
++                    int count = 0;
++                    for (Rule r : mRules.values()) {
++                        if (r.pkg.equals(pkg)) count++;
++                    }
++                    final AutomaticZenRule rule = rule(arg);
++                    if (rule == null || count >= MAX_PER_PACKAGE || mRules.size() >= MAX_RULES) return null;
++                    final Rule r = new Rule();
++                    r.pkg = pkg;
++                    r.rule = rule;
++                    final String added = UUID.randomUUID().toString().replace("-", "");
++                    mRules.put(added, r);
++                    result.putString("id", added);
++                    update();
++                } else {
++                    final Rule r = id == null ? null : mRules.get(id);
++                    if (r == null || !(system || r.pkg.equals(pkg))) return null;
++                    if (op == NotificationManager.JBR_ZEN_GET) {
++                        result.putParcelable("rule", r.rule);
++                        return result;
++                    } else if (op == NotificationManager.JBR_ZEN_UPDATE) {
++                        final AutomaticZenRule rule = rule(arg);
++                        if (rule == null) return null;
++                        r.rule = rule;
++                    } else if (op == NotificationManager.JBR_ZEN_REMOVE) {
++                        mRules.remove(id);
++                    } else if (op == NotificationManager.JBR_ZEN_STATE) {
++                        r.on = arg.getBoolean("on");
++                    } else {
++                        return null;
++                    }
++                    update();
++                }
++            }
++            return result;
++        } finally {
++            Binder.restoreCallingIdentity(ident);
++        }
++    }
++
++    private static AutomaticZenRule rule(Bundle arg) {
++        if (arg == null) return null;
++        arg.setClassLoader(AutomaticZenRule.class.getClassLoader());
++        final Object o = arg.getParcelable("rule");
++        if (!(o instanceof AutomaticZenRule)) return null;
++        final AutomaticZenRule rule = (AutomaticZenRule) o;
++        return rule.getName() == null || rule.getName().length() > 100 || rule.getConditionId() == null
++                || rule.getConditionId().toString().length() > 500 ? null : rule;
++    }
++
++    /** Caller holds mRules: write the mode the rules ask for now, and set the alarm for their next start or end. */
++    private void update() {
++        final Calendar now = Calendar.getInstance();
++        int wanted = 0;
++        long next = 0;
++        for (Rule r : mRules.values()) {
++            final int filter = r.rule.getInterruptionFilter();
++            if (!r.rule.isEnabled() || filter < 2) continue;
++            final Uri condition = r.rule.getConditionId();
++            final boolean schedule = AutomaticZenRule.jbrIsSchedule(condition);
++            if (schedule ? AutomaticZenRule.jbrScheduleActive(condition, now) : r.on) {
++                wanted = Math.max(wanted, filter == 2 ? 1 : 3);
++            }
++            if (schedule) {
++                final long boundary = AutomaticZenRule.jbrNextBoundary(condition, now);
++                if (boundary != 0 && (next == 0 || boundary < next)) next = boundary;
++            }
++        }
++        final ContentResolver cr = mContext.getContentResolver();
++        if (wanted != mApplied) {
++            final int current = Settings.Global.getInt(cr, "zen_mode", 0);
++            if (current == mApplied) {   // still ours (or off): change it
++                Settings.Global.putInt(cr, "zen_mode", wanted);
++                mApplied = wanted;
++            } else {                     // set by hand: leave it, and never turn it off later
++                mApplied = 0;
++            }
++        }
++        final AlarmManager alarms = (AlarmManager) mContext.getSystemService(Context.ALARM_SERVICE);
++        final PendingIntent step = PendingIntent.getBroadcast(mContext, 0, new Intent(ACTION), 0);
++        if (next == 0) {
++            alarms.cancel(step);
++        } else {
++            alarms.set(AlarmManager.RTC_WAKEUP | AlarmManager.JBR_ALLOW_WHILE_IDLE | AlarmManager.JBR_ALARM_CLOCK,
++                    next, step);
++        }
++        save();
++    }
++
++    private void load() {
++        final Parcel p = Parcel.obtain();
++        try {
++            final byte[] data = mFile.readFully();
++            p.unmarshall(data, 0, data.length);
++            p.setDataPosition(0);
++            mApplied = p.readInt();
++            for (int i = p.readInt(); i > 0; i--) {
++                final String id = p.readString();
++                final Rule r = new Rule();
++                r.pkg = p.readString();
++                r.on = p.readInt() != 0;
++                r.rule = AutomaticZenRule.CREATOR.createFromParcel(p);
++                mRules.put(id, r);
++            }
++        } catch (IOException e) {
++            // none yet
++        } catch (RuntimeException e) {
++            Slog.w(TAG, "damaged rule file", e);
++            mRules.clear();
++        } finally {
++            p.recycle();
++        }
++    }
++
++    private void save() {
++        final Parcel p = Parcel.obtain();
++        FileOutputStream out = null;
++        try {
++            p.writeInt(mApplied);
++            p.writeInt(mRules.size());
++            for (Map.Entry<String, Rule> e : new ArrayList<Map.Entry<String, Rule>>(mRules.entrySet())) {
++                p.writeString(e.getKey());
++                p.writeString(e.getValue().pkg);
++                p.writeInt(e.getValue().on ? 1 : 0);
++                e.getValue().rule.writeToParcel(p, 0);
++            }
++            out = mFile.startWrite();
++            out.write(p.marshall());
++            mFile.finishWrite(out);
++        } catch (IOException e) {
++            Slog.w(TAG, "cannot write the rules", e);
++            if (out != null) mFile.failWrite(out);
++        } catch (RuntimeException e) {
++            Slog.w(TAG, "cannot write the rules", e);
++            if (out != null) mFile.failWrite(out);
++        } finally {
++            p.recycle();
++        }
++    }
++}
+diff --git a/services/java/com/android/server/NetworkManagementService.java b/services/java/com/android/server/NetworkManagementService.java
+index 1d62688f..1285b013 100644
+--- a/services/java/com/android/server/NetworkManagementService.java
++++ b/services/java/com/android/server/NetworkManagementService.java
+@@ -1446,6 +1446,14 @@ public class NetworkManagementService extends INetworkManagementService.Stub
+         }
+     }
+ 
++    /** jbr [AC214]: exactly these app uids are cut off from the network (JbrDoze); empty: none. system_server only. */
++    void jbrBlockUids(int[] uids) throws NativeDaemonConnectorException {
++        mConnector.execute("firewall", "jbr_block", "clear");
++        for (int uid : uids) {
++            mConnector.execute("firewall", "jbr_block", uid);
++        }
++    }
++
+     @Override
+     public void setFirewallEnabled(boolean enabled) {
+         enforceSystemUid();
+diff --git a/services/java/com/android/server/NotificationManagerService.java b/services/java/com/android/server/NotificationManagerService.java
+index ff70685c..14511dac 100755
+--- a/services/java/com/android/server/NotificationManagerService.java
++++ b/services/java/com/android/server/NotificationManagerService.java
+@@ -1006,11 +1006,18 @@ public class NotificationManagerService extends INotificationManager.Stub
+         observer.observe();
+ 
+         mJbrListeners = new JbrNotificationListeners(context, mJbrHost);   // jbr
++        mJbrZenRules = new JbrZenRules(context);   // jbr [AC214]
+         mJbrAmbient = new JbrAmbient(context, mHandler);
+         context.registerReceiver(mJbrSnoozeReceiver, new IntentFilter("com.android.server.JBR_SNOOZE"),
+                 android.Manifest.permission.STATUS_BAR_SERVICE, null);   // jbr [compat API 26]
+     }
+ 
++    private final JbrZenRules mJbrZenRules;   // jbr [AC214]
++
++    public Bundle jbrZen(String pkg, int op, String id, Bundle arg) {   // jbr [AC214]: checks the caller
++        return mJbrZenRules.call(pkg, op, id, arg);
++    }
++
+     void systemReady() {
+         mAudioService = IAudioService.Stub.asInterface(
+                 ServiceManager.getService(Context.AUDIO_SERVICE));
+diff --git a/services/java/com/android/server/am/ActiveServices.java b/services/java/com/android/server/am/ActiveServices.java
+index 5c24e678..c99db49b 100644
+--- a/services/java/com/android/server/am/ActiveServices.java
++++ b/services/java/com/android/server/am/ActiveServices.java
+@@ -235,6 +235,16 @@ public class ActiveServices {
+                     ? res.permission : "private to package");
+         }
+         ServiceRecord r = res.record;
++        // jbr [AC214]: "Restrict background activity" (App info): the app may not start its own services while nothing of
++        // it is on screen or running in the foreground. Binds and starts by others stay; job starts defer in the app.
++        if (callingUid == r.appInfo.uid && com.android.server.JbrDoze.isRestricted(callingUid)
++                && !mJbrUserSend && !jbrInForegroundLocked(callingUid)) {
++            if (!"jbr.intent.action.RUN_JOB".equals(service.getAction())) {
++                Slog.i(TAG, "background restricted, not starting " + r.shortName);
++                return null;
++            }
++            service.putExtra("jbr_restricted", true);   // JbrJobScheduler puts the job off
++        }
+         NeededUriGrants neededGrants = mAm.checkGrantUriPermissionFromIntentLocked(
+                 callingUid, r.packageName, service, service.getFlags(), null);
+         if (unscheduleServiceRestartLocked(r)) {
+@@ -255,6 +265,22 @@ public class ActiveServices {
+         return r.name;
+     }
+ 
++    boolean mJbrUserSend;   // jbr [AC214]: guarded by mAm, set while a PendingIntent tapped in SystemUI is delivered
++
++    private boolean jbrInForegroundLocked(int uid) {
++        for (ProcessRecord app : mAm.mLruProcesses) {
++            if (app.info.uid != uid) continue;
++            if (app.persistent || app.foregroundServices || app.forcingToForeground != null) return true;
++            for (ActivityRecord a : app.activities) {
++                if (a.visible) return true;
++            }
++            // bound by the system (keyboard, wallpaper, VPN): not merely running a receiver or a service callback
++            if (app.curReceiver == null && app.executingServices.isEmpty()
++                    && app.setAdj <= ProcessList.PERCEPTIBLE_APP_ADJ) return true;
++        }
++        return false;
++    }
++
+     private void stopServiceLocked(ServiceRecord service) {
+         synchronized (service.stats.getBatteryStats()) {
+             service.stats.stopRunningLocked();
+diff --git a/services/java/com/android/server/am/PendingIntentRecord.java b/services/java/com/android/server/am/PendingIntentRecord.java
+index d3924806..f7325009 100644
+--- a/services/java/com/android/server/am/PendingIntentRecord.java
++++ b/services/java/com/android/server/am/PendingIntentRecord.java
+@@ -220,6 +220,10 @@ class PendingIntentRecord extends IIntentSender.Stub {
+                 flagsValues &= flagsMask;
+                 finalIntent.setFlags((finalIntent.getFlags()&~flagsMask) | flagsValues);
+                 
++                // jbr [AC214]: a tap in SystemUI (notification, action) may start a restricted app's service
++                final boolean jbrTap = key.type == ActivityManager.INTENT_SENDER_SERVICE && owner.mContext
++                        .checkCallingPermission(android.Manifest.permission.STATUS_BAR_SERVICE)
++                        == android.content.pm.PackageManager.PERMISSION_GRANTED;
+                 final long origId = Binder.clearCallingIdentity();
+                 
+                 boolean sendFinish = finishedReceiver != null;
+@@ -279,11 +283,14 @@ class PendingIntentRecord extends IIntentSender.Stub {
+                         break;
+                     case ActivityManager.INTENT_SENDER_SERVICE:
+                         try {
++                            owner.mServices.mJbrUserSend = jbrTap;   // under synchronized(owner)
+                             owner.startServiceInPackage(uid,
+                                     finalIntent, resolvedType, userId);
+                         } catch (RuntimeException e) {
+                             Slog.w(ActivityManagerService.TAG,
+                                     "Unable to send startService intent", e);
++                        } finally {
++                            owner.mServices.mJbrUserSend = false;
+                         }
+                         break;
+                 }
+diff --git a/services/java/com/android/server/am/UsageStatsService.java b/services/java/com/android/server/am/UsageStatsService.java
+index 3228f3e5..30939ebe 100644
+--- a/services/java/com/android/server/am/UsageStatsService.java
++++ b/services/java/com/android/server/am/UsageStatsService.java
+@@ -932,6 +932,10 @@ public final class UsageStatsService extends IUsageStats.Stub {
+         return com.android.server.JbrDoze.isHeld(uid);
+     }
+ 
++    public int jbrGetAppBucket() {   // jbr [AC214]: only ever the caller's own
++        return com.android.server.JbrDoze.bucketOf(Binder.getCallingUid());
++    }
++
+     public Bundle jbrQueryEvents(long begin, long end) {
+         if (!jbrHasUsageAccess()) return null;
+         synchronized (mStatsLock) {
+-- 
+2.56.1
+

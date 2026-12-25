@@ -1,0 +1,2570 @@
+From b9b2427c1e7baa87ce0b9415d7b9b5cfe747c124 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 03:35:51 +0300
+Subject: [PATCH] jbr: media sessions between apps, Wi-Fi scan-only and
+ auto-on, accessibility volume, batterystats (AC208), storage query fix
+ (AC207)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I990590e79ef3b093b24b4e986be2505dd7f92908
+---
+ core/java/android/media/AudioAttributes.java  |   7 +
+ .../media/session/MediaController.java        | 321 ++++++++++++----
+ .../android/media/session/MediaSession.java   | 325 +++++++++++++++--
+ .../media/session/MediaSessionManager.java    | 140 ++++++-
+ core/java/android/os/BatteryStats.java        | 182 ++++++++--
+ .../android/os/storage/StorageManager.java    |   4 +-
+ core/java/android/view/VolumePanel.java       |  11 +-
+ .../android/internal/os/BatteryStatsImpl.java |   4 +
+ core/res/AndroidManifest.xml                  |   4 +
+ core/res/res/values/strings.xml               |   2 +
+ core/res/res/values/symbols.xml               |   1 +
+ jbr-compat-classes.list                       |  13 +-
+ media/java/android/media/AudioManager.java    |  12 +-
+ media/java/android/media/AudioService.java    |  94 +++++
+ media/java/android/media/AudioTrack.java      |   2 +-
+ media/java/android/media/IAudioService.aidl   |   3 +
+ .../server/JbrMediaSessionService.java        | 342 ++++++++++++++++++
+ .../java/com/android/server/SystemServer.java |   7 +
+ .../java/com/android/server/WifiService.java  | 128 ++++++-
+ .../AccessibilityManagerService.java          |  36 ++
+ .../server/am/BatteryStatsService.java        |  20 +-
+ wifi/java/android/net/wifi/WifiManager.java   |   6 +-
+ .../android/net/wifi/WifiStateMachine.java    |  40 +-
+ 23 files changed, 1534 insertions(+), 170 deletions(-)
+ create mode 100644 services/java/com/android/server/JbrMediaSessionService.java
+
+diff --git a/core/java/android/media/AudioAttributes.java b/core/java/android/media/AudioAttributes.java
+index d46feac4..30770ecf 100644
+--- a/core/java/android/media/AudioAttributes.java
++++ b/core/java/android/media/AudioAttributes.java
+@@ -53,6 +53,12 @@ public final class AudioAttributes implements Parcelable {
+         return stream == AudioManager.STREAM_DTMF || stream == 6 /* BLUETOOTH_SCO */ ? AudioManager.STREAM_VOICE_CALL : stream;
+     }
+ 
++    /** @hide jbr [AC208]: the TTS stream while it has its own volume (AudioService), else music as before */
++    public static int jbrAccessibilityStream() {
++        return android.os.SystemProperties.getBoolean("sys.jbr.a11y_volume", false)
++                ? 9 /* STREAM_TTS */ : AudioManager.STREAM_MUSIC;
++    }
++
+     /** @hide */
+     public static int toLegacyStreamType(AudioAttributes aa) {
+         if ((aa.mFlags & FLAG_SCO) != 0) return 6;   // jbr [AC204]: STREAM_BLUETOOTH_SCO
+@@ -64,6 +70,7 @@ public final class AudioAttributes implements Parcelable {
+             case USAGE_NOTIFICATION: case USAGE_NOTIFICATION_COMMUNICATION_REQUEST: case USAGE_NOTIFICATION_COMMUNICATION_INSTANT:
+             case USAGE_NOTIFICATION_COMMUNICATION_DELAYED: case USAGE_NOTIFICATION_EVENT: return AudioManager.STREAM_NOTIFICATION;
+             case USAGE_ASSISTANCE_SONIFICATION: return AudioManager.STREAM_SYSTEM;
++            case USAGE_ASSISTANCE_ACCESSIBILITY: return jbrAccessibilityStream();
+             default: return AudioManager.STREAM_MUSIC;
+         }
+     }
+diff --git a/core/java/android/media/session/MediaController.java b/core/java/android/media/session/MediaController.java
+index e8173ffd..844514e3 100644
+--- a/core/java/android/media/session/MediaController.java
++++ b/core/java/android/media/session/MediaController.java
+@@ -11,31 +11,37 @@ import android.app.PendingIntent;
+ import android.content.Context;
+ import android.content.Intent;
+ import android.media.AudioAttributes;
+-import android.media.AudioManager;
+ import android.media.MediaMetadata;
+ import android.media.Rating;
+ import android.media.VolumeProvider;
+ import android.net.Uri;
++import android.os.Binder;
+ import android.os.Bundle;
+ import android.os.Handler;
++import android.os.IBinder;
+ import android.os.Looper;
+ import android.os.Parcel;
+ import android.os.Parcelable;
++import android.os.RemoteException;
+ import android.os.ResultReceiver;
+ import android.text.TextUtils;
++import android.util.Log;
+ import android.view.KeyEvent;
+ 
++import java.util.ArrayList;
+ import java.util.List;
+ 
+ /**
+- * jbr [compat API 21], hand-written: controller for an IN-PROCESS {@link MediaSession} (see there). A token from another
+- * process resolves to no session: getters return null/empty and commands are dropped, like a controller of a dead session.
++ * jbr [compat API 21], hand-written: controller of a {@link MediaSession} (see there). A session of this process is used
++ * directly, one of another process through the binder of its Token (jbr [AC208]); a dead session reads as null/empty.
+  * @hide
+  */
+ public final class MediaController {
+     private final Context mContext;
+     private final MediaSession.Token mToken;
+     private final TransportControls mTransportControls = new TransportControls();
++    private final ArrayList<Relay> mRelays = new ArrayList<Relay>();
++    private String mPackageName;   // of a listed session, checked by the session service
+ 
+     public MediaController(Context context, MediaSession.Token token) {
+         if (context == null) throw new IllegalArgumentException("context shouldn't be null");
+@@ -44,19 +50,76 @@ public final class MediaController {
+         mToken = token;
+     }
+ 
++    MediaController(Context context, MediaSession.Token token, String packageName) {
++        this(context, token);
++        mPackageName = packageName;
++    }
++
+     private MediaSession session() { return MediaSession.lookup(mToken); }
+ 
++    /** the binder of a session in another process, else null */
++    private IBinder remote() {
++        IBinder r = mToken.jbrRemote();
++        return r instanceof Binder ? null : r;
++    }
++
++    private Bundle get(int which) {
++        MediaSession s = session();
++        if (s != null) return s.jbrGet(which);
++        IBinder r = remote();
++        if (r == null) return new Bundle();
++        Parcel data = Parcel.obtain();
++        Parcel reply = Parcel.obtain();
++        try {
++            data.writeInterfaceToken(MediaSession.JBR_DESCRIPTOR);
++            data.writeInt(which);
++            if (r.transact(MediaSession.JBR_GET, data, reply, 0)) {
++                reply.readException();
++                Bundle b = reply.readBundle();
++                if (b != null) {
++                    b.setClassLoader(MediaSession.class.getClassLoader());
++                    return b;
++                }
++            }
++        } catch (RemoteException e) {
++            // the session's app is gone
++        } catch (RuntimeException e) {
++            Log.w("MediaController", "session not readable: " + e);
++        } finally {
++            data.recycle();
++            reply.recycle();
++        }
++        return new Bundle();
++    }
++
++    private boolean send(int command, Bundle args, ResultReceiver rr) {
++        MediaSession s = session();
++        if (s != null) { s.jbrCommand(command, args, rr, false); return true; }
++        IBinder r = remote();
++        if (r == null) return false;
++        Parcel data = Parcel.obtain();
++        try {
++            data.writeInterfaceToken(MediaSession.JBR_DESCRIPTOR);
++            data.writeInt(command);
++            data.writeBundle(args);
++            data.writeInt(rr == null ? 0 : 1);
++            if (rr != null) rr.writeToParcel(data, 0);   // typed: an app's subclass name means nothing to the other side
++            return r.transact(MediaSession.JBR_DO, data, null, IBinder.FLAG_ONEWAY);
++        } catch (RemoteException e) {
++            return false;
++        } finally {
++            data.recycle();
++        }
++    }
++
+     public TransportControls getTransportControls() { return mTransportControls; }
+ 
+     public boolean dispatchMediaButtonEvent(KeyEvent keyEvent) {
+         if (keyEvent == null) throw new IllegalArgumentException("KeyEvent may not be null");
+         if (!isMediaKey(keyEvent.getKeyCode())) return false;
+-        MediaSession s = session();
+-        if (s == null) return false;
+-        final Intent i = new Intent(Intent.ACTION_MEDIA_BUTTON);
+-        i.putExtra(Intent.EXTRA_KEY_EVENT, keyEvent);
+-        s.dispatch(new MediaSession.CallbackCall() { public void run(MediaSession.Callback cb) { cb.onMediaButtonEvent(i); } });
+-        return true;
++        Bundle args = new Bundle();
++        args.putParcelable("v", keyEvent);
++        return send(MediaSession.JBR_CMD_MEDIA_KEY, args, null);
+     }
+ 
+     private static boolean isMediaKey(int k) {
+@@ -69,38 +132,31 @@ public final class MediaController {
+         return false;
+     }
+ 
+-    public PlaybackState getPlaybackState() { MediaSession s = session(); return s == null ? null : s.playbackState(); }
+-    public MediaMetadata getMetadata() { MediaSession s = session(); return s == null ? null : s.metadata(); }
+-    public List<MediaSession.QueueItem> getQueue() { MediaSession s = session(); return s == null ? null : s.queue(); }
+-    public CharSequence getQueueTitle() { MediaSession s = session(); return s == null ? null : s.queueTitle(); }
+-    public Bundle getExtras() { MediaSession s = session(); return s == null ? null : s.extras(); }
+-    public int getRatingType() { MediaSession s = session(); return s == null ? Rating.RATING_NONE : s.ratingType(); }
+-    public long getFlags() { MediaSession s = session(); return s == null ? 0 : s.flags(); }
+-    public PendingIntent getSessionActivity() { MediaSession s = session(); return s == null ? null : s.sessionActivity(); }
++    public PlaybackState getPlaybackState() { return (PlaybackState) get(MediaSession.GET_STATE).getParcelable("v"); }
++    public MediaMetadata getMetadata() { return (MediaMetadata) get(MediaSession.GET_METADATA).getParcelable("v"); }
++    public List<MediaSession.QueueItem> getQueue() { return get(MediaSession.GET_QUEUE).getParcelableArrayList("v"); }
++    public CharSequence getQueueTitle() { return get(MediaSession.GET_TITLE).getCharSequence("v"); }
++    public Bundle getExtras() { return get(MediaSession.GET_EXTRAS).getBundle("v"); }
++    public int getRatingType() { return get(MediaSession.GET_RATING).getInt("v", Rating.RATING_NONE); }
++    public long getFlags() { return get(MediaSession.GET_FLAGS).getLong("v"); }
++    public PendingIntent getSessionActivity() { return (PendingIntent) get(MediaSession.GET_ACTIVITY).getParcelable("v"); }
+     public MediaSession.Token getSessionToken() { return mToken; }
+-    public Bundle getSessionInfo() { MediaSession s = session(); return s == null || s.mSessionInfo == null ? new Bundle() : new Bundle(s.mSessionInfo); }
+-    public String getPackageName() { MediaSession s = session(); return s == null ? null : s.mContext.getPackageName(); }
++    public Bundle getSessionInfo() { Bundle b = get(MediaSession.GET_INFO).getBundle("v"); return b == null ? new Bundle() : new Bundle(b); }
++    public String getPackageName() { return mPackageName != null ? mPackageName : get(MediaSession.GET_PACKAGE).getString("v"); }
+     /** @hide */
+-    public String getTag() { MediaSession s = session(); return s == null ? null : s.mTag; }
++    public String getTag() { return get(MediaSession.GET_TAG).getString("v"); }
+ 
+-    public PlaybackInfo getPlaybackInfo() { MediaSession s = session(); return s == null ? null : s.playbackInfo(); }
++    public PlaybackInfo getPlaybackInfo() { return (PlaybackInfo) get(MediaSession.GET_AUDIO).getParcelable("v"); }
+ 
+-    public void setVolumeTo(int value, int flags) {
+-        MediaSession s = session();
+-        if (s == null) return;
+-        VolumeProvider vp = s.volumeProvider();
+-        if (vp != null) { vp.onSetVolumeTo(value); s.notifyAudioInfo(); return; }
+-        ((AudioManager) mContext.getSystemService(Context.AUDIO_SERVICE)).setStreamVolume(AudioManager.STREAM_MUSIC, value, flags);
+-        s.notifyAudioInfo();
+-    }
++    public void setVolumeTo(int value, int flags) { volume(MediaSession.CMD_VOLUME_SET, value, flags); }
+ 
+-    public void adjustVolume(int direction, int flags) {
+-        MediaSession s = session();
+-        if (s == null) return;
+-        VolumeProvider vp = s.volumeProvider();
+-        if (vp != null) { vp.onAdjustVolume(direction); s.notifyAudioInfo(); return; }
+-        ((AudioManager) mContext.getSystemService(Context.AUDIO_SERVICE)).adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, flags);
+-        s.notifyAudioInfo();
++    public void adjustVolume(int direction, int flags) { volume(MediaSession.CMD_VOLUME_ADJUST, direction, flags); }
++
++    private void volume(int command, int value, int flags) {
++        Bundle args = new Bundle();
++        args.putInt("v", value);
++        args.putInt("f", flags);
++        send(command, args, null);
+     }
+ 
+     public void registerCallback(Callback callback) { registerCallback(callback, null); }
+@@ -112,23 +168,121 @@ public final class MediaController {
+             handler = new Handler(l != null ? l : Looper.getMainLooper());
+         }
+         MediaSession s = session();
+-        if (s != null) s.addControllerCallback(callback, handler);
++        if (s != null) { s.addControllerCallback(callback, handler); return; }
++        IBinder r = remote();
++        if (r == null) return;
++        Relay relay;
++        synchronized (mRelays) {
++            for (Relay other : mRelays) if (other.mCallback == callback) return;
++            relay = new Relay(callback, handler);
++            mRelays.add(relay);
++        }
++        try {
++            r.linkToDeath(relay, 0);
++            listen(r, relay, true);
++        } catch (RemoteException e) {
++            relay.binderDied();
++        }
+     }
+ 
+     public void unregisterCallback(Callback callback) {
+         if (callback == null) throw new IllegalArgumentException("callback must not be null");
+         MediaSession s = session();
+-        if (s != null) s.removeControllerCallback(callback);
++        if (s != null) { s.removeControllerCallback(callback); return; }
++        Relay relay = null;
++        synchronized (mRelays) {
++            for (int i = mRelays.size() - 1; i >= 0; i--) if (mRelays.get(i).mCallback == callback) relay = mRelays.remove(i);
++        }
++        if (relay == null) return;
++        relay.mDone = true;
++        relay.unlink();
++        try {
++            listen(remote(), relay, false);
++        } catch (RemoteException e) {
++            // gone anyway
++        }
++    }
++
++    private static void listen(IBinder session, IBinder relay, boolean on) throws RemoteException {
++        if (session == null) return;
++        Parcel data = Parcel.obtain();
++        try {
++            data.writeInterfaceToken(MediaSession.JBR_DESCRIPTOR);
++            data.writeStrongBinder(relay);
++            data.writeInt(on ? 1 : 0);
++            session.transact(MediaSession.JBR_LISTEN, data, null, IBinder.FLAG_ONEWAY);
++        } finally {
++            data.recycle();
++        }
+     }
+ 
+-    public void sendCommand(final String command, final Bundle args, final ResultReceiver cb) {
++    public void sendCommand(String command, Bundle args, ResultReceiver cb) {
+         if (TextUtils.isEmpty(command)) throw new IllegalArgumentException("command cannot be null or empty");
+-        call(new MediaSession.CallbackCall() { public void run(MediaSession.Callback c) { c.onCommand(command, args, cb); } });
++        Bundle b = new Bundle();
++        b.putString("v", command);
++        b.putBundle("x", args);
++        send(MediaSession.CMD_COMMAND, b, cb);
+     }
+ 
+-    private void call(MediaSession.CallbackCall r) {
+-        MediaSession s = session();
+-        if (s != null) s.dispatch(r);
++    static void deliver(Callback cb, int event, Bundle b) {
++        switch (event) {
++            case MediaSession.EV_DESTROYED: cb.onSessionDestroyed(); break;
++            case MediaSession.EV_EVENT: cb.onSessionEvent(b.getString("e"), b.getBundle("v")); break;
++            case MediaSession.EV_STATE: cb.onPlaybackStateChanged((PlaybackState) b.getParcelable("v")); break;
++            case MediaSession.EV_METADATA: cb.onMetadataChanged((MediaMetadata) b.getParcelable("v")); break;
++            case MediaSession.EV_QUEUE: cb.onQueueChanged(b.<MediaSession.QueueItem>getParcelableArrayList("v")); break;
++            case MediaSession.EV_TITLE: cb.onQueueTitleChanged(b.getCharSequence("v")); break;
++            case MediaSession.EV_EXTRAS: cb.onExtrasChanged(b.getBundle("v")); break;
++            case MediaSession.EV_AUDIO: cb.onAudioInfoChanged((PlaybackInfo) b.getParcelable("v")); break;
++        }
++    }
++
++    /** receives the events of a session in another process, and notices its death */
++    private final class Relay extends Binder implements IBinder.DeathRecipient {
++        final Callback mCallback;
++        private final Handler mHandler;
++        volatile boolean mDone;
++
++        Relay(Callback callback, Handler handler) { mCallback = callback; mHandler = handler; }
++
++        @Override
++        protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
++            if (code != MediaSession.JBR_EVENT) return super.onTransact(code, data, reply, flags);
++            data.enforceInterface(MediaSession.JBR_DESCRIPTOR);
++            int event = data.readInt();
++            Bundle b = data.readBundle();
++            if (b != null) {
++                b.setClassLoader(MediaSession.class.getClassLoader());
++                b.size();   // unparcel on this thread, see MediaSession
++                post(event, b);
++            }
++            return true;
++        }
++
++        public void binderDied() { post(MediaSession.EV_DESTROYED, new Bundle()); }
++
++        private void post(final int event, final Bundle b) {
++            mHandler.post(new Runnable() {
++                public void run() {
++                    if (mDone) return;
++                    if (event == MediaSession.EV_DESTROYED) {
++                        mDone = true;
++                        synchronized (mRelays) { mRelays.remove(Relay.this); }
++                        unlink();
++                    }
++                    deliver(mCallback, event, b);
++                }
++            });
++        }
++
++        void unlink() {
++            IBinder r = remote();
++            try {
++                if (r != null) r.unlinkToDeath(this, 0);
++            } catch (java.util.NoSuchElementException e) {
++                // never linked, or already dead
++            }
++        }
+     }
+ 
+     public static abstract class Callback {
+@@ -146,50 +300,71 @@ public final class MediaController {
+     public final class TransportControls {
+         TransportControls() { }
+ 
+-        public void prepare() { call(new MediaSession.CallbackCall() { public void run(MediaSession.Callback c) { c.onPrepare(); } }); }
+-        public void prepareFromMediaId(final String mediaId, final Bundle extras) {
+-            if (TextUtils.isEmpty(mediaId)) throw new IllegalArgumentException("You must specify a non-empty String for prepareFromMediaId.");
+-            call(new MediaSession.CallbackCall() { public void run(MediaSession.Callback c) { c.onPrepareFromMediaId(mediaId, extras); } });
++        private void with(int command, String value, Bundle extras) {
++            Bundle b = new Bundle();
++            b.putString("v", value);
++            b.putBundle("x", extras);
++            send(command, b, null);
++        }
++
++        private void number(int command, long value) {
++            Bundle b = new Bundle();
++            b.putLong("v", value);
++            send(command, b, null);
+         }
+-        public void prepareFromSearch(final String query, final Bundle extras) {
+-            call(new MediaSession.CallbackCall() { public void run(MediaSession.Callback c) { c.onPrepareFromSearch(query == null ? "" : query, extras); } });
++
++        public void prepare() { send(MediaSession.CMD_PREPARE, new Bundle(), null); }
++        public void prepareFromMediaId(String mediaId, Bundle extras) {
++            if (TextUtils.isEmpty(mediaId)) throw new IllegalArgumentException("You must specify a non-empty String for prepareFromMediaId.");
++            with(MediaSession.CMD_PREPARE_ID, mediaId, extras);
+         }
+-        public void prepareFromUri(final Uri uri, final Bundle extras) {
++        public void prepareFromSearch(String query, Bundle extras) { with(MediaSession.CMD_PREPARE_SEARCH, query == null ? "" : query, extras); }
++        public void prepareFromUri(Uri uri, Bundle extras) {
+             if (uri == null || Uri.EMPTY.equals(uri)) throw new IllegalArgumentException("You must specify a non-empty Uri for prepareFromUri.");
+-            call(new MediaSession.CallbackCall() { public void run(MediaSession.Callback c) { c.onPrepareFromUri(uri, extras); } });
++            uri(MediaSession.CMD_PREPARE_URI, uri, extras);
+         }
+-        public void play() { call(new MediaSession.CallbackCall() { public void run(MediaSession.Callback c) { c.onPlay(); } }); }
+-        public void playFromMediaId(final String mediaId, final Bundle extras) {
++        public void play() { send(MediaSession.CMD_PLAY, new Bundle(), null); }
++        public void playFromMediaId(String mediaId, Bundle extras) {
+             if (TextUtils.isEmpty(mediaId)) throw new IllegalArgumentException("You must specify a non-empty String for playFromMediaId.");
+-            call(new MediaSession.CallbackCall() { public void run(MediaSession.Callback c) { c.onPlayFromMediaId(mediaId, extras); } });
+-        }
+-        public void playFromSearch(final String query, final Bundle extras) {
+-            call(new MediaSession.CallbackCall() { public void run(MediaSession.Callback c) { c.onPlayFromSearch(query == null ? "" : query, extras); } });
++            with(MediaSession.CMD_PLAY_ID, mediaId, extras);
+         }
+-        public void playFromUri(final Uri uri, final Bundle extras) {
++        public void playFromSearch(String query, Bundle extras) { with(MediaSession.CMD_PLAY_SEARCH, query == null ? "" : query, extras); }
++        public void playFromUri(Uri uri, Bundle extras) {
+             if (uri == null || Uri.EMPTY.equals(uri)) throw new IllegalArgumentException("You must specify a non-empty Uri for playFromUri.");
+-            call(new MediaSession.CallbackCall() { public void run(MediaSession.Callback c) { c.onPlayFromUri(uri, extras); } });
+-        }
+-        public void skipToQueueItem(final long id) { call(new MediaSession.CallbackCall() { public void run(MediaSession.Callback c) { c.onSkipToQueueItem(id); } }); }
+-        public void pause() { call(new MediaSession.CallbackCall() { public void run(MediaSession.Callback c) { c.onPause(); } }); }
+-        public void stop() { call(new MediaSession.CallbackCall() { public void run(MediaSession.Callback c) { c.onStop(); } }); }
+-        public void seekTo(final long pos) { call(new MediaSession.CallbackCall() { public void run(MediaSession.Callback c) { c.onSeekTo(pos); } }); }
+-        public void fastForward() { call(new MediaSession.CallbackCall() { public void run(MediaSession.Callback c) { c.onFastForward(); } }); }
+-        public void skipToNext() { call(new MediaSession.CallbackCall() { public void run(MediaSession.Callback c) { c.onSkipToNext(); } }); }
+-        public void rewind() { call(new MediaSession.CallbackCall() { public void run(MediaSession.Callback c) { c.onRewind(); } }); }
+-        public void skipToPrevious() { call(new MediaSession.CallbackCall() { public void run(MediaSession.Callback c) { c.onSkipToPrevious(); } }); }
+-        public void setRating(final Rating rating) { call(new MediaSession.CallbackCall() { public void run(MediaSession.Callback c) { c.onSetRating(rating); } }); }
+-        public void setPlaybackSpeed(final float speed) {
++            uri(MediaSession.CMD_PLAY_URI, uri, extras);
++        }
++        private void uri(int command, Uri uri, Bundle extras) {
++            Bundle b = new Bundle();
++            b.putParcelable("v", uri);
++            b.putBundle("x", extras);
++            send(command, b, null);
++        }
++        public void skipToQueueItem(long id) { number(MediaSession.CMD_QUEUE_ITEM, id); }
++        public void pause() { send(MediaSession.CMD_PAUSE, new Bundle(), null); }
++        public void stop() { send(MediaSession.CMD_STOP, new Bundle(), null); }
++        public void seekTo(long pos) { number(MediaSession.CMD_SEEK, pos); }
++        public void fastForward() { send(MediaSession.CMD_FORWARD, new Bundle(), null); }
++        public void skipToNext() { send(MediaSession.CMD_NEXT, new Bundle(), null); }
++        public void rewind() { send(MediaSession.CMD_REWIND, new Bundle(), null); }
++        public void skipToPrevious() { send(MediaSession.CMD_PREVIOUS, new Bundle(), null); }
++        public void setRating(Rating rating) {
++            Bundle b = new Bundle();
++            b.putParcelable("v", rating);
++            send(MediaSession.CMD_RATING, b, null);
++        }
++        public void setPlaybackSpeed(float speed) {
+             if (speed == 0.0f) throw new IllegalArgumentException("speed must not be zero");
+-            call(new MediaSession.CallbackCall() { public void run(MediaSession.Callback c) { c.onSetPlaybackSpeed(speed); } });
++            Bundle b = new Bundle();
++            b.putFloat("v", speed);
++            send(MediaSession.CMD_SPEED, b, null);
+         }
+         public void sendCustomAction(PlaybackState.CustomAction customAction, Bundle args) {
+             if (customAction == null) throw new IllegalArgumentException("CustomAction cannot be null.");
+             sendCustomAction(customAction.getAction(), args);
+         }
+-        public void sendCustomAction(final String action, final Bundle args) {
++        public void sendCustomAction(String action, Bundle args) {
+             if (TextUtils.isEmpty(action)) throw new IllegalArgumentException("CustomAction cannot be null.");
+-            call(new MediaSession.CallbackCall() { public void run(MediaSession.Callback c) { c.onCustomAction(action, args); } });
++            with(MediaSession.CMD_CUSTOM, action, args);
+         }
+     }
+ 
+diff --git a/core/java/android/media/session/MediaSession.java b/core/java/android/media/session/MediaSession.java
+index 39648617..8699b6cd 100644
+--- a/core/java/android/media/session/MediaSession.java
++++ b/core/java/android/media/session/MediaSession.java
+@@ -35,13 +35,13 @@ import java.util.ArrayList;
+ import java.util.List;
+ 
+ /**
+- * jbr [compat API 21], hand-written (the generated stub kept no state and its Token/QueueItem CREATORs were null): an
+- * IN-PROCESS media session. It stores state, hands it to MediaControllers built from its Token in the same process, and runs
++ * jbr [compat API 21], hand-written (the generated stub kept no state and its Token/QueueItem CREATORs were null): a
++ * media session. It stores state, hands it to MediaControllers built from its Token, and runs
+  * transport controls / media buttons on the session callback's Handler. That is what MediaSessionCompat (AndroidX media)
+  * needs on its API 21+ path, which R8 makes unconditional for minSdk >= 21 apps (noice, AntennaPod, NewPipe, VLC ...).
+- * shortcut: no system-wide session service — other processes do not see the session, a Token parcelled to another process
+- * resolves to "no session" (a media notification's seek bar talks to the token's binder, jbr [AC192]); hardware media buttons reach the app through its own MediaButtonReceiver as on
+- * 4.2. An active session with a media-button PendingIntent also drives a RemoteControlClient (4.2 lock-screen controls, C31).
++ * jbr [AC208]: a controller in another process talks to the Token's binder (holding the token is the permission, as on
++ * Android 10); active sessions are listed by JbrMediaSessionService, which also gives media keys to the playing one.
++ * An active session with a media-button PendingIntent also drives a RemoteControlClient (4.2 lock-screen controls, C31).
+  * @hide
+  */
+ public final class MediaSession {
+@@ -58,6 +58,29 @@ public final class MediaSession {
+     /** @hide to the watcher: long duration, long position now, float speed (0 = standing), int seekable */
+     public static final int JBR_STATE = IBinder.FIRST_CALL_TRANSACTION + 3;
+ 
++    // jbr [AC208]: controller <-> session across processes, on the same binder as the seek bar above
++    /** @hide */ public static final String JBR_DESCRIPTOR = "android.media.session.jbr";
++    static final int JBR_GET = IBinder.FIRST_CALL_TRANSACTION + 4;       // int which -> Bundle {"v"}
++    /** @hide int command, Bundle args, int hasReceiver, [ResultReceiver]; one-way */
++    public static final int JBR_DO = IBinder.FIRST_CALL_TRANSACTION + 5;
++    static final int JBR_LISTEN = IBinder.FIRST_CALL_TRANSACTION + 6;    // binder of the controller callback, int on
++    static final int JBR_EVENT = IBinder.FIRST_CALL_TRANSACTION + 7;     // to the controller: int event, Bundle
++
++    static final int GET_STATE = 1, GET_METADATA = 2, GET_QUEUE = 3, GET_TITLE = 4, GET_EXTRAS = 5, GET_RATING = 6,
++            GET_FLAGS = 7, GET_ACTIVITY = 8, GET_INFO = 9, GET_PACKAGE = 10, GET_TAG = 11, GET_AUDIO = 12;
++    static final int EV_DESTROYED = 1, EV_EVENT = 2, EV_STATE = 3, EV_METADATA = 4, EV_QUEUE = 5, EV_TITLE = 6,
++            EV_EXTRAS = 7, EV_AUDIO = 8;
++    static final int CMD_COMMAND = 1, CMD_PREPARE = 2, CMD_PREPARE_ID = 3, CMD_PREPARE_SEARCH = 4, CMD_PREPARE_URI = 5,
++            CMD_PLAY = 6, CMD_PLAY_ID = 7, CMD_PLAY_SEARCH = 8, CMD_PLAY_URI = 9, CMD_QUEUE_ITEM = 10, CMD_PAUSE = 11,
++            CMD_STOP = 12, CMD_SEEK = 13, CMD_FORWARD = 14, CMD_NEXT = 15, CMD_REWIND = 16, CMD_PREVIOUS = 17,
++            CMD_RATING = 18, CMD_SPEED = 19, CMD_CUSTOM = 20, CMD_VOLUME_SET = 22, CMD_VOLUME_ADJUST = 23;
++    /** @hide */ public static final int JBR_CMD_MEDIA_KEY = 21;
++    private static final int MAX_LISTENERS = 32, MAX_ART = 320, MAX_QUEUE_BYTES = 256 * 1024;
++
++    private final ArrayList<Listener> mListeners = new ArrayList<Listener>();   // controllers in other processes
++    private final Object mReportLock = new Object();
++    private int mReported;
++
+     private static final ArrayList<WeakReference<MediaSession>> sSessions = new ArrayList<WeakReference<MediaSession>>();
+     private static int sNextId = 1;
+ 
+@@ -107,7 +130,7 @@ public final class MediaSession {
+             for (int i = sSessions.size() - 1; i >= 0; i--) {
+                 MediaSession s = sSessions.get(i).get();
+                 if (s == null) { sSessions.remove(i); continue; }
+-                if (s.mToken.mId == token.mId) return s.mReleased ? null : s;
++                if (s.mToken.mId == token.mId && s.mToken.mRemote == token.mRemote) return s.mReleased ? null : s;
+             }
+         }
+         return null;
+@@ -132,14 +155,18 @@ public final class MediaSession {
+     public void setCallback(Callback callback, Handler handler) {
+         synchronized (mLock) {
+             mCallback = callback;
+-            if (callback == null) { mCallbackHandler = null; return; }
+-            if (handler == null) {
+-                Looper l = Looper.myLooper();
+-                handler = new Handler(l != null ? l : Looper.getMainLooper());
++            if (callback == null) {
++                mCallbackHandler = null;
++            } else {
++                if (handler == null) {
++                    Looper l = Looper.myLooper();
++                    handler = new Handler(l != null ? l : Looper.getMainLooper());
++                }
++                mCallbackHandler = handler;
++                callback.mSession = this;
+             }
+-            mCallbackHandler = handler;
+-            callback.mSession = this;
+         }
++        jbrReport();
+     }
+ 
+     public void setSessionActivity(PendingIntent pi) { synchronized (mLock) { mSessionActivity = pi; } }
+@@ -163,15 +190,18 @@ public final class MediaSession {
+             if (mActive == active) return;
+             mActive = active;
+         }
+-        MediaSessionManager.notifyActiveSessionsChanged();
++        jbrReport();
+         jbrUpdateRcc();
+     }
+ 
+     public boolean isActive() { synchronized (mLock) { return mActive; } }
+ 
+-    public void sendSessionEvent(final String event, final Bundle extras) {
++    public void sendSessionEvent(String event, Bundle extras) {
+         if (TextUtils.isEmpty(event)) throw new IllegalArgumentException("event cannot be null or empty");
+-        for (final ControllerCb c : cbs()) c.post(new Runnable() { public void run() { c.cb.onSessionEvent(event, extras); } });
++        Bundle b = new Bundle();
++        b.putString("e", event);
++        b.putBundle("v", extras);
++        emit(EV_EVENT, b);
+     }
+ 
+     public void release() {
+@@ -181,9 +211,10 @@ public final class MediaSession {
+             mActive = false;
+             mCallback = null;
+         }
+-        for (final ControllerCb c : cbs()) c.post(new Runnable() { public void run() { c.cb.onSessionDestroyed(); } });
++        emit(EV_DESTROYED, new Bundle());
+         synchronized (mLock) { mControllerCbs.clear(); }
+-        MediaSessionManager.notifyActiveSessionsChanged();
++        for (Listener l : listeners()) jbrListen(l.binder, false);
++        jbrReport();
+         jbrUpdateRcc();
+         jbrPushState();
+         synchronized (mLock) { mWatchers.clear(); }
+@@ -192,37 +223,47 @@ public final class MediaSession {
+     public Token getSessionToken() { return mToken; }
+     public MediaController getController() { return mController; }
+ 
+-    public void setPlaybackState(final PlaybackState state) {
++    public void setPlaybackState(PlaybackState state) {
+         synchronized (mLock) { mPlaybackState = state; }
++        jbrReport();
+         jbrUpdateRcc();
+         jbrPushState();
+-        for (final ControllerCb c : cbs()) c.post(new Runnable() { public void run() { c.cb.onPlaybackStateChanged(state); } });
++        Bundle b = new Bundle();
++        b.putParcelable("v", state);
++        emit(EV_STATE, b);
+     }
+ 
+     public void setMetadata(MediaMetadata metadata) {
+-        final MediaMetadata m = metadata;
+-        synchronized (mLock) { mMetadata = m; }
++        synchronized (mLock) { mMetadata = metadata; }
+         jbrUpdateRcc();
+         jbrPushState();
+-        for (final ControllerCb c : cbs()) c.post(new Runnable() { public void run() { c.cb.onMetadataChanged(m); } });
++        Bundle b = new Bundle();
++        b.putParcelable("v", metadata);
++        emit(EV_METADATA, b);
+     }
+ 
+     public void setQueue(List<QueueItem> queue) {
+-        final List<QueueItem> q = queue == null ? null : new ArrayList<QueueItem>(queue);
++        ArrayList<QueueItem> q = queue == null ? null : new ArrayList<QueueItem>(queue);
+         synchronized (mLock) { mQueue = q; }
+-        for (final ControllerCb c : cbs()) c.post(new Runnable() { public void run() { c.cb.onQueueChanged(q); } });
++        Bundle b = new Bundle();
++        b.putParcelableArrayList("v", q);
++        emit(EV_QUEUE, b);
+     }
+ 
+-    public void setQueueTitle(final CharSequence title) {
++    public void setQueueTitle(CharSequence title) {
+         synchronized (mLock) { mQueueTitle = title; }
+-        for (final ControllerCb c : cbs()) c.post(new Runnable() { public void run() { c.cb.onQueueTitleChanged(title); } });
++        Bundle b = new Bundle();
++        b.putCharSequence("v", title);
++        emit(EV_TITLE, b);
+     }
+ 
+     public void setRatingType(int type) { synchronized (mLock) { mRatingType = type; } }
+ 
+-    public void setExtras(final Bundle extras) {
++    public void setExtras(Bundle extras) {
+         synchronized (mLock) { mExtras = extras; }
+-        for (final ControllerCb c : cbs()) c.post(new Runnable() { public void run() { c.cb.onExtrasChanged(extras); } });
++        Bundle b = new Bundle();
++        b.putBundle("v", extras);
++        emit(EV_EXTRAS, b);
+     }
+ 
+     public MediaSessionManager.RemoteUserInfo getCurrentControllerInfo() {
+@@ -306,6 +347,30 @@ public final class MediaSession {
+ 
+         @Override
+         protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
++            if (code == JBR_GET || code == JBR_DO || code == JBR_LISTEN) {   // jbr [AC208]
++                data.enforceInterface(JBR_DESCRIPTOR);
++                MediaSession s = mSession.get();
++                if (code == JBR_GET) {
++                    int which = data.readInt();
++                    Bundle b = s == null || s.released() ? new Bundle() : shrink(s.jbrGet(which));
++                    reply.writeNoException();
++                    reply.writeBundle(b);
++                } else if (code == JBR_DO) {
++                    int command = data.readInt();
++                    Bundle args = data.readBundle();
++                    ResultReceiver rr = data.readInt() != 0 ? ResultReceiver.CREATOR.createFromParcel(data) : null;
++                    if (args != null) {
++                        args.setClassLoader(MediaSession.class.getClassLoader());
++                        args.size();   // unparcel on this thread: a bad parcel fails here, not on the app's callback thread
++                    }
++                    if (s != null && !s.released()) s.jbrCommand(command, args == null ? new Bundle() : args, rr, true);
++                } else {
++                    IBinder listener = data.readStrongBinder();
++                    boolean on = data.readInt() != 0;
++                    if (s != null && listener != null) s.jbrListen(listener, on);
++                }
++                return true;
++            }
+             if (code != JBR_WATCH && code != JBR_UNWATCH && code != JBR_SEEK) {
+                 return super.onTransact(code, data, reply, flags);
+             }
+@@ -402,6 +467,205 @@ public final class MediaSession {
+         return f;
+     }
+ 
++    // ---- jbr [AC208]: session list, events and commands across processes ----------------------------------------------
++    static boolean isPlaying(PlaybackState st) {
++        if (st == null) return false;
++        switch (st.getState()) {
++            case PlaybackState.STATE_PLAYING: case PlaybackState.STATE_BUFFERING: case PlaybackState.STATE_CONNECTING:
++            case PlaybackState.STATE_FAST_FORWARDING: case PlaybackState.STATE_REWINDING:
++            case PlaybackState.STATE_SKIPPING_TO_NEXT: case PlaybackState.STATE_SKIPPING_TO_PREVIOUS:
++            case PlaybackState.STATE_SKIPPING_TO_QUEUE_ITEM: return true;
++        }
++        return false;
++    }
++
++    /** tells the system service, only when what it needs to know changes (not on every position update) */
++    private void jbrReport() {
++        synchronized (mReportLock) {
++            int state;
++            synchronized (mLock) {
++                state = mReleased || !mActive ? 0 : MediaSessionManager.STATE_ACTIVE
++                        | (isPlaying(mPlaybackState) ? MediaSessionManager.STATE_PLAYING : 0)
++                        | (mCallback != null ? MediaSessionManager.STATE_KEYS : 0);
++            }
++            if (state == mReported) return;
++            mReported = state;
++            MediaSessionManager.publish(mToken, mContext.getPackageName(), state);
++        }
++    }
++
++    boolean released() { synchronized (mLock) { return mReleased; } }
++
++    /** one item of the session, under "v" */
++    Bundle jbrGet(int which) {
++        Bundle b = new Bundle();
++        switch (which) {
++            case GET_STATE: b.putParcelable("v", playbackState()); break;
++            case GET_METADATA: b.putParcelable("v", metadata()); break;
++            case GET_QUEUE: {
++                List<QueueItem> q = queue();
++                b.putParcelableArrayList("v", q == null ? null : new ArrayList<QueueItem>(q));
++                break;
++            }
++            case GET_TITLE: b.putCharSequence("v", queueTitle()); break;
++            case GET_EXTRAS: b.putBundle("v", extras()); break;
++            case GET_RATING: b.putInt("v", ratingType()); break;
++            case GET_FLAGS: b.putLong("v", flags()); break;
++            case GET_ACTIVITY: b.putParcelable("v", sessionActivity()); break;
++            case GET_INFO: b.putBundle("v", mSessionInfo); break;
++            case GET_PACKAGE: b.putString("v", mContext.getPackageName()); break;
++            case GET_TAG: b.putString("v", mTag); break;
++            case GET_AUDIO: b.putParcelable("v", playbackInfo()); break;
++        }
++        return b;
++    }
++
++    /** a command of a controller; {@code args} may come from another process, a wrong entry reads as null / 0 */
++    void jbrCommand(final int command, final Bundle args, final ResultReceiver rr, boolean remote) {
++        Object value = args.get("v");   // checked here: a cast failing on the callback thread would kill the app
++        if ((command == CMD_PREPARE_URI || command == CMD_PLAY_URI) && !(value instanceof Uri)) return;
++        if (command == CMD_RATING && value != null && !(value instanceof Rating)) return;
++        if (command == JBR_CMD_MEDIA_KEY && !(value instanceof KeyEvent)) return;
++        if (command == CMD_VOLUME_SET || command == CMD_VOLUME_ADJUST) {
++            Runnable r = new Runnable() {
++                public void run() { jbrVolume(command == CMD_VOLUME_SET, args.getInt("v"), args.getInt("f")); }
++            };
++            Handler h;
++            synchronized (mLock) { h = mCallbackHandler; }
++            if (remote) (h != null ? h : new Handler(Looper.getMainLooper())).post(r); else r.run();
++            return;
++        }
++        dispatch(new CallbackCall() {
++            public void run(Callback c) {
++                switch (command) {
++                    case CMD_COMMAND: c.onCommand(args.getString("v"), args.getBundle("x"), rr); break;
++                    case CMD_PREPARE: c.onPrepare(); break;
++                    case CMD_PREPARE_ID: c.onPrepareFromMediaId(args.getString("v"), args.getBundle("x")); break;
++                    case CMD_PREPARE_SEARCH: c.onPrepareFromSearch(args.getString("v"), args.getBundle("x")); break;
++                    case CMD_PREPARE_URI: c.onPrepareFromUri((Uri) args.getParcelable("v"), args.getBundle("x")); break;
++                    case CMD_PLAY: c.onPlay(); break;
++                    case CMD_PLAY_ID: c.onPlayFromMediaId(args.getString("v"), args.getBundle("x")); break;
++                    case CMD_PLAY_SEARCH: c.onPlayFromSearch(args.getString("v"), args.getBundle("x")); break;
++                    case CMD_PLAY_URI: c.onPlayFromUri((Uri) args.getParcelable("v"), args.getBundle("x")); break;
++                    case CMD_QUEUE_ITEM: c.onSkipToQueueItem(args.getLong("v")); break;
++                    case CMD_PAUSE: c.onPause(); break;
++                    case CMD_STOP: c.onStop(); break;
++                    case CMD_SEEK: c.onSeekTo(args.getLong("v")); break;
++                    case CMD_FORWARD: c.onFastForward(); break;
++                    case CMD_NEXT: c.onSkipToNext(); break;
++                    case CMD_REWIND: c.onRewind(); break;
++                    case CMD_PREVIOUS: c.onSkipToPrevious(); break;
++                    case CMD_RATING: c.onSetRating((Rating) args.getParcelable("v")); break;
++                    case CMD_SPEED: c.onSetPlaybackSpeed(args.getFloat("v")); break;
++                    case CMD_CUSTOM: c.onCustomAction(args.getString("v"), args.getBundle("x")); break;
++                    case JBR_CMD_MEDIA_KEY: {
++                        Intent i = new Intent(Intent.ACTION_MEDIA_BUTTON);
++                        i.putExtra(Intent.EXTRA_KEY_EVENT, args.getParcelable("v"));
++                        c.onMediaButtonEvent(i);
++                        break;
++                    }
++                }
++            }
++        });
++    }
++
++    private void jbrVolume(boolean set, int value, int flags) {
++        VolumeProvider vp = volumeProvider();
++        if (vp != null) {
++            if (set) vp.onSetVolumeTo(value); else vp.onAdjustVolume(value);
++        } else {
++            AudioManager am = (AudioManager) mContext.getSystemService(Context.AUDIO_SERVICE);
++            if (set) am.setStreamVolume(AudioManager.STREAM_MUSIC, value, flags);
++            else am.adjustStreamVolume(AudioManager.STREAM_MUSIC, value, flags);
++        }
++        notifyAudioInfo();
++    }
++
++    private final class Listener implements IBinder.DeathRecipient {
++        final IBinder binder;
++        Listener(IBinder binder) { this.binder = binder; }
++        public void binderDied() { jbrListen(binder, false); }
++    }
++
++    private ArrayList<Listener> listeners() { synchronized (mLock) { return new ArrayList<Listener>(mListeners); } }
++
++    void jbrListen(IBinder binder, boolean on) {
++        synchronized (mLock) {
++            for (int i = mListeners.size() - 1; i >= 0; i--) {
++                Listener l = mListeners.get(i);
++                if (l.binder == binder) { l.binder.unlinkToDeath(l, 0); mListeners.remove(i); }
++            }
++            if (!on || mReleased || mListeners.size() >= MAX_LISTENERS) return;
++            Listener l = new Listener(binder);
++            try {
++                binder.linkToDeath(l, 0);
++                mListeners.add(l);
++            } catch (RemoteException e) {
++                // already dead
++            }
++        }
++    }
++
++    /** to the controller callbacks of this process and of other processes */
++    private void emit(final int event, final Bundle b) {
++        for (final ControllerCb c : cbs()) c.post(new Runnable() { public void run() { MediaController.deliver(c.cb, event, b); } });
++        ArrayList<Listener> remote = listeners();
++        if (remote.isEmpty()) return;
++        Bundle small = shrink(b);
++        for (Listener l : remote) {
++            Parcel data = Parcel.obtain();
++            try {
++                data.writeInterfaceToken(JBR_DESCRIPTOR);
++                data.writeInt(event);
++                data.writeBundle(small);
++                l.binder.transact(JBR_EVENT, data, null, IBinder.FLAG_ONEWAY);
++            } catch (RemoteException e) {
++                if (!l.binder.isBinderAlive()) jbrListen(l.binder, false);
++            } catch (RuntimeException e) {
++                android.util.Log.w("MediaSession", "event " + event + " not sent: " + e);
++            } finally {
++                data.recycle();
++            }
++        }
++    }
++
++    /** a binder transaction holds 1 MB: artwork at most 320 px, a long queue cut at the end */
++    private static Bundle shrink(Bundle b) {
++        Object v = b.get("v");
++        if (v instanceof MediaMetadata) {
++            MediaMetadata md = (MediaMetadata) v;
++            MediaMetadata.Builder builder = null;
++            String[] keys = { MediaMetadata.METADATA_KEY_ART, MediaMetadata.METADATA_KEY_ALBUM_ART,
++                    MediaMetadata.METADATA_KEY_DISPLAY_ICON };
++            for (String key : keys) {
++                android.graphics.Bitmap bm = md.getBitmap(key);
++                if (bm == null || (bm.getWidth() <= MAX_ART && bm.getHeight() <= MAX_ART)) continue;
++                float scale = (float) MAX_ART / Math.max(bm.getWidth(), bm.getHeight());
++                if (builder == null) builder = new MediaMetadata.Builder(md);
++                builder.putBitmap(key, android.graphics.Bitmap.createScaledBitmap(bm,
++                        Math.max(1, (int) (bm.getWidth() * scale)), Math.max(1, (int) (bm.getHeight() * scale)), true));
++            }
++            if (builder == null) return b;
++            Bundle out = new Bundle(b);
++            out.putParcelable("v", builder.build());
++            return out;
++        }
++        if (v instanceof ArrayList) {
++            ArrayList<?> all = (ArrayList<?>) v;
++            Parcel p = Parcel.obtain();
++            int n = 0;
++            while (n < all.size() && p.dataSize() < MAX_QUEUE_BYTES) p.writeValue(all.get(n++));
++            p.recycle();
++            if (n == all.size()) return b;
++            Bundle out = new Bundle(b);
++            ArrayList<QueueItem> cut = new ArrayList<QueueItem>();
++            for (int i = 0; i < n; i++) cut.add((QueueItem) all.get(i));
++            out.putParcelableArrayList("v", cut);
++            return out;
++        }
++        return b;
++    }
++
+     // ---- state for MediaController ---------------------------------------------------------------------------------------
+     PlaybackState playbackState() { synchronized (mLock) { return mPlaybackState; } }
+     MediaMetadata metadata() { synchronized (mLock) { return mMetadata; } }
+@@ -444,8 +708,9 @@ public final class MediaSession {
+     private ArrayList<ControllerCb> cbs() { synchronized (mLock) { return new ArrayList<ControllerCb>(mControllerCbs); } }
+ 
+     void notifyAudioInfo() {
+-        final MediaController.PlaybackInfo info = playbackInfo();
+-        for (final ControllerCb c : cbs()) c.post(new Runnable() { public void run() { c.cb.onAudioInfoChanged(info); } });
++        Bundle b = new Bundle();
++        b.putParcelable("v", playbackInfo());
++        emit(EV_AUDIO, b);
+     }
+ 
+     /** runs {@code r} with the session callback on its handler (transport controls, commands, media buttons) */
+diff --git a/core/java/android/media/session/MediaSessionManager.java b/core/java/android/media/session/MediaSessionManager.java
+index e011f17a..cf6ecc8c 100644
+--- a/core/java/android/media/session/MediaSessionManager.java
++++ b/core/java/android/media/session/MediaSessionManager.java
+@@ -10,21 +10,44 @@ package android.media.session;
+ import android.content.ComponentName;
+ import android.content.Context;
+ import android.media.Session2Token;
++import android.os.Binder;
+ import android.os.Handler;
++import android.os.IBinder;
+ import android.os.Looper;
++import android.os.Parcel;
++import android.os.RemoteException;
++import android.os.ServiceManager;
+ import android.text.TextUtils;
++import android.util.Log;
+ 
+ import java.util.ArrayList;
+ import java.util.Collections;
+ import java.util.List;
+ 
+ /**
+- * jbr [compat API 21], hand-written: the session list is the IN-PROCESS one of {@link MediaSession} (no system session
+- * service on 4.2), so an app sees its own active sessions; RemoteUserInfo is a real value class (the stub returned nulls).
++ * jbr [compat API 21], hand-written: the session list comes from JbrMediaSessionService (jbr [AC208]). Without
++ * MEDIA_CONTENT_CONTROL or an enabled notification listener an app gets its own sessions only (Android 10 throws here).
++ * RemoteUserInfo is a real value class (the stub returned nulls).
+  * @hide
+  */
+ public final class MediaSessionManager {
+-    private static final ArrayList<Object[]> sListeners = new ArrayList<Object[]>();   // {listener, handler, context}
++    // jbr [AC208]: protocol of JbrMediaSessionService
++    /** @hide Context.MEDIA_SESSION_SERVICE */ public static final String SERVICE_NAME = "media_session";
++    /** @hide */ public static final String SERVICE_DESCRIPTOR = "android.media.session.jbr.service";
++    /** @hide Token, String package, int state (STATE_*) */
++    public static final int TRANSACT_UPDATE = IBinder.FIRST_CALL_TRANSACTION;
++    /** @hide int hasComponent, [ComponentName] -> int n, n x (Token, String package) */
++    public static final int TRANSACT_SESSIONS = IBinder.FIRST_CALL_TRANSACTION + 1;
++    /** @hide binder, int on, int hasComponent, [ComponentName] */
++    public static final int TRANSACT_LISTEN = IBinder.FIRST_CALL_TRANSACTION + 2;
++    /** @hide system only: KeyEvent, String legacy receiver package, long time it was registered -> int taken */
++    public static final int TRANSACT_KEY = IBinder.FIRST_CALL_TRANSACTION + 3;
++    /** @hide to a listener */ public static final int TRANSACT_CHANGED = IBinder.FIRST_CALL_TRANSACTION;
++    /** @hide */ public static final int STATE_ACTIVE = 1;
++    /** @hide */ public static final int STATE_PLAYING = 2;
++    /** @hide */ public static final int STATE_KEYS = 4;
++
++    private static final ArrayList<Stub> sListeners = new ArrayList<Stub>();
+     private final Context mContext;
+ 
+     /** @hide */
+@@ -32,10 +55,59 @@ public final class MediaSessionManager {
+ 
+     public List<MediaController> getActiveSessions(ComponentName notificationListener) {
+         ArrayList<MediaController> out = new ArrayList<MediaController>();
+-        for (MediaSession s : MediaSession.activeSessions()) out.add(new MediaController(mContext, s.getSessionToken()));
++        IBinder service = ServiceManager.getService(android.media.session.MediaSessionManager.SERVICE_NAME);
++        if (service == null) {   // the service failed to start: this process only
++            for (MediaSession s : MediaSession.activeSessions()) out.add(new MediaController(mContext, s.getSessionToken()));
++            return out;
++        }
++        Parcel data = Parcel.obtain();
++        Parcel reply = Parcel.obtain();
++        try {
++            data.writeInterfaceToken(SERVICE_DESCRIPTOR);
++            writeComponent(data, notificationListener);
++            service.transact(TRANSACT_SESSIONS, data, reply, 0);
++            reply.readException();
++            for (int n = reply.readInt(); n > 0; n--) {
++                MediaSession.Token token = MediaSession.Token.CREATOR.createFromParcel(reply);
++                out.add(new MediaController(mContext, token, reply.readString()));
++            }
++        } catch (RemoteException e) {
++            Log.w("MediaSessionManager", "session service: " + e);
++        } finally {
++            data.recycle();
++            reply.recycle();
++        }
+         return out;
+     }
+ 
++    private static void writeComponent(Parcel data, ComponentName c) {
++        data.writeInt(c == null ? 0 : 1);
++        if (c != null) c.writeToParcel(data, 0);
++    }
++
++    /** a session of this process became active, inactive, started or stopped playing */
++    static void publish(MediaSession.Token token, String packageName, int state) {
++        IBinder service = ServiceManager.getService(android.media.session.MediaSessionManager.SERVICE_NAME);
++        if (service == null) return;
++        Parcel data = Parcel.obtain();
++        Parcel reply = Parcel.obtain();
++        try {
++            data.writeInterfaceToken(SERVICE_DESCRIPTOR);
++            token.writeToParcel(data, 0);
++            data.writeString(packageName);
++            data.writeInt(state);
++            service.transact(TRANSACT_UPDATE, data, reply, 0);
++            reply.readException();
++        } catch (RemoteException e) {
++            Log.w("MediaSessionManager", "session service: " + e);
++        } catch (RuntimeException e) {
++            Log.w("MediaSessionManager", "session service: " + e);   // being listed is best effort
++        } finally {
++            data.recycle();
++            reply.recycle();
++        }
++    }
++
+     public void addOnActiveSessionsChangedListener(OnActiveSessionsChangedListener listener, ComponentName notificationListener) {
+         addOnActiveSessionsChangedListener(listener, notificationListener, null);
+     }
+@@ -43,24 +115,64 @@ public final class MediaSessionManager {
+     public void addOnActiveSessionsChangedListener(OnActiveSessionsChangedListener listener, ComponentName notificationListener, Handler handler) {
+         if (listener == null) throw new IllegalArgumentException("listener may not be null");
+         if (handler == null) handler = new Handler(Looper.myLooper() != null ? Looper.myLooper() : Looper.getMainLooper());
+-        synchronized (sListeners) { sListeners.add(new Object[] { listener, handler, mContext }); }
++        Stub stub;
++        synchronized (sListeners) {
++            for (Stub other : sListeners) if (other.mListener == listener) return;
++            stub = new Stub(listener, handler, notificationListener);
++            sListeners.add(stub);
++        }
++        stub.register(true);
+     }
+ 
+     public void removeOnActiveSessionsChangedListener(OnActiveSessionsChangedListener listener) {
++        Stub stub = null;
+         synchronized (sListeners) {
+-            for (int i = sListeners.size() - 1; i >= 0; i--) if (sListeners.get(i)[0] == listener) sListeners.remove(i);
++            for (int i = sListeners.size() - 1; i >= 0; i--) if (sListeners.get(i).mListener == listener) stub = sListeners.remove(i);
+         }
++        if (stub != null) stub.register(false);
+     }
+ 
+-    static void notifyActiveSessionsChanged() {
+-        ArrayList<Object[]> ls;
+-        synchronized (sListeners) { ls = new ArrayList<Object[]>(sListeners); }
+-        for (Object[] e : ls) {
+-            final OnActiveSessionsChangedListener l = (OnActiveSessionsChangedListener) e[0];
+-            final Context c = (Context) e[2];
+-            ((Handler) e[1]).post(new Runnable() {
+-                public void run() { l.onActiveSessionsChanged(new MediaSessionManager(c).getActiveSessions(null)); }
++    private final class Stub extends Binder {
++        final OnActiveSessionsChangedListener mListener;
++        private final Handler mHandler;
++        private final ComponentName mComponent;
++        private volatile boolean mOn;
++
++        Stub(OnActiveSessionsChangedListener listener, Handler handler, ComponentName component) {
++            mListener = listener;
++            mHandler = handler;
++            mComponent = component;
++        }
++
++        void register(boolean on) {
++            mOn = on;
++            IBinder service = ServiceManager.getService(android.media.session.MediaSessionManager.SERVICE_NAME);
++            if (service == null) return;
++            Parcel data = Parcel.obtain();
++            Parcel reply = Parcel.obtain();
++            try {
++                data.writeInterfaceToken(SERVICE_DESCRIPTOR);
++                data.writeStrongBinder(this);
++                data.writeInt(on ? 1 : 0);
++                writeComponent(data, mComponent);
++                service.transact(TRANSACT_LISTEN, data, reply, 0);
++                reply.readException();
++            } catch (RemoteException e) {
++                Log.w("MediaSessionManager", "session service: " + e);
++            } finally {
++                data.recycle();
++                reply.recycle();
++            }
++        }
++
++        @Override
++        protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
++            if (code != TRANSACT_CHANGED) return super.onTransact(code, data, reply, flags);
++            data.enforceInterface(SERVICE_DESCRIPTOR);
++            mHandler.post(new Runnable() {
++                public void run() { if (mOn) mListener.onActiveSessionsChanged(getActiveSessions(mComponent)); }
+             });
++            return true;
+         }
+     }
+ 
+diff --git a/core/java/android/os/BatteryStats.java b/core/java/android/os/BatteryStats.java
+index 98218245..c57f8574 100644
+--- a/core/java/android/os/BatteryStats.java
++++ b/core/java/android/os/BatteryStats.java
+@@ -24,6 +24,7 @@ import java.util.Formatter;
+ import java.util.List;
+ import java.util.Map;
+ 
++import android.os.Build;
+ import android.content.pm.ApplicationInfo;
+ import android.telephony.SignalStrength;
+ import android.util.Log;
+@@ -115,12 +116,15 @@ public abstract class BatteryStats implements Parcelable {
+     // NOTE: Update this list if you add/change any stats above.
+     // These characters are supposed to represent "total", "last", "current", 
+     // and "unplugged". They were shortened for efficiency sake.
+-    private static final String[] STAT_NAMES = { "t", "l", "c", "u" };
++    private static final String[] STAT_NAMES = { "l", "t", "c", "u" };   // jbr [AC208]: "l" = since charged
+     
+     /**
+      * Bump the version on this if the checkin format changes.
+      */
+-    private static final int BATTERY_STATS_CHECKIN_VERSION = 5;
++    // jbr [AC208]: the checkin format is Android 10's (lines "9,uid,type,..."), so that Battery Historian reads it. A line
++    // stops before the first field that 4.2 does not record; nothing is filled in.
++    private static final int BATTERY_STATS_CHECKIN_VERSION = 9;
++    private static final int CHECKIN_VERSION = 34;
+     
+     private static final long BYTES_PER_KB = 1024;
+     private static final long BYTES_PER_MB = 1048576; // 1024^2
+@@ -1257,9 +1261,11 @@ public abstract class BatteryStats implements Parcelable {
+         
+         // Dump misc stats
+         dumpLine(pw, 0 /* uid */, category, MISC_DATA,
+-                screenOnTime / 1000, phoneOnTime / 1000, wifiOnTime / 1000,
+-                wifiRunningTime / 1000, bluetoothOnTime / 1000, rxTotal, txTotal, 
+-                fullWakeLockTimeTotal, partialWakeLockTimeTotal,
++                screenOnTime / 1000, phoneOnTime / 1000,
++                fullWakeLockTimeTotal / 1000, partialWakeLockTimeTotal / 1000);
++        dumpLine(pw, 0 /* uid */, category, "gwfl", wifiOnTime / 1000, wifiRunningTime / 1000);
++        // jbr [AC208]: not Android 10 lines: 4.2 counts TCP only, not split into mobile and Wi-Fi
++        dumpLine(pw, 0 /* uid */, category, "jbrm", bluetoothOnTime / 1000, rxTotal, txTotal,
+                 getInputEventCount(which));
+         
+         // Dump screen brightness stats
+@@ -1283,12 +1289,12 @@ public abstract class BatteryStats implements Parcelable {
+         dumpLine(pw, 0 /* uid */, category, SIGNAL_STRENGTH_COUNT_DATA, args);
+         
+         // Dump network type stats
+-        args = new Object[NUM_DATA_CONNECTION_TYPES];
+-        for (int i=0; i<NUM_DATA_CONNECTION_TYPES; i++) {
++        args = new Object[DATA_CONNECTION_OTHER];   // jbr [AC208]: "other" has another index in Android 10
++        for (int i=0; i<DATA_CONNECTION_OTHER; i++) {
+             args[i] = getPhoneDataConnectionTime(i, batteryRealtime, which) / 1000;
+         }
+         dumpLine(pw, 0 /* uid */, category, DATA_CONNECTION_TIME_DATA, args);
+-        for (int i=0; i<NUM_DATA_CONNECTION_TYPES; i++) {
++        for (int i=0; i<DATA_CONNECTION_OTHER; i++) {
+             args[i] = getPhoneDataConnectionCount(i, which);
+         }
+         dumpLine(pw, 0 /* uid */, category, DATA_CONNECTION_COUNT_DATA, args);
+@@ -1316,8 +1322,8 @@ public abstract class BatteryStats implements Parcelable {
+                     sb.setLength(0);
+                     printWakeLockCheckin(sb, ent.getValue(), batteryRealtime, null, which, "");
+     
+-                    dumpLine(pw, 0 /* uid */, category, KERNEL_WAKELOCK_DATA, ent.getKey(), 
+-                            sb.toString());
++                    dumpLine(pw, 0 /* uid */, category, KERNEL_WAKELOCK_DATA,
++                            "\"" + ent.getKey() + "\"", sb.toString());
+                 }
+             }
+         }
+@@ -1335,12 +1341,12 @@ public abstract class BatteryStats implements Parcelable {
+             long wifiScanTime = u.getWifiScanTime(batteryRealtime, which);
+             long uidWifiRunningTime = u.getWifiRunningTime(batteryRealtime, which);
+             
+-            if (rx > 0 || tx > 0) dumpLine(pw, uid, category, NETWORK_DATA, rx, tx);
++            if (rx > 0 || tx > 0) dumpLine(pw, uid, category, "jbrnt", rx, tx);   // TCP only, see above
+             
+             if (fullWifiLockOnTime != 0 || wifiScanTime != 0
+                     || uidWifiRunningTime != 0) {
+                 dumpLine(pw, uid, category, WIFI_DATA,
+-                        fullWifiLockOnTime, wifiScanTime, uidWifiRunningTime);
++                        fullWifiLockOnTime / 1000, wifiScanTime / 1000, uidWifiRunningTime / 1000);
+             }
+ 
+             if (u.hasUserActivity()) {
+@@ -1352,7 +1358,7 @@ public abstract class BatteryStats implements Parcelable {
+                     if (val != 0) hasData = true;
+                 }
+                 if (hasData) {
+-                    dumpLine(pw, 0 /* uid */, category, USER_ACTIVITY_DATA, args);
++                    dumpLine(pw, uid, category, USER_ACTIVITY_DATA, args);
+                 }
+             }
+             
+@@ -1372,7 +1378,8 @@ public abstract class BatteryStats implements Parcelable {
+                     
+                     // Only log if we had at lease one wakelock...
+                     if (sb.length() > 0) {
+-                       dumpLine(pw, uid, category, WAKELOCK_DATA, ent.getKey(), sb.toString());
++                       dumpLine(pw, uid, category, WAKELOCK_DATA, ent.getKey().replace(',', '_'),
++                               sb.toString());
+                     }
+                 }
+             }
+@@ -1407,10 +1414,11 @@ public abstract class BatteryStats implements Parcelable {
+     
+                     if (userTime != 0 || systemTime != 0 || starts != 0) {
+                         dumpLine(pw, uid, category, PROCESS_DATA, 
+-                                ent.getKey(), // proc
++                                "\"" + ent.getKey() + "\"", // proc
+                                 userTime * 10, // cpu time in ms
+-                                systemTime * 10, // user time in ms
+-                                starts); // process starts
++                                systemTime * 10); // user time in ms
++                        // the next Android 10 field is foreground time, which 4.2 has not
++                        dumpLine(pw, uid, category, "jbrpr", "\"" + ent.getKey() + "\"", starts);
+                     }
+                 }
+             }
+@@ -2174,6 +2182,11 @@ public abstract class BatteryStats implements Parcelable {
+      */
+     @SuppressWarnings("unused")
+     public void dumpLocked(PrintWriter pw) {
++        jbrDumpLocked(pw, false);
++    }
++
++    /** jbr [AC208]: {@code dumpsys batterystats --charged}. @hide */
++    public void jbrDumpLocked(PrintWriter pw, boolean chargedOnly) {
+         prepareForDumpLocked();
+ 
+         long now = getHistoryBaseTime() + SystemClock.elapsedRealtime();
+@@ -2230,6 +2243,7 @@ public abstract class BatteryStats implements Parcelable {
+         pw.println("  System starts: " + getStartCount()
+                 + ", currently on battery: " + getIsOnBattery());
+         dumpLocked(pw, "", STATS_SINCE_CHARGED, -1);
++        if (chargedOnly) return;
+         pw.println("");
+         pw.println("Statistics since last unplugged:");
+         dumpLocked(pw, "", STATS_SINCE_UNPLUGGED, -1);
+@@ -2240,14 +2254,28 @@ public abstract class BatteryStats implements Parcelable {
+         prepareForDumpLocked();
+ 
+         boolean isUnpluggedOnly = false;
++        boolean isChargedOnly = false;
++        boolean history = false;
++        int reqUid = -1;
+         
+         for (String arg : args) {
+-            if ("-u".equals(arg)) {
++            if ("-u".equals(arg) || "--unplugged".equals(arg)) {
+                 if (LOCAL_LOGV) Log.v("BatteryStats", "Dumping unplugged data");
+                 isUnpluggedOnly = true;
++            } else if ("--charged".equals(arg)) {
++                isChargedOnly = true;
++            } else if ("-c".equals(arg) || "--history".equals(arg)) {
++                history = true;   // jbr [AC208]: as Android 10, -c carries the history
++            } else if (!arg.startsWith("-") && apps != null) {   // one package
++                for (int i=0; i<apps.size(); i++) {
++                    if (arg.equals(apps.get(i).packageName)) reqUid = apps.get(i).uid;
++                }
+             }
+         }
+         
++        dumpLine(pw, 0 /* uid */, "i", "vers", CHECKIN_VERSION, jbrParcelVersion(), Build.ID, Build.ID);
++        if (history) jbrDumpCheckinHistoryLocked(pw);
++        
+         if (apps != null) {
+             SparseArray<ArrayList<String>> uids = new SparseArray<ArrayList<String>>();
+             for (int i=0; i<apps.size(); i++) {
+@@ -2264,6 +2292,7 @@ public abstract class BatteryStats implements Parcelable {
+             String[] lineArgs = new String[2];
+             for (int i=0; i<NU; i++) {
+                 int uid = uidStats.keyAt(i);
++                if (reqUid >= 0 && uid != reqUid) continue;
+                 ArrayList<String> pkgs = uids.get(uid);
+                 if (pkgs != null) {
+                     for (int j=0; j<pkgs.size(); j++) {
+@@ -2275,12 +2304,119 @@ public abstract class BatteryStats implements Parcelable {
+                 }
+             }
+         }
+-        if (isUnpluggedOnly) {
+-            dumpCheckinLocked(pw, STATS_SINCE_UNPLUGGED, -1);
++        if (!isUnpluggedOnly) dumpCheckinLocked(pw, STATS_SINCE_CHARGED, reqUid);
++        if (!isChargedOnly) dumpCheckinLocked(pw, STATS_SINCE_UNPLUGGED, reqUid);
++    }
++
++    /** jbr [AC208]: the version of the stored statistics, for the "vers" line. @hide */
++    public int jbrParcelVersion() {
++        return 0;
++    }
++
++    /**
++     * jbr [AC208]: the history in Android 10's checkin form. Only the records since the last boot: their wall clock time
++     * follows from the current one, the time the phone was off before a boot is not recorded.
++     */
++    private void jbrDumpCheckinHistoryLocked(PrintWriter pw) {
++        final HistoryItem rec = new HistoryItem();
++        int boots = 0;
++        if (!startIteratingHistoryLocked()) return;
++        while (getNextHistoryLocked(rec)) {
++            if (rec.cmd == HistoryItem.CMD_START) boots++;
++        }
++        finishIteratingHistoryLocked();
++        if (!startIteratingHistoryLocked()) return;
++        final long wallOffset = System.currentTimeMillis() - getHistoryBaseTime() - SystemClock.elapsedRealtime();
++        final HistoryItem old = new HistoryItem();
++        long last = -1;
++        boolean first = true;
++        StringBuilder sb = new StringBuilder(128);
++        while (getNextHistoryLocked(rec)) {
++            if (boots > 0) {
++                if (rec.cmd != HistoryItem.CMD_START || --boots > 0) continue;
++            }
++            sb.setLength(0);
++            sb.append("9,h,");
++            if (last < 0) {
++                pw.println("9,h,0:RESET:TIME:" + (wallOffset + rec.time));
++                sb.append(0);
++            } else {
++                sb.append(rec.time - last);
++            }
++            last = rec.time;
++            if (rec.cmd == HistoryItem.CMD_START) {
++                sb.append(":START");
++                first = true;
++            } else if (rec.cmd == HistoryItem.CMD_OVERFLOW) {
++                sb.append(":*OVERFLOW*");
++            } else {
++                if (first) old.states = 0;
++                if (first || old.batteryLevel != rec.batteryLevel) sb.append(",Bl=").append(rec.batteryLevel);
++                if (first || old.batteryStatus != rec.batteryStatus) {
++                    sb.append(",Bs=").append(jbrCode(rec.batteryStatus, "??cdnf"));
++                }
++                if (first || old.batteryHealth != rec.batteryHealth) {
++                    sb.append(",Bh=").append(jbrCode(rec.batteryHealth, "??ghdvfc"));
++                }
++                if (first || old.batteryPlugType != rec.batteryPlugType) {
++                    final int plug = rec.batteryPlugType;
++                    sb.append(",Bp=").append(plug == 0 ? "n" : plug == 1 ? "a" : plug == 2 ? "u" : plug == 4 ? "w" : "?");
++                }
++                if (first || old.batteryTemperature != rec.batteryTemperature) {
++                    sb.append(",Bt=").append((int) rec.batteryTemperature);
++                }
++                if (first || old.batteryVoltage != rec.batteryVoltage) {
++                    sb.append(",Bv=").append((int) rec.batteryVoltage);
++                }
++                jbrBits(sb, old.states, rec.states);
++                old.batteryLevel = rec.batteryLevel;
++                old.batteryStatus = rec.batteryStatus;
++                old.batteryHealth = rec.batteryHealth;
++                old.batteryPlugType = rec.batteryPlugType;
++                old.batteryTemperature = rec.batteryTemperature;
++                old.batteryVoltage = rec.batteryVoltage;
++                old.states = rec.states;
++                first = false;
++            }
++            pw.println(sb.toString());
++        }
++        finishIteratingHistoryLocked();
++    }
++
++    private static char jbrCode(int value, String codes) {
++        return value >= 0 && value < codes.length() ? codes.charAt(value) : '?';
++    }
++
++    private static void jbrBits(StringBuilder sb, int old, int now) {
++        final int diff = old ^ now;
++        final int[] flags = { HistoryItem.STATE_WAKE_LOCK_FLAG, HistoryItem.STATE_SENSOR_ON_FLAG,
++                HistoryItem.STATE_GPS_ON_FLAG, HistoryItem.STATE_PHONE_SCANNING_FLAG,
++                HistoryItem.STATE_WIFI_RUNNING_FLAG, HistoryItem.STATE_WIFI_FULL_LOCK_FLAG,
++                HistoryItem.STATE_WIFI_SCAN_FLAG, HistoryItem.STATE_WIFI_MULTICAST_ON_FLAG,
++                HistoryItem.STATE_AUDIO_ON_FLAG, HistoryItem.STATE_VIDEO_ON_FLAG,
++                HistoryItem.STATE_SCREEN_ON_FLAG, HistoryItem.STATE_BATTERY_PLUGGED_FLAG,
++                HistoryItem.STATE_PHONE_IN_CALL_FLAG, HistoryItem.STATE_WIFI_ON_FLAG,
++                HistoryItem.STATE_BLUETOOTH_ON_FLAG };
++        final String[] names = { "w", "s", "g", "Psc", "Ww", "Wl", "Ws", "Wm", "a", "v", "S", "BP", "Pcl", "W", "b" };
++        for (int i=0; i<flags.length; i++) {
++            if ((diff & flags[i]) != 0) sb.append((now & flags[i]) != 0 ? ",+" : ",-").append(names[i]);
++        }
++        if ((diff & HistoryItem.STATE_DATA_CONNECTION_MASK) != 0) {
++            int v = (now & HistoryItem.STATE_DATA_CONNECTION_MASK) >>> HistoryItem.STATE_DATA_CONNECTION_SHIFT;
++            sb.append(",Pcn=").append(DATA_CONNECTION_NAMES[v]);
++        }
++        if ((diff & HistoryItem.STATE_PHONE_STATE_MASK) != 0) {
++            int v = (now & HistoryItem.STATE_PHONE_STATE_MASK) >> HistoryItem.STATE_PHONE_STATE_SHIFT;
++            final String[] states = { "in", "out", "em", "off" };
++            sb.append(",Pst=").append(v < states.length ? states[v] : Integer.toString(v));
++        }
++        if ((diff & HistoryItem.STATE_SIGNAL_STRENGTH_MASK) != 0) {
++            sb.append(",Pss=").append((now & HistoryItem.STATE_SIGNAL_STRENGTH_MASK)
++                    >> HistoryItem.STATE_SIGNAL_STRENGTH_SHIFT);
+         }
+-        else {
+-            dumpCheckinLocked(pw, STATS_SINCE_CHARGED, -1);
+-            dumpCheckinLocked(pw, STATS_SINCE_UNPLUGGED, -1);
++        if ((diff & HistoryItem.STATE_BRIGHTNESS_MASK) != 0) {
++            sb.append(",Sb=").append((now & HistoryItem.STATE_BRIGHTNESS_MASK)
++                    >> HistoryItem.STATE_BRIGHTNESS_SHIFT);
+         }
+     }
+ }
+diff --git a/core/java/android/os/storage/StorageManager.java b/core/java/android/os/storage/StorageManager.java
+index 6c4ca99b..c4889f86 100644
+--- a/core/java/android/os/storage/StorageManager.java
++++ b/core/java/android/os/storage/StorageManager.java
+@@ -835,7 +835,9 @@ public class StorageManager
+             android.system.Os.getxattr(path.getAbsolutePath(), name);
+             return true;
+         } catch (android.system.ErrnoException e) {
+-            if (e.errno != android.system.OsConstants.ENODATA) {
++            // jbr [AC207]: a mount without user_xattr holds no hint; only setting one fails
++            if (e.errno != android.system.OsConstants.ENODATA
++                    && e.errno != android.system.OsConstants.EOPNOTSUPP) {
+                 throw e.rethrowAsIOException();
+             }
+             return false;
+diff --git a/core/java/android/view/VolumePanel.java b/core/java/android/view/VolumePanel.java
+index 25e57103..48fabea4 100644
+--- a/core/java/android/view/VolumePanel.java
++++ b/core/java/android/view/VolumePanel.java
+@@ -175,7 +175,13 @@ public class VolumePanel extends Handler implements OnSeekBarChangeListener, Vie
+                 R.string.volume_icon_description_media, //FIXME should have its own description
+                 R.drawable.ic_media_route_on_holo_dark,
+                 R.drawable.ic_media_route_disabled_holo_dark,
+-                false);// will be dynamically updated
++                false),// will be dynamically updated
++        // jbr [AC208]: shown only when the TTS stream has its own (accessibility) volume
++        AccessibilityStream(AudioManager.STREAM_TTS,
++                R.string.volume_icon_description_accessibility,
++                R.drawable.ic_audio_vol,
++                R.drawable.ic_audio_vol_mute,
++                false);
+ 
+         int streamType;
+         int descRes;
+@@ -202,7 +208,8 @@ public class VolumePanel extends Handler implements OnSeekBarChangeListener, Vie
+         StreamResources.NotificationStream,
+         StreamResources.AlarmStream,
+         StreamResources.MasterStream,
+-        StreamResources.RemoteStream
++        StreamResources.RemoteStream,
++        StreamResources.AccessibilityStream
+     };
+ 
+     /** Object that contains data for each slider */
+diff --git a/core/java/com/android/internal/os/BatteryStatsImpl.java b/core/java/com/android/internal/os/BatteryStatsImpl.java
+index 94e7a068..4c5eddec 100644
+--- a/core/java/com/android/internal/os/BatteryStatsImpl.java
++++ b/core/java/com/android/internal/os/BatteryStatsImpl.java
+@@ -5700,6 +5700,10 @@ public final class BatteryStatsImpl extends BatteryStats {
+         }
+     };
+ 
++    public int jbrParcelVersion() {   // jbr [AC208]
++        return VERSION;
++    }
++
+     public void prepareForDumpLocked() {
+         // Need to retrieve current kernel wake lock stats before printing.
+         updateKernelWakelocksLocked();
+diff --git a/core/res/AndroidManifest.xml b/core/res/AndroidManifest.xml
+index 3d5ce780..d7c6ff3d 100644
+--- a/core/res/AndroidManifest.xml
++++ b/core/res/AndroidManifest.xml
+@@ -1799,6 +1799,10 @@
+     <permission android:name="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+         android:protectionLevel="signature" />
+ 
++    <!-- @hide jbr [AC208]: see and control the media sessions of other apps (MediaSessionManager) -->
++    <permission android:name="android.permission.MEDIA_CONTENT_CONTROL"
++        android:protectionLevel="signature|system" />
++
+     <!-- Must be required by a TextService (e.g. SpellCheckerService)
+          to ensure that only the system can bind to it. -->
+     <permission android:name="android.permission.BIND_TEXT_SERVICE"
+diff --git a/core/res/res/values/strings.xml b/core/res/res/values/strings.xml
+index 559a7b62..a61072e5 100755
+--- a/core/res/res/values/strings.xml
++++ b/core/res/res/values/strings.xml
+@@ -3100,6 +3100,8 @@
+     <string name="volume_icon_description_incall">Call volume</string>
+     <!-- Content description for media volume icon [CHAR LIMIT=100] -->
+     <string name="volume_icon_description_media">Media volume</string>
++    <!-- jbr [AC208]: content description of the volume panel slider -->
++    <string name="volume_icon_description_accessibility">Accessibility volume</string>
+     <!-- Content description for notification volume icon [CHAR LIMIT=100] -->
+     <string name="volume_icon_description_notification">Notification volume</string>
+ 
+diff --git a/core/res/res/values/symbols.xml b/core/res/res/values/symbols.xml
+index b974fab7..892ca894 100644
+--- a/core/res/res/values/symbols.xml
++++ b/core/res/res/values/symbols.xml
+@@ -818,6 +818,7 @@
+   <java-symbol type="string" name="volume_icon_description_bluetooth" />
+   <java-symbol type="string" name="volume_icon_description_incall" />
+   <java-symbol type="string" name="volume_icon_description_media" />
++  <java-symbol type="string" name="volume_icon_description_accessibility" />
+   <java-symbol type="string" name="volume_icon_description_notification" />
+   <java-symbol type="string" name="volume_icon_description_ringer" />
+   <java-symbol type="string" name="wait" />
+diff --git a/jbr-compat-classes.list b/jbr-compat-classes.list
+index cbd2d103..7256f1bd 100644
+--- a/jbr-compat-classes.list
++++ b/jbr-compat-classes.list
+@@ -903,18 +903,11 @@ android/media/projection/MediaProjection$Callback.class
+ android/media/projection/MediaProjection.class
+ android/media/projection/MediaProjection$*.class
+ android/media/projection/MediaProjectionManager.class
+-android/media/session/MediaController$Callback.class
+-android/media/session/MediaController$PlaybackInfo.class
+-android/media/session/MediaController$TransportControls.class
++android/media/session/MediaController$*.class
+ android/media/session/MediaController.class
+-android/media/session/MediaSession$Callback.class
+-android/media/session/MediaSession$QueueItem.class
+-android/media/session/MediaSession$Remote.class
+-android/media/session/MediaSession$Token.class
++android/media/session/MediaSession$*.class
+ android/media/session/MediaSession.class
+-android/media/session/MediaSessionManager$OnActiveSessionsChangedListener.class
+-android/media/session/MediaSessionManager$OnSession2TokensChangedListener.class
+-android/media/session/MediaSessionManager$RemoteUserInfo.class
++android/media/session/MediaSessionManager$*.class
+ android/media/session/MediaSessionManager.class
+ android/media/session/PlaybackState$*.class
+ android/media/session/PlaybackState.class
+diff --git a/media/java/android/media/AudioManager.java b/media/java/android/media/AudioManager.java
+index 8c126e28..40e4fa52 100644
+--- a/media/java/android/media/AudioManager.java
++++ b/media/java/android/media/AudioManager.java
+@@ -216,7 +216,7 @@ public class AudioManager {
+     public static final int STREAM_TTS = AudioSystem.STREAM_TTS;
+     /**
+      * The audio stream for accessibility (Android 10 public constant, value 10).
+-     * shortcut: AudioSystem ends at STREAM_TTS = 9 and DEFAULT_STREAM_VOLUME has no entry for 10, so volume calls with this stream are unverified on the device; upgrade = add the stream to AudioSystem and the volume tables.
++     * jbr [AC208]: maps to STREAM_TTS while an accessibility service asks for a volume of its own, else to STREAM_MUSIC.
+      */
+     public static final int STREAM_ACCESSIBILITY = 10;
+     /** Number of audio streams */
+@@ -551,7 +551,7 @@ public class AudioManager {
+      * @see #setStreamVolume(int, int, int)
+      */
+     public void adjustStreamVolume(int streamType, int direction, int flags) {
+-        if (streamType == STREAM_ACCESSIBILITY) streamType = STREAM_MUSIC; // jbr [AC197]: its alias on Android 10 phones
++        if (streamType == STREAM_ACCESSIBILITY) streamType = AudioAttributes.jbrAccessibilityStream();   // jbr [AC208]
+         IAudioService service = getService();
+         try {
+             if (mUseMasterVolume) {
+@@ -682,7 +682,7 @@ public class AudioManager {
+      * @see #getStreamVolume(int)
+      */
+     public int getStreamMaxVolume(int streamType) {
+-        if (streamType == STREAM_ACCESSIBILITY) streamType = STREAM_MUSIC; // jbr [AC197]: its alias on Android 10 phones
++        if (streamType == STREAM_ACCESSIBILITY) streamType = AudioAttributes.jbrAccessibilityStream();   // jbr [AC208]
+         IAudioService service = getService();
+         try {
+             if (mUseMasterVolume) {
+@@ -705,7 +705,7 @@ public class AudioManager {
+      * @see #setStreamVolume(int, int, int)
+      */
+     public int getStreamVolume(int streamType) {
+-        if (streamType == STREAM_ACCESSIBILITY) streamType = STREAM_MUSIC; // jbr [AC197]: its alias on Android 10 phones
++        if (streamType == STREAM_ACCESSIBILITY) streamType = AudioAttributes.jbrAccessibilityStream();   // jbr [AC208]
+         IAudioService service = getService();
+         try {
+             if (mUseMasterVolume) {
+@@ -787,7 +787,7 @@ public class AudioManager {
+      * @see #getStreamVolume(int)
+      */
+     public void setStreamVolume(int streamType, int index, int flags) {
+-        if (streamType == STREAM_ACCESSIBILITY) streamType = STREAM_MUSIC; // jbr [AC197]: its alias on Android 10 phones
++        if (streamType == STREAM_ACCESSIBILITY) streamType = AudioAttributes.jbrAccessibilityStream();   // jbr [AC208]
+         IAudioService service = getService();
+         try {
+             if (mUseMasterVolume) {
+@@ -926,7 +926,7 @@ public class AudioManager {
+      * @hide
+      */
+     public boolean isStreamMute(int streamType) {
+-        if (streamType == STREAM_ACCESSIBILITY) streamType = STREAM_MUSIC; // jbr [AC197]: its alias on Android 10 phones
++        if (streamType == STREAM_ACCESSIBILITY) streamType = AudioAttributes.jbrAccessibilityStream();   // jbr [AC208]
+         IAudioService service = getService();
+         try {
+             return service.isStreamMute(streamType);
+diff --git a/media/java/android/media/AudioService.java b/media/java/android/media/AudioService.java
+index 298019c8..daafb363 100644
+--- a/media/java/android/media/AudioService.java
++++ b/media/java/android/media/AudioService.java
+@@ -628,6 +628,9 @@ public class AudioService extends IAudioService.Stub implements OnFinished {
+             dtmfStreamAlias = AudioSystem.STREAM_VOICE_CALL;
+         }
+         mStreamVolumeAlias[AudioSystem.STREAM_DTMF] = dtmfStreamAlias;
++        // jbr [AC208]: STREAM_ACCESSIBILITY plays on the TTS stream, which keeps its own volume only on request
++        mStreamVolumeAlias[AudioSystem.STREAM_TTS] =
++                mJbrA11yVolume ? AudioSystem.STREAM_TTS : AudioSystem.STREAM_MUSIC;
+         if (updateVolumes) {
+             mStreamStates[AudioSystem.STREAM_DTMF].setAllIndexes(mStreamStates[dtmfStreamAlias],
+                                                                  false /*lastAudible*/);
+@@ -2458,7 +2461,47 @@ public class AudioService extends IAudioService.Stub implements OnFinished {
+         return (isOffhook || getMode() == AudioManager.MODE_IN_COMMUNICATION);
+     }
+ 
++    private static final String JBR_A11Y_VOLUME_SETTING = "volume_accessibility";
++    private volatile boolean mJbrA11yVolume;
++
++    /**
++     * jbr [AC208]: Android 8 accessibility volume. The vendor audio policy knows the 4.2 streams only, so it is the TTS
++     * stream: aliased to music as on 4.2 until an accessibility service asks, then with an index of its own that starts
++     * at the music volume. sys.jbr.a11y_volume tells apps where to play accessibility audio.
++     */
++    public void jbrSetAccessibilityVolume(boolean separate) {
++        if (Binder.getCallingUid() != android.os.Process.SYSTEM_UID) {
++            throw new SecurityException("system only");
++        }
++        synchronized (mSettingsLock) {
++            if (mJbrA11yVolume == separate) return;
++            mJbrA11yVolume = separate;
++        }
++        final long ident = Binder.clearCallingIdentity();
++        try {
++            VolumeStreamState tts = mStreamStates[AudioSystem.STREAM_TTS];
++            updateStreamVolumeAlias(false /*updateVolumes*/);
++            if (separate) {
++                tts.jbrSetSettingName(JBR_A11Y_VOLUME_SETTING);
++                tts.readSettings();   // stored values replace the copy of the music volume
++            } else {
++                mAudioHandler.removeMessages(MSG_PERSIST_VOLUME, tts);   // else it lands in the music setting
++                tts.jbrSetSettingName(System.VOLUME_SETTINGS[AudioSystem.STREAM_MUSIC]);
++                tts.setAllIndexes(mStreamStates[AudioSystem.STREAM_MUSIC], false /*lastAudible*/);
++                tts.setAllIndexes(mStreamStates[AudioSystem.STREAM_MUSIC], true /*lastAudible*/);
++            }
++            sendMsg(mAudioHandler, MSG_SET_ALL_VOLUMES, SENDMSG_QUEUE, 0, 0, tts, 0);
++            SystemProperties.set("sys.jbr.a11y_volume", separate ? "1" : "0");
++        } finally {
++            Binder.restoreCallingIdentity(ident);
++        }
++    }
++
+     private int getActiveStreamType(int suggestedStreamType) {
++        // jbr [AC208]: volume keys while an accessibility service speaks
++        if (mJbrA11yVolume && !isInCommunication() && AudioSystem.isStreamActive(AudioSystem.STREAM_TTS, 0)) {
++            return AudioSystem.STREAM_TTS;
++        }
+         if (mVoiceCapable) {
+             if (isInCommunication()) {
+                 if (AudioSystem.getForceUse(AudioSystem.FOR_COMMUNICATION)
+@@ -2661,6 +2704,11 @@ public class AudioService extends IAudioService.Stub implements OnFinished {
+             readSettings();
+         }
+ 
++        synchronized void jbrSetSettingName(String settingName) {   // jbr [AC208]
++            mVolumeIndexSettingName = settingName;
++            mLastAudibleVolumeIndexSettingName = settingName + System.APPEND_FOR_LAST_AUDIBLE;
++        }
++
+         public String getSettingNameForDevice(boolean lastAudible, int device) {
+             String name = lastAudible ?
+                             mLastAudibleVolumeIndexSettingName :
+@@ -2717,6 +2765,10 @@ public class AudioService extends IAudioService.Stub implements OnFinished {
+                 // device, continue otherwise
+                 int defaultIndex = (device == AudioSystem.DEVICE_OUT_DEFAULT) ?
+                                         AudioManager.DEFAULT_STREAM_VOLUME[mStreamType] : -1;
++                if (JBR_A11Y_VOLUME_SETTING.equals(mVolumeIndexSettingName)
++                        && mIndex.containsKey(device)) {
++                    defaultIndex = -1;   // jbr [AC208]: keep the copy of the music volume
++                }
+                 int index = Settings.System.getIntForUser(
+                         mContentResolver, name, defaultIndex, UserHandle.USER_CURRENT);
+                 if (index == -1) {
+@@ -4393,6 +4445,9 @@ public class AudioService extends IAudioService.Stub implements OnFinished {
+      *     is dispatched.
+      */
+     private void dispatchMediaKeyEvent(KeyEvent keyEvent, boolean needWakeLock) {
++        if (jbrSessionTakesKey(keyEvent)) {   // jbr [AC208]
++            return;
++        }
+         if (needWakeLock) {
+             mMediaEventWakeLock.acquire();
+         }
+@@ -4427,6 +4482,44 @@ public class AudioService extends IAudioService.Stub implements OnFinished {
+         }
+     }
+ 
++    private long mJbrRcPushTime;   // jbr [AC208]: when a media button receiver was last put on top (guarded by mRCStack)
++
++    /**
++     * jbr [AC208]: true if the key went to a MediaSession (the one that played last, unless a receiver registered
++     * later or other music plays). Any fault leaves the 4.2 path as it is.
++     */
++    private boolean jbrSessionTakesKey(KeyEvent keyEvent) {
++        IBinder service = ServiceManager.getService(android.media.session.MediaSessionManager.SERVICE_NAME);
++        if (service == null) return false;
++        String receiver = null;
++        long pushed = 0;
++        synchronized (mRCStack) {
++            if (!mRCStack.empty() && mRCStack.peek().mReceiverComponent != null) {
++                receiver = mRCStack.peek().mReceiverComponent.getPackageName();
++                pushed = mJbrRcPushTime;
++            }
++        }
++        android.os.Parcel data = android.os.Parcel.obtain();
++        android.os.Parcel reply = android.os.Parcel.obtain();
++        final long ident = Binder.clearCallingIdentity();
++        try {
++            data.writeInterfaceToken(android.media.session.MediaSessionManager.SERVICE_DESCRIPTOR);
++            keyEvent.writeToParcel(data, 0);
++            data.writeString(receiver);
++            data.writeLong(pushed);
++            service.transact(android.media.session.MediaSessionManager.TRANSACT_KEY, data, reply, 0);
++            reply.readException();
++            return reply.readInt() != 0;
++        } catch (Exception e) {
++            Log.w(TAG, "media session key: " + e);
++            return false;
++        } finally {
++            Binder.restoreCallingIdentity(ident);
++            data.recycle();
++            reply.recycle();
++        }
++    }
++
+     /**
+      * The different actions performed in response to a voice button key event.
+      */
+@@ -4902,6 +4995,7 @@ public class AudioService extends IAudioService.Stub implements OnFinished {
+      * precondition: mediaIntent != null, target != null
+      */
+     private void pushMediaButtonReceiver(PendingIntent mediaIntent, ComponentName target) {
++        mJbrRcPushTime = android.os.SystemClock.elapsedRealtime();   // jbr [AC208]
+         // already at top of stack?
+         if (!mRCStack.empty() && mRCStack.peek().mMediaIntent.equals(mediaIntent)) {
+             return;
+diff --git a/media/java/android/media/AudioTrack.java b/media/java/android/media/AudioTrack.java
+index c3bcefa3..150726da 100644
+--- a/media/java/android/media/AudioTrack.java
++++ b/media/java/android/media/AudioTrack.java
+@@ -375,7 +375,7 @@ public class AudioTrack implements AudioRouting   // jbr [compat API 24]
+ 
+         //--------------
+         // stream type
+-        if (streamType == AudioManager.STREAM_ACCESSIBILITY) streamType = AudioManager.STREAM_MUSIC; // jbr [AC197]
++        if (streamType == AudioManager.STREAM_ACCESSIBILITY) streamType = AudioAttributes.jbrAccessibilityStream();   // jbr [AC208]
+         if( (streamType != AudioManager.STREAM_ALARM) && (streamType != AudioManager.STREAM_MUSIC)
+            && (streamType != AudioManager.STREAM_RING) && (streamType != AudioManager.STREAM_SYSTEM)
+            && (streamType != AudioManager.STREAM_VOICE_CALL)
+diff --git a/media/java/android/media/IAudioService.aidl b/media/java/android/media/IAudioService.aidl
+index 55ee04e6..5a20656d 100644
+--- a/media/java/android/media/IAudioService.aidl
++++ b/media/java/android/media/IAudioService.aidl
+@@ -164,4 +164,7 @@ interface IAudioService {
+     oneway void jbrReportAudioClient(IBinder client, in int[] config);
+     int[] jbrGetActiveAudio(boolean recording);
+     void jbrWatchActiveAudio(boolean recording, IRemoteVolumeObserver observer, boolean watch);
++
++    // jbr [AC208]: separate accessibility volume while a service asks for it; system only
++    void jbrSetAccessibilityVolume(boolean separate);
+ }
+diff --git a/services/java/com/android/server/JbrMediaSessionService.java b/services/java/com/android/server/JbrMediaSessionService.java
+new file mode 100644
+index 00000000..304d8f35
+--- /dev/null
++++ b/services/java/com/android/server/JbrMediaSessionService.java
+@@ -0,0 +1,342 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package com.android.server;
++
++import android.app.ActivityManager;
++import android.content.ComponentName;
++import android.content.Context;
++import android.content.pm.PackageManager;
++import android.media.AudioSystem;
++import android.media.session.MediaSession;
++import android.media.session.MediaSessionManager;
++import android.os.Binder;
++import android.os.Bundle;
++import android.os.IBinder;
++import android.os.Parcel;
++import android.os.PowerManager;
++import android.os.Process;
++import android.os.RemoteException;
++import android.os.SystemClock;
++import android.os.UserHandle;
++import android.provider.Settings;
++import android.view.KeyEvent;
++
++import java.io.FileDescriptor;
++import java.io.PrintWriter;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.List;
++
++/**
++ * jbr [AC208]: which apps have an active MediaSession (Android 5 MediaSessionService, cut down). It keeps the session
++ * tokens; controllers then talk to the app directly. Listing needs MEDIA_CONTENT_CONTROL or an enabled notification
++ * listener, otherwise a caller sees its own sessions. Media keys go to the session that played last (AudioService asks).
++ * Nothing is stored; every entry goes with its process.
++ */
++public final class JbrMediaSessionService extends Binder {
++    private static final String PERMISSION = "android.permission.MEDIA_CONTENT_CONTROL";
++    private static final int MAX_PER_UID = 10;
++
++    private final Context mContext;
++    private final ArrayList<Session> mSessions = new ArrayList<Session>();   // guarded by this list, oldest first
++    private final ArrayList<Listener> mListeners = new ArrayList<Listener>();   // guarded by mSessions
++    private Session mKeyTarget;   // of the key that is down
++    private PowerManager.WakeLock mWakeLock;
++
++    JbrMediaSessionService(Context context) {
++        mContext = context;
++    }
++
++    private final class Session implements IBinder.DeathRecipient {
++        MediaSession.Token token;
++        String packageName;
++        int uid, pid, state;
++        long playTime;   // when it last was playing, 0 = never
++
++        public void binderDied() {
++            synchronized (mSessions) {
++                if (!mSessions.remove(this)) return;
++            }
++            changed(uid);
++        }
++
++        boolean playing() { return (state & MediaSessionManager.STATE_PLAYING) != 0; }
++    }
++
++    private final class Listener implements IBinder.DeathRecipient {
++        IBinder binder;
++        ComponentName component;
++        int uid, pid;
++
++        public void binderDied() {
++            synchronized (mSessions) {
++                mListeners.remove(this);
++            }
++        }
++    }
++
++    @Override
++    protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
++        if (code != MediaSessionManager.TRANSACT_UPDATE && code != MediaSessionManager.TRANSACT_SESSIONS
++                && code != MediaSessionManager.TRANSACT_LISTEN && code != MediaSessionManager.TRANSACT_KEY) {
++            return super.onTransact(code, data, reply, flags);
++        }
++        data.enforceInterface(MediaSessionManager.SERVICE_DESCRIPTOR);
++        int uid = Binder.getCallingUid();
++        int pid = Binder.getCallingPid();
++        if (code == MediaSessionManager.TRANSACT_UPDATE) {
++            MediaSession.Token token = MediaSession.Token.CREATOR.createFromParcel(data);
++            String packageName = data.readString();
++            update(token, packageName, data.readInt(), uid, pid);
++            reply.writeNoException();
++        } else if (code == MediaSessionManager.TRANSACT_SESSIONS) {
++            ComponentName component = data.readInt() != 0 ? ComponentName.readFromParcel(data) : null;
++            List<Session> list = sessions(uid, pid, component);
++            reply.writeNoException();
++            reply.writeInt(list.size());
++            for (Session s : list) {
++                s.token.writeToParcel(reply, 0);
++                reply.writeString(s.packageName);
++            }
++        } else if (code == MediaSessionManager.TRANSACT_LISTEN) {
++            IBinder binder = data.readStrongBinder();
++            boolean on = data.readInt() != 0;
++            ComponentName component = data.readInt() != 0 ? ComponentName.readFromParcel(data) : null;
++            if (binder != null && !(binder instanceof Binder)) listen(binder, on, component, uid, pid);
++            reply.writeNoException();
++        } else {
++            if (uid != Process.myUid()) throw new SecurityException("media keys are dispatched by the system");
++            KeyEvent key = KeyEvent.CREATOR.createFromParcel(data);
++            boolean taken = key(key, data.readString(), data.readLong());
++            reply.writeNoException();
++            reply.writeInt(taken ? 1 : 0);
++        }
++        return true;
++    }
++
++    private void update(MediaSession.Token token, String packageName, int state, int uid, int pid) {
++        IBinder binder = token.jbrRemote();
++        // a Binder here would be an object of system_server itself, which no app can own
++        if (binder == null || binder instanceof Binder) throw new IllegalArgumentException("not an app's session");
++        String[] packages = mContext.getPackageManager().getPackagesForUid(uid);
++        if (packages == null || !Arrays.asList(packages).contains(packageName)) {
++            throw new SecurityException("package " + packageName + " does not belong to uid " + uid);
++        }
++        boolean changed = false;
++        synchronized (mSessions) {
++            Session s = null;
++            Session oldest = null;
++            int count = 0;
++            for (Session other : mSessions) {
++                if (other.token.jbrRemote() == binder) s = other;
++                if (other.uid == uid) {
++                    if (oldest == null) oldest = other;
++                    count++;
++                }
++            }
++            // a token handed to another app does not let it take over or remove the owner's entry
++            if (s != null && (s.uid != uid || s.pid != pid)) return;
++            if ((state & MediaSessionManager.STATE_ACTIVE) == 0) {
++                if (s != null) {
++                    binder.unlinkToDeath(s, 0);
++                    mSessions.remove(s);
++                    changed = true;
++                }
++            } else {
++                if (s == null) {
++                    s = new Session();
++                    s.token = token;
++                    s.packageName = packageName;
++                    s.uid = uid;
++                    s.pid = pid;
++                    try {
++                        binder.linkToDeath(s, 0);
++                    } catch (RemoteException e) {
++                        return;
++                    }
++                    if (count >= MAX_PER_UID) {
++                        oldest.token.jbrRemote().unlinkToDeath(oldest, 0);
++                        mSessions.remove(oldest);
++                    }
++                    mSessions.add(s);
++                    changed = true;
++                }
++                boolean was = s.playing();
++                s.state = state;
++                if (was || s.playing()) s.playTime = SystemClock.elapsedRealtime();
++                changed |= was != s.playing();
++            }
++        }
++        if (changed) changed(uid);
++    }
++
++    /** may this caller see and control other apps' sessions (Android 10 rule) */
++    private boolean mayControl(int uid, int pid, ComponentName listener) {
++        if (uid == Process.SYSTEM_UID || mContext.checkPermission(PERMISSION, pid, uid) == PackageManager.PERMISSION_GRANTED) {
++            return true;
++        }
++        if (listener == null) return false;
++        String[] packages = mContext.getPackageManager().getPackagesForUid(uid);
++        if (packages == null || !Arrays.asList(packages).contains(listener.getPackageName())) return false;
++        final long identity = Binder.clearCallingIdentity();
++        try {
++            String enabled = Settings.Secure.getStringForUser(mContext.getContentResolver(),
++                    "enabled_notification_listeners", UserHandle.getUserId(uid));
++            if (enabled == null) return false;
++            for (String flat : enabled.split(":")) {
++                if (listener.equals(ComponentName.unflattenFromString(flat))) return true;
++            }
++            return false;
++        } finally {
++            Binder.restoreCallingIdentity(identity);
++        }
++    }
++
++    /** the caller's user: playing ones first, then the one that played last, then the newest */
++    private List<Session> sessions(int uid, int pid, ComponentName listener) {
++        boolean all = mayControl(uid, pid, listener);
++        ArrayList<Session> out = new ArrayList<Session>();
++        synchronized (mSessions) {
++            for (int i = mSessions.size() - 1; i >= 0; i--) {
++                Session s = mSessions.get(i);
++                if (s.uid != uid && (!all || UserHandle.getUserId(s.uid) != UserHandle.getUserId(uid))) continue;
++                int at = 0;
++                while (at < out.size() && !before(s, out.get(at))) at++;
++                out.add(at, s);
++            }
++        }
++        return out;
++    }
++
++    private static boolean before(Session a, Session b) {
++        if (a.playing() != b.playing()) return a.playing();
++        return a.playTime > b.playTime;
++    }
++
++    private void listen(IBinder binder, boolean on, ComponentName component, int uid, int pid) {
++        synchronized (mSessions) {
++            int count = 0;
++            for (int i = mListeners.size() - 1; i >= 0; i--) {
++                Listener l = mListeners.get(i);
++                if (l.binder == binder) {
++                    if (l.uid != uid) return;
++                    binder.unlinkToDeath(l, 0);
++                    mListeners.remove(i);
++                } else if (l.uid == uid) {
++                    count++;
++                }
++            }
++            if (!on || count >= MAX_PER_UID) return;
++            Listener l = new Listener();
++            l.binder = binder;
++            l.component = component;
++            l.uid = uid;
++            l.pid = pid;
++            try {
++                binder.linkToDeath(l, 0);
++                mListeners.add(l);
++            } catch (RemoteException e) {
++                // already dead
++            }
++        }
++    }
++
++    /** tells who may know that the sessions of {@code owner} changed; access is checked again each time */
++    private void changed(int owner) {
++        ArrayList<Listener> listeners;
++        synchronized (mSessions) {
++            listeners = new ArrayList<Listener>(mListeners);
++        }
++        for (Listener l : listeners) {
++            if (l.uid != owner && (UserHandle.getUserId(l.uid) != UserHandle.getUserId(owner)
++                    || !mayControl(l.uid, l.pid, l.component))) {
++                continue;
++            }
++            Parcel data = Parcel.obtain();
++            try {
++                data.writeInterfaceToken(MediaSessionManager.SERVICE_DESCRIPTOR);
++                l.binder.transact(MediaSessionManager.TRANSACT_CHANGED, data, null, IBinder.FLAG_ONEWAY);
++            } catch (RemoteException e) {
++                // binderDied removes it
++            } finally {
++                data.recycle();
++            }
++        }
++    }
++
++    /**
++     * @param receiver package of the 4.2 media button receiver on top, null if none
++     * @param pushed when that receiver was put on top
++     */
++    private boolean key(KeyEvent key, String receiver, long pushed) {
++        Session target;
++        int user = ActivityManager.getCurrentUser();
++        synchronized (mSessions) {
++            if (key.getAction() == KeyEvent.ACTION_DOWN && key.getRepeatCount() == 0) {
++                mKeyTarget = choose(user, receiver, pushed);
++            }
++            target = mKeyTarget != null && mSessions.contains(mKeyTarget) ? mKeyTarget : null;
++        }
++        if (target == null) return false;
++        final long identity = Binder.clearCallingIdentity();
++        Parcel data = Parcel.obtain();
++        try {
++            if (mWakeLock == null) {
++                PowerManager pm = (PowerManager) mContext.getSystemService(Context.POWER_SERVICE);
++                mWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jbrMediaKey");
++                mWakeLock.setReferenceCounted(false);
++            }
++            mWakeLock.acquire(3000);   // the app gets the key even with the screen off
++            Bundle args = new Bundle();
++            args.putParcelable("v", key);
++            data.writeInterfaceToken(MediaSession.JBR_DESCRIPTOR);
++            data.writeInt(MediaSession.JBR_CMD_MEDIA_KEY);
++            data.writeBundle(args);
++            data.writeInt(0);
++            return target.token.jbrRemote().transact(MediaSession.JBR_DO, data, null, IBinder.FLAG_ONEWAY);
++        } catch (RemoteException e) {
++            return false;
++        } finally {
++            data.recycle();
++            Binder.restoreCallingIdentity(identity);
++        }
++    }
++
++    /**
++     * The session that takes a media key, or null for the 4.2 receiver. With a 4.2 receiver present, a session wins only if
++     * it played after that receiver came on top, is not the same app (whose receiver already works) and, when it is not
++     * playing itself, no other music plays.
++     */
++    private Session choose(int user, String receiver, long pushed) {
++        Session best = null;
++        for (int i = mSessions.size() - 1; i >= 0; i--) {
++            Session s = mSessions.get(i);
++            if (UserHandle.getUserId(s.uid) != user || (s.state & MediaSessionManager.STATE_KEYS) == 0) continue;
++            if (best == null || before(s, best)) best = s;
++        }
++        if (best == null || receiver == null) return best;
++        if (receiver.equals(best.packageName) || best.playTime < pushed || best.playTime == 0) return null;
++        if (!best.playing() && AudioSystem.isStreamActive(AudioSystem.STREAM_MUSIC, 0)) return null;
++        return best;
++    }
++
++    @Override
++    protected void dump(FileDescriptor fd, PrintWriter pw, String[] args) {
++        if (mContext.checkCallingOrSelfPermission(android.Manifest.permission.DUMP) != PackageManager.PERMISSION_GRANTED) {
++            pw.println("Permission Denial: can't dump media_session");
++            return;
++        }
++        synchronized (mSessions) {
++            pw.println("Media sessions (active): " + mSessions.size() + ", listeners: " + mListeners.size());
++            for (Session s : mSessions) {
++                pw.println("  " + s.packageName + " uid=" + s.uid + " pid=" + s.pid + " playing=" + s.playing()
++                        + " keys=" + ((s.state & MediaSessionManager.STATE_KEYS) != 0) + " lastPlayed=" + s.playTime);
++            }
++        }
++    }
++}
+diff --git a/services/java/com/android/server/SystemServer.java b/services/java/com/android/server/SystemServer.java
+index f5252b33..1aff1cae 100644
+--- a/services/java/com/android/server/SystemServer.java
++++ b/services/java/com/android/server/SystemServer.java
+@@ -726,6 +726,13 @@ class ServerThread extends Thread {
+                 Slog.e(TAG, "Failure starting Autofill Service", e);
+             }
+ 
++            // jbr [AC208]: media sessions between apps; idle until an app has an active MediaSession
++            try {
++                ServiceManager.addService(android.media.session.MediaSessionManager.SERVICE_NAME, new JbrMediaSessionService(context));
++            } catch (Throwable e) {
++                Slog.e(TAG, "Failure starting Media Session Service", e);
++            }
++
+             // jbr [compat API 25]: app shortcuts; reads nothing until an app or the launcher asks
+             try {
+                 JbrShortcutService.start(context);
+diff --git a/services/java/com/android/server/WifiService.java b/services/java/com/android/server/WifiService.java
+index 47aaaf36..18c3c29a 100644
+--- a/services/java/com/android/server/WifiService.java
++++ b/services/java/com/android/server/WifiService.java
+@@ -591,6 +591,106 @@ public class WifiService extends IWifiManager.Stub {
+         enforceChangePermission();
+         mWifiStateMachine.startScan(forceActive);
+         noteScanStart();
++        if (jbrOption("jbr_wifi_scan_always")) jbrPeek(JBR_SCAN_GAP_MS);   // jbr [AC208]: does nothing while Wi-Fi is on
++    }
++
++    // ---- jbr [AC208]: scans while Wi-Fi is off, both opt-in ----------------------------------------------------------------
++    // "jbr_wifi_scan_always" (Android 4.3): an app's startScan() runs one scan. "jbr_wifi_wakeup" (Android 8.1): a scan when
++    // the screen comes on turns Wi-Fi on near a saved network. Screen on only, no alarm, no wake lock.
++    private static final long JBR_SCAN_GAP_MS = 2 * 60 * 1000;
++    private static final long JBR_WAKE_GAP_MS = 10 * 60 * 1000;
++    private static final long JBR_PEEK_TIMEOUT_MS = 20 * 1000;
++    private static final long JBR_RESULT_AGE_MS = 5 * 60 * 1000;
++
++    private boolean mJbrPeeking;
++    private long mJbrLastPeek;
++    private List<ScanResult> mJbrOffResults;
++    private long mJbrOffResultsTime;
++    /** saved networks that do not turn Wi-Fi on until they were out of range once; null = none seen since boot */
++    private java.util.Set<String> mJbrMuted;
++
++    private final Runnable mJbrScanned = new Runnable() {
++        public void run() {   // on the state machine's thread: nothing here
++            mWifiStateMachineHandler.post(new Runnable() { public void run() { jbrPeekScanned(); } });
++        }
++    };
++    private final Runnable mJbrPeekTimeout = new Runnable() {
++        public void run() { jbrFinishPeek(); }
++    };
++    private final Runnable mJbrScreenOnPeek = new Runnable() {
++        public void run() { jbrPeek(JBR_WAKE_GAP_MS); }
++    };
++
++    private boolean jbrOption(String key) {
++        final long ident = Binder.clearCallingIdentity();
++        try {
++            return Settings.System.getInt(mContext.getContentResolver(), key, 0) == 1;
++        } finally {
++            Binder.restoreCallingIdentity(ident);
++        }
++    }
++
++    private synchronized void jbrPeek(long minGap) {
++        if (mJbrPeeking || mScreenOff || mEmergencyCallbackMode || mAirplaneModeOn.get() || shouldWifiBeEnabled()
++                || mWifiStateMachine.syncGetWifiState() != WifiManager.WIFI_STATE_DISABLED
++                || mWifiStateMachine.syncGetWifiApState() != WifiManager.WIFI_AP_STATE_DISABLED) {
++            return;
++        }
++        long now = android.os.SystemClock.elapsedRealtime();
++        if (mJbrLastPeek != 0 && now - mJbrLastPeek < minGap) return;
++        mJbrLastPeek = now;
++        mJbrPeeking = true;
++        mWifiStateMachine.jbrStartPeek(mJbrScanned);
++        mWifiStateMachineHandler.postDelayed(mJbrPeekTimeout, JBR_PEEK_TIMEOUT_MS);
++    }
++
++    private synchronized void jbrFinishPeek() {
++        if (!mJbrPeeking) return;
++        jbrForgetPeek();
++        mWifiStateMachine.jbrEndPeek();
++    }
++
++    /** the state machine ends the peek itself when Wi-Fi or the access point is switched */
++    private synchronized void jbrForgetPeek() {
++        if (!mJbrPeeking) return;
++        mJbrPeeking = false;
++        mWifiStateMachineHandler.removeCallbacks(mJbrPeekTimeout);
++    }
++
++    private synchronized void jbrPeekScanned() {
++        if (!mJbrPeeking) return;
++        mJbrOffResults = mWifiStateMachine.syncGetScanResultsList();
++        mJbrOffResultsTime = android.os.SystemClock.elapsedRealtime();
++        boolean wake = false;
++        if (jbrOption("jbr_wifi_wakeup")) {
++            java.util.Set<String> seen = jbrSavedInRange(mJbrOffResults);
++            if (mJbrMuted == null) {
++                mJbrMuted = seen;   // after a boot: where the user left Wi-Fi off is not known
++            } else {
++                mJbrMuted.retainAll(seen);
++                wake = !mJbrMuted.containsAll(seen);
++            }
++        }
++        jbrFinishPeek();
++        if (wake) {
++            Slog.i(TAG, "a saved network is in range, turning Wi-Fi on");
++            setWifiEnabled(true);
++        }
++    }
++
++    /** quoted SSIDs of saved networks among {@code results} */
++    private java.util.Set<String> jbrSavedInRange(List<ScanResult> results) {
++        java.util.Set<String> seen = new java.util.HashSet<String>();
++        java.util.Set<String> saved = new java.util.HashSet<String>();
++        List<WifiConfiguration> configs = mWifiStateMachineChannel == null ? null
++                : mWifiStateMachine.syncGetConfiguredNetworks(mWifiStateMachineChannel);
++        if (configs == null) return seen;
++        for (WifiConfiguration config : configs) saved.add(config.SSID);
++        for (ScanResult result : results) {
++            String ssid = "\"" + result.SSID + "\"";
++            if (saved.contains(ssid)) seen.add(ssid);
++        }
++        return seen;
+     }
+ 
+     private void enforceAccessPermission() {
+@@ -687,6 +787,14 @@ public class WifiService extends IWifiManager.Stub {
+         if (enable) {
+             reportStartWorkSource();
+         }
++        // jbr [AC208]: switched off by the user: the saved networks here must not switch it on again
++        if (!enable && jbrOption("jbr_wifi_wakeup")
++                && mWifiStateMachine.syncGetWifiState() == WifiManager.WIFI_STATE_ENABLED) {
++            mJbrMuted = jbrSavedInRange(mWifiStateMachine.syncGetScanResultsList());
++            String connected = mWifiStateMachine.syncRequestConnectionInfo().getSSID();
++            if (connected != null) mJbrMuted.add('"' == connected.charAt(0) ? connected : "\"" + connected + "\"");
++        }
++        jbrForgetPeek();
+         mWifiStateMachine.setWifiEnabled(enable);
+ 
+         /*
+@@ -735,6 +843,7 @@ public class WifiService extends IWifiManager.Stub {
+      */
+     public void setWifiApEnabled(WifiConfiguration wifiConfig, boolean enabled) {
+         enforceChangePermission();
++        if (enabled) jbrForgetPeek();   // jbr [AC208]
+         mWifiStateMachine.setWifiApEnabled(wifiConfig, enabled);
+     }
+ 
+@@ -914,6 +1023,16 @@ public class WifiService extends IWifiManager.Stub {
+             int currentUser = ActivityManager.getCurrentUser();
+             if (userId != currentUser) {
+                 return new ArrayList<ScanResult>();
++            } else if (!shouldWifiBeEnabled()
++                    && (jbrOption("jbr_wifi_scan_always") || jbrOption("jbr_wifi_wakeup"))) {
++                // jbr [AC208]: with Wi-Fi off the results of the last peek, for "scanning always available" only
++                synchronized (this) {
++                    if (!jbrOption("jbr_wifi_scan_always") || mJbrOffResults == null
++                            || android.os.SystemClock.elapsedRealtime() - mJbrOffResultsTime > JBR_RESULT_AGE_MS) {
++                        return new ArrayList<ScanResult>();
++                    }
++                    return new ArrayList<ScanResult>(mJbrOffResults);
++                }
+             } else {
+                 return mWifiStateMachine.syncGetScanResultsList();
+             }
+@@ -1094,11 +1213,16 @@ public class WifiService extends IWifiManager.Stub {
+                 mScreenOff = false;
+                 evaluateTrafficStatsPolling();
+                 setDeviceIdleAndUpdateWifi(false);
++                if (jbrOption("jbr_wifi_wakeup")) {   // jbr [AC208]
++                    mWifiStateMachineHandler.removeCallbacks(mJbrScreenOnPeek);
++                    mWifiStateMachineHandler.postDelayed(mJbrScreenOnPeek, 2000);
++                }
+             } else if (action.equals(Intent.ACTION_SCREEN_OFF)) {
+                 if (DBG) {
+                     Slog.d(TAG, "ACTION_SCREEN_OFF");
+                 }
+                 mScreenOff = true;
++                jbrFinishPeek();   // jbr [AC208]: without the screen nothing keeps the CPU awake for it
+                 evaluateTrafficStatsPolling();
+                 /*
+                  * Set a timer to put Wi-Fi to sleep, but only if the screen is off
+@@ -1247,7 +1371,8 @@ public class WifiService extends IWifiManager.Stub {
+             } else {
+                 mWifiStateMachine.setDriverStart(false, mEmergencyCallbackMode);
+             }
+-        } else {
++        } else if (!mJbrPeeking || mAirplaneModeOn.get() || mEmergencyCallbackMode) {   // jbr [AC208]: not a peek
++            jbrForgetPeek();
+             mWifiStateMachine.setWifiEnabled(false);
+         }
+     }
+@@ -1747,6 +1872,7 @@ public class WifiService extends IWifiManager.Stub {
+         // If we shouldn't place a notification on available networks, then
+         // don't bother doing any of the following
+         if (!mNotificationEnabled) return;
++        if (mJbrPeeking) return;   // jbr [AC208]: Wi-Fi is off for the user, no "open networks" notification
+ 
+         State state = mNetworkInfo.getState();
+         if ((state == NetworkInfo.State.DISCONNECTED)
+diff --git a/services/java/com/android/server/accessibility/AccessibilityManagerService.java b/services/java/com/android/server/accessibility/AccessibilityManagerService.java
+index 75569b88..47bd0ee8 100644
+--- a/services/java/com/android/server/accessibility/AccessibilityManagerService.java
++++ b/services/java/com/android/server/accessibility/AccessibilityManagerService.java
+@@ -1288,7 +1288,40 @@ public class AccessibilityManagerService extends IAccessibilityManager.Stub {
+         }
+     }
+ 
++    private boolean mJbrA11yVolume;   // guarded by mLock
++
++    /** jbr [AC208]: an enabled service with FLAG_ENABLE_ACCESSIBILITY_VOLUME gives accessibility audio its own volume */
++    private void jbrUpdateAccessibilityVolume() {
++        final boolean wanted;
++        synchronized (mLock) {
++            boolean found = false;
++            UserState current = getCurrentUserStateLocked();
++            if (current.mIsAccessibilityEnabled) {
++                for (Service service : current.mServices) {
++                    found |= service.mJbrWantsVolume;
++                }
++            }
++            if (found == mJbrA11yVolume) return;
++            mJbrA11yVolume = wanted = found;
++        }
++        mMainHandler.post(new Runnable() {
++            @Override
++            public void run() {
++                try {
++                    android.media.IAudioService audio = android.media.IAudioService.Stub.asInterface(
++                            ServiceManager.getService(Context.AUDIO_SERVICE));
++                    if (audio != null) audio.jbrSetAccessibilityVolume(wanted);
++                } catch (RemoteException e) {
++                    Slog.w(LOG_TAG, "accessibility volume", e);
++                } catch (RuntimeException e) {
++                    Slog.w(LOG_TAG, "accessibility volume", e);
++                }
++            }
++        });
++    }
++
+     private void updateInputFilterLocked(UserState userState) {
++        jbrUpdateAccessibilityVolume();   // jbr [AC208]: called on every change of the services
+         boolean setInputFilter = false;
+         AccessibilityInputFilter inputFilter = null;
+         synchronized (mLock) {
+@@ -1643,6 +1676,8 @@ public class AccessibilityManagerService extends IAccessibilityManager.Stub {
+ 
+         boolean mRequestTouchExplorationMode;
+ 
++        boolean mJbrWantsVolume;   // jbr [AC208]
++
+         boolean mIncludeNotImportantViews;
+ 
+         long mNotificationTimeout;
+@@ -1721,6 +1756,7 @@ public class AccessibilityManagerService extends IAccessibilityManager.Stub {
+         public void setDynamicallyConfigurableProperties(AccessibilityServiceInfo info) {
+             mEventTypes = info.eventTypes;
+             mFeedbackType = info.feedbackType;
++            mJbrWantsVolume = (info.flags & 0x80) != 0;   // jbr [AC208] FLAG_ENABLE_ACCESSIBILITY_VOLUME
+             String[] packageNames = info.packageNames;
+             if (packageNames != null) {
+                 mPackageNames.addAll(Arrays.asList(packageNames));
+diff --git a/services/java/com/android/server/am/BatteryStatsService.java b/services/java/com/android/server/am/BatteryStatsService.java
+index ab202084..fe18f8d8 100644
+--- a/services/java/com/android/server/am/BatteryStatsService.java
++++ b/services/java/com/android/server/am/BatteryStatsService.java
+@@ -59,6 +59,7 @@ public final class BatteryStatsService extends IBatteryStats.Stub {
+     public void publish(Context context) {
+         mContext = context;
+         ServiceManager.addService("batteryinfo", asBinder());
++        ServiceManager.addService("batterystats", asBinder());   // jbr [AC208]: the Android 5 name
+         mStats.setNumSpeedSteps(new PowerProfile(mContext).getNumSpeedSteps());
+         mStats.setRadioScanningTimeout(mContext.getResources().getInteger(
+                 com.android.internal.R.integer.config_radioScanningTimeout)
+@@ -455,9 +456,12 @@ public final class BatteryStatsService extends IBatteryStats.Stub {
+     }
+     
+     private void dumpHelp(PrintWriter pw) {
+-        pw.println("Battery stats (batteryinfo) dump options:");
+-        pw.println("  [--checkin] [--reset] [--write] [-h]");
+-        pw.println("  --checkin: format output for a checkin report.");
++        pw.println("Battery stats (batterystats / batteryinfo) dump options:");
++        pw.println("  [--checkin] [-c] [--charged] [--unplugged] [--history] [--reset] [--write] [-h] [<package>]");
++        pw.println("  --checkin: Android 10 checkin format, as far as 4.2 records the data.");
++        pw.println("  -c: the same with the history since boot (Battery Historian).");
++        pw.println("  --charged: only the statistics since the last charge.");
++        pw.println("  <package>: limit the checkin output to one package.");
+         pw.println("  --reset: reset the stats, clearing all current data.");
+         pw.println("  --write: force write current collected stats to disk.");
+         pw.println("  -h: print this help text.");
+@@ -474,11 +478,17 @@ public final class BatteryStatsService extends IBatteryStats.Stub {
+         }
+ 
+         boolean isCheckin = false;
++        boolean isChargedOnly = false;
+         boolean noOutput = false;
+         if (args != null) {
+             for (String arg : args) {
+-                if ("--checkin".equals(arg)) {
++                if ("--checkin".equals(arg) || "-c".equals(arg)) {   // jbr [AC208]: -c
+                     isCheckin = true;
++                } else if ("--charged".equals(arg)) {
++                    isChargedOnly = true;
++                } else if ("--history".equals(arg) || "--unplugged".equals(arg) || "-u".equals(arg)
++                        || (arg.length() > 0 && arg.charAt(0) != '-')) {
++                    // for the checkin format; a package name limits it to that package
+                 } else if ("--reset".equals(arg)) {
+                     synchronized (mStats) {
+                         mStats.resetAllStatsLocked();
+@@ -512,7 +522,7 @@ public final class BatteryStatsService extends IBatteryStats.Stub {
+             }
+         } else {
+             synchronized (mStats) {
+-                mStats.dumpLocked(pw);
++                mStats.jbrDumpLocked(pw, isChargedOnly);
+             }
+         }
+     }
+diff --git a/wifi/java/android/net/wifi/WifiManager.java b/wifi/java/android/net/wifi/WifiManager.java
+index 63d7b51c..9514b755 100644
+--- a/wifi/java/android/net/wifi/WifiManager.java
++++ b/wifi/java/android/net/wifi/WifiManager.java
+@@ -2213,10 +2213,12 @@ public class WifiManager {
+      */
+     public boolean isPreferredNetworkOffloadSupported() { return false; }
+     /**
+-     * jbr [compat stub]: API 18-29 method, default behaviour only.
++     * jbr [AC208]: true while the user allows scans with Wi-Fi off (Settings > JB-Reborn).
+      * @hide
+      */
+-    public boolean isScanAlwaysAvailable() { return false; }
++    public boolean isScanAlwaysAvailable() {   // jbr [AC208]
++        return android.provider.Settings.System.getInt(mContext.getContentResolver(), "jbr_wifi_scan_always", 0) == 1;
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/wifi/java/android/net/wifi/WifiStateMachine.java b/wifi/java/android/net/wifi/WifiStateMachine.java
+index c6be1ab3..44fd6f45 100644
+--- a/wifi/java/android/net/wifi/WifiStateMachine.java
++++ b/wifi/java/android/net/wifi/WifiStateMachine.java
+@@ -757,6 +757,8 @@ public class WifiStateMachine extends StateMachine {
+      */
+     public void setWifiEnabled(boolean enable) {
+         mLastEnableUid.set(Binder.getCallingUid());
++        if (enable) jbrEndPeek();   // jbr [AC208]: a peek is taken down first, then a normal start
++        else mJbrPeek.set(false);
+         if (enable) {
+             /* Argument is the state that is entered prior to load */
+             sendMessage(obtainMessage(CMD_LOAD_DRIVER, WIFI_STATE_ENABLING, 0));
+@@ -773,6 +775,7 @@ public class WifiStateMachine extends StateMachine {
+      */
+     public void setWifiApEnabled(WifiConfiguration wifiConfig, boolean enable) {
+         mLastApEnableUid.set(Binder.getCallingUid());
++        if (enable) jbrEndPeek();   // jbr [AC208]: no access point while a supplicant runs
+         if (enable) {
+             /* Argument is the state that is entered prior to load */
+             sendMessage(obtainMessage(CMD_LOAD_DRIVER, WIFI_AP_STATE_ENABLING, 0));
+@@ -784,6 +787,30 @@ public class WifiStateMachine extends StateMachine {
+         }
+     }
+ 
++    // ---- jbr [AC208]: "peek" = supplicant up in scan-only mode while Wi-Fi stays off for everybody else ------------------
++    // Android 4.3 has a controller state for this; here the normal start and stop sequences run with the state, supplicant
++    // and network broadcasts held back. CMD_LOAD_DRIVER carries the mark, so the flag changes in queue order.
++    private static final int JBR_PEEK = 1;   // arg2 of CMD_LOAD_DRIVER
++    private final AtomicBoolean mJbrPeek = new AtomicBoolean(false);   // a peek is queued or running
++    private volatile boolean mJbrHidden;   // the driver session being run is a peek
++    private volatile Runnable mJbrScanned;
++
++    /** Only while Wi-Fi and the access point are off. {@code scanned} runs on this state machine's thread. @hide */
++    public void jbrStartPeek(Runnable scanned) {
++        mJbrScanned = scanned;
++        mJbrPeek.set(true);
++        sendMessage(obtainMessage(CMD_LOAD_DRIVER, WIFI_STATE_ENABLING, JBR_PEEK));
++        sendMessage(obtainMessage(CMD_START_SUPPLICANT, JBR_PEEK, 0));
++    }
++
++    /** @hide */
++    public void jbrEndPeek() {
++        if (mJbrPeek.getAndSet(false)) {
++            sendMessage(CMD_STOP_SUPPLICANT);
++            sendMessage(obtainMessage(CMD_UNLOAD_DRIVER, WIFI_STATE_DISABLED, 0));
++        }
++    }
++
+     public void setWifiApConfiguration(WifiConfiguration config) {
+         mWifiApConfigChannel.sendMessage(CMD_SET_AP_CONFIG, config);
+     }
+@@ -1408,6 +1435,7 @@ public class WifiStateMachine extends StateMachine {
+     }
+ 
+     private void setWifiState(int wifiState) {
++        if (mJbrHidden) return;   // jbr [AC208]
+         final int previousWifiState = mWifiState.get();
+ 
+         try {
+@@ -1675,6 +1703,7 @@ public class WifiStateMachine extends StateMachine {
+     }
+ 
+     private void sendNetworkStateChangeBroadcast(String bssid) {
++        if (mJbrHidden) return;   // jbr [AC208]
+         Intent intent = new Intent(WifiManager.NETWORK_STATE_CHANGED_ACTION);
+         intent.addFlags(Intent.FLAG_RECEIVER_REGISTERED_ONLY_BEFORE_BOOT);
+         intent.putExtra(WifiManager.EXTRA_NETWORK_INFO, new NetworkInfo(mNetworkInfo));
+@@ -1696,6 +1725,7 @@ public class WifiStateMachine extends StateMachine {
+     }
+ 
+     private void sendSupplicantConnectionChangedBroadcast(boolean connected) {
++        if (mJbrHidden) return;   // jbr [AC208]
+         Intent intent = new Intent(WifiManager.SUPPLICANT_CONNECTION_CHANGE_ACTION);
+         intent.addFlags(Intent.FLAG_RECEIVER_REGISTERED_ONLY_BEFORE_BOOT);
+         intent.putExtra(WifiManager.EXTRA_SUPPLICANT_CONNECTED, connected);
+@@ -2124,6 +2154,7 @@ public class WifiStateMachine extends StateMachine {
+ 
+             final Message message = new Message();
+             message.copyFrom(getCurrentMessage());
++            mJbrHidden = message.arg2 == JBR_PEEK;   // jbr [AC208]
+             /* TODO: add a timeout to fail when driver load is hung.
+              * Similarly for driver unload.
+              */
+@@ -2207,6 +2238,8 @@ public class WifiStateMachine extends StateMachine {
+                     transitionTo(mDriverUnloadingState);
+                     break;
+                 case CMD_START_SUPPLICANT:
++                    // jbr [AC208]: the driver may have been loaded already; a supplicant restart in a peek stays hidden
++                    mJbrHidden = message.arg1 == JBR_PEEK || mJbrPeek.get();
+                     try {
+                         mNwService.wifiFirmwareReload(mInterfaceName, "STA");
+                     } catch (Exception e) {
+@@ -2470,7 +2503,7 @@ public class WifiStateMachine extends StateMachine {
+             if (DBG) log(getName() + "\n");
+             EventLog.writeEvent(EVENTLOG_WIFI_STATE_CHANGED, getName());
+             /* Initialize for connect mode operation at start */
+-            mIsScanMode = false;
++            mIsScanMode = mJbrHidden;   // jbr [AC208]: a peek never connects
+             /* Wifi is available as long as we have a connection to supplicant */
+             mNetworkInfo.setIsAvailable(true);
+ 
+@@ -2514,6 +2547,7 @@ public class WifiStateMachine extends StateMachine {
+                     setScanResults(mWifiNative.scanResults());
+                     sendScanResultsAvailableBroadcast();
+                     mScanResultIsPending = false;
++                    if (mJbrHidden && mJbrScanned != null) mJbrScanned.run();   // jbr [AC208]
+                     break;
+                 case CMD_PING_SUPPLICANT:
+                     boolean ok = mWifiNative.ping();
+@@ -2814,7 +2848,9 @@ public class WifiStateMachine extends StateMachine {
+             }
+             mWifiNative.setPowerSave(true);
+ 
+-            if (mP2pSupported) mWifiP2pChannel.sendMessage(WifiStateMachine.CMD_ENABLE_P2P);
++            // jbr [AC208]: no Wi-Fi Direct in a peek; it scans at once
++            if (mP2pSupported && !mJbrHidden) mWifiP2pChannel.sendMessage(WifiStateMachine.CMD_ENABLE_P2P);
++            if (mJbrHidden) sendMessage(obtainMessage(CMD_START_SCAN, SCAN_ACTIVE, 0));
+         }
+         @Override
+         public boolean processMessage(Message message) {
+-- 
+2.56.1
+

@@ -45,6 +45,11 @@ public abstract class NotificationListenerService extends android.app.Service {
     public static final int JBR_CONNECTED = 1, JBR_POSTED = 2, JBR_REMOVED = 3;
     /** @hide listener to system */
     public static final int JBR_CANCEL = 1, JBR_CANCEL_ALL = 2;
+    /** @hide jbr [AC209] */
+    public static final int JBR_UNBIND = 3, JBR_HINTS = 4, JBR_SNOOZE = 5;
+    /** @hide jbr [AC209] */
+    public static final int JBR_HINTS_CHANGED = 4, JBR_DISCONNECTED = 5;
+    private int mJbrHints;   // what all listeners together ask for
 
     private final java.util.LinkedHashMap<String, android.service.notification.StatusBarNotification> mActive =
             new java.util.LinkedHashMap<String, android.service.notification.StatusBarNotification>();
@@ -55,6 +60,14 @@ public abstract class NotificationListenerService extends android.app.Service {
 
     private void jbrHandle(android.os.Message m) {
         mSystem = m.replyTo;
+        if (m.what == JBR_HINTS_CHANGED) {
+            if (mJbrHints != m.arg1) onListenerHintsChanged(mJbrHints = m.arg1);
+            return;
+        }
+        if (m.what == JBR_DISCONNECTED) {
+            onListenerDisconnected();
+            return;
+        }
         if (m.what == JBR_CONNECTED) {
             onListenerConnected();
             return;
@@ -96,7 +109,7 @@ public abstract class NotificationListenerService extends android.app.Service {
         if (p0 == null) cancelAllNotifications();
         else for (String key : p0) cancelNotification(key);
     }
-    public void clearRequestedListenerHints() {  }
+    public void clearRequestedListenerHints() { jbrSend(JBR_HINTS, null, null, 0); }
     public android.service.notification.StatusBarNotification[] getActiveNotifications() {
         return mActive.values().toArray(new android.service.notification.StatusBarNotification[mActive.size()]);
     }
@@ -111,7 +124,7 @@ public abstract class NotificationListenerService extends android.app.Service {
         android.app.NotificationManager nm = (android.app.NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         return nm != null ? nm.getCurrentInterruptionFilter() : 0;
     }
-    public int getCurrentListenerHints() { return 0; }
+    public int getCurrentListenerHints() { return mJbrHints; }
     public android.service.notification.NotificationListenerService.RankingMap getCurrentRanking() {
         // jbr [compat API 24]: rank by importance, newest first; importance is the legacy one from the priority
         java.util.ArrayList<android.service.notification.StatusBarNotification> sorted =
@@ -166,11 +179,38 @@ public abstract class NotificationListenerService extends android.app.Service {
     public void onNotificationRemoved(android.service.notification.StatusBarNotification p0, android.service.notification.NotificationListenerService.RankingMap p1, int p2) { onNotificationRemoved(p0, p1); }
     public void onSilentStatusBarIconsVisibilityChanged(boolean p0) {  }
     public void requestInterruptionFilter(int p0) {  }
-    public void requestListenerHints(int p0) {  }
-    public static void requestRebind(android.content.ComponentName p0) {  }
-    public void requestUnbind() {  }
+    public void requestListenerHints(int p0) { jbrSend(JBR_HINTS, null, null, p0); }   // jbr [AC209]
+    public static void requestRebind(android.content.ComponentName p0) {
+        // jbr [AC209]: undoes requestUnbind(); only for the caller's own package
+        if (p0 == null) return;
+        android.os.Bundle arg = new android.os.Bundle();
+        arg.putParcelable("component", p0);
+        try {
+            android.app.INotificationManager.Stub.asInterface(android.os.ServiceManager.getService("notification"))
+                    .jbrChannels(p0.getPackageName(), android.os.UserHandle.myUserId(),
+                            android.app.NotificationManager.JBR_LISTENER_REBIND, arg);
+        } catch (android.os.RemoteException e) {
+            android.util.Log.w("NotificationListener", "system is gone", e);
+        }
+    }
+    public void requestUnbind() { jbrSend(JBR_UNBIND, null, null, 0); }   // jbr [AC209]
     public void setNotificationsShown(String[] p0) {  }
-    public void snoozeNotification(String p0, long p1) {  }
+    public void snoozeNotification(String p0, long p1) {
+        // jbr [AC209]: the system takes it away and posts it again after p1 ms
+        android.service.notification.StatusBarNotification n = mActive.get(p0);
+        if (n == null || p1 <= 0 || mSystem == null) return;
+        android.os.Message m = android.os.Message.obtain(null, JBR_SNOOZE, n.getId(), 0);
+        android.os.Bundle data = new android.os.Bundle();
+        data.putString("pkg", n.getPackageName());
+        data.putString("tag", n.getTag());
+        data.putLong("ms", p1);
+        m.setData(data);
+        try {
+            mSystem.send(m);
+        } catch (android.os.RemoteException e) {
+            android.util.Log.w("NotificationListener", "system is gone", e);
+        }
+    }
     public void updateNotificationChannel(String p0, android.os.UserHandle p1, android.app.NotificationChannel p2) {  }
     /**
      * jbr [compat API 24]: filled by RankingMap.getRanking; the constants are what a device without

@@ -1,0 +1,83 @@
+From 912870734166a353a68e03af673c1b86610cf8a8 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 03:54:24 +0300
+Subject: [PATCH] jbr: scene transitions, animated state lists, listener
+ snooze, SD card id (AC209); App Links, animated WebP, chat notifications,
+ companion pairing (AC210)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I0e95b97771d812730547b109236268a46103d35a
+---
+ .../providers/media/MediaProvider.java        | 27 ++++++++++++++++---
+ 1 file changed, 24 insertions(+), 3 deletions(-)
+
+diff --git a/src/com/android/providers/media/MediaProvider.java b/src/com/android/providers/media/MediaProvider.java
+index 0d8dcc5..724eebc 100644
+--- a/src/com/android/providers/media/MediaProvider.java
++++ b/src/com/android/providers/media/MediaProvider.java
+@@ -416,6 +416,10 @@ public class MediaProvider extends ContentProvider {
+             db.execSQL("CREATE TABLE IF NOT EXISTS jbr_pending (_id INTEGER PRIMARY KEY)");
+             db.execSQL("CREATE TRIGGER IF NOT EXISTS jbr_pending_cleanup AFTER DELETE ON files "
+                     + "BEGIN DELETE FROM jbr_pending WHERE _id=old._id; END");
++            // jbr [AC210]: owner_package_name of rows that apps insert
++            db.execSQL("CREATE TABLE IF NOT EXISTS jbr_owner (_id INTEGER PRIMARY KEY, package TEXT)");
++            db.execSQL("CREATE TRIGGER IF NOT EXISTS jbr_owner_cleanup AFTER DELETE ON files "
++                    + "BEGIN DELETE FROM jbr_owner WHERE _id=old._id; END");
+ 
+             if (mObjectRemovedCallback != null) {
+                 db.addCustomFunction("_OBJECT_REMOVED", 1, mObjectRemovedCallback);
+@@ -3447,6 +3451,7 @@ public class MediaProvider extends ContentProvider {
+                 db.execSQL("INSERT OR IGNORE INTO jbr_pending (_id) VALUES (?)",
+                         new Object[] { ContentUris.parseId(newUri) });
+             }
++            jbrRecordOwner(db, ContentUris.parseId(newUri));   // jbr [AC210]
+         }
+         return newUri;
+     }
+@@ -4929,8 +4934,19 @@ public class MediaProvider extends ContentProvider {
+      * @param uri The requested URI
+      * @returns the database for the given URI
+      */
++    // jbr [AC210]: apps only; what the scanner or the system inserts has no owner, as on Android 10
++    private void jbrRecordOwner(SQLiteDatabase db, long id) {
++        final int uid = Binder.getCallingUid();
++        if (android.os.UserHandle.getAppId(uid) < android.os.Process.FIRST_APPLICATION_UID) return;
++        final String[] packages = getContext().getPackageManager().getPackagesForUid(uid);
++        if (packages != null && packages.length > 0) {
++            db.execSQL("INSERT OR REPLACE INTO jbr_owner (_id, package) VALUES (?, ?)",
++                    new Object[] { id, packages[0] });
++        }
++    }
++
+     // jbr [compat API 29]: RELATIVE_PATH, IS_PENDING and the Downloads collection over the 4.2 files table.
+-    // shortcut: date_expires is dropped (nothing is ever deleted on a timer); artist, album and
++    // shortcut: date_expires is always null (nothing is ever deleted on a timer); artist, album and
+     // genre lists still count pending audio; relative_path is absent from a null projection.
+     private static final String JBR_DATE_EXPIRES = "date_expires";
+     private static final String JBR_IS_PENDING = "is_pending";
+@@ -5014,7 +5030,10 @@ public class MediaProvider extends ContentProvider {
+     private static void jbrAddScopedColumns(SQLiteQueryBuilder qb, boolean internal,
+             String[] projection, String selection, String sort) {
+         final String used = Arrays.toString(projection) + " " + selection + " " + sort;
+-        if (!used.contains(JBR_RELATIVE_PATH) && !used.contains(JBR_IS_PENDING)) return;
++        if (!used.contains(JBR_RELATIVE_PATH) && !used.contains(JBR_IS_PENDING)
++                && !used.contains("owner_package_name") && !used.contains(JBR_DATE_EXPIRES)) {
++            return;
++        }
+         final String table = qb.getTables();
+         if (!("files".equals(table) || "images".equals(table) || "video".equals(table)
+                 || "audio".equals(table) || "audio_meta".equals(table))) {
+@@ -5022,7 +5041,9 @@ public class MediaProvider extends ContentProvider {
+         }
+         final String root = Environment.getExternalStorageDirectory().getPath();
+         final String pending = internal ? "0" : "_id IN (SELECT _id FROM jbr_pending)";
+-        qb.setTables("(SELECT *, CASE WHEN _data LIKE "
++        final String owner = internal ? "NULL"
++                : "(SELECT package FROM jbr_owner WHERE jbr_owner._id=" + table + "._id)";   // jbr [AC210]
++        qb.setTables("(SELECT *, " + owner + " AS owner_package_name, NULL AS " + JBR_DATE_EXPIRES + ", CASE WHEN _data LIKE "
+                 + DatabaseUtils.sqlEscapeString(root + "/%")
+                 + " THEN IFNULL(NULLIF(SUBSTR(RTRIM(_data, REPLACE(_data, '/', '')), "
+                 + (root.length() + 2) + "), ''), '/') END AS " + JBR_RELATIVE_PATH + ", "
+-- 
+2.56.1
+
