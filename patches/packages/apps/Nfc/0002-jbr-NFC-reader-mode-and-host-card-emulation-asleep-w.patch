@@ -1,0 +1,2235 @@
+From 5292dab136308081470d0b78f898a696773ccaa6 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 22:47:12 +0300
+Subject: [PATCH] jbr: NFC reader mode and host card emulation, asleep without
+ a chip (AC234)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I03363d80b63225019582b3c2adfc2832a4c2128e
+---
+ Android.mk                                    |  27 +
+ AndroidManifest.xml                           |  21 +
+ .../android/nfc/dhimpl/NativeNfcManager.java  | 452 ++++++++++++++
+ .../nfc/dhimpl/NativeNfcSecureElement.java    |  29 +
+ nci/jni/NativeNfcManager.cpp                  | 129 +++-
+ .../android/nfc/dhimpl/NativeNfcManager.java  |  21 +-
+ res/values/strings.xml                        |   9 +
+ src/com/android/nfc/DeviceHost.java           |   8 +
+ src/com/android/nfc/JbrDeviceHost.java        |  18 +
+ src/com/android/nfc/NfcApplication.java       |   5 +-
+ src/com/android/nfc/NfcService.java           | 324 +++++++++-
+ .../nfc/cardemulation/JbrAidRules.java        | 119 ++++
+ .../nfc/cardemulation/JbrCardActivity.java    | 123 ++++
+ .../cardemulation/JbrCardChooserActivity.java |  32 +
+ .../nfc/cardemulation/JbrCardEmulation.java   | 582 ++++++++++++++++++
+ 15 files changed, 1895 insertions(+), 4 deletions(-)
+ create mode 100644 jbrfake/src/com/android/nfc/dhimpl/NativeNfcManager.java
+ create mode 100644 jbrfake/src/com/android/nfc/dhimpl/NativeNfcSecureElement.java
+ create mode 100644 src/com/android/nfc/JbrDeviceHost.java
+ create mode 100644 src/com/android/nfc/cardemulation/JbrAidRules.java
+ create mode 100644 src/com/android/nfc/cardemulation/JbrCardActivity.java
+ create mode 100644 src/com/android/nfc/cardemulation/JbrCardChooserActivity.java
+ create mode 100644 src/com/android/nfc/cardemulation/JbrCardEmulation.java
+
+diff --git a/Android.mk b/Android.mk
+index 9aa7ee2..f630553 100644
+--- a/Android.mk
++++ b/Android.mk
+@@ -49,6 +49,33 @@ LOCAL_PROGUARD_ENABLED := disabled
+ 
+ include $(BUILD_PACKAGE)
+ 
++########################################
++# jbr [AC234]: fake chip for the simulator only (JBR_QEMU_NFC=true); no native code. Never on a phone.
++########################################
++ifeq ($(TARGET_DEVICE)-$(JBR_QEMU_NFC),qemu_arm-true)
++
++include $(CLEAR_VARS)
++
++LOCAL_MODULE_TAGS := optional
++
++LOCAL_SRC_FILES := \
++        $(call all-java-files-under, src)
++
++LOCAL_SRC_FILES += \
++        $(call all-java-files-under, jbrfake)
++
++LOCAL_PACKAGE_NAME := NfcJbrFake
++LOCAL_OVERRIDES_PACKAGES := Nfc NfcNci
++LOCAL_CERTIFICATE := platform
++
++LOCAL_STATIC_JAVA_LIBRARIES := NfcLogTags
++
++LOCAL_PROGUARD_ENABLED := disabled
++
++include $(BUILD_PACKAGE)
++
++endif
++
+ #####
+ # static lib for the log tags
+ #####
+diff --git a/AndroidManifest.xml b/AndroidManifest.xml
+index 7b41af2..177271e 100755
+--- a/AndroidManifest.xml
++++ b/AndroidManifest.xml
+@@ -25,6 +25,8 @@
+     <uses-permission android:name="android.permission.INTERNAL_SYSTEM_WINDOW" />
+     <uses-permission android:name="com.android.permission.WHITELIST_BLUETOOTH_DEVICE" />
+     <uses-permission android:name="com.android.permission.HANDOVER_STATUS" />
++    <uses-permission android:name="android.permission.BIND_NFC_SERVICE" />
++    <uses-permission android:name="android.permission.SET_ACTIVITY_WATCHER" />
+     <application android:name=".NfcApplication"
+                  android:icon="@drawable/icon"
+                  android:label="@string/app_name"
+@@ -52,6 +54,25 @@
+             android:noHistory="true"
+ 
+         />
++        <!-- jbr [AC234]: tap and pay settings, the "use this payment app?" question, and the conflict list -->
++        <activity android:name=".cardemulation.JbrCardActivity"
++            android:label="@string/jbr_tap_and_pay"
++            android:theme="@android:style/Theme.Translucent.NoTitleBar"
++            android:excludeFromRecents="true"
++            android:exported="true"
++        >
++            <intent-filter>
++                <action android:name="android.settings.NFC_PAYMENT_SETTINGS" />
++                <action android:name="android.nfc.cardemulation.action.ACTION_CHANGE_DEFAULT" />
++                <category android:name="android.intent.category.DEFAULT" />
++            </intent-filter>
++        </activity>
++        <activity android:name=".cardemulation.JbrCardChooserActivity"
++            android:theme="@android:style/Theme.Translucent.NoTitleBar"
++            android:excludeFromRecents="true"
++            android:noHistory="true"
++            android:exported="false"
++        />
+         <service android:name=".handover.HandoverService"
+             android:process=":handover"
+         />
+diff --git a/jbrfake/src/com/android/nfc/dhimpl/NativeNfcManager.java b/jbrfake/src/com/android/nfc/dhimpl/NativeNfcManager.java
+new file mode 100644
+index 0000000..ba41e0a
+--- /dev/null
++++ b/jbrfake/src/com/android/nfc/dhimpl/NativeNfcManager.java
+@@ -0,0 +1,452 @@
++package com.android.nfc.dhimpl;
++
++import com.android.nfc.DeviceHost;
++import com.android.nfc.JbrDeviceHost;
++import com.android.nfc.LlcpException;
++
++import android.content.BroadcastReceiver;
++import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
++import android.nfc.ErrorCodes;
++import android.nfc.FormatException;
++import android.nfc.NdefMessage;
++import android.nfc.NdefRecord;
++import android.nfc.tech.IsoDep;
++import android.nfc.tech.Ndef;
++import android.nfc.tech.NfcA;
++import android.nfc.tech.TagTechnology;
++import android.os.Bundle;
++import android.util.Log;
++
++import java.util.Arrays;
++
++/**
++ * jbr [AC234]: a fake NFC chip for the simulator, in the place of the real driver (same class name; only in the
++ * NfcJbrFake package). Steered from the shell:
++ * <pre>
++ * am broadcast -a com.android.nfc.jbr.FAKE --es cmd tag [--es tech a|isodep|v] [--es id 04A1B2C3]
++ *     [--es uri http://example.com | --es ndef D1010B55..]     a tag comes
++ * am broadcast -a com.android.nfc.jbr.FAKE --es cmd leave      the tag goes
++ * am broadcast -a com.android.nfc.jbr.FAKE --es cmd select --es aid F0010203040506    a reader selects an AID
++ * am broadcast -a com.android.nfc.jbr.FAKE --es cmd apdu --es data 80CA000000         a reader sends a command
++ * am broadcast -a com.android.nfc.jbr.FAKE --es cmd lost       the reader goes
++ * </pre>
++ * Response APDUs are logged: "JbrNfcFake: response 9000".
++ */
++public class NativeNfcManager implements DeviceHost, JbrDeviceHost {
++    private static final String TAG = "JbrNfcFake";
++    public static final String INTERNAL_TARGET_DESELECTED_ACTION =
++            "com.android.nfc.action.INTERNAL_TARGET_DESELECTED";
++
++    private final DeviceHostListener mListener;
++    private FakeTag mTag;
++    private boolean mDiscovering;
++    private int mPollMask = -1;
++    private boolean mListen;
++    private boolean mReaderThere;
++
++    public NativeNfcManager(Context context, DeviceHostListener listener) {
++        mListener = listener;
++        // DUMP: the shell, not apps
++        context.registerReceiver(new BroadcastReceiver() {
++            @Override
++            public void onReceive(Context c, Intent intent) {
++                try {
++                    command(intent);
++                } catch (RuntimeException e) {
++                    Log.w(TAG, "bad command", e);
++                }
++            }
++        }, new IntentFilter("com.android.nfc.jbr.FAKE"), android.Manifest.permission.DUMP, null);
++    }
++
++    static byte[] hex(String s) {
++        byte[] b = new byte[s.length() / 2];
++        for (int i = 0; i < b.length; i++) {
++            b[i] = (byte) Integer.parseInt(s.substring(i * 2, i * 2 + 2), 16);
++        }
++        return b;
++    }
++
++    static String hex(byte[] b) {
++        StringBuilder s = new StringBuilder();
++        for (byte x : b) s.append(String.format("%02X", x & 0xFF));
++        return s.toString();
++    }
++
++    private synchronized void command(Intent intent) {
++        String cmd = intent.getStringExtra("cmd");
++        if ("tag".equals(cmd)) {
++            if (mTag != null) mTag.present = false;
++            mTag = new FakeTag(intent);
++            offer();
++        } else if ("leave".equals(cmd)) {
++            if (mTag != null) mTag.present = false;
++            mTag = null;
++        } else if ("select".equals(cmd)) {
++            byte[] aid = hex(intent.getStringExtra("aid"));
++            byte[] apdu = new byte[5 + aid.length];
++            apdu[1] = (byte) 0xA4;
++            apdu[2] = 0x04;
++            apdu[4] = (byte) aid.length;
++            System.arraycopy(aid, 0, apdu, 5, aid.length);
++            fromReader(apdu);
++        } else if ("apdu".equals(cmd)) {
++            fromReader(hex(intent.getStringExtra("data")));
++        } else if ("lost".equals(cmd)) {
++            if (mReaderThere) mListener.onHostDeactivated();
++            mReaderThere = false;
++        }
++    }
++
++    /** A tag in the field is found when discovery polls for its technology. */
++    private void offer() {
++        if (mTag != null && mDiscovering && !mTag.found && mPollMask != 0
++                && (mPollMask < 0 || (mPollMask & mTag.pollBit) != 0)) {
++            mTag.found = true;
++            mListener.onRemoteEndpointDiscovered(mTag);
++        }
++    }
++
++    private void fromReader(byte[] apdu) {
++        if (!mDiscovering || !mListen) {
++            Log.i(TAG, "not listening: the reader gets nothing");
++            return;
++        }
++        if (!mReaderThere) mListener.onHostActivated();
++        mReaderThere = true;
++        mListener.onHostApdu(apdu);
++    }
++
++    @Override
++    public synchronized void setDiscoveryMode(int pollMask, boolean listen) {
++        mPollMask = pollMask;
++        mListen = listen;
++    }
++
++    @Override
++    public boolean sendHostApdu(byte[] data) {
++        Log.i(TAG, "response " + hex(data));
++        return true;
++    }
++
++    @Override
++    public synchronized void enableDiscovery() {
++        Log.i(TAG, "discovery on, poll mask " + mPollMask + ", listen " + mListen);
++        mDiscovering = true;
++        offer();
++    }
++
++    @Override
++    public synchronized void disableDiscovery() {
++        Log.i(TAG, "discovery off");
++        mDiscovering = false;
++        if (mTag != null) mTag.found = false;
++    }
++
++    @Override
++    public boolean initialize() {
++        return true;
++    }
++
++    @Override
++    public synchronized boolean deinitialize() {
++        mDiscovering = false;
++        mReaderThere = false;
++        return true;
++    }
++
++    private final class FakeTag implements TagEndpoint {
++        volatile boolean present = true;
++        boolean found;
++        final int pollBit;
++        private final int[] mTech;
++        private final byte[] mUid;
++        private final NdefMessage mNdef;
++        private int mConnected = -1;
++        private boolean mNdefFound;
++
++        FakeTag(Intent intent) {
++            String id = intent.getStringExtra("id");
++            mUid = hex(id == null ? "04A1B2C3" : id);
++            String tech = intent.getStringExtra("tech");
++            if ("v".equals(tech)) {
++                mTech = new int[] { TagTechnology.NFC_V };
++                pollBit = 0x8;
++            } else {
++                mTech = "isodep".equals(tech)
++                        ? new int[] { TagTechnology.NFC_A, TagTechnology.ISO_DEP }
++                        : new int[] { TagTechnology.NFC_A };
++                pollBit = 0x1;
++            }
++            NdefMessage ndef = null;
++            try {
++                String uri = intent.getStringExtra("uri");
++                String raw = intent.getStringExtra("ndef");
++                if (uri != null) {
++                    ndef = new NdefMessage(new NdefRecord[] { NdefRecord.createUri(uri) });
++                } else if (raw != null) {
++                    ndef = new NdefMessage(hex(raw));
++                }
++            } catch (FormatException e) {
++                Log.w(TAG, "not an NDEF message", e);
++            }
++            mNdef = ndef;
++        }
++
++        @Override
++        public boolean connect(int technology) {
++            for (int t : mTech) {
++                if (t == technology || (technology == TagTechnology.NDEF && mNdefFound)) {
++                    mConnected = technology;
++                    return present;
++                }
++            }
++            return false;
++        }
++
++        @Override
++        public boolean reconnect() {
++            return present;
++        }
++
++        @Override
++        public boolean disconnect() {
++            mConnected = -1;
++            found = false;
++            return true;
++        }
++
++        @Override
++        public boolean presenceCheck() {
++            return present;
++        }
++
++        @Override
++        public boolean isPresent() {
++            return present;
++        }
++
++        @Override
++        public void startPresenceChecking() {
++        }
++
++        @Override
++        public int[] getTechList() {
++            if (!mNdefFound) return mTech.clone();
++            int[] list = Arrays.copyOf(mTech, mTech.length + 1);
++            list[mTech.length] = TagTechnology.NDEF;
++            return list;
++        }
++
++        @Override
++        public void removeTechnology(int tech) {
++            if (tech == TagTechnology.NDEF) mNdefFound = false;
++        }
++
++        @Override
++        public Bundle[] getTechExtras() {
++            int[] tech = getTechList();
++            Bundle[] extras = new Bundle[tech.length];
++            for (int i = 0; i < tech.length; i++) {
++                extras[i] = new Bundle();
++                if (tech[i] == TagTechnology.NFC_A) {
++                    extras[i].putShort(NfcA.EXTRA_SAK, (short) (tech.length > 1 ? 0x20 : 0));
++                    extras[i].putByteArray(NfcA.EXTRA_ATQA, new byte[] { 0x44, 0x03 });
++                } else if (tech[i] == TagTechnology.ISO_DEP) {
++                    extras[i].putByteArray(IsoDep.EXTRA_HIST_BYTES, new byte[] { (byte) 0x80 });
++                } else if (tech[i] == TagTechnology.NDEF) {
++                    extras[i].putParcelable(Ndef.EXTRA_NDEF_MSG, mNdef);
++                    extras[i].putInt(Ndef.EXTRA_NDEF_MAXLENGTH, 2048);
++                    extras[i].putInt(Ndef.EXTRA_NDEF_CARDSTATE, Ndef.NDEF_MODE_READ_ONLY);
++                    extras[i].putInt(Ndef.EXTRA_NDEF_TYPE, Ndef.TYPE_4);
++                }
++            }
++            return extras;
++        }
++
++        @Override
++        public byte[] getUid() {
++            return mUid;
++        }
++
++        @Override
++        public int getHandle() {
++            return 1;
++        }
++
++        @Override
++        public byte[] transceive(byte[] data, boolean raw, int[] returnCode) {
++            if (!present) {
++                if (returnCode != null) returnCode[0] = 1;
++                return null;
++            }
++            Log.i(TAG, "tag got " + hex(data));
++            return new byte[] { (byte) 0x90, 0x00 };
++        }
++
++        @Override
++        public boolean checkNdef(int[] out) {
++            if (out != null && out.length > 1) {
++                out[0] = 2048;
++                out[1] = Ndef.NDEF_MODE_READ_ONLY;
++            }
++            return present && mNdef != null;
++        }
++
++        @Override
++        public byte[] readNdef() {
++            return present && mNdef != null ? mNdef.toByteArray() : null;
++        }
++
++        @Override
++        public NdefMessage findAndReadNdef() {
++            mNdefFound = present && mNdef != null;
++            return mNdefFound ? mNdef : null;
++        }
++
++        @Override
++        public boolean writeNdef(byte[] data) {
++            return false;
++        }
++
++        @Override
++        public boolean formatNdef(byte[] key) {
++            return false;
++        }
++
++        @Override
++        public boolean isNdefFormatable() {
++            return false;
++        }
++
++        @Override
++        public boolean makeReadOnly() {
++            return false;
++        }
++
++        @Override
++        public int getConnectedTechnology() {
++            return mConnected;
++        }
++    }
++
++    // ---- nothing else is faked: no peer-to-peer, no secure element ----
++
++    @Override
++    public void checkFirmware() {
++    }
++
++    @Override
++    public String getName() {
++        return "jbr-fake";
++    }
++
++    @Override
++    public int[] doGetSecureElementList() {
++        return new int[0];
++    }
++
++    @Override
++    public void doSelectSecureElement() {
++    }
++
++    @Override
++    public void doDeselectSecureElement() {
++    }
++
++    @Override
++    public LlcpConnectionlessSocket createLlcpConnectionlessSocket(int nSap, String sn)
++            throws LlcpException {
++        throw new LlcpException(ErrorCodes.ERROR_SOCKET_CREATION);
++    }
++
++    @Override
++    public LlcpServerSocket createLlcpServerSocket(int nSap, String sn, int miu, int rw,
++            int linearBufferLength) throws LlcpException {
++        throw new LlcpException(ErrorCodes.ERROR_SOCKET_CREATION);
++    }
++
++    @Override
++    public LlcpSocket createLlcpSocket(int sap, int miu, int rw, int linearBufferLength)
++            throws LlcpException {
++        throw new LlcpException(ErrorCodes.ERROR_SOCKET_CREATION);
++    }
++
++    @Override
++    public boolean doCheckLlcp() {
++        return false;
++    }
++
++    @Override
++    public boolean doActivateLlcp() {
++        return false;
++    }
++
++    @Override
++    public void resetTimeouts() {
++    }
++
++    @Override
++    public boolean setTimeout(int technology, int timeout) {
++        return true;
++    }
++
++    @Override
++    public int getTimeout(int technology) {
++        return 1000;
++    }
++
++    @Override
++    public void doAbort() {
++    }
++
++    @Override
++    public boolean canMakeReadOnly(int technology) {
++        return false;
++    }
++
++    @Override
++    public int getMaxTransceiveLength(int technology) {
++        return 261;
++    }
++
++    @Override
++    public void setP2pInitiatorModes(int modes) {
++    }
++
++    @Override
++    public void setP2pTargetModes(int modes) {
++    }
++
++    @Override
++    public boolean getExtendedLengthApdusSupported() {
++        return false;
++    }
++
++    @Override
++    public boolean enablePN544Quirks() {
++        return false;
++    }
++
++    @Override
++    public byte[][] getWipeApdus() {
++        return null;
++    }
++
++    @Override
++    public int getDefaultLlcpMiu() {
++        return 128;
++    }
++
++    @Override
++    public int getDefaultLlcpRwSize() {
++        return 1;
++    }
++
++    @Override
++    public String dump() {
++        return "jbr-fake discovering=" + mDiscovering + " pollMask=" + mPollMask + " listen=" + mListen;
++    }
++}
+diff --git a/jbrfake/src/com/android/nfc/dhimpl/NativeNfcSecureElement.java b/jbrfake/src/com/android/nfc/dhimpl/NativeNfcSecureElement.java
+new file mode 100644
+index 0000000..5d1df3d
+--- /dev/null
++++ b/jbrfake/src/com/android/nfc/dhimpl/NativeNfcSecureElement.java
+@@ -0,0 +1,29 @@
++package com.android.nfc.dhimpl;
++
++import android.content.Context;
++
++/** jbr [AC234]: the simulator has no secure element. */
++public class NativeNfcSecureElement {
++    public NativeNfcSecureElement(Context context) {
++    }
++
++    public int doOpenSecureElementConnection() {
++        return 0;
++    }
++
++    public boolean doDisconnect(int handle) {
++        return false;
++    }
++
++    public byte[] doTransceive(int handle, byte[] data) {
++        return null;
++    }
++
++    public int[] doGetTechList(int handle) {
++        return null;
++    }
++
++    public byte[] doGetUid(int handle) {
++        return null;
++    }
++}
+diff --git a/nci/jni/NativeNfcManager.cpp b/nci/jni/NativeNfcManager.cpp
+index 61fc052..8f3bdac 100755
+--- a/nci/jni/NativeNfcManager.cpp
++++ b/nci/jni/NativeNfcManager.cpp
+@@ -36,6 +36,7 @@ extern "C"
+     #include "nfa_ee_api.h"
+     #include "nfc_brcm_defs.h"
+     #include "nfa_cho_api.h"
++    #include "nfa_ce_api.h"
+     #include "ce_api.h"
+ }
+ 
+@@ -80,6 +81,10 @@ namespace android
+     jmethodID               gCachedNfcManagerNotifySeFieldDeactivated;
+     jmethodID               gCachedNfcManagerNotifySeListenActivated;
+     jmethodID               gCachedNfcManagerNotifySeListenDeactivated;
++    // jbr [AC234]: host card emulation
++    jmethodID               gCachedNfcManagerNotifyHostActivated;
++    jmethodID               gCachedNfcManagerNotifyHostApdu;
++    jmethodID               gCachedNfcManagerNotifyHostDeactivated;
+     const char*             gNativeP2pDeviceClassName                 = "com/android/nfc/dhimpl/NativeP2pDevice";
+     const char*             gNativeLlcpServiceSocketClassName         = "com/android/nfc/dhimpl/NativeLlcpServiceSocket";
+     const char*             gNativeLlcpConnectionlessSocketClassName  = "com/android/nfc/dhimpl/NativeLlcpConnectionlessSocket";
+@@ -194,6 +199,107 @@ static void handleRfDiscoveryEvent (tNFC_RESULT_DEVT* discoveredDevice)
+ }
+ 
+ 
++/*******************************************************************************
++** jbr [AC234]: reader mode and host card emulation (Android 4.4), with what this libnfc-nci already has:
++** a wildcard AID listener (NFA_CeRegisterAidOnDH with no AID) and raw frames.
++*******************************************************************************/
++static int  sJbrPollMask = -1;     // reader mode: technologies to poll for; -1 = as usual
++static bool sJbrListen = false;    // answer readers as a card
++static bool sJbrListening = false; // wildcard AID listener is registered
++static tNFA_HANDLE sJbrHandle = NFA_HANDLE_INVALID;
++
++static void jbrHostCallback (UINT8 event, tNFA_CONN_EVT_DATA* eventData)
++{
++    nfc_jni_native_data* nat = getNative (0, 0);
++    JNIEnv* e = NULL;
++    if (nat == NULL)
++        return;
++    nat->vm->AttachCurrentThread (&e, NULL);
++    if (e == NULL)
++        return;
++
++    switch (event)
++    {
++    case NFA_CE_REGISTERED_EVT:
++        if (eventData->ce_registered.status == NFA_STATUS_OK)
++            sJbrHandle = eventData->ce_registered.handle;
++        break;
++
++    case NFA_CE_ACTIVATED_EVT:
++        e->CallVoidMethod (nat->manager, android::gCachedNfcManagerNotifyHostActivated);
++        break;
++
++    case NFA_CE_DATA_EVT:
++        {
++            // from the reader: any length, the Java side parses it
++            if (eventData->ce_data.len == 0 || eventData->ce_data.p_data == NULL)
++                break;
++            jbyteArray data = e->NewByteArray (eventData->ce_data.len);
++            if (data == NULL)
++                break;
++            e->SetByteArrayRegion (data, 0, eventData->ce_data.len, (const jbyte*) eventData->ce_data.p_data);
++            e->CallVoidMethod (nat->manager, android::gCachedNfcManagerNotifyHostApdu, data);
++            e->DeleteLocalRef (data);
++        }
++        break;
++
++    case NFA_CE_DEACTIVATED_EVT:
++        e->CallVoidMethod (nat->manager, android::gCachedNfcManagerNotifyHostDeactivated);
++        break;
++
++    default:
++        break;
++    }
++    if (e->ExceptionCheck ())
++    {
++        e->ExceptionClear ();
++        ALOGE ("%s: notify failed", __FUNCTION__);
++    }
++}
++
++// call with RF discovery stopped
++static void jbrUpdateListener ()
++{
++    if (sJbrListen == sJbrListening)
++        return;
++    if (sJbrListen)
++    {
++        NFA_CeSetIsoDepListenTech (NFA_TECHNOLOGY_MASK_A);
++        if (NFA_CeRegisterAidOnDH (NULL, 0, jbrHostCallback) == NFA_STATUS_OK)
++            sJbrListening = true;
++    }
++    else if (sJbrHandle != NFA_HANDLE_INVALID)   // reader mode: stop answering as a card
++    {
++        if (NFA_CeDeregisterAidOnDH (sJbrHandle) == NFA_STATUS_OK)
++        {
++            sJbrHandle = NFA_HANDLE_INVALID;
++            sJbrListening = false;
++        }
++    }
++}
++
++static void nfcManager_setDiscoveryMode (JNIEnv*, jobject, jint pollMask, jboolean listen)
++{
++    sJbrPollMask = pollMask;
++    sJbrListen = listen;
++}
++
++static jboolean nfcManager_sendHostApdu (JNIEnv* e, jobject, jbyteArray data)
++{
++    if (data == NULL)
++        return JNI_FALSE;
++    jsize len = e->GetArrayLength (data);
++    if (len <= 0 || len > 0xFFFF)
++        return JNI_FALSE;
++    jbyte* bytes = e->GetByteArrayElements (data, NULL);
++    if (bytes == NULL)
++        return JNI_FALSE;
++    tNFA_STATUS status = NFA_SendRawFrame ((UINT8*) bytes, (UINT16) len);
++    e->ReleaseByteArrayElements (data, bytes, JNI_ABORT);
++    return status == NFA_STATUS_OK;
++}
++
++
+ /*******************************************************************************
+ **
+ ** Function:        nfaConnectionCallback
+@@ -550,6 +656,11 @@ static jboolean nfcManager_initNativeStruc (JNIEnv* e, jobject o)
+     gCachedNfcManagerNotifySeListenDeactivated = e->GetMethodID (cls,
+             "notifySeListenDeactivated", "()V");
+ 
++    // jbr [AC234]
++    gCachedNfcManagerNotifyHostActivated = e->GetMethodID (cls, "notifyHostActivated", "()V");
++    gCachedNfcManagerNotifyHostApdu = e->GetMethodID (cls, "notifyHostApdu", "([B)V");
++    gCachedNfcManagerNotifyHostDeactivated = e->GetMethodID (cls, "notifyHostDeactivated", "()V");
++
+     sCachedNfcManagerNotifySeApduReceived = e->GetMethodID(cls,
+             "notifySeApduReceived", "([B)V");
+ 
+@@ -818,6 +929,10 @@ static void nfcManager_enableDiscovery (JNIEnv* e, jobject o)
+     if (nat)
+         tech_mask = (tNFA_TECHNOLOGY_MASK)nat->tech_mask;
+ 
++    // jbr [AC234]: the NfcAdapter.FLAG_READER_NFC_A/B/F/V bits are NFA_TECHNOLOGY_MASK_A/B/F/ISO15693
++    if (sJbrPollMask >= 0)
++        tech_mask &= (tNFA_TECHNOLOGY_MASK) sJbrPollMask;
++
+     ALOGD ("%s: enter; tech_mask = %02x", __FUNCTION__, tech_mask);
+ 
+     if (sDiscoveryEnabled)
+@@ -837,6 +952,8 @@ static void nfcManager_enableDiscovery (JNIEnv* e, jobject o)
+         startRfDiscovery(false);
+     }
+ 
++    jbrUpdateListener (); // jbr [AC234]
++
+     {
+         SyncEventGuard guard (sNfaEnableDisablePollingEvent);
+         stat = NFA_EnablePolling (tech_mask);
+@@ -857,7 +974,8 @@ static void nfcManager_enableDiscovery (JNIEnv* e, jobject o)
+     if (sDiscoveryEnabled || (tech_mask == 0))
+     {
+         ALOGD ("%s: Enable p2pListening", __FUNCTION__);
+-        PeerToPeer::getInstance().enableP2pListening (true);
++        // jbr [AC234]: no peer-to-peer in reader mode or while only listening on a locked screen
++        PeerToPeer::getInstance().enableP2pListening (sJbrPollMask < 0);
+ 
+         //if NFC service has deselected the sec elem, then apply default routes
+         if (!sIsSecElemSelected)
+@@ -1075,6 +1193,8 @@ static jboolean nfcManager_doDeinitialize (JNIEnv* e, jobject o)
+     ALOGD ("%s: enter", __FUNCTION__);
+ 
+     sIsDisabling = true;
++    sJbrListening = false;   // jbr [AC234]: the listener goes with the stack
++    sJbrHandle = NFA_HANDLE_INVALID;
+     pn544InteropAbortNow ();
+     SecureElement::getInstance().finalize ();
+ 
+@@ -1625,6 +1745,13 @@ static JNINativeMethod gMethods[] =
+     {"doSetP2pTargetModes", "(I)V",
+             (void *)nfcManager_doSetP2pTargetModes},
+ 
++    // jbr [AC234]
++    {"setDiscoveryMode", "(IZ)V",
++            (void *)nfcManager_setDiscoveryMode},
++
++    {"sendHostApdu", "([B)Z",
++            (void *)nfcManager_sendHostApdu},
++
+     {"doDump", "()Ljava/lang/String;",
+             (void *)nfcManager_doDump},
+ };
+diff --git a/nci/src/com/android/nfc/dhimpl/NativeNfcManager.java b/nci/src/com/android/nfc/dhimpl/NativeNfcManager.java
+index 1437e5d..31daed6 100755
+--- a/nci/src/com/android/nfc/dhimpl/NativeNfcManager.java
++++ b/nci/src/com/android/nfc/dhimpl/NativeNfcManager.java
+@@ -31,7 +31,7 @@ import android.util.Log;
+ /**
+  * Native interface to the NFC Manager functions
+  */
+-public class NativeNfcManager implements DeviceHost {
++public class NativeNfcManager implements DeviceHost, com.android.nfc.JbrDeviceHost {
+     private static final String TAG = "NativeNfcManager";
+     static final String PREF = "NciDeviceHost";
+ 
+@@ -73,6 +73,25 @@ public class NativeNfcManager implements DeviceHost {
+ 
+     public native boolean initializeNativeStructure();
+ 
++    // jbr [AC234]: reader mode and host card emulation (jni/NativeNfcManager.cpp)
++    @Override
++    public native void setDiscoveryMode(int pollMask, boolean listen);
++
++    @Override
++    public native boolean sendHostApdu(byte[] data);
++
++    private void notifyHostActivated() {
++        mListener.onHostActivated();
++    }
++
++    private void notifyHostApdu(byte[] apdu) {
++        mListener.onHostApdu(apdu);
++    }
++
++    private void notifyHostDeactivated() {
++        mListener.onHostDeactivated();
++    }
++
+     private native boolean doDownload();
+ 
+     public native int doGetLastError();
+diff --git a/res/values/strings.xml b/res/values/strings.xml
+index 50cbf63..4081a67 100755
+--- a/res/values/strings.xml
++++ b/res/values/strings.xml
+@@ -38,4 +38,13 @@
+     <string name="confirm_pairing">Are you sure you want to pair the Bluetooth device <xliff:g id="device_name">%1$s</xliff:g>?</string>
+     <string name="pair_yes">Yes</string>
+     <string name="pair_no">No</string>
++
++    <!-- jbr [AC234]: host card emulation -->
++    <string name="jbr_tap_and_pay">Tap &amp; pay</string>
++    <string name="jbr_pay_none">None</string>
++    <string name="jbr_pay_foreground_on">Open app first: on</string>
++    <string name="jbr_pay_foreground_off">Open app first: off</string>
++    <string name="jbr_pay_change">Use <xliff:g id="app">%1$s</xliff:g> for tap &amp; pay?</string>
++    <string name="jbr_pay_choose">Choose an app, then tap again</string>
++    <string name="jbr_pay_unlock">Unlock your phone to use this app</string>
+ </resources>
+diff --git a/src/com/android/nfc/DeviceHost.java b/src/com/android/nfc/DeviceHost.java
+index e514bb6..0809b84 100644
+--- a/src/com/android/nfc/DeviceHost.java
++++ b/src/com/android/nfc/DeviceHost.java
+@@ -64,6 +64,14 @@ public interface DeviceHost {
+         public void onSeEmvCardRemoval();
+ 
+         public void onSeMifareAccess(byte[] block);
++
++        /** jbr [AC234]: a reader talks to us (host card emulation). Only a JbrDeviceHost calls these. */
++        public void onHostActivated();
++
++        /** apdu comes straight from the reader: untrusted */
++        public void onHostApdu(byte[] apdu);
++
++        public void onHostDeactivated();
+     }
+ 
+     public interface TagEndpoint {
+diff --git a/src/com/android/nfc/JbrDeviceHost.java b/src/com/android/nfc/JbrDeviceHost.java
+new file mode 100644
+index 0000000..88cdb9d
+--- /dev/null
++++ b/src/com/android/nfc/JbrDeviceHost.java
+@@ -0,0 +1,18 @@
++package com.android.nfc;
++
++/**
++ * jbr [AC234]: what a chip driver adds for reader mode and host card emulation. The NCI driver and the
++ * simulator's fake implement it; the NXP PN544 driver does not (that stack has no host card emulation).
++ */
++public interface JbrDeviceHost {
++    /**
++     * Takes effect at the next enableDiscovery().
++     *
++     * @param pollMask reader mode: NfcAdapter.FLAG_READER_NFC_A/B/F/V to look for, 0 for none; -1 as usual
++     * @param listen answer readers as a card (host card emulation)
++     */
++    void setDiscoveryMode(int pollMask, boolean listen);
++
++    /** Sends a response APDU to the reader that is talking to us. */
++    boolean sendHostApdu(byte[] data);
++}
+diff --git a/src/com/android/nfc/NfcApplication.java b/src/com/android/nfc/NfcApplication.java
+index 3e7194d..c8712ac 100644
+--- a/src/com/android/nfc/NfcApplication.java
++++ b/src/com/android/nfc/NfcApplication.java
+@@ -3,6 +3,7 @@ package com.android.nfc;
+ import android.app.ActivityManager;
+ import android.app.ActivityManager.RunningAppProcessInfo;
+ import android.app.Application;
++import android.content.pm.PackageManager;
+ import android.os.Process;
+ import android.os.UserHandle;
+ import java.util.Iterator;
+@@ -39,7 +40,9 @@ public class NfcApplication extends Application {
+                 break;
+             }
+         }
+-        if (UserHandle.myUserId() == 0 && isMainProcess) {
++        // jbr [AC234]: without the NFC feature (no chip) the service does not start
++        if (UserHandle.myUserId() == 0 && isMainProcess
++                && getPackageManager().hasSystemFeature(PackageManager.FEATURE_NFC)) {
+             mNfcService = new NfcService(this);
+         }
+     }
+diff --git a/src/com/android/nfc/NfcService.java b/src/com/android/nfc/NfcService.java
+index d6e65dd..b26ccf6 100644
+--- a/src/com/android/nfc/NfcService.java
++++ b/src/com/android/nfc/NfcService.java
+@@ -22,10 +22,14 @@ import com.android.nfc.DeviceHost.LlcpServerSocket;
+ import com.android.nfc.DeviceHost.LlcpSocket;
+ import com.android.nfc.DeviceHost.NfcDepEndpoint;
+ import com.android.nfc.DeviceHost.TagEndpoint;
++import com.android.nfc.cardemulation.JbrCardEmulation;
+ import com.android.nfc.handover.HandoverManager;
+ import com.android.nfc.dhimpl.NativeNfcManager;
+ import com.android.nfc.dhimpl.NativeNfcSecureElement;
+ 
++import android.app.ActivityManager;
++import android.app.ActivityManagerNative;
++import android.app.IProcessObserver;
+ import android.app.Application;
+ import android.app.KeyguardManager;
+ import android.app.PendingIntent;
+@@ -46,6 +50,7 @@ import android.nfc.INdefPushCallback;
+ import android.nfc.INfcAdapter;
+ import android.nfc.INfcAdapterExtras;
+ import android.nfc.INfcTag;
++import android.nfc.ITagReaderCallback;
+ import android.nfc.NdefMessage;
+ import android.nfc.NfcAdapter;
+ import android.nfc.Tag;
+@@ -115,6 +120,9 @@ public class NfcService implements DeviceHostListener {
+     static final int MSG_SE_MIFARE_ACCESS = 12;
+     static final int MSG_SE_LISTEN_ACTIVATED = 13;
+     static final int MSG_SE_LISTEN_DEACTIVATED = 14;
++    static final int MSG_JBR_HOST_ACTIVATED = 15;
++    static final int MSG_JBR_HOST_APDU = 16;
++    static final int MSG_JBR_HOST_DEACTIVATED = 17;
+ 
+     static final int TASK_ENABLE = 1;
+     static final int TASK_DISABLE = 2;
+@@ -226,6 +234,200 @@ public class NfcService implements DeviceHostListener {
+ 
+     private static NfcService sService;
+ 
++    // jbr [AC234]: reader mode, ignore(), host card emulation
++    private static final int JBR_MAX_DEBOUNCE_MS = 60000;
++    private JbrDeviceHost mJbrHost; // null: this chip driver has neither
++    private JbrCardEmulation mCardEmulation;
++    private JbrReader mReader; // guarded by this
++    private boolean mJbrListenOnly; // guarded by this: listening without polling on a locked screen
++    // ignore() state, main thread only
++    private byte[] mIgnoredUid;
++    private int mIgnoreMs;
++    private ITagReaderCallback mIgnoreCallback;
++    private final Runnable mIgnoreEnd = new Runnable() {
++        @Override
++        public void run() {
++            ITagReaderCallback callback = mIgnoreCallback;
++            mIgnoredUid = null;
++            mIgnoreCallback = null;
++            if (callback != null) {
++                try {
++                    callback.onTagRemoved();
++                } catch (RemoteException e) {
++                    Log.d(TAG, "ignore(): the app is gone");
++                }
++            }
++        }
++    };
++
++    /** One app's reader mode; gone when that app dies. */
++    private final class JbrReader implements IBinder.DeathRecipient {
++        final ITagReaderCallback callback;
++        final int flags;
++        final int uid;
++
++        JbrReader(ITagReaderCallback callback, int flags, int uid) {
++            this.callback = callback;
++            this.flags = flags;
++            this.uid = uid;
++        }
++
++        @Override
++        public void binderDied() {
++            synchronized (NfcService.this) {
++                if (mReader != this) return;
++                mReader = null;
++            }
++            jbrRestartDiscovery();
++        }
++    }
++
++    public JbrCardEmulation getCardEmulation() {
++        return mCardEmulation;
++    }
++
++    /** Whether uid owns the activity on top, for the current user. */
++    public boolean isForeground(int uid) {
++        long token = Binder.clearCallingIdentity();
++        try {
++            int user = ActivityManager.getCurrentUser();
++            if (UserHandle.getUserId(uid) != user) return false;
++            List<ActivityManager.RunningTaskInfo> tasks =
++                    ((ActivityManager) mContext.getSystemService(Context.ACTIVITY_SERVICE))
++                            .getRunningTasks(1);
++            if (tasks == null || tasks.isEmpty() || tasks.get(0).topActivity == null) return false;
++            String[] packages = mContext.getPackageManager().getPackagesForUid(uid);
++            return packages != null
++                    && Arrays.asList(packages).contains(tasks.get(0).topActivity.getPackageName());
++        } finally {
++            Binder.restoreCallingIdentity(token);
++        }
++    }
++
++    /** Reader mode also stops card emulation, so it must not outlive the app's time in front. */
++    private final IProcessObserver.Stub mForegroundWatcher = new IProcessObserver.Stub() {
++        @Override
++        public void onForegroundActivitiesChanged(int pid, int uid, boolean foreground) {
++            synchronized (NfcService.this) {
++                JbrReader reader = mReader;
++                if (reader == null || isForeground(reader.uid)) return;
++                reader.callback.asBinder().unlinkToDeath(reader, 0);
++                mReader = null;
++            }
++            jbrRestartDiscovery();
++        }
++
++        @Override
++        public void onImportanceChanged(int pid, int uid, int importance) {
++        }
++
++        @Override
++        public void onProcessDied(int pid, int uid) {
++        }
++    };
++
++    /** The reader mode in force: only while its app is in front. */
++    private JbrReader jbrReader() {
++        JbrReader reader;
++        synchronized (this) {
++            reader = mReader;
++        }
++        return reader != null && isForeground(reader.uid) ? reader : null;
++    }
++
++    private void jbrDiscoveryMode() {
++        if (mJbrHost != null) {
++            mJbrHost.setDiscoveryMode(mReader == null ? -1 : mReader.flags & 0x0F,
++                    mReader == null && mCardEmulation != null);
++        }
++    }
++
++    /** The reader mode changed: a chip takes the new mask only when discovery starts. */
++    private void jbrRestartDiscovery() {
++        new AsyncTask<Void, Void, Void>() {
++            @Override
++            protected Void doInBackground(Void... params) {
++                synchronized (NfcService.this) {
++                    if (isNfcEnabled() && mNfcPollingEnabled) {
++                        mDeviceHost.disableDiscovery();
++                        mNfcPollingEnabled = false;
++                        applyRouting(false);
++                    }
++                }
++                return null;
++            }
++        }.execute();
++    }
++
++    private static int jbrTechFlag(int technology) {
++        switch (technology) {
++            case TagTechnology.NFC_A: return NfcAdapter.FLAG_READER_NFC_A;
++            case TagTechnology.NFC_B: return NfcAdapter.FLAG_READER_NFC_B;
++            case TagTechnology.NFC_F: return NfcAdapter.FLAG_READER_NFC_F;
++            case TagTechnology.NFC_V: return NfcAdapter.FLAG_READER_NFC_V;
++            default: return technology == 10 /* NfcBarcode */
++                    ? NfcAdapter.FLAG_READER_NFC_BARCODE : 0;
++        }
++    }
++
++    /** A tag the app told us to ignore stays ignored until it has been away for the debounce time. */
++    private boolean jbrIgnored(TagEndpoint tag) {
++        if (mIgnoredUid == null) return false;
++        mHandler.removeCallbacks(mIgnoreEnd);
++        if (!Arrays.equals(mIgnoredUid, tag.getUid())) {
++            mIgnoreEnd.run();
++            return false;
++        }
++        tag.disconnect();
++        mHandler.postDelayed(mIgnoreEnd, mIgnoreMs);
++        return true;
++    }
++
++    /** Reader mode: the tag goes to the app's callback, not through intent dispatch. */
++    private void jbrReaderTag(JbrReader reader, TagEndpoint tag) {
++        int found = 0;
++        for (int technology : tag.getTechList()) found |= jbrTechFlag(technology);
++        if ((found & reader.flags) == 0) {
++            tag.disconnect();
++            return;
++        }
++        boolean sounds = (reader.flags & NfcAdapter.FLAG_READER_NO_PLATFORM_SOUNDS) == 0;
++        if (sounds) playSound(SOUND_START);
++        if ((reader.flags & NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK) == 0
++                && tag.findAndReadNdef() == null && !tag.reconnect()) {
++            tag.disconnect();
++            if (sounds) playSound(SOUND_ERROR);
++            return;
++        }
++        // shortcut: EXTRA_READER_PRESENCE_CHECK_DELAY is not applied, the drivers check at their own pace
++        tag.startPresenceChecking();
++        Tag object = new Tag(tag.getUid(), tag.getTechList(), tag.getTechExtras(), tag.getHandle(),
++                mNfcTagService);
++        registerTagObject(tag);
++        try {
++            reader.callback.onTagDiscovered(object);
++            if (sounds) playSound(SOUND_END);
++        } catch (RemoteException e) {
++            unregisterObject(tag.getHandle());
++            tag.disconnect();
++        }
++    }
++
++    @Override
++    public void onHostActivated() {
++        sendMessage(MSG_JBR_HOST_ACTIVATED, null);
++    }
++
++    @Override
++    public void onHostApdu(byte[] apdu) {
++        sendMessage(MSG_JBR_HOST_APDU, apdu);
++    }
++
++    @Override
++    public void onHostDeactivated() {
++        sendMessage(MSG_JBR_HOST_DEACTIVATED, null);
++    }
++
+     public static void enforceAdminPerm(Context context) {
+         context.enforceCallingOrSelfPermission(ADMIN_PERM, ADMIN_PERM_ERROR);
+     }
+@@ -332,6 +534,14 @@ public class NfcService implements DeviceHostListener {
+ 
+         mContext = nfcApplication;
+         mDeviceHost = new NativeNfcManager(mContext, this);
++        // jbr [AC234]: NativeNfcManager is whichever driver this package was built with
++        Object host = mDeviceHost;
++        if (host instanceof JbrDeviceHost) {
++            mJbrHost = (JbrDeviceHost) host;
++            if (mContext.getPackageManager().hasSystemFeature("android.hardware.nfc.hce")) {
++                mCardEmulation = new JbrCardEmulation(mContext, mJbrHost);
++            }
++        }
+ 
+         HandoverManager handoverManager = new HandoverManager(mContext);
+         mNfcDispatcher = new NfcDispatcher(mContext, handoverManager);
+@@ -362,6 +572,12 @@ public class NfcService implements DeviceHostListener {
+ 
+         ServiceManager.addService(SERVICE_NAME, mNfcAdapter);
+ 
++        try {   // jbr [AC234]
++            ActivityManagerNative.getDefault().registerProcessObserver(mForegroundWatcher);
++        } catch (RemoteException e) {
++            Log.e(TAG, "cannot watch the foreground app", e);
++        }
++
+         // Intents only for owner
+         IntentFilter ownerFilter = new IntentFilter(NativeNfcManager.INTERNAL_TARGET_DESELECTED_ACTION);
+         ownerFilter.addAction(Intent.ACTION_EXTERNAL_APPLICATIONS_AVAILABLE);
+@@ -639,6 +855,10 @@ public class NfcService implements DeviceHostListener {
+             maybeDisconnectTarget();
+ 
+             mNfcDispatcher.setForegroundDispatch(null, null, null);
++            if (mCardEmulation != null) {   // jbr [AC234]
++                mCardEmulation.onDeactivated(
++                        android.nfc.cardemulation.HostApduService.DEACTIVATION_LINK_LOSS);
++            }
+ 
+             boolean result = mDeviceHost.deinitialize();
+             if (DBG) Log.d(TAG, "mDeviceHost.deinitialize() = " + result);
+@@ -874,7 +1094,62 @@ public class NfcService implements DeviceHostListener {
+ 
+         @Override
+         public android.nfc.INfcCardEmulation getNfcCardEmulationInterface() {
+-            return null; // no host card emulation in this stack
++            return mCardEmulation == null ? null : mCardEmulation.binder;
++        }
++
++        // jbr [AC234]
++        @Override
++        public void setReaderMode(ITagReaderCallback callback, int flags, Bundle extras,
++                boolean enable) {
++            mContext.enforceCallingOrSelfPermission(NFC_PERM, NFC_PERM_ERROR);
++            if (callback == null) return;
++            IBinder binder = callback.asBinder();
++            int uid = Binder.getCallingUid();
++            if (enable && !isForeground(uid)) {
++                Log.w(TAG, "setReaderMode: uid " + uid + " is not in front");
++                return;
++            }
++            synchronized (NfcService.this) {
++                JbrReader old = mReader;
++                if (!enable && (old == null || old.callback.asBinder() != binder)) return;
++                JbrReader reader = null;
++                if (enable) {
++                    reader = new JbrReader(callback, flags, uid);
++                    try {
++                        binder.linkToDeath(reader, 0);
++                    } catch (RemoteException e) {
++                        return;
++                    }
++                }
++                if (old != null) old.callback.asBinder().unlinkToDeath(old, 0);
++                mReader = reader;
++                if (old != null && reader != null && old.flags == reader.flags) return;
++            }
++            jbrRestartDiscovery();
++        }
++
++        @Override
++        public boolean ignore(int nativeHandle, final int debounceMs,
++                final ITagReaderCallback callback) {
++            mContext.enforceCallingOrSelfPermission(NFC_PERM, NFC_PERM_ERROR);
++            if (!isNfcEnabled() || !isForeground(Binder.getCallingUid())) return false;
++            Object object = findObject(nativeHandle);
++            if (!(object instanceof TagEndpoint)) return false;
++            TagEndpoint tag = (TagEndpoint) object;
++            final byte[] uid = tag.getUid();
++            unregisterObject(nativeHandle);
++            mHandler.post(new Runnable() {
++                @Override
++                public void run() {
++                    mHandler.removeCallbacks(mIgnoreEnd);
++                    mIgnoredUid = uid;
++                    mIgnoreMs = Math.max(0, Math.min(debounceMs, JBR_MAX_DEBOUNCE_MS));
++                    mIgnoreCallback = callback;
++                    mHandler.postDelayed(mIgnoreEnd, mIgnoreMs);
++                }
++            });
++            tag.disconnect();
++            return true;
+         }
+ 
+         @Override
+@@ -1569,20 +1844,37 @@ public class NfcService implements DeviceHostListener {
+                     }
+                 }
+ 
++                // jbr [AC234]: card emulation also works on a locked screen that is on (Android 4.4),
++                // so listen there without polling
++                boolean listenOnly = mCardEmulation != null && mScreenState < POLLING_MODE
++                        && mScreenState == SCREEN_STATE_ON_LOCKED;
++                if (mJbrListenOnly && !listenOnly) {
++                    mJbrListenOnly = false;
++                    mDeviceHost.disableDiscovery();
++                }
++
+                 // configure NFC-C polling
+                 if (mScreenState >= POLLING_MODE) {
+                     if (force || !mNfcPollingEnabled) {
+                         Log.d(TAG, "NFC-C ON");
+                         mNfcPollingEnabled = true;
++                        jbrDiscoveryMode();
+                         mDeviceHost.enableDiscovery();
+                     }
+                 } else {
+                     if (force || mNfcPollingEnabled) {
+                         Log.d(TAG, "NFC-C OFF");
+                         mNfcPollingEnabled = false;
++                        mJbrListenOnly = false;
+                         mDeviceHost.disableDiscovery();
+                     }
+                 }
++
++                if (listenOnly && !mJbrListenOnly) {
++                    mJbrListenOnly = true;
++                    mJbrHost.setDiscoveryMode(0, true);
++                    mDeviceHost.enableDiscovery();
++                }
+             } finally {
+                 watchDog.cancel();
+             }
+@@ -1701,6 +1993,12 @@ public class NfcService implements DeviceHostListener {
+                 case MSG_NDEF_TAG:
+                     if (DBG) Log.d(TAG, "Tag detected, notifying applications");
+                     TagEndpoint tag = (TagEndpoint) msg.obj;
++                    if (jbrIgnored(tag)) break;
++                    JbrReader reader = jbrReader();
++                    if (reader != null) {
++                        jbrReaderTag(reader, tag);
++                        break;
++                    }
+                     playSound(SOUND_START);
+                     NdefMessage ndefMsg = tag.findAndReadNdef();
+ 
+@@ -1767,6 +2065,12 @@ public class NfcService implements DeviceHostListener {
+                     break;
+ 
+                 case MSG_LLCP_LINK_ACTIVATION:
++                    // jbr [AC234]: no peer-to-peer in reader mode
++                    if (jbrReader() != null) {
++                        NfcDepEndpoint peer = (NfcDepEndpoint) msg.obj;
++                        if (peer.getMode() == NfcDepEndpoint.MODE_P2P_TARGET) peer.disconnect();
++                        break;
++                    }
+                     llcpActivated((NfcDepEndpoint) msg.obj);
+                     break;
+ 
+@@ -1835,6 +2139,24 @@ public class NfcService implements DeviceHostListener {
+                     break;
+                 }
+ 
++                case MSG_JBR_HOST_ACTIVATED:
++                    // nothing to do until the first command
++                    break;
++
++                case MSG_JBR_HOST_APDU:
++                    // a chip may still be listening when reader mode starts: no card answers then
++                    if (mCardEmulation != null && isNfcEnabled() && jbrReader() == null) {
++                        mCardEmulation.onApdu((byte[]) msg.obj);
++                    }
++                    break;
++
++                case MSG_JBR_HOST_DEACTIVATED:
++                    if (mCardEmulation != null) {
++                        mCardEmulation.onDeactivated(
++                                android.nfc.cardemulation.HostApduService.DEACTIVATION_LINK_LOSS);
++                    }
++                    break;
++
+                 default:
+                     Log.e(TAG, "Unknown message received");
+                     break;
+diff --git a/src/com/android/nfc/cardemulation/JbrAidRules.java b/src/com/android/nfc/cardemulation/JbrAidRules.java
+new file mode 100644
+index 0000000..64dd442
+--- /dev/null
++++ b/src/com/android/nfc/cardemulation/JbrAidRules.java
+@@ -0,0 +1,119 @@
++package com.android.nfc.cardemulation;
++
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++
++/**
++ * jbr [AC234]: AID checks and who gets a SELECT. No Android imports: the stage test runs it on the host.
++ */
++public final class JbrAidRules {
++    /** AIDs one app may register per category, as android.nfc.cardemulation.AidGroup */
++    public static final int MAX_AIDS = 256;
++
++    /** One AID group of one service. */
++    public static final class Group {
++        public final String service;
++        public final boolean payment;
++        public final List<String> aids;
++
++        public Group(String service, boolean payment, List<String> aids) {
++            this.service = service;
++            this.payment = payment;
++            this.aids = aids;
++        }
++    }
++
++    public static final class Result {
++        /** the service to talk to, or null */
++        public final String service;
++        /** when service is null: what the user may choose from */
++        public final List<String> conflict;
++
++        Result(String service, List<String> conflict) {
++            this.service = service;
++            this.conflict = conflict;
++        }
++    }
++
++    /** 5 to 16 bytes of hex, optionally followed by one '*' (prefix) or '#' (subset). */
++    public static boolean isValid(String aid) {
++        if (aid == null) return false;
++        int n = aid.length();
++        if (n > 0 && (aid.charAt(n - 1) == '*' || aid.charAt(n - 1) == '#')) n--;
++        if (n < 10 || n > 32 || (n & 1) != 0) return false;
++        for (int i = 0; i < n; i++) {
++            char c = aid.charAt(i);
++            if (!(c >= '0' && c <= '9' || c >= 'A' && c <= 'F' || c >= 'a' && c <= 'f')) return false;
++        }
++        return true;
++    }
++
++    /** SELECT by name on any interindustry channel: 0x A4 04. */
++    public static boolean isSelect(byte[] apdu) {
++        return apdu.length >= 4 && (apdu[0] & 0xF0) == 0 && apdu[1] == (byte) 0xA4 && apdu[2] == 0x04;
++    }
++
++    /** The AID of a SELECT in upper case hex, or null when the frame is short, long or inconsistent. */
++    public static String selectedAid(byte[] apdu) {
++        if (!isSelect(apdu) || apdu.length < 5) return null;
++        int lc = apdu[4] & 0xFF;
++        if (lc < 5 || lc > 16 || apdu.length < 5 + lc) return null;
++        StringBuilder s = new StringBuilder(lc * 2);
++        for (int i = 5; i < 5 + lc; i++) {
++            s.append(Character.forDigit((apdu[i] >> 4) & 0xF, 16));
++            s.append(Character.forDigit(apdu[i] & 0xF, 16));
++        }
++        return s.toString().toUpperCase(java.util.Locale.US);
++    }
++
++    /** How well a registered AID (upper case) covers a selected one; 0 = not at all. */
++    static int rank(String pattern, String aid) {
++        if (pattern.equals(aid)) return 1000;
++        String base = pattern.substring(0, pattern.length() - 1);
++        if (pattern.endsWith("*")) return aid.startsWith(base) ? 500 + base.length() : 0;
++        if (pattern.endsWith("#")) return base.startsWith(aid) ? 100 : 0;
++        return 0;
++    }
++
++    /**
++     * An AID that any payment group covers is a payment AID: only the chosen payment service gets it (or the
++     * app in front, if the user allowed that), never whoever else registered it.
++     *
++     * @param preferred service the app in front asked for, or null
++     * @param nextTap service the user picked for this tap, or null
++     */
++    public static Result resolve(List<Group> groups, String aid, String defaultPayment, String preferred,
++            boolean preferredMayTakePayment, String nextTap) {
++        Map<String, Integer> found = new LinkedHashMap<String, Integer>();
++        List<String> payment = new ArrayList<String>();
++        int best = 0;
++        for (Group g : groups) {
++            int r = 0;
++            for (String pattern : g.aids) r = Math.max(r, rank(pattern, aid));
++            if (r == 0) continue;
++            Integer old = found.get(g.service);
++            found.put(g.service, old == null ? r : Math.max(old, r));
++            if (g.payment && !payment.contains(g.service)) payment.add(g.service);
++            best = Math.max(best, r);
++        }
++        List<String> none = new ArrayList<String>();
++        if (nextTap != null && found.containsKey(nextTap)) return new Result(nextTap, none);
++        if (!payment.isEmpty()) {
++            if (preferredMayTakePayment && preferred != null && found.containsKey(preferred)) {
++                return new Result(preferred, none);
++            }
++            if (defaultPayment != null && found.containsKey(defaultPayment)) {
++                return new Result(defaultPayment, none);
++            }
++            return new Result(null, payment);
++        }
++        if (preferred != null && found.containsKey(preferred)) return new Result(preferred, none);
++        List<String> top = new ArrayList<String>();
++        for (Map.Entry<String, Integer> e : found.entrySet()) {
++            if (e.getValue() == best) top.add(e.getKey());
++        }
++        return top.size() == 1 ? new Result(top.get(0), none) : new Result(null, top);
++    }
++}
+diff --git a/src/com/android/nfc/cardemulation/JbrCardActivity.java b/src/com/android/nfc/cardemulation/JbrCardActivity.java
+new file mode 100644
+index 0000000..13401ce
+--- /dev/null
++++ b/src/com/android/nfc/cardemulation/JbrCardActivity.java
+@@ -0,0 +1,123 @@
++package com.android.nfc.cardemulation;
++
++import com.android.nfc.NfcService;
++import com.android.nfc.R;
++
++import android.app.Activity;
++import android.app.ActivityManager;
++import android.app.AlertDialog;
++import android.content.ComponentName;
++import android.content.DialogInterface;
++import android.content.Intent;
++import android.nfc.cardemulation.CardEmulation;
++import android.os.Bundle;
++import android.widget.Button;
++
++import java.util.List;
++
++/**
++ * jbr [AC234]: "tap and pay" (android.settings.NFC_PAYMENT_SETTINGS) and the question an app may ask to
++ * become the payment app (ACTION_CHANGE_DEFAULT). Both are dialogs; only the user's tap changes anything.
++ */
++public class JbrCardActivity extends Activity {
++    JbrCardEmulation cards() {
++        NfcService service = NfcService.getInstance();
++        return service == null ? null : service.getCardEmulation();
++    }
++
++    @Override
++    protected void onCreate(Bundle savedInstanceState) {
++        super.onCreate(savedInstanceState);
++        start();
++    }
++
++    void start() {
++        final JbrCardEmulation cards = cards();
++        final int user = ActivityManager.getCurrentUser();
++        if (cards == null) {
++            finish();
++        } else if (CardEmulation.ACTION_CHANGE_DEFAULT.equals(getIntent().getAction())) {
++            try {
++                change(cards, user);
++            } catch (RuntimeException e) { // extras from another app: do not let them crash the NFC process
++                finish();
++            }
++        } else {
++            settings(cards, user);
++        }
++    }
++
++    AlertDialog.Builder dialog() {
++        return new AlertDialog.Builder(this, AlertDialog.THEME_HOLO_DARK);
++    }
++
++    CharSequence label(JbrCardEmulation.App app) {
++        return app.info.loadLabel(getPackageManager());
++    }
++
++    /** Shows it; taps through an overlay do not count. */
++    void show(AlertDialog d) {
++        d.setOnDismissListener(new DialogInterface.OnDismissListener() {
++            @Override
++            public void onDismiss(DialogInterface di) {
++                finish();
++            }
++        });
++        d.show();
++        for (int which : new int[] { AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEUTRAL }) {
++            Button b = d.getButton(which);
++            if (b != null) b.setFilterTouchesWhenObscured(true);
++        }
++        if (d.getListView() != null) d.getListView().setFilterTouchesWhenObscured(true);
++    }
++
++    private void change(final JbrCardEmulation cards, final int user) {
++        Intent intent = getIntent();
++        ComponentName wanted = intent.getParcelableExtra(CardEmulation.EXTRA_SERVICE_COMPONENT);
++        if (CardEmulation.CATEGORY_PAYMENT.equals(
++                intent.getStringExtra(CardEmulation.EXTRA_CATEGORY))) {
++            for (final JbrCardEmulation.App app : cards.paymentApps(user)) {
++                if (!app.name.equals(wanted)) continue;
++                show(dialog().setMessage(getString(R.string.jbr_pay_change, label(app)))
++                        .setPositiveButton(android.R.string.yes, new DialogInterface.OnClickListener() {
++                            @Override
++                            public void onClick(DialogInterface d, int which) {
++                                cards.setDefaultPayment(user, app.name);
++                                setResult(RESULT_OK);
++                            }
++                        })
++                        .setNegativeButton(android.R.string.no, null).create());
++                return;
++            }
++        }
++        finish();
++    }
++
++    private void settings(final JbrCardEmulation cards, final int user) {
++        final List<JbrCardEmulation.App> apps = cards.paymentApps(user);
++        CharSequence[] names = new CharSequence[apps.size() + 1];
++        names[0] = getString(R.string.jbr_pay_none);
++        ComponentName current = cards.defaultPayment(user);
++        int checked = 0;
++        for (int i = 0; i < apps.size(); i++) {
++            names[i + 1] = label(apps.get(i));
++            if (apps.get(i).name.equals(current)) checked = i + 1;
++        }
++        final boolean front = cards.foregroundMayPay(user);
++        show(dialog().setTitle(R.string.jbr_tap_and_pay)
++                .setSingleChoiceItems(names, checked, new DialogInterface.OnClickListener() {
++                    @Override
++                    public void onClick(DialogInterface d, int which) {
++                        cards.setDefaultPayment(user, which == 0 ? null : apps.get(which - 1).name);
++                        d.dismiss();
++                    }
++                })
++                .setNeutralButton(front ? R.string.jbr_pay_foreground_on
++                        : R.string.jbr_pay_foreground_off, new DialogInterface.OnClickListener() {
++                    @Override
++                    public void onClick(DialogInterface d, int which) {
++                        cards.setForegroundMayPay(user, !front);
++                    }
++                }).create());
++    }
++}
+diff --git a/src/com/android/nfc/cardemulation/JbrCardChooserActivity.java b/src/com/android/nfc/cardemulation/JbrCardChooserActivity.java
+new file mode 100644
+index 0000000..b5463e4
+--- /dev/null
++++ b/src/com/android/nfc/cardemulation/JbrCardChooserActivity.java
+@@ -0,0 +1,32 @@
++package com.android.nfc.cardemulation;
++
++import com.android.nfc.R;
++
++import android.content.DialogInterface;
++
++import java.util.List;
++
++/**
++ * jbr [AC234]: several apps want this AID. Not exported; offers only what the last tap found, and the choice
++ * holds for one tap.
++ */
++public class JbrCardChooserActivity extends JbrCardActivity {
++    @Override
++    void start() {
++        final JbrCardEmulation cards = cards();
++        final List<JbrCardEmulation.App> apps = cards == null ? null : cards.conflict();
++        if (apps == null || apps.isEmpty()) {
++            finish();
++            return;
++        }
++        CharSequence[] names = new CharSequence[apps.size()];
++        for (int i = 0; i < names.length; i++) names[i] = label(apps.get(i));
++        show(dialog().setTitle(R.string.jbr_pay_choose)
++                .setItems(names, new DialogInterface.OnClickListener() {
++                    @Override
++                    public void onClick(DialogInterface d, int which) {
++                        cards.setNextTap(apps.get(which).name);
++                    }
++                }).create());
++    }
++}
+diff --git a/src/com/android/nfc/cardemulation/JbrCardEmulation.java b/src/com/android/nfc/cardemulation/JbrCardEmulation.java
+new file mode 100644
+index 0000000..06334c4
+--- /dev/null
++++ b/src/com/android/nfc/cardemulation/JbrCardEmulation.java
+@@ -0,0 +1,582 @@
++package com.android.nfc.cardemulation;
++
++import com.android.nfc.JbrDeviceHost;
++import com.android.nfc.NfcService;
++import com.android.nfc.R;
++
++import android.app.ActivityManager;
++import android.app.KeyguardManager;
++import android.content.BroadcastReceiver;
++import android.content.ComponentName;
++import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
++import android.content.ServiceConnection;
++import android.content.SharedPreferences;
++import android.content.pm.PackageManager;
++import android.content.pm.ResolveInfo;
++import android.content.pm.ServiceInfo;
++import android.content.res.XmlResourceParser;
++import android.nfc.INfcCardEmulation;
++import android.nfc.cardemulation.AidGroup;
++import android.nfc.cardemulation.CardEmulation;
++import android.nfc.cardemulation.HostApduService;
++import android.os.Binder;
++import android.os.Bundle;
++import android.os.Handler;
++import android.os.IBinder;
++import android.os.Message;
++import android.os.Messenger;
++import android.os.PowerManager;
++import android.os.RemoteException;
++import android.os.UserHandle;
++import android.provider.Settings;
++import android.util.Log;
++import android.widget.Toast;
++
++import org.xmlpull.v1.XmlPullParser;
++
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++
++/**
++ * jbr [AC234]: host card emulation (Android 4.4): which apps emulate cards, the binder behind
++ * android.nfc.cardemulation.CardEmulation, and the APDU link between the reader and the chosen service.
++ * APDUs come in on the main thread; binder calls come in on binder threads.
++ */
++public final class JbrCardEmulation {
++    private static final String TAG = "JbrCardEmulation";
++
++    static final String DEFAULT_KEY = "nfc_payment_default_component";
++    static final String FOREGROUND_KEY = "nfc_payment_foreground";
++    private static final String BIND_PERM = "android.permission.BIND_NFC_SERVICE";
++
++    private static final byte[] SW_NOT_FOUND = { 0x6A, (byte) 0x82 };
++    private static final byte[] SW_ERROR = { 0x6F, 0x00 };
++    /** extended length response: 65536 data + 2 status */
++    private static final int MAX_RESPONSE = 65538;
++
++    /** One HostApduService of one user. */
++    static final class App {
++        ComponentName name;
++        ServiceInfo info;
++        boolean unlock;
++        final Map<String, List<String>> groups = new LinkedHashMap<String, List<String>>();
++    }
++
++    private final Context mContext;
++    private final JbrDeviceHost mHost;
++    private final SharedPreferences mPrefs;
++
++    private ComponentName mPreferred;
++    private int mPreferredUid;
++    private ComponentName mNextTap;
++    private boolean mNextTapUsed;
++    private List<ComponentName> mConflict = new ArrayList<ComponentName>();
++    private Session mSession;
++
++    private final Messenger mReplies = new Messenger(new Handler() {
++        @Override
++        public void handleMessage(Message msg) {
++            onReply(msg);
++        }
++    });
++
++    public JbrCardEmulation(Context context, JbrDeviceHost host) {
++        mContext = context;
++        mHost = host;
++        mPrefs = context.getSharedPreferences(TAG, Context.MODE_PRIVATE);
++
++        BroadcastReceiver receiver = new BroadcastReceiver() {
++            @Override
++            public void onReceive(Context c, Intent intent) {
++                if (Intent.ACTION_PACKAGE_REMOVED.equals(intent.getAction())) {
++                    if (!intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)
++                            && intent.getData() != null) {
++                        forget(intent.getData().getSchemeSpecificPart(),
++                                UserHandle.getUserId(intent.getIntExtra(Intent.EXTRA_UID, 0)));
++                    }
++                } else {
++                    onDeactivated(HostApduService.DEACTIVATION_DESELECTED);
++                }
++            }
++        };
++        IntentFilter packages = new IntentFilter(Intent.ACTION_PACKAGE_REMOVED);
++        packages.addDataScheme("package");
++        context.registerReceiverAsUser(receiver, UserHandle.ALL, packages, null, null);
++        context.registerReceiverAsUser(receiver, UserHandle.ALL,
++                new IntentFilter(Intent.ACTION_USER_SWITCHED), null, null);
++    }
++
++    // ---- services ----
++
++    /** Attribute by name: apps built against a newer SDK carry names whose ids this framework lacks. */
++    private static int attr(XmlResourceParser p, String name) {
++        for (int i = 0; i < p.getAttributeCount(); i++) {
++            if (name.equals(p.getAttributeName(i))) return i;
++        }
++        return -1;
++    }
++
++    private String text(XmlResourceParser p, App app, String name) throws Exception {
++        int i = attr(p, name);
++        if (i < 0) return null;
++        int res = p.getAttributeResourceValue(i, 0);
++        return res == 0 ? p.getAttributeValue(i) : mContext.getPackageManager()
++                .getResourcesForApplication(app.info.applicationInfo).getString(res);
++    }
++
++    /** The installed HostApduServices of a user, with registered AIDs over the manifest ones. */
++    synchronized Map<ComponentName, App> apps(int user) {
++        Map<ComponentName, App> apps = new LinkedHashMap<ComponentName, App>();
++        PackageManager pm = mContext.getPackageManager();
++        List<ResolveInfo> found = pm.queryIntentServicesAsUser(
++                new Intent(HostApduService.SERVICE_INTERFACE), PackageManager.GET_META_DATA, user);
++        for (ResolveInfo ri : found) {
++            ServiceInfo si = ri.serviceInfo;
++            // only the NFC service may be able to bind it, otherwise anyone could feed it APDUs
++            if (si == null || !si.exported || !BIND_PERM.equals(si.permission)) continue;
++            App app = new App();
++            app.name = new ComponentName(si.packageName, si.name);
++            app.info = si;
++            try {
++                if (!parse(pm, app)) continue;
++            } catch (Exception e) {
++                Log.w(TAG, "Bad card emulation XML in " + app.name, e);
++                continue;
++            }
++            for (String category : new String[] { CardEmulation.CATEGORY_PAYMENT,
++                    CardEmulation.CATEGORY_OTHER }) {
++                String dynamic = mPrefs.getString(key(user, app.name, category), null);
++                if (dynamic != null) app.groups.put(category, Arrays.asList(dynamic.split(",")));
++            }
++            apps.put(app.name, app);
++        }
++        return apps;
++    }
++
++    private boolean parse(PackageManager pm, App app) throws Exception {
++        XmlResourceParser p = app.info.loadXmlMetaData(pm, HostApduService.SERVICE_META_DATA);
++        if (p == null) return false;
++        try {
++            int type;
++            List<String> aids = null;
++            String category = null;
++            while ((type = p.next()) != XmlPullParser.END_DOCUMENT) {
++                String tag = p.getName();
++                if (type == XmlPullParser.START_TAG && "host-apdu-service".equals(tag)) {
++                    int i = attr(p, "requireDeviceUnlock");
++                    app.unlock = i >= 0 && p.getAttributeBooleanValue(i, false);
++                } else if (type == XmlPullParser.START_TAG && "aid-group".equals(tag)) {
++                    category = CardEmulation.CATEGORY_PAYMENT.equals(text(p, app, "category"))
++                            ? CardEmulation.CATEGORY_PAYMENT : CardEmulation.CATEGORY_OTHER;
++                    aids = new ArrayList<String>();
++                } else if (type == XmlPullParser.START_TAG && aids != null && tag.startsWith("aid-")) {
++                    String aid = text(p, app, "name");
++                    if (aid != null && tag.equals("aid-prefix-filter")) aid += "*";
++                    if (aid != null && tag.equals("aid-suffix-filter")) aid += "#";
++                    if (JbrAidRules.isValid(aid) && aids.size() < JbrAidRules.MAX_AIDS) {
++                        aids.add(aid.toUpperCase(Locale.US));
++                    } else {
++                        Log.w(TAG, "Ignoring AID in " + app.name);
++                    }
++                } else if (type == XmlPullParser.END_TAG && "aid-group".equals(tag) && aids != null) {
++                    if (!aids.isEmpty()) app.groups.put(category, aids);
++                    aids = null;
++                }
++            }
++            return true;
++        } finally {
++            p.close();
++        }
++    }
++
++    /** Services with a payment group, for "tap and pay". */
++    synchronized List<App> paymentApps(int user) {
++        List<App> list = new ArrayList<App>();
++        for (App app : apps(user).values()) {
++            if (app.groups.containsKey(CardEmulation.CATEGORY_PAYMENT)) list.add(app);
++        }
++        return list;
++    }
++
++    private static String key(int user, ComponentName service, String category) {
++        return "u" + user + "/" + service.flattenToString() + "/" + category;
++    }
++
++    private synchronized void forget(String pkg, int user) {
++        SharedPreferences.Editor edit = mPrefs.edit();
++        for (String key : mPrefs.getAll().keySet()) {
++            if (key.startsWith("u" + user + "/" + pkg + "/")) edit.remove(key);
++        }
++        edit.apply();
++        ComponentName def = defaultPayment(user);
++        if (def != null && def.getPackageName().equals(pkg)) setDefaultPayment(user, null);
++    }
++
++    // ---- choices ----
++
++    ComponentName defaultPayment(int user) {
++        String s = Settings.Secure.getStringForUser(mContext.getContentResolver(), DEFAULT_KEY, user);
++        return s == null ? null : ComponentName.unflattenFromString(s);
++    }
++
++    /** null = none. False when the service is not a payment service. */
++    synchronized boolean setDefaultPayment(int user, ComponentName service) {
++        if (service != null) {
++            App app = apps(user).get(service);
++            if (app == null || !app.groups.containsKey(CardEmulation.CATEGORY_PAYMENT)) return false;
++        }
++        return Settings.Secure.putStringForUser(mContext.getContentResolver(), DEFAULT_KEY,
++                service == null ? null : service.flattenToString(), user);
++    }
++
++    boolean foregroundMayPay(int user) {
++        return "1".equals(Settings.Secure.getStringForUser(mContext.getContentResolver(),
++                FOREGROUND_KEY, user));
++    }
++
++    void setForegroundMayPay(int user, boolean on) {
++        Settings.Secure.putStringForUser(mContext.getContentResolver(), FOREGROUND_KEY,
++                on ? "1" : "0", user);
++    }
++
++    private synchronized JbrAidRules.Result resolve(Map<ComponentName, App> apps, int user, String aid) {
++        List<JbrAidRules.Group> groups = new ArrayList<JbrAidRules.Group>();
++        for (App app : apps.values()) {
++            for (Map.Entry<String, List<String>> g : app.groups.entrySet()) {
++                groups.add(new JbrAidRules.Group(app.name.flattenToString(),
++                        CardEmulation.CATEGORY_PAYMENT.equals(g.getKey()), g.getValue()));
++            }
++        }
++        ComponentName def = defaultPayment(user);
++        boolean inFront = mPreferred != null && NfcService.getInstance().isForeground(mPreferredUid);
++        return JbrAidRules.resolve(groups, aid, def == null ? null : def.flattenToString(),
++                inFront ? mPreferred.flattenToString() : null, foregroundMayPay(user),
++                mNextTap == null ? null : mNextTap.flattenToString());
++    }
++
++    /** What the chooser dialog offers. */
++    synchronized List<App> conflict() {
++        Map<ComponentName, App> apps = apps(ActivityManager.getCurrentUser());
++        List<App> list = new ArrayList<App>();
++        for (ComponentName c : mConflict) {
++            if (apps.containsKey(c)) list.add(apps.get(c));
++        }
++        return list;
++    }
++
++    synchronized void setNextTap(ComponentName service) {
++        mNextTap = service;
++        mNextTapUsed = false;
++    }
++
++    // ---- the reader ----
++
++    private final class Session implements ServiceConnection {
++        ComponentName name;
++        boolean unlock;
++        IBinder binder;
++        byte[] pending;
++
++        @Override
++        public void onServiceConnected(ComponentName n, IBinder service) {
++            synchronized (JbrCardEmulation.this) {
++                if (mSession != this) return;
++                binder = service;
++                if (pending != null) send(this, pending);
++                pending = null;
++            }
++        }
++
++        @Override
++        public void onServiceDisconnected(ComponentName n) {
++            synchronized (JbrCardEmulation.this) {
++                if (mSession != this) return;
++                reply(SW_ERROR);
++                close(HostApduService.DEACTIVATION_DESELECTED);
++            }
++        }
++    }
++
++    private void reply(byte[] data) {
++        mHost.sendHostApdu(data);
++    }
++
++    private void send(Session s, byte[] apdu) {
++        Message msg = Message.obtain(null, HostApduService.MSG_COMMAND_APDU);
++        Bundle data = new Bundle();
++        data.putByteArray(HostApduService.KEY_DATA, apdu);
++        msg.setData(data);
++        msg.replyTo = mReplies;
++        try {
++            new Messenger(s.binder).send(msg);
++        } catch (RemoteException e) {
++            reply(SW_ERROR);
++            close(HostApduService.DEACTIVATION_DESELECTED);
++        }
++    }
++
++    private synchronized void onReply(Message msg) {
++        // only the service the reader is talking to now; a late or foreign answer is dropped
++        if (msg.what != HostApduService.MSG_RESPONSE_APDU || mSession == null
++                || mSession.binder == null || msg.replyTo == null
++                || msg.replyTo.getBinder() != mSession.binder) {
++            return;
++        }
++        byte[] data = null;
++        try {
++            data = msg.getData().getByteArray(HostApduService.KEY_DATA);
++        } catch (RuntimeException e) {
++            Log.w(TAG, "Unreadable response", e);
++        }
++        if (data != null && data.length > 0 && data.length <= MAX_RESPONSE) reply(data);
++    }
++
++    private void close(int reason) {
++        Session s = mSession;
++        if (s == null) return;
++        mSession = null;
++        if (s.binder != null) {
++            Message msg = Message.obtain(null, HostApduService.MSG_DEACTIVATED);
++            msg.arg1 = reason;
++            try {
++                new Messenger(s.binder).send(msg);
++            } catch (RemoteException e) {
++                Log.d(TAG, "Service gone: " + s.name);
++            }
++        }
++        mContext.unbindService(s);
++    }
++
++    /** A command from the reader: untrusted, any length. */
++    public synchronized void onApdu(byte[] apdu) {
++        if (apdu == null) return;
++        // Android: no card emulation with the screen off
++        if (!((PowerManager) mContext.getSystemService(Context.POWER_SERVICE)).isScreenOn()) {
++            close(HostApduService.DEACTIVATION_DESELECTED);
++            return;
++        }
++        boolean locked = ((KeyguardManager) mContext.getSystemService(Context.KEYGUARD_SERVICE))
++                .isKeyguardLocked();
++        if (!JbrAidRules.isSelect(apdu)) {
++            Session s = mSession;
++            if (s == null || (locked && s.unlock)) {
++                reply(SW_ERROR);
++            } else if (s.binder == null) {
++                s.pending = apdu;
++            } else {
++                send(s, apdu);
++            }
++            return;
++        }
++
++        String aid = JbrAidRules.selectedAid(apdu);
++        int user = ActivityManager.getCurrentUser();
++        Map<ComponentName, App> apps = apps(user);
++        JbrAidRules.Result result = aid == null ? null : resolve(apps, user, aid);
++        App app = result == null || result.service == null ? null
++                : apps.get(ComponentName.unflattenFromString(result.service));
++        if (app == null) {
++            close(HostApduService.DEACTIVATION_DESELECTED);
++            reply(SW_NOT_FOUND);
++            if (result != null && !result.conflict.isEmpty()) choose(result.conflict, user);
++            return;
++        }
++        if (app.name.equals(mNextTap)) mNextTapUsed = true;
++        if (locked && app.unlock) {
++            close(HostApduService.DEACTIVATION_DESELECTED);
++            reply(SW_ERROR);
++            Toast.makeText(mContext, R.string.jbr_pay_unlock, Toast.LENGTH_LONG).show();
++            return;
++        }
++        if (mSession != null && !mSession.name.equals(app.name)) {
++            close(HostApduService.DEACTIVATION_DESELECTED);
++        }
++        if (mSession != null) {
++            if (mSession.binder == null) mSession.pending = apdu;
++            else send(mSession, apdu);
++            return;
++        }
++        Session s = new Session();
++        s.name = app.name;
++        s.unlock = app.unlock;
++        s.pending = apdu;
++        mSession = s;
++        if (!mContext.bindService(new Intent(HostApduService.SERVICE_INTERFACE).setComponent(app.name),
++                s, Context.BIND_AUTO_CREATE, user)) {
++            mSession = null;
++            mContext.unbindService(s);
++            reply(SW_ERROR);
++        }
++    }
++
++    private void choose(List<String> services, int user) {
++        mConflict = new ArrayList<ComponentName>();
++        for (String s : services) mConflict.add(ComponentName.unflattenFromString(s));
++        // shortcut: the dialog lives in this user-0 process; a secondary user gets no chooser
++        if (user != UserHandle.USER_OWNER) return;
++        mContext.startActivity(new Intent(mContext, JbrCardChooserActivity.class)
++                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
++    }
++
++    /** The reader left, or we stop talking to it. */
++    public synchronized void onDeactivated(int reason) {
++        close(reason);
++        if (mNextTapUsed) setNextTap(null);
++    }
++
++    // ---- the binder behind CardEmulation ----
++
++    /** Every entry: NFC permission, and another user only with INTERACT_ACROSS_USERS_FULL. */
++    private void checkUser(int user) {
++        mContext.enforceCallingOrSelfPermission(android.Manifest.permission.NFC,
++                "NFC permission required");
++        if (user != UserHandle.getCallingUserId()) {
++            mContext.enforceCallingOrSelfPermission(
++                    android.Manifest.permission.INTERACT_ACROSS_USERS_FULL, "another user");
++        }
++    }
++
++    /** The caller's own service, or SecurityException. */
++    private App own(int user, ComponentName service) {
++        App app = service == null ? null : apps(user).get(service);
++        if (app == null) return null;
++        if (app.info.applicationInfo.uid != UserHandle.getUid(user,
++                UserHandle.getAppId(Binder.getCallingUid()))) {
++            throw new SecurityException(service + " does not belong to the caller");
++        }
++        return app;
++    }
++
++    private boolean isPayment(String category) {
++        return CardEmulation.CATEGORY_PAYMENT.equals(category);
++    }
++
++    private boolean isCategory(String category) {
++        return isPayment(category) || CardEmulation.CATEGORY_OTHER.equals(category);
++    }
++
++    private void enforceAdmin() {
++        mContext.enforceCallingOrSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS,
++                "WRITE_SECURE_SETTINGS permission required");
++    }
++
++    public final INfcCardEmulation.Stub binder = new INfcCardEmulation.Stub() {
++        @Override
++        public boolean isDefaultServiceForCategory(int user, ComponentName service, String category) {
++            checkUser(user);
++            return service != null && isPayment(category) && service.equals(defaultPayment(user));
++        }
++
++        @Override
++        public boolean isDefaultServiceForAid(int user, ComponentName service, String aid) {
++            checkUser(user);
++            if (service == null || !JbrAidRules.isValid(aid)) return false;
++            synchronized (JbrCardEmulation.this) {
++                return service.flattenToString().equals(
++                        resolve(apps(user), user, aid.toUpperCase(Locale.US)).service);
++            }
++        }
++
++        @Override
++        public boolean setDefaultServiceForCategory(int user, ComponentName service, String category) {
++            checkUser(user);
++            enforceAdmin();
++            return isPayment(category) && setDefaultPayment(user, service);
++        }
++
++        @Override
++        public boolean setDefaultForNextTap(int user, ComponentName service) {
++            checkUser(user);
++            enforceAdmin();
++            setNextTap(service);
++            return true;
++        }
++
++        @Override
++        public boolean registerAidGroupForService(int user, ComponentName service, AidGroup group) {
++            checkUser(user);
++            synchronized (JbrCardEmulation.this) {
++                if (group == null || own(user, service) == null || !isCategory(group.getCategory())) {
++                    return false;
++                }
++                List<String> aids = group.getAids();
++                if (aids.isEmpty() || aids.size() > JbrAidRules.MAX_AIDS) return false;
++                StringBuilder s = new StringBuilder();
++                for (String aid : aids) {
++                    if (!JbrAidRules.isValid(aid)) return false;
++                    s.append(s.length() == 0 ? "" : ",").append(aid.toUpperCase(Locale.US));
++                }
++                return mPrefs.edit().putString(key(user, service, group.getCategory()), s.toString())
++                        .commit();
++            }
++        }
++
++        @Override
++        public AidGroup getAidGroupForService(int user, ComponentName service, String category) {
++            checkUser(user);
++            synchronized (JbrCardEmulation.this) {
++                App app = own(user, service);
++                List<String> aids = app == null ? null : app.groups.get(category);
++                return aids == null ? null : new AidGroup(aids, category);
++            }
++        }
++
++        @Override
++        public boolean removeAidGroupForService(int user, ComponentName service, String category) {
++            checkUser(user);
++            synchronized (JbrCardEmulation.this) {
++                if (own(user, service) == null || !isCategory(category)) return false;
++                String key = key(user, service, category);
++                return mPrefs.contains(key) && mPrefs.edit().remove(key).commit();
++            }
++        }
++
++        @Override
++        public boolean setOffHostForService(int user, ComponentName service, String element) {
++            checkUser(user);
++            return false; // no secure element routing
++        }
++
++        @Override
++        public boolean unsetOffHostForService(int user, ComponentName service) {
++            checkUser(user);
++            return false;
++        }
++
++        @Override
++        public boolean setPreferredService(ComponentName service) {
++            int user = UserHandle.getCallingUserId();
++            checkUser(user);
++            int uid = Binder.getCallingUid();
++            if (!NfcService.getInstance().isForeground(uid)) return false;
++            synchronized (JbrCardEmulation.this) {
++                if (own(user, service) == null) return false;
++                mPreferred = service;
++                mPreferredUid = uid;
++                return true;
++            }
++        }
++
++        @Override
++        public boolean unsetPreferredService() {
++            checkUser(UserHandle.getCallingUserId());
++            synchronized (JbrCardEmulation.this) {
++                if (mPreferred == null || mPreferredUid != Binder.getCallingUid()) return false;
++                mPreferred = null;
++                return true;
++            }
++        }
++
++        @Override
++        public boolean supportsAidPrefixRegistration() {
++            checkUser(UserHandle.getCallingUserId());
++            return true;
++        }
++    };
++}
+-- 
+2.56.1
+

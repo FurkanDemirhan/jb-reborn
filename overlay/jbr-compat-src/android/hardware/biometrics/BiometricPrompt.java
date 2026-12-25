@@ -8,9 +8,17 @@
 
 package android.hardware.biometrics;
 
+import android.app.AlertDialog;
 import android.content.Context;
 import android.content.DialogInterface;
+import android.hardware.fingerprint.FingerprintManager;
+import android.hardware.fingerprint.IFingerprintService;
 import android.os.CancellationSignal;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.ServiceManager;
+import android.view.WindowManager;
 
 import java.security.Signature;
 import java.util.concurrent.Executor;
@@ -19,8 +27,8 @@ import javax.crypto.Cipher;
 import javax.crypto.Mac;
 
 /**
- * jbr [compat API 28], hand-written: manages a system-provided biometric dialog. This platform
- * has no biometric hardware, so authentication always ends with
+ * jbr [compat API 28], hand-written: manages a system-provided biometric dialog. With a fingerprint
+ * sensor the dialog below asks the fingerprint service; without one authentication always ends with
  * {@link #BIOMETRIC_ERROR_HW_NOT_PRESENT} delivered to the callback - it never throws.
  */
 public class BiometricPrompt {
@@ -210,18 +218,15 @@ public class BiometricPrompt {
         public void onAuthenticationAcquired(int acquireInfo) { }
     }
 
-    /**
-     * Authenticate without a crypto object. No biometric hardware exists here, so the callback
-     * receives {@link #BIOMETRIC_ERROR_HW_NOT_PRESENT}.
-     */
+    /** Authenticate without a crypto object. */
     public void authenticate(CancellationSignal cancel, Executor executor,
             AuthenticationCallback callback) {
         authenticateInternal(null, cancel, executor, callback);
     }
 
     /**
-     * Authenticate with a crypto object. No biometric hardware exists here, so the callback
-     * receives {@link #BIOMETRIC_ERROR_HW_NOT_PRESENT}.
+     * Authenticate with a crypto object. It comes back as it went in: no key of this platform is bound
+     * to a biometric.
      */
     public void authenticate(CryptoObject crypto, CancellationSignal cancel, Executor executor,
             AuthenticationCallback callback) {
@@ -231,6 +236,12 @@ public class BiometricPrompt {
     private void authenticateInternal(CryptoObject crypto, CancellationSignal cancel,
             Executor executor, AuthenticationCallback callback) {
         if (callback == null) {
+            return;
+        }
+        IBinder sensor = ServiceManager.getService("fingerprint");
+        if (sensor != null && (cancel == null || !cancel.isCanceled())) {
+            showDialog(new FingerprintManager(mContext, IFingerprintService.Stub.asInterface(sensor)), crypto, cancel,
+                    executor, callback);
             return;
         }
         final int error;
@@ -256,9 +267,149 @@ public class BiometricPrompt {
         }
     }
 
+    private static void run(Executor executor, Runnable runnable) {
+        if (executor != null) {
+            executor.execute(runnable);
+        } else {
+            runnable.run();
+        }
+    }
+
     /**
-     * The negative button listener, invoked when the dialog would be dismissed with the
-     * negative button (kept for API parity; this dialog never shows).
+     * The dialog, in the theme of the app's activity, on the main thread. The only thing that reports a success is the
+     * fingerprint service.
+     */
+    private void showDialog(final FingerprintManager manager, final CryptoObject crypto, final CancellationSignal cancel,
+            final Executor executor, final AuthenticationCallback callback) {
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            private final CancellationSignal mSensor = new CancellationSignal();
+            private AlertDialog mDialog;
+            private boolean mDone;
+
+            /** Ends the operation once, on the main thread; false if it has ended before. */
+            private boolean finish() {
+                if (mDone) return false;
+                mDone = true;
+                mSensor.cancel();
+                try {
+                    mDialog.dismiss();
+                } catch (IllegalArgumentException e) {
+                    // the activity took its window with it
+                }
+                return true;
+            }
+
+            private void fail(final int code, final CharSequence text) {
+                if (!finish()) return;
+                BiometricPrompt.run(executor, new Runnable() {
+                    public void run() {
+                        callback.onAuthenticationError(code, text);
+                    }
+                });
+            }
+
+            @Override
+            public void run() {
+                final Handler handler = new Handler();
+                if (!manager.hasEnrolledFingerprints()) {
+                    BiometricPrompt.run(executor, new Runnable() {
+                        public void run() {
+                            callback.onAuthenticationError(BIOMETRIC_ERROR_NO_BIOMETRICS, "No fingerprints enrolled");
+                        }
+                    });
+                    return;
+                }
+                AlertDialog.Builder builder = new AlertDialog.Builder(mContext)
+                        .setTitle(mTitle)
+                        .setMessage(text("Touch the fingerprint sensor"))
+                        // shortcut: no "use PIN" for setDeviceCredentialAllowed; the button cancels then
+                        .setNegativeButton(mNegativeText != null ? mNegativeText : mContext.getText(
+                                android.R.string.cancel), new DialogInterface.OnClickListener() {
+                            public void onClick(DialogInterface dialog, int which) {
+                                if (mNegativeText == null) {
+                                    fail(BIOMETRIC_ERROR_USER_CANCELED, "Authentication canceled");
+                                } else if (finish()) {
+                                    onNegativeButtonPressed();
+                                }
+                            }
+                        })
+                        .setOnCancelListener(new DialogInterface.OnCancelListener() {
+                            public void onCancel(DialogInterface dialog) {
+                                fail(BIOMETRIC_ERROR_USER_CANCELED, "Authentication canceled");
+                            }
+                        });
+                mDialog = builder.create();
+                mDialog.setCanceledOnTouchOutside(false);
+                try {
+                    mDialog.show();
+                } catch (WindowManager.BadTokenException e) {   // not an activity, or one that is gone
+                    fail(BIOMETRIC_ERROR_HW_UNAVAILABLE, "Cannot show the fingerprint dialog");
+                    return;
+                }
+                if (cancel != null) {
+                    cancel.setOnCancelListener(new CancellationSignal.OnCancelListener() {
+                        public void onCancel() {
+                            handler.post(new Runnable() {
+                                public void run() {
+                                    fail(BIOMETRIC_ERROR_CANCELED, "Authentication canceled");
+                                }
+                            });
+                        }
+                    });
+                }
+                manager.authenticate(null, mSensor, 0, new FingerprintManager.AuthenticationCallback() {
+                    @Override
+                    public void onAuthenticationError(int code, CharSequence message) {
+                        fail(code, message);
+                    }
+
+                    @Override
+                    public void onAuthenticationHelp(final int code, final CharSequence message) {
+                        if (mDone) return;
+                        mDialog.setMessage(text(message));
+                        BiometricPrompt.run(executor, new Runnable() {
+                            public void run() {
+                                callback.onAuthenticationHelp(code, message);
+                            }
+                        });
+                    }
+
+                    @Override
+                    public void onAuthenticationFailed() {
+                        if (mDone) return;
+                        mDialog.setMessage(text("Not recognized"));
+                        BiometricPrompt.run(executor, new Runnable() {
+                            public void run() {
+                                callback.onAuthenticationFailed();
+                            }
+                        });
+                    }
+
+                    @Override
+                    public void onAuthenticationSucceeded(FingerprintManager.AuthenticationResult result) {
+                        if (!finish()) return;
+                        BiometricPrompt.run(executor, new Runnable() {
+                            public void run() {
+                                callback.onAuthenticationSucceeded(new AuthenticationResult(crypto));
+                            }
+                        });
+                    }
+                }, handler);
+            }
+
+            /** Subtitle and description of the app above the state line. */
+            private CharSequence text(CharSequence state) {
+                StringBuilder text = new StringBuilder();
+                if (mSubtitle != null) text.append(mSubtitle).append('\n');
+                if (mDescription != null) text.append(mDescription).append('\n');
+                if (text.length() > 0) text.append('\n');
+                return text.append(state).toString();
+            }
+        });
+    }
+
+    /**
+     * The negative button listener, invoked when the dialog is dismissed with the negative button.
      * @hide
      */
     public void onNegativeButtonPressed() {

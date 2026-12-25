@@ -1,0 +1,154 @@
+From 56cc31f12342ce4025e485911182d9f28edcc5de Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Sat, 26 Dec 2026 01:17:06 +0300
+Subject: [PATCH] AC235: fixes from the first run of fingerprint, NFC and auto
+ brightness on fake hardware
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I0c7be8c8164bd5dec9ca01f5884cc07b9b30ea34
+---
+ .../impl/keyguard/JbrFingerprintUnlock.java   |  4 +-
+ .../impl/keyguard/KeyguardViewMediator.java   |  5 +++
+ .../fingerprint/FingerprintService.java       | 41 ++++++++++++++-----
+ .../server/power/PowerManagerService.java     |  3 ++
+ 4 files changed, 42 insertions(+), 11 deletions(-)
+
+diff --git a/policy/src/com/android/internal/policy/impl/keyguard/JbrFingerprintUnlock.java b/policy/src/com/android/internal/policy/impl/keyguard/JbrFingerprintUnlock.java
+index 5282a1fc..9bbf4b48 100644
+--- a/policy/src/com/android/internal/policy/impl/keyguard/JbrFingerprintUnlock.java
++++ b/policy/src/com/android/internal/policy/impl/keyguard/JbrFingerprintUnlock.java
+@@ -22,7 +22,7 @@ final class JbrFingerprintUnlock implements Runnable {
+ 
+     private final IFingerprintService mService;
+     private final KeyguardViewMediator mMediator;
+-    private final Handler mHandler = new Handler();
++    private final Handler mHandler;   // of the thread that owns the lock screen's views
+     private Session mSession;   // non-null while listening, also after the service ended it with an error
+ 
+     static void start(KeyguardViewMediator mediator) {
+@@ -35,6 +35,8 @@ final class JbrFingerprintUnlock implements Runnable {
+     private JbrFingerprintUnlock(IFingerprintService service, KeyguardViewMediator mediator) {
+         mService = service;
+         mMediator = mediator;
++        // start() runs on the system server's thread: a plain Handler there crashes system_server at the first message
++        mHandler = new Handler(mediator.jbrLooper());
+     }
+ 
+     /** Something changed: listen, or stop. Any thread. */
+diff --git a/policy/src/com/android/internal/policy/impl/keyguard/KeyguardViewMediator.java b/policy/src/com/android/internal/policy/impl/keyguard/KeyguardViewMediator.java
+index 575cc6fc..10759f44 100644
+--- a/policy/src/com/android/internal/policy/impl/keyguard/KeyguardViewMediator.java
++++ b/policy/src/com/android/internal/policy/impl/keyguard/KeyguardViewMediator.java
+@@ -1028,6 +1028,11 @@ public class KeyguardViewMediator {
+         }
+     }
+ 
++    /** jbr [AC233] */
++    Looper jbrLooper() {
++        return mHandler.getLooper();
++    }
++
+     /** jbr [AC233]: keyguard thread. */
+     void jbrFingerprintUnlock() {
+         mKeyguardViewManager.jbrFingerprintUnlock();
+diff --git a/services/java/com/android/server/fingerprint/FingerprintService.java b/services/java/com/android/server/fingerprint/FingerprintService.java
+index c99a3187..5bd31461 100644
+--- a/services/java/com/android/server/fingerprint/FingerprintService.java
++++ b/services/java/com/android/server/fingerprint/FingerprintService.java
+@@ -3,7 +3,10 @@ package com.android.server.fingerprint;
+ import android.app.ActivityManager;
+ import android.app.ActivityManagerNative;
+ import android.app.admin.DevicePolicyManager;
++import android.content.BroadcastReceiver;
+ import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
+ import android.content.pm.PackageManager;
+ import android.hardware.fingerprint.FingerprintManager;
+ import android.hardware.fingerprint.IFingerprintService;
+@@ -96,13 +99,37 @@ public class FingerprintService extends IFingerprintService.Stub {
+         }
+     }
+ 
+-    /** Users whose removal is under way in this process: their mark on disk is not a leftover of a crash. */
+-    private final java.util.Set<Integer> mRemoving =
+-            java.util.Collections.synchronizedSet(new java.util.HashSet<Integer>());
+-
+     public FingerprintService(Context context) {
+         mContext = context;
+         sInstance = this;
++        forgetRemovedBeforeACrash();
++        // a removed user's id is given to the next new user: nothing of the old one may stay in memory
++        context.registerReceiver(new BroadcastReceiver() {
++            @Override
++            public void onReceive(Context c, Intent intent) {
++                int userId = intent.getIntExtra(Intent.EXTRA_USER_HANDLE, UserHandle.USER_NULL);
++                synchronized (FingerprintService.this) {
++                    mFingers.remove(userId);
++                    mLastCredential.remove(userId);
++                }
++            }
++        }, new IntentFilter(Intent.ACTION_USER_REMOVED));
++    }
++
++    /**
++     * system_server died between a removed screen lock and the deletion of its fingers. Done before the first caller:
++     * saving a new PIN writes an empty pattern, which would mark the old fingers again and then keep them.
++     */
++    private static void forgetRemovedBeforeACrash() {
++        File[] users = new File(Environment.getDataDirectory(), "system/users").listFiles();
++        if (users == null) return;
++        for (File user : users) {
++            File mark = new File(user, "fpdata/removed");
++            if (mark.exists()) {
++                new AtomicFile(new File(user, "fpdata/names")).delete();
++                mark.delete();
++            }
++        }
+     }
+ 
+     // ---- checks ----
+@@ -360,10 +387,6 @@ public class FingerprintService extends IFingerprintService.Stub {
+         LinkedHashMap<Integer, String> fingers = mFingers.get(userId);
+         if (fingers != null) return fingers;
+         fingers = new LinkedHashMap<Integer, String>();
+-        if (removedMark(userId).exists() && !mRemoving.contains(userId)) {   // system_server died before it could delete them
+-            new AtomicFile(new File(userDir(userId), "names")).delete();
+-            removedMark(userId).delete();
+-        }
+         try {
+             DataInputStream in = new DataInputStream(new AtomicFile(new File(userDir(userId), "names")).openRead());
+             try {
+@@ -547,7 +570,6 @@ public class FingerprintService extends IFingerprintService.Stub {
+     public void credentialRemoved(final int userId) {
+         enforceManage();
+         if (!userDir(userId).isDirectory()) return;   // never had a finger
+-        mRemoving.add(userId);
+         try {
+             new FileOutputStream(removedMark(userId)).close();
+         } catch (IOException e) {
+@@ -561,7 +583,6 @@ public class FingerprintService extends IFingerprintService.Stub {
+                         for (Integer id : fingers(userId).keySet().toArray(new Integer[0])) delete(userId, id);
+                     }
+                     removedMark(userId).delete();
+-                    mRemoving.remove(userId);
+                 }
+             }
+         }, 5000);
+diff --git a/services/java/com/android/server/power/PowerManagerService.java b/services/java/com/android/server/power/PowerManagerService.java
+index 3baece8a..c7dc809a 100644
+--- a/services/java/com/android/server/power/PowerManagerService.java
++++ b/services/java/com/android/server/power/PowerManagerService.java
+@@ -499,6 +499,9 @@ public final class PowerManagerService extends IPowerManager.Stub
+             resolver.registerContentObserver(Settings.System.getUriFor(
+                     Settings.System.SCREEN_BRIGHTNESS_MODE),
+                     false, mSettingsObserver, UserHandle.USER_ALL);
++            resolver.registerContentObserver(Settings.System.getUriFor(   // jbr [AC232]
++                    Settings.System.SCREEN_AUTO_BRIGHTNESS_ADJ),
++                    false, mSettingsObserver, UserHandle.USER_ALL);
+ 
+             // Go.
+             readConfigurationLocked();
+-- 
+2.56.1
+

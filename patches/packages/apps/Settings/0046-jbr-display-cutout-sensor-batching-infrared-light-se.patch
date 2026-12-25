@@ -1,0 +1,191 @@
+From ebfb277117adf26741f507334ce8670885f86c66 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 22:34:33 +0300
+Subject: [PATCH] jbr: display cutout, sensor batching, infrared, light sensor
+ brightness, asleep without hardware (AC232)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ie1d8c95818045d3b124abc0c08cd35fc9daab0a7
+---
+ res/values/arrays.xml                         | 14 ++++++++++++++
+ res/values/strings.xml                        |  2 ++
+ res/xml/development_prefs.xml                 |  7 +++++++
+ .../settings/BrightnessPreference.java        |  8 ++++----
+ .../android/settings/DevelopmentSettings.java | 19 +++++++++++++++++++
+ .../widget/SettingsAppWidgetProvider.java     |  6 ++----
+ 6 files changed, 48 insertions(+), 8 deletions(-)
+
+diff --git a/res/values/arrays.xml b/res/values/arrays.xml
+index 14e1fc8..5fb4deb 100644
+--- a/res/values/arrays.xml
++++ b/res/values/arrays.xml
+@@ -670,6 +670,20 @@
+         <item>1280x720/213;1920x1080/320</item>
+     </string-array>
+ 
++    <!-- jbr [AC232]: simulated display cutouts, as Android 9 -->
++    <string-array name="jbr_cutout_entries">
++        <item>Device default</item>
++        <item>Corner cutout</item>
++        <item>Double cutout</item>
++        <item>Tall cutout</item>
++    </string-array>
++    <string-array name="jbr_cutout_values" translatable="false">
++        <item></item>
++        <item>corner</item>
++        <item>double</item>
++        <item>tall</item>
++    </string-array>
++
+     <!-- Titles for OpenGL traces preference. [CHAR LIMIT=35] -->
+     <string-array name="enable_opengl_traces_entries">
+         <item>None</item>
+diff --git a/res/values/strings.xml b/res/values/strings.xml
+index a94e5bc..63e1f9f 100644
+--- a/res/values/strings.xml
++++ b/res/values/strings.xml
+@@ -3968,6 +3968,8 @@
+ 
+     <!-- UI debug setting: simulate secondary display devices using overlays [CHAR LIMIT=25] -->
+     <string name="overlay_display_devices_title">Simulate secondary displays</string>
++    <!-- jbr [AC232] -->
++    <string name="jbr_cutout_title">Simulate a display with a cutout</string>
+ 
+     <!-- Preference category for application debugging development settings. [CHAR LIMIT=25] -->
+     <string name="debug_applications_category">Apps</string>
+diff --git a/res/xml/development_prefs.xml b/res/xml/development_prefs.xml
+index e67aad1..b26a591 100644
+--- a/res/xml/development_prefs.xml
++++ b/res/xml/development_prefs.xml
+@@ -168,6 +168,13 @@
+             android:entries="@array/overlay_display_devices_entries"
+             android:entryValues="@array/overlay_display_devices_values" />
+ 
++        <ListPreference
++            android:key="jbr_cutout"
++            android:title="@string/jbr_cutout_title"
++            android:persistent="false"
++            android:entries="@array/jbr_cutout_entries"
++            android:entryValues="@array/jbr_cutout_values" />
++
+     </PreferenceCategory>
+ 
+     <PreferenceCategory android:key="debug_monitoring_category"
+diff --git a/src/com/android/settings/BrightnessPreference.java b/src/com/android/settings/BrightnessPreference.java
+index 2cf6b43..f023f05 100644
+--- a/src/com/android/settings/BrightnessPreference.java
++++ b/src/com/android/settings/BrightnessPreference.java
+@@ -39,8 +39,7 @@ import android.widget.SeekBar;
+ public class BrightnessPreference extends SeekBarDialogPreference implements
+         SeekBar.OnSeekBarChangeListener, CheckBox.OnCheckedChangeListener {
+     // If true, enables the use of the screen auto-brightness adjustment setting.
+-    private static final boolean USE_SCREEN_AUTO_BRIGHTNESS_ADJUSTMENT =
+-            PowerManager.useScreenAutoBrightnessAdjustmentFeature();
++    private final boolean USE_SCREEN_AUTO_BRIGHTNESS_ADJUSTMENT;   // jbr [AC232]: needs a light sensor
+ 
+     private final int mScreenBrightnessMinimum;
+     private final int mScreenBrightnessMaximum;
+@@ -82,8 +81,9 @@ public class BrightnessPreference extends SeekBarDialogPreference implements
+         mScreenBrightnessMinimum = pm.getMinimumScreenBrightnessSetting();
+         mScreenBrightnessMaximum = pm.getMaximumScreenBrightnessSetting();
+ 
+-        mAutomaticAvailable = context.getResources().getBoolean(
+-                com.android.internal.R.bool.config_automatic_brightness_available);
++        mAutomaticAvailable = PowerManager.jbrAutoBrightnessAvailable(context);   // jbr [AC232]
++        USE_SCREEN_AUTO_BRIGHTNESS_ADJUSTMENT =
++                mAutomaticAvailable && PowerManager.useScreenAutoBrightnessAdjustmentFeature();
+ 
+         setDialogLayoutResource(R.layout.preference_dialog_brightness);
+         setDialogIcon(R.drawable.ic_settings_display);
+diff --git a/src/com/android/settings/DevelopmentSettings.java b/src/com/android/settings/DevelopmentSettings.java
+index 409b12b..a63ac71 100644
+--- a/src/com/android/settings/DevelopmentSettings.java
++++ b/src/com/android/settings/DevelopmentSettings.java
+@@ -176,6 +176,7 @@ public class DevelopmentSettings extends PreferenceFragment
+     private ListPreference mTransitionAnimationScale;
+     private ListPreference mAnimatorDurationScale;
+     private ListPreference mOverlayDisplayDevices;
++    private ListPreference mJbrCutout;   // jbr [AC232]
+     private ListPreference mOpenGLTraces;
+     private MultiCheckPreference mEnableTracesPref;
+ 
+@@ -259,6 +260,9 @@ public class DevelopmentSettings extends PreferenceFragment
+         mOverlayDisplayDevices = (ListPreference) findPreference(OVERLAY_DISPLAY_DEVICES_KEY);
+         mAllPrefs.add(mOverlayDisplayDevices);
+         mOverlayDisplayDevices.setOnPreferenceChangeListener(this);
++        mJbrCutout = (ListPreference) findPreference("jbr_cutout");
++        mAllPrefs.add(mJbrCutout);
++        mJbrCutout.setOnPreferenceChangeListener(this);
+         mOpenGLTraces = (ListPreference) findPreference(OPENGL_TRACES_KEY);
+         mAllPrefs.add(mOpenGLTraces);
+         mOpenGLTraces.setOnPreferenceChangeListener(this);
+@@ -445,6 +449,7 @@ public class DevelopmentSettings extends PreferenceFragment
+         updateDebugLayoutOptions();
+         updateAnimationScaleOptions();
+         updateOverlayDisplayDevicesOptions();
++        updateJbrCutoutOptions();
+         updateOpenGLTracesOptions();
+         updateEnableTracesOptions();
+         updateImmediatelyDestroyActivitiesOptions();
+@@ -468,6 +473,7 @@ public class DevelopmentSettings extends PreferenceFragment
+         writeAnimationScaleOption(1, mTransitionAnimationScale, null);
+         writeAnimationScaleOption(2, mAnimatorDurationScale, null);
+         writeOverlayDisplayDevicesOptions(null);
++        SystemProperties.set(android.view.DisplayCutout.JBR_PROPERTY, "");   // jbr [AC232]
+         writeEnableTracesOptions(0);
+         writeAppProcessLimitOptions(null);
+         mHaveDebugSettings = false;
+@@ -866,6 +872,14 @@ public class DevelopmentSettings extends PreferenceFragment
+         mOverlayDisplayDevices.setSummary(mOverlayDisplayDevices.getEntries()[0]);
+     }
+ 
++    // jbr [AC232]
++    private void updateJbrCutoutOptions() {
++        int index = Math.max(0, mJbrCutout.findIndexOfValue(
++                SystemProperties.get(android.view.DisplayCutout.JBR_PROPERTY)));
++        mJbrCutout.setValueIndex(index);
++        mJbrCutout.setSummary(mJbrCutout.getEntries()[index]);
++    }
++
+     private void writeOverlayDisplayDevicesOptions(Object newValue) {
+         Settings.Global.putString(getActivity().getContentResolver(),
+                 Settings.Global.OVERLAY_DISPLAY_DEVICES, (String)newValue);
+@@ -1125,6 +1139,11 @@ public class DevelopmentSettings extends PreferenceFragment
+         } else if (preference == mOverlayDisplayDevices) {
+             writeOverlayDisplayDevicesOptions(newValue);
+             return true;
++        } else if (preference == mJbrCutout) {
++            SystemProperties.set(android.view.DisplayCutout.JBR_PROPERTY, newValue.toString());
++            updateJbrCutoutOptions();
++            pokeSystemProperties();
++            return true;
+         } else if (preference == mOpenGLTraces) {
+             writeOpenGLTracesOptions(newValue);
+             return true;
+diff --git a/src/com/android/settings/widget/SettingsAppWidgetProvider.java b/src/com/android/settings/widget/SettingsAppWidgetProvider.java
+index a722818..d707192 100644
+--- a/src/com/android/settings/widget/SettingsAppWidgetProvider.java
++++ b/src/com/android/settings/widget/SettingsAppWidgetProvider.java
+@@ -854,8 +854,7 @@ public class SettingsAppWidgetProvider extends AppWidgetProvider {
+                         Settings.System.SCREEN_BRIGHTNESS);
+                 int brightnessMode = Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL;
+                 //Only get brightness setting if available
+-                if (context.getResources().getBoolean(
+-                        com.android.internal.R.bool.config_automatic_brightness_available)) {
++                if (PowerManager.jbrAutoBrightnessAvailable(context)) {
+                     brightnessMode = Settings.System.getInt(cr,
+                             Settings.System.SCREEN_BRIGHTNESS_MODE);
+                 }
+@@ -874,8 +873,7 @@ public class SettingsAppWidgetProvider extends AppWidgetProvider {
+                     brightness = pm.getMinimumScreenBrightnessSetting();
+                 }
+ 
+-                if (context.getResources().getBoolean(
+-                        com.android.internal.R.bool.config_automatic_brightness_available)) {
++                if (PowerManager.jbrAutoBrightnessAvailable(context)) {
+                     // Set screen brightness mode (automatic or manual)
+                     Settings.System.putInt(context.getContentResolver(),
+                             Settings.System.SCREEN_BRIGHTNESS_MODE,
+-- 
+2.56.1
+

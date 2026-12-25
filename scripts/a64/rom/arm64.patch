@@ -1,0 +1,208 @@
+--- a/build/core/llvm_config.mk
++++ b/build/core/llvm_config.mk
+@@ -101,3 +101,6 @@
+ # This allows us to use the superset of functionality that compiler-rt
+ # provides to Clang (for supporting features like -ftrapv).
+ COMPILER_RT_CONFIG_EXTRA_STATIC_LIBRARIES := libcompiler-rt-extras
++ifeq ($(TARGET_ARCH),arm64)
++COMPILER_RT_CONFIG_EXTRA_STATIC_LIBRARIES :=
++endif
+--- a/external/libpng/Android.mk
++++ b/external/libpng/Android.mk
+@@ -59,7 +59,9 @@
+ # =====================================================
+ 
+ include $(CLEAR_VARS)
++ifneq ($(TARGET_ARCH),arm64)
+ LOCAL_CLANG := true
++endif
+ LOCAL_SRC_FILES := $(common_SRC_FILES)
+ LOCAL_CFLAGS += $(common_CFLAGS) -ftrapv
+ LOCAL_C_INCLUDES += $(common_C_INCLUDES) \
+--- a/frameworks/native/opengl/libs/Android.mk
++++ b/frameworks/native/opengl/libs/Android.mk
+@@ -18,7 +18,10 @@
+ 	EGL/Loader.cpp 	       \
+ #
+ 
+-LOCAL_SHARED_LIBRARIES += libcutils libutils libGLES_trace
++LOCAL_SHARED_LIBRARIES += libcutils libutils
++ifneq ($(TARGET_ARCH),arm64)
++LOCAL_SHARED_LIBRARIES += libGLES_trace
++endif
+ LOCAL_LDLIBS := -lpthread -ldl
+ LOCAL_MODULE:= libEGL
+ LOCAL_LDFLAGS += -Wl,--exclude-libs=ALL
+@@ -34,7 +37,9 @@
+ LOCAL_CFLAGS += -DLOG_TAG=\"libEGL\"
+ LOCAL_CFLAGS += -DGL_GLEXT_PROTOTYPES -DEGL_EGLEXT_PROTOTYPES
+ LOCAL_CFLAGS += -fvisibility=hidden
++ifneq ($(TARGET_ARCH),arm64)
+ LOCAL_CFLAGS += -DEGL_TRACE=1
++endif
+ 
+ ifeq ($(BOARD_ALLOW_EGL_HIBERNATION),true)
+   LOCAL_CFLAGS += -DBOARD_ALLOW_EGL_HIBERNATION
+--- a/system/core/init/init.c
++++ b/system/core/init/init.c
+@@ -258,11 +258,13 @@
+         int current = personality(0xffffFFFF);
+         personality(current | ADDR_COMPAT_LAYOUT);
+ #endif
++#ifndef __LP64__
+         if (properties_inited()) {
+             get_property_workspace(&fd, &sz);
+             sprintf(tmp, "%d,%d", dup(fd), sz);
+             add_environment("ANDROID_PROPERTY_WORKSPACE", tmp);
+         }
++#endif
+ 
+         for (ei = svc->envvars; ei; ei = ei->next)
+             add_environment(ei->name, ei->value);
+--- a/system/core/init/property_service.c
++++ b/system/core/init/property_service.c
+@@ -37,7 +37,9 @@
+ #include <sys/types.h>
+ #include <netinet/in.h>
+ #include <sys/mman.h>
++#ifndef __LP64__
+ #include <sys/atomics.h>
++#endif
+ #include <private/android_filesystem_config.h>
+ 
+ #ifdef HAVE_SELINUX
+@@ -111,6 +113,7 @@
+      {NULL, 0, 0 }
+ };
+ 
++#ifndef __LP64__
+ typedef struct {
+     void *data;
+     size_t size;
+@@ -199,6 +202,16 @@
+     __futex_wake(&pi->serial, INT32_MAX);
+ }
+ 
++#else
++static int init_property_area(void)
++{
++    if (property_area_inited || __system_property_area_init())
++        return -1;
++    property_area_inited = 1;
++    return 0;
++}
++#endif
++
+ static int check_mac_perms(const char *name, char *sctx)
+ {
+ #ifdef HAVE_SELINUX
+@@ -312,7 +325,12 @@
+     pi = (prop_info*) __system_property_find(name);
+ 
+     if(pi != 0) {
++#ifdef __LP64__
++        /* 5.1 prop_info: serial, then value */
++        return (const char*) pi + sizeof(uint32_t);
++#else
+         return pi->value;
++#endif
+     } else {
+         return 0;
+     }
+@@ -342,7 +360,9 @@
+ 
+ int property_set(const char *name, const char *value)
+ {
++#ifndef __LP64__
+     prop_area *pa;
++#endif
+     prop_info *pi;
+ 
+     int namelen = strlen(name);
+@@ -354,6 +374,15 @@
+ 
+     pi = (prop_info*) __system_property_find(name);
+ 
++#ifdef __LP64__
++    if (pi != 0) {
++        /* ro.* properties may NEVER be modified once set */
++        if (!strncmp(name, "ro.", 3)) return -1;
++        __system_property_update(pi, value, valuelen);
++    } else if (__system_property_add(name, namelen, value, valuelen) < 0) {
++        return -1;
++    }
++#else
+     if(pi != 0) {
+         /* ro.* properties may NEVER be modified once set */
+         if(!strncmp(name, "ro.", 3)) return -1;
+@@ -378,6 +407,7 @@
+         pa->serial++;
+         __futex_wake(&pa->serial, INT32_MAX);
+     }
++#endif
+     /* If name starts with "net." treat as a DNS property. */
+     if (strncmp("net.", name, strlen("net.")) == 0)  {
+         if (strcmp("net.change", name) == 0) {
+@@ -481,11 +511,13 @@
+     }
+ }
+ 
++#ifndef __LP64__
+ void get_property_workspace(int *fd, int *sz)
+ {
+     *fd = pa_workspace.fd;
+     *sz = pa_workspace.size;
+ }
++#endif
+ 
+ static void load_properties(char *data)
+ {
+--- a/system/core/libcorkscrew/Android.mk
++++ b/system/core/libcorkscrew/Android.mk
+@@ -33,6 +33,10 @@
+ include $(CLEAR_VARS)
+ 
+ LOCAL_SRC_FILES := $(generic_src_files)
++ifeq ($(TARGET_ARCH),arm64)
++LOCAL_SRC_FILES += arch-none/stub.c
++LOCAL_CFLAGS += -Wno-error
++endif
+ 
+ ifeq ($(TARGET_ARCH),arm)
+ LOCAL_SRC_FILES += $(arm_src_files)
+@@ -51,7 +55,7 @@
+ 
+ LOCAL_SHARED_LIBRARIES += libdl libcutils libgccdemangle
+ 
+-LOCAL_CFLAGS += -std=gnu99 -Werror
++LOCAL_CFLAGS += -std=gnu99 $(if $(filter arm64,$(TARGET_ARCH)),,-Werror)
+ LOCAL_MODULE := libcorkscrew
+ LOCAL_MODULE_TAGS := optional
+ 
+@@ -60,7 +64,7 @@
+ # Build test.
+ include $(CLEAR_VARS)
+ LOCAL_SRC_FILES := test.c
+-LOCAL_CFLAGS += -std=gnu99 -Werror -fno-inline-small-functions
++LOCAL_CFLAGS += -std=gnu99 $(if $(filter arm64,$(TARGET_ARCH)),,-Werror) -fno-inline-small-functions
+ LOCAL_SHARED_LIBRARIES := libcorkscrew
+ LOCAL_MODULE := libcorkscrew_test
+ LOCAL_MODULE_TAGS := optional
+@@ -82,7 +86,7 @@
+ LOCAL_SHARED_LIBRARIES += libgccdemangle
+ LOCAL_STATIC_LIBRARIES += libcutils
+ LOCAL_LDLIBS += -ldl -lrt
+-LOCAL_CFLAGS += -std=gnu99 -Werror
++LOCAL_CFLAGS += -std=gnu99 $(if $(filter arm64,$(TARGET_ARCH)),,-Werror)
+ LOCAL_MODULE := libcorkscrew
+ LOCAL_MODULE_TAGS := optional
+ include $(BUILD_HOST_SHARED_LIBRARY)
+@@ -91,7 +95,7 @@
+ # Build test.
+ include $(CLEAR_VARS)
+ LOCAL_SRC_FILES := test.c
+-LOCAL_CFLAGS += -std=gnu99 -Werror -fno-inline-small-functions
++LOCAL_CFLAGS += -std=gnu99 $(if $(filter arm64,$(TARGET_ARCH)),,-Werror) -fno-inline-small-functions
+ LOCAL_SHARED_LIBRARIES := libcorkscrew
+ LOCAL_MODULE := libcorkscrew_test
+ LOCAL_MODULE_TAGS := optional

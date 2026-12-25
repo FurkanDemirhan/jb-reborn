@@ -1,0 +1,244 @@
+From c04184a33e3aa96bd57afa86fb76c445da559dd0 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 22:15:38 +0300
+Subject: [PATCH] jbr: package info carries its application once, sliced intent
+ queries (AC231)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I0625bab8add41423521f4bed23811598a26c2327
+---
+ .../app/ApplicationPackageManager.java        | 47 +++++++++++++------
+ .../android/content/pm/ComponentInfo.java     | 13 ++++-
+ .../android/content/pm/IPackageManager.aidl   |  4 ++
+ core/java/android/content/pm/PackageInfo.java | 21 +++++++--
+ .../android/content/pm/ParceledListSlice.java |  5 +-
+ .../server/pm/PackageManagerService.java      | 19 ++++++++
+ 6 files changed, 87 insertions(+), 22 deletions(-)
+
+diff --git a/core/java/android/app/ApplicationPackageManager.java b/core/java/android/app/ApplicationPackageManager.java
+index 598dd412..952e9446 100644
+--- a/core/java/android/app/ApplicationPackageManager.java
++++ b/core/java/android/app/ApplicationPackageManager.java
+@@ -50,6 +50,7 @@ import android.graphics.drawable.Drawable;
+ import android.net.Uri;
+ import android.os.Process;
+ import android.os.RemoteException;
++import android.os.TransactionTooLargeException;
+ import android.util.Log;
+ import android.view.Display;
+ 
+@@ -476,6 +477,19 @@ final class ApplicationPackageManager extends PackageManager {
+         }
+     }
+ 
++    // jbr [AC231]: only after the one-reply call failed, so apps that hook IPackageManager still see that call
++    @SuppressWarnings("unchecked")
++    private List<ResolveInfo> jbrQueryIntentSliced(int kind, Intent intent, String type, int flags,
++            int userId) throws RemoteException {
++        final ArrayList<ResolveInfo> out = new ArrayList<ResolveInfo>();
++        ParceledListSlice<ResolveInfo> slice;
++        do {
++            slice = mPM.jbrQueryIntent(kind, intent, type, flags, userId, out.size());
++            slice.populateList(out, ResolveInfo.CREATOR);
++        } while (!slice.isLastSlice());
++        return out;
++    }
++
+     @Override
+     public ResolveInfo resolveActivity(Intent intent, int flags) {
+         return resolveActivityAsUser(intent, flags, mContext.getUserId());
+@@ -505,11 +519,12 @@ final class ApplicationPackageManager extends PackageManager {
+     public List<ResolveInfo> queryIntentActivitiesAsUser(Intent intent,
+                                                    int flags, int userId) {
+         try {
+-            return mPM.queryIntentActivities(
+-                intent,
+-                intent.resolveTypeIfNeeded(mContext.getContentResolver()),
+-                flags,
+-                userId);
++            final String type = intent.resolveTypeIfNeeded(mContext.getContentResolver());
++            try {
++                return mPM.queryIntentActivities(intent, type, flags, userId);
++            } catch (TransactionTooLargeException e) {   // jbr [AC231]
++                return jbrQueryIntentSliced(0, intent, type, flags, userId);
++            }
+         } catch (RemoteException e) {
+             throw new RuntimeException("Package manager has died", e);
+         }
+@@ -553,11 +568,12 @@ final class ApplicationPackageManager extends PackageManager {
+     @Override
+     public List<ResolveInfo> queryBroadcastReceivers(Intent intent, int flags, int userId) {
+         try {
+-            return mPM.queryIntentReceivers(
+-                intent,
+-                intent.resolveTypeIfNeeded(mContext.getContentResolver()),
+-                flags,
+-                userId);
++            final String type = intent.resolveTypeIfNeeded(mContext.getContentResolver());
++            try {
++                return mPM.queryIntentReceivers(intent, type, flags, userId);
++            } catch (TransactionTooLargeException e) {   // jbr [AC231]
++                return jbrQueryIntentSliced(1, intent, type, flags, userId);
++            }
+         } catch (RemoteException e) {
+             throw new RuntimeException("Package manager has died", e);
+         }
+@@ -584,11 +600,12 @@ final class ApplicationPackageManager extends PackageManager {
+     @Override
+     public List<ResolveInfo> queryIntentServicesAsUser(Intent intent, int flags, int userId) {
+         try {
+-            return mPM.queryIntentServices(
+-                intent,
+-                intent.resolveTypeIfNeeded(mContext.getContentResolver()),
+-                flags,
+-                userId);
++            final String type = intent.resolveTypeIfNeeded(mContext.getContentResolver());
++            try {
++                return mPM.queryIntentServices(intent, type, flags, userId);
++            } catch (TransactionTooLargeException e) {   // jbr [AC231]
++                return jbrQueryIntentSliced(2, intent, type, flags, userId);
++            }
+         } catch (RemoteException e) {
+             throw new RuntimeException("Package manager has died", e);
+         }
+diff --git a/core/java/android/content/pm/ComponentInfo.java b/core/java/android/content/pm/ComponentInfo.java
+index 264578cf..babe3f57 100644
+--- a/core/java/android/content/pm/ComponentInfo.java
++++ b/core/java/android/content/pm/ComponentInfo.java
+@@ -136,9 +136,18 @@ public class ComponentInfo extends PackageItemInfo {
+         super.dumpBack(pw, prefix);
+     }
+     
++    /** jbr [AC231]: Android 10's Parcelable.PARCELABLE_ELIDE_DUPLICATES, only PackageInfo sets it. */
++    static final int ELIDE_APPLICATION_INFO = 0x0002;
++
+     public void writeToParcel(Parcel dest, int parcelableFlags) {
+         super.writeToParcel(dest, parcelableFlags);
+-        applicationInfo.writeToParcel(dest, parcelableFlags);
++        // jbr [AC231]: inside a PackageInfo the application is written once, as in Android 10
++        if ((parcelableFlags & ELIDE_APPLICATION_INFO) != 0) {
++            dest.writeInt(0);
++        } else {
++            dest.writeInt(1);
++            applicationInfo.writeToParcel(dest, parcelableFlags);
++        }
+         dest.writeString(processName);
+         dest.writeInt(descriptionRes);
+         dest.writeInt(enabled ? 1 : 0);
+@@ -147,7 +156,7 @@ public class ComponentInfo extends PackageItemInfo {
+     
+     protected ComponentInfo(Parcel source) {
+         super(source);
+-        applicationInfo = ApplicationInfo.CREATOR.createFromParcel(source);
++        if (source.readInt() != 0) applicationInfo = ApplicationInfo.CREATOR.createFromParcel(source);   // jbr [AC231]
+         processName = source.readString();
+         descriptionRes = source.readInt();
+         enabled = (source.readInt() != 0);
+diff --git a/core/java/android/content/pm/IPackageManager.aidl b/core/java/android/content/pm/IPackageManager.aidl
+index ca9a69d0..b28b4c87 100644
+--- a/core/java/android/content/pm/IPackageManager.aidl
++++ b/core/java/android/content/pm/IPackageManager.aidl
+@@ -411,4 +411,8 @@ interface IPackageManager {
+     String[] jbrGetAssociations(String packageName, int userId);
+     void jbrDisassociate(String packageName, String address, int userId);
+     void jbrAssociate(String packageName, String address, int userId);
++
++    // jbr [AC231]: queryIntentActivities (kind 0), Receivers (1), Services (2) in slices, for replies over the binder limit
++    ParceledListSlice jbrQueryIntent(int kind, in Intent intent, String resolvedType, int flags,
++            int userId, int startIndex);
+ }
+diff --git a/core/java/android/content/pm/PackageInfo.java b/core/java/android/content/pm/PackageInfo.java
+index d3e04be1..f486ae65 100644
+--- a/core/java/android/content/pm/PackageInfo.java
++++ b/core/java/android/content/pm/PackageInfo.java
+@@ -246,10 +246,13 @@ public class PackageInfo implements Parcelable {
+         dest.writeLong(firstInstallTime);
+         dest.writeLong(lastUpdateTime);
+         dest.writeIntArray(gids);
+-        dest.writeTypedArray(activities, parcelableFlags);
+-        dest.writeTypedArray(receivers, parcelableFlags);
+-        dest.writeTypedArray(services, parcelableFlags);
+-        dest.writeTypedArray(providers, parcelableFlags);
++        // jbr [AC231]: a copy of applicationInfo (with its meta-data) per component overflows the 1 MB binder limit
++        final int componentFlags = applicationInfo != null
++                ? parcelableFlags | ComponentInfo.ELIDE_APPLICATION_INFO : parcelableFlags;
++        dest.writeTypedArray(activities, componentFlags);
++        dest.writeTypedArray(receivers, componentFlags);
++        dest.writeTypedArray(services, componentFlags);
++        dest.writeTypedArray(providers, componentFlags);
+         dest.writeTypedArray(instrumentation, parcelableFlags);
+         dest.writeTypedArray(permissions, parcelableFlags);
+         dest.writeStringArray(requestedPermissions);
+@@ -274,6 +277,12 @@ public class PackageInfo implements Parcelable {
+         }
+     };
+ 
++    private void shareApplicationInfo(ComponentInfo[] components) {
++        if (applicationInfo != null && components != null) {
++            for (ComponentInfo c : components) c.applicationInfo = applicationInfo;
++        }
++    }
++
+     private PackageInfo(Parcel source) {
+         packageName = source.readString();
+         versionCode = source.readInt();
+@@ -291,6 +300,10 @@ public class PackageInfo implements Parcelable {
+         receivers = source.createTypedArray(ActivityInfo.CREATOR);
+         services = source.createTypedArray(ServiceInfo.CREATOR);
+         providers = source.createTypedArray(ProviderInfo.CREATOR);
++        shareApplicationInfo(activities);   // jbr [AC231]
++        shareApplicationInfo(receivers);
++        shareApplicationInfo(services);
++        shareApplicationInfo(providers);
+         instrumentation = source.createTypedArray(InstrumentationInfo.CREATOR);
+         permissions = source.createTypedArray(PermissionInfo.CREATOR);
+         requestedPermissions = source.createStringArray();
+diff --git a/core/java/android/content/pm/ParceledListSlice.java b/core/java/android/content/pm/ParceledListSlice.java
+index f3a98db4..37729d56 100644
+--- a/core/java/android/content/pm/ParceledListSlice.java
++++ b/core/java/android/content/pm/ParceledListSlice.java
+@@ -159,7 +159,10 @@ public class ParceledListSlice<T extends Parcelable> implements Parcelable {
+ 
+                 return new ParceledListSlice(p, numItems, lastSlice);
+             } else {
+-                return new ParceledListSlice();
++                // jbr [AC231]: an empty last slice must stay last, or the client's loop never ends
++                final ParceledListSlice empty = new ParceledListSlice();
++                empty.setLastSlice(lastSlice);
++                return empty;
+             }
+         }
+ 
+diff --git a/services/java/com/android/server/pm/PackageManagerService.java b/services/java/com/android/server/pm/PackageManagerService.java
+index 0b26b36b..e7856490 100644
+--- a/services/java/com/android/server/pm/PackageManagerService.java
++++ b/services/java/com/android/server/pm/PackageManagerService.java
+@@ -2951,6 +2951,25 @@ public class PackageManagerService extends IPackageManager.Stub {
+         return index;
+     }
+ 
++    @Override
++    // jbr [AC231]: the slice of a queryIntent* result that starts at startIndex.
++    // shortcut: the list is rebuilt for every slice, a package change in between can skip or repeat an entry
++    public ParceledListSlice<ResolveInfo> jbrQueryIntent(int kind, Intent intent,
++            String resolvedType, int flags, int userId, int startIndex) {
++        final List<ResolveInfo> all =
++                kind == 0 ? queryIntentActivities(intent, resolvedType, flags, userId)
++                : kind == 1 ? queryIntentReceivers(intent, resolvedType, flags, userId)
++                : queryIntentServices(intent, resolvedType, flags, userId);
++        final ParceledListSlice<ResolveInfo> slice = new ParceledListSlice<ResolveInfo>();
++        final int n = all == null ? 0 : all.size();
++        int i = startIndex;
++        while (i < n) {
++            if (slice.append(all.get(i++))) break;
++        }
++        if (i >= n) slice.setLastSlice(true);
++        return slice;
++    }
++
+     @Override
+     public ParceledListSlice<PackageInfo> getInstalledPackages(int flags, String lastRead,
+             int userId) {
+-- 
+2.56.1
+

@@ -1,0 +1,316 @@
+From af9f501c80b305636b101fb3a1551f245479bc3f Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 22:47:12 +0300
+Subject: [PATCH] jbr: NFC reader mode and host card emulation, asleep without
+ a chip (AC234)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I3584a7dcfc9d44ce628cb4dffc72a94de2087ea3
+---
+ Android.mk                                    |  1 +
+ core/java/android/nfc/INfcAdapter.aidl        |  5 ++
+ core/java/android/nfc/ITagReaderCallback.aidl | 30 +++++++++
+ core/java/android/nfc/NfcActivityManager.java | 64 +++++++++++++++++++
+ core/java/android/nfc/NfcAdapter.java         | 51 ++++++++++++++-
+ core/java/android/provider/Settings.java      |  6 ++
+ core/res/AndroidManifest.xml                  |  4 ++
+ .../java/com/android/server/SystemServer.java | 16 +++++
+ 8 files changed, 174 insertions(+), 3 deletions(-)
+ create mode 100644 core/java/android/nfc/ITagReaderCallback.aidl
+
+diff --git a/Android.mk b/Android.mk
+index 65706099..2acbf0ca 100644
+--- a/Android.mk
++++ b/Android.mk
+@@ -143,6 +143,7 @@ LOCAL_SRC_FILES += \
+ 	core/java/android/nfc/INfcAdapter.aidl \
+ 	core/java/android/nfc/INfcAdapterExtras.aidl \
+ 	core/java/android/nfc/INfcTag.aidl \
++	core/java/android/nfc/ITagReaderCallback.aidl \
+ 	core/java/android/media/tv/ITvInputClient.aidl \
+ 	core/java/android/media/tv/ITvInputManager.aidl \
+ 	core/java/android/media/tv/ITvInputManagerCallback.aidl \
+diff --git a/core/java/android/nfc/INfcAdapter.aidl b/core/java/android/nfc/INfcAdapter.aidl
+index fceccfe8..d821ac4c 100644
+--- a/core/java/android/nfc/INfcAdapter.aidl
++++ b/core/java/android/nfc/INfcAdapter.aidl
+@@ -26,6 +26,8 @@ import android.nfc.INfcAdapterExtras;
+ import android.nfc.INfcTag;
+ import android.nfc.INfcCardEmulation;
+ import android.nfc.INfcFCardEmulation;
++import android.nfc.ITagReaderCallback;
++import android.os.Bundle;
+ 
+ /**
+  * @hide
+@@ -52,4 +54,7 @@ interface INfcAdapter
+     // jbr: appended last so existing transaction codes do not move
+     android.nfc.INfcCardEmulation getNfcCardEmulationInterface();
+     android.nfc.INfcFCardEmulation getNfcFCardEmulationInterface();
++    // jbr [AC234]: Android 4.4 reader mode and Android 7.0 ignore()
++    void setReaderMode(ITagReaderCallback callback, int flags, in Bundle extras, boolean enable);
++    boolean ignore(int nativeHandle, int debounceMs, ITagReaderCallback callback);
+ }
+diff --git a/core/java/android/nfc/ITagReaderCallback.aidl b/core/java/android/nfc/ITagReaderCallback.aidl
+new file mode 100644
+index 00000000..946eb149
+--- /dev/null
++++ b/core/java/android/nfc/ITagReaderCallback.aidl
+@@ -0,0 +1,30 @@
++/*
++ * Copyright (C) 2013 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.nfc;
++
++import android.nfc.Tag;
++
++/**
++ * jbr [AC234]: reader mode and ignore() callbacks. Oneway, so an app cannot stall the NFC service.
++ *
++ * @hide
++ */
++oneway interface ITagReaderCallback
++{
++    void onTagDiscovered(in Tag tag);
++    void onTagRemoved();
++}
+diff --git a/core/java/android/nfc/NfcActivityManager.java b/core/java/android/nfc/NfcActivityManager.java
+index f83502d9..3ff131e3 100644
+--- a/core/java/android/nfc/NfcActivityManager.java
++++ b/core/java/android/nfc/NfcActivityManager.java
+@@ -102,7 +102,64 @@ public final class NfcActivityManager extends INdefPushCallback.Stub
+     /**
+      * NFC state associated with an {@link Activity}
+      */
++    // jbr [AC234]: reader mode; the stub is also the token the service knows this activity by
++    static final class Reader extends ITagReaderCallback.Stub {
++        volatile NfcAdapter.ReaderCallback callback;
++        int flags;
++        Bundle extras;
++
++        @Override
++        public void onTagDiscovered(Tag tag) {
++            NfcAdapter.ReaderCallback c = callback;
++            if (c != null) c.onTagDiscovered(tag);
++        }
++
++        @Override
++        public void onTagRemoved() {
++        }
++    }
++
++    public void enableReaderMode(Activity activity, NfcAdapter.ReaderCallback callback, int flags,
++            Bundle extras) {
++        Reader reader;
++        boolean isResumed;
++        synchronized (NfcActivityManager.this) {
++            NfcActivityState state = getActivityState(activity);
++            if (state.reader == null) state.reader = new Reader();
++            reader = state.reader;
++            reader.callback = callback;
++            reader.flags = flags;
++            reader.extras = extras;
++            isResumed = state.resumed;
++        }
++        if (isResumed) {
++            setReaderMode(reader, true);
++        }
++    }
++
++    public void disableReaderMode(Activity activity) {
++        Reader reader;
++        synchronized (NfcActivityManager.this) {
++            NfcActivityState state = findActivityState(activity);
++            if (state == null || state.reader == null) return;
++            reader = state.reader;
++            state.reader = null;
++        }
++        reader.callback = null;
++        setReaderMode(reader, false);
++    }
++
++    void setReaderMode(Reader reader, boolean enable) {
++        if (reader == null) return;
++        try {
++            NfcAdapter.sService.setReaderMode(reader, reader.flags, reader.extras, enable);
++        } catch (RemoteException e) {
++            mAdapter.attemptDeadServiceRecovery(e);
++        }
++    }
++
+     class NfcActivityState {
++        Reader reader = null;
+         boolean resumed = false;
+         Activity activity;
+         NdefMessage ndefMessage = null;  // static NDEF message
+@@ -356,11 +413,18 @@ public final class NfcActivityManager extends INdefPushCallback.Stub
+             state.resumed = true;
+         }
+         requestNfcServiceCallback(true);
++        setReaderMode(readerOf(activity), true);
++    }
++
++    private synchronized Reader readerOf(Activity activity) {
++        NfcActivityState state = findActivityState(activity);
++        return state == null ? null : state.reader;
+     }
+ 
+     /** Callback from Activity life-cycle, on main thread */
+     @Override
+     public void onActivityPaused(Activity activity) {
++        setReaderMode(readerOf(activity), false);
+         synchronized (NfcActivityManager.this) {
+             NfcActivityState state = findActivityState(activity);
+             if (DBG) Log.d(TAG, "onPause() for " + activity + " " + state);
+diff --git a/core/java/android/nfc/NfcAdapter.java b/core/java/android/nfc/NfcAdapter.java
+index f4d1a67b..dba33b58 100644
+--- a/core/java/android/nfc/NfcAdapter.java
++++ b/core/java/android/nfc/NfcAdapter.java
+@@ -223,6 +223,15 @@ public final class NfcAdapter {
+             "android.nfc.extra.HANDOVER_TRANSFER_URI";
+ 
+     // Guarded by NfcAdapter.class
++    public static final int FLAG_READER_NFC_A = 0x1;
++    public static final int FLAG_READER_NFC_B = 0x2;
++    public static final int FLAG_READER_NFC_F = 0x4;
++    public static final int FLAG_READER_NFC_V = 0x8;
++    public static final int FLAG_READER_NFC_BARCODE = 0x10;
++    public static final int FLAG_READER_SKIP_NDEF_CHECK = 0x80;
++    public static final int FLAG_READER_NO_PLATFORM_SOUNDS = 0x100;
++    public static final String EXTRA_READER_PRESENCE_CHECK_DELAY = "presence";
++
+     static boolean sIsInitialized = false;
+ 
+     // Final after first constructor, except for
+@@ -1368,17 +1377,53 @@ public final class NfcAdapter {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void disableReaderMode(android.app.Activity p0) {  }
++    public void disableReaderMode(android.app.Activity activity) {
++        mNfcActivityManager.disableReaderMode(activity);
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public void enableReaderMode(android.app.Activity p0, android.nfc.NfcAdapter.ReaderCallback p1, int p2, android.os.Bundle p3) {  }
++    public void enableReaderMode(Activity activity, ReaderCallback callback, int flags,
++            android.os.Bundle extras) {
++        mNfcActivityManager.enableReaderMode(activity, callback, flags, extras);
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean ignore(android.nfc.Tag p0, int p1, android.nfc.NfcAdapter.OnTagRemovedListener p2, android.os.Handler p3) { return false; }
++    public boolean ignore(Tag tag, int debounceMs, final OnTagRemovedListener tagRemovedListener,
++            final android.os.Handler handler) {
++        ITagReaderCallback.Stub callback = null;
++        if (tagRemovedListener != null) {
++            callback = new ITagReaderCallback.Stub() {
++                @Override
++                public void onTagDiscovered(Tag ignored) {
++                }
++
++                @Override
++                public void onTagRemoved() {
++                    Runnable r = new Runnable() {
++                        @Override
++                        public void run() {
++                            tagRemovedListener.onTagRemoved();
++                        }
++                    };
++                    if (handler != null) {
++                        handler.post(r);
++                    } else {
++                        r.run();
++                    }
++                }
++            };
++        }
++        try {
++            return sService.ignore(tag.getServiceHandle(), debounceMs, callback);
++        } catch (RemoteException e) {
++            attemptDeadServiceRecovery(e);
++            return false;
++        }
++    }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/provider/Settings.java b/core/java/android/provider/Settings.java
+index f0e70f8b..f8d49892 100644
+--- a/core/java/android/provider/Settings.java
++++ b/core/java/android/provider/Settings.java
+@@ -608,6 +608,12 @@ public final class Settings {
+     @SdkConstant(SdkConstantType.ACTIVITY_INTENT_ACTION)
+     public static final String ACTION_NFC_SETTINGS = "android.settings.NFC_SETTINGS";
+ 
++    /**
++     * Activity Action: the tap and pay (NFC payment service) settings. Only there on devices with NFC.
++     */
++    @SdkConstant(SdkConstantType.ACTIVITY_INTENT_ACTION)
++    public static final String ACTION_NFC_PAYMENT_SETTINGS = "android.settings.NFC_PAYMENT_SETTINGS";
++
+     /**
+      * Activity Action: Show NFC Sharing settings.
+      * <p>
+diff --git a/core/res/AndroidManifest.xml b/core/res/AndroidManifest.xml
+index dfe058be..56f84c98 100644
+--- a/core/res/AndroidManifest.xml
++++ b/core/res/AndroidManifest.xml
+@@ -712,6 +712,10 @@
+         android:permissionGroup="android.permission-group.SYSTEM_TOOLS"
+         android:protectionLevel="signature" />
+ 
++    <!-- jbr [AC234]: a HostApduService must require this, so that only the NFC service can bind to it -->
++    <permission android:name="android.permission.BIND_NFC_SERVICE"
++        android:protectionLevel="signature" />
++
+     <!-- Allows applications to perform I/O operations over NFC -->
+     <permission android:name="android.permission.NFC"
+         android:permissionGroup="android.permission-group.NETWORK"
+diff --git a/services/java/com/android/server/SystemServer.java b/services/java/com/android/server/SystemServer.java
+index 6a5f7f6b..f2f2a1cb 100644
+--- a/services/java/com/android/server/SystemServer.java
++++ b/services/java/com/android/server/SystemServer.java
+@@ -465,6 +465,22 @@ class ServerThread extends Thread {
+                 reportWtf("starting Fingerprint Service", e);
+             }
+ 
++            try {   // jbr [AC234]: NFC is served by the NFC app; declare it only with the chip's HAL and the app
++                boolean hal = false;
++                for (String dir : new String[] { "/system/lib/hw", "/vendor/lib/hw" }) {
++                    String[] names = new java.io.File(dir).list();
++                    if (names != null) {
++                        for (String name : names) hal |= name.startsWith("nfc_nci.");
++                    }
++                }
++                if (hal && pm.getPackageInfo("com.android.nfc", 0, 0) != null) {
++                    ((PackageManagerService) pm).jbrAddFeature("android.hardware.nfc");
++                    ((PackageManagerService) pm).jbrAddFeature("android.hardware.nfc.hce");
++                }
++            } catch (Throwable e) {
++                reportWtf("looking for NFC", e);
++            }
++
+             try {
+                 Slog.i(TAG, "Status Bar");
+                 statusBar = new StatusBarManagerService(context, wm);
+-- 
+2.56.1
+

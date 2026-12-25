@@ -1,0 +1,1727 @@
+From 2eea5d73f86be2537cbfc219b027524415d4d10b Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 22:34:32 +0300
+Subject: [PATCH] jbr: display cutout, sensor batching, infrared, light sensor
+ brightness, asleep without hardware (AC232)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ief626b094ed3ef776c0d05b400073cac4467a9de
+---
+ Android.mk                                    |   1 +
+ .../android/hardware/ConsumerIrManager.java   |  38 ++++-
+ .../android/hardware/IConsumerIrService.aidl  |  24 +++
+ core/java/android/hardware/Sensor.java        |   9 +-
+ core/java/android/hardware/SensorManager.java |  19 ++-
+ .../android/hardware/SystemSensorManager.java | 125 +++++++++++++--
+ core/java/android/os/PowerManager.java        |  15 +-
+ core/java/android/view/Display.java           |   2 +-
+ core/java/android/view/DisplayCutout.java     | 149 ++++++++++++++++++
+ core/java/android/view/View.java              |   5 +-
+ core/java/android/view/ViewRootImpl.java      |  18 +++
+ core/java/android/view/WindowInsets.java      |  22 ++-
+ core/java/android/view/WindowManager.java     |   9 +-
+ core/jni/android_hardware_SensorManager.cpp   |  31 ++++
+ core/res/AndroidManifest.xml                  |   7 +
+ core/res/res/values/attrs.xml                 |   6 +
+ core/res/res/values/config.xml                |  20 ++-
+ core/res/res/values/public.xml                |   2 +-
+ core/res/res/values/symbols.xml               |   1 +
+ .../src/com/android/systemui/JbrCutout.java   |  92 +++++++++++
+ .../statusbar/phone/PhoneStatusBar.java       |  32 +++-
+ .../policy/BrightnessController.java          |  41 ++++-
+ .../statusbar/policy/ToggleSlider.java        |  10 +-
+ .../internal/policy/impl/PhoneWindow.java     |   5 +
+ .../policy/impl/PhoneWindowManager.java       |  81 +++++++++-
+ .../com/android/server/ConsumerIrService.java |  72 +++++++++
+ .../java/com/android/server/SystemServer.java |  11 ++
+ .../server/power/DisplayPowerController.java  |   4 +-
+ .../server/wm/WindowManagerService.java       |  24 +++
+ services/jni/Android.mk                       |   1 +
+ .../com_android_server_ConsumerIrService.cpp  |  88 +++++++++++
+ services/jni/onload.cpp                       |   2 +
+ 32 files changed, 924 insertions(+), 42 deletions(-)
+ create mode 100644 core/java/android/hardware/IConsumerIrService.aidl
+ create mode 100644 packages/SystemUI/src/com/android/systemui/JbrCutout.java
+ create mode 100644 services/java/com/android/server/ConsumerIrService.java
+ create mode 100644 services/jni/com_android_server_ConsumerIrService.cpp
+
+diff --git a/Android.mk b/Android.mk
+index 50ded3f5..65706099 100644
+--- a/Android.mk
++++ b/Android.mk
+@@ -125,6 +125,7 @@ LOCAL_SRC_FILES += \
+ 	core/java/android/content/pm/IPackageStatsObserver.aidl \
+ 	core/java/android/database/IContentObserver.aidl \
+ 	core/java/android/hardware/ISerialManager.aidl \
++	core/java/android/hardware/IConsumerIrService.aidl \
+ 	core/java/android/hardware/display/IDisplayManager.aidl \
+ 	core/java/android/hardware/display/IDisplayManagerCallback.aidl \
+ 	core/java/android/hardware/input/IInputManager.aidl \
+diff --git a/core/java/android/hardware/ConsumerIrManager.java b/core/java/android/hardware/ConsumerIrManager.java
+index affa9ec9..545aa573 100644
+--- a/core/java/android/hardware/ConsumerIrManager.java
++++ b/core/java/android/hardware/ConsumerIrManager.java
+@@ -1,13 +1,43 @@
+ package android.hardware;
+ 
++import android.os.RemoteException;
++import android.os.ServiceManager;
++
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
++ * jbr [AC232]: Android 4.4's infrared transmitter. The system service exists only when a consumerir HAL loaded;
++ * without it the answers are those of Android 10 on a device without the part.
+  * @hide
+  */
+ public final class ConsumerIrManager {
+-    public android.hardware.ConsumerIrManager.CarrierFrequencyRange[] getCarrierFrequencies() { throw new UnsupportedOperationException("IR emitter not available"); }   // jbr [AC182]: as Android 10
+-    public boolean hasIrEmitter() { return false; }
+-    public void transmit(int p0, int[] p1) { throw new UnsupportedOperationException("IR emitter not available"); }   // jbr [AC182]
++    private final IConsumerIrService mService =
++            IConsumerIrService.Stub.asInterface(ServiceManager.getService("consumer_ir"));
++
++    public boolean hasIrEmitter() { return mService != null; }
++
++    public void transmit(int carrierFrequency, int[] pattern) {
++        if (mService == null) throw new UnsupportedOperationException("IR emitter not available");
++        try {
++            mService.transmit(carrierFrequency, pattern);
++        } catch (RemoteException e) {
++            throw new RuntimeException(e);
++        }
++    }
++
++    public android.hardware.ConsumerIrManager.CarrierFrequencyRange[] getCarrierFrequencies() {
++        if (mService == null) throw new UnsupportedOperationException("IR emitter not available");
++        try {
++            int[] freqs = mService.getCarrierFrequencies();
++            if (freqs == null) return null;
++            CarrierFrequencyRange[] ranges = new CarrierFrequencyRange[freqs.length / 2];
++            for (int i = 0; i < ranges.length; i++) {
++                ranges[i] = new CarrierFrequencyRange(freqs[2 * i], freqs[2 * i + 1]);
++            }
++            return ranges;
++        } catch (RemoteException e) {
++            throw new RuntimeException(e);
++        }
++    }
++
+     /**
+      * jbr [compat stub]. @hide
+      */
+diff --git a/core/java/android/hardware/IConsumerIrService.aidl b/core/java/android/hardware/IConsumerIrService.aidl
+new file mode 100644
+index 00000000..36a6d26e
+--- /dev/null
++++ b/core/java/android/hardware/IConsumerIrService.aidl
+@@ -0,0 +1,24 @@
++/*
++ * Copyright (C) 2013 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware;
++
++/** {@hide} */
++interface IConsumerIrService
++{
++    void transmit(int carrierFrequency, in int[] pattern);
++    int[] getCarrierFrequencies();
++}
+diff --git a/core/java/android/hardware/Sensor.java b/core/java/android/hardware/Sensor.java
+index bf4227f7..ade5f325 100644
+--- a/core/java/android/hardware/Sensor.java
++++ b/core/java/android/hardware/Sensor.java
+@@ -131,6 +131,8 @@ public final class Sensor {
+     private float   mResolution;
+     private float   mPower;
+     private int     mMinDelay;
++    private int     mFifoReservedEventCount;    // jbr [AC232]: set by native code, 0 without a FIFO
++    private int     mFifoMaxEventCount;
+ 
+ 
+     Sensor() {
+@@ -264,12 +266,12 @@ public final class Sensor {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int getFifoMaxEventCount() { return 0; }
++    public int getFifoMaxEventCount() { return mFifoMaxEventCount; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public int getFifoReservedEventCount() { return 0; }
++    public int getFifoReservedEventCount() { return mFifoReservedEventCount; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -307,6 +309,9 @@ public final class Sensor {
+         String[] names = { "accelerometer", "magnetic_field", "orientation", "gyroscope", "light", "pressure",
+                 "temperature", "proximity", "gravity", "linear_acceleration", "rotation_vector", "relative_humidity",
+                 "ambient_temperature" };
++        if (mType == 17) return "android.sensor.significant_motion";
++        if (mType == 18) return "android.sensor.step_detector";
++        if (mType == 19) return "android.sensor.step_counter";
+         return mType >= 1 && mType <= names.length ? "android.sensor." + names[mType - 1] : null;
+     }
+     /**
+diff --git a/core/java/android/hardware/SensorManager.java b/core/java/android/hardware/SensorManager.java
+index 638a1a94..9b6af7f3 100644
+--- a/core/java/android/hardware/SensorManager.java
++++ b/core/java/android/hardware/SensorManager.java
+@@ -1458,7 +1458,9 @@ public abstract class SensorManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean cancelTriggerSensor(android.hardware.TriggerEventListener p0, android.hardware.Sensor p1) { return false; }
++    public boolean cancelTriggerSensor(android.hardware.TriggerEventListener p0, android.hardware.Sensor p1) { return p0 != null && cancelTriggerImpl(p0, p1); }
++
++    boolean cancelTriggerImpl(TriggerEventListener listener, Sensor sensor) { return false; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+@@ -1505,17 +1507,26 @@ public abstract class SensorManager {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean registerListener(android.hardware.SensorEventListener p0, android.hardware.Sensor p1, int p2, int p3) { return registerListener(p0, p1, p2); }
++    public boolean registerListener(android.hardware.SensorEventListener p0, android.hardware.Sensor p1, int p2, int p3) { return registerListener(p0, p1, p2, p3, null); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean registerListener(android.hardware.SensorEventListener p0, android.hardware.Sensor p1, int p2, int p3, android.os.Handler p4) { return registerListener(p0, p1, p2, p4); }
++    public boolean registerListener(android.hardware.SensorEventListener p0, android.hardware.Sensor p1, int p2, int p3, android.os.Handler p4) {
++        // jbr [AC232]: p3 is the longest report delay; a HAL without batching reports at once, as on Android 10
++        if (!registerListener(p0, p1, p2, p4)) return false;
++        if (p3 > 0) batchImpl(p0, p1, p3);
++        return true;
++    }
++
++    void batchImpl(SensorEventListener listener, Sensor sensor, int maxReportLatencyUs) { }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public boolean requestTriggerSensor(android.hardware.TriggerEventListener p0, android.hardware.Sensor p1) { return false; }
++    public boolean requestTriggerSensor(android.hardware.TriggerEventListener p0, android.hardware.Sensor p1) { return p0 != null && p1 != null && requestTriggerImpl(p0, p1); }
++
++    boolean requestTriggerImpl(TriggerEventListener listener, Sensor sensor) { return false; }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/hardware/SystemSensorManager.java b/core/java/android/hardware/SystemSensorManager.java
+index b45564d2..8c6eecc2 100644
+--- a/core/java/android/hardware/SystemSensorManager.java
++++ b/core/java/android/hardware/SystemSensorManager.java
+@@ -26,6 +26,8 @@ import android.util.SparseBooleanArray;
+ import android.util.SparseIntArray;
+ 
+ import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.LinkedList;
+ import java.util.List;
+ 
+ /**
+@@ -51,6 +53,13 @@ public class SystemSensorManager extends SensorManager {
+     // Common pool of sensor events.
+     static SensorEventPool sPool;
+ 
++    // jbr [AC232]: batching; guarded by sListeners
++    private static final int FLUSH_COMPLETE = -1000;    // status from sensors_data_poll
++    private static final SparseArray<LinkedList<ListenerDelegate>> sPendingFlushes =
++        new SparseArray<LinkedList<ListenerDelegate>>();
++    private static final SparseBooleanArray sBatched = new SparseBooleanArray();
++    private final HashMap<TriggerEventListener, Trigger> mTriggers = new HashMap<TriggerEventListener, Trigger>();
++
+     // Looper associated with the context in which this instance was created.
+     final Looper mMainLooper;
+ 
+@@ -137,7 +146,13 @@ public class SystemSensorManager extends SensorManager {
+                             break;
+                         }
+                         final Sensor sensorObject = sHandleToSensor.get(sensor);
+-                        if (sensorObject != null) {
++                        if (accuracy == FLUSH_COMPLETE) {   // jbr [AC232]
++                            LinkedList<ListenerDelegate> waiting = sPendingFlushes.get(sensor);
++                            ListenerDelegate asked = waiting == null ? null : waiting.poll();
++                            if (asked != null && sensorObject != null && sListeners.contains(asked)) {
++                                asked.postFlushCompleted(sensorObject);
++                            }
++                        } else if (sensorObject != null) {
+                             // report the sensor event to all listeners that
+                             // care about it.
+                             final int size = sListeners.size();
+@@ -167,6 +182,16 @@ public class SystemSensorManager extends SensorManager {
+         public SparseBooleanArray mSensors = new SparseBooleanArray();
+         public SparseBooleanArray mFirstEvent = new SparseBooleanArray();
+         public SparseIntArray mSensorAccuracies = new SparseIntArray();
++        final SparseIntArray mLatencies = new SparseIntArray();     // jbr [AC232]: us, 0 = at once
++
++        void postFlushCompleted(final Sensor sensor) {
++            if (!(mSensorEventListener instanceof SensorEventListener2)) return;
++            mHandler.post(new Runnable() {
++                public void run() {
++                    ((SensorEventListener2) mSensorEventListener).onFlushCompleted(sensor);
++                }
++            });
++        }
+ 
+         ListenerDelegate(SensorEventListener listener, Sensor sensor, Handler handler) {
+             mSensorEventListener = listener;
+@@ -218,6 +243,7 @@ public class SystemSensorManager extends SensorManager {
+         }
+         int removeSensor(Sensor sensor) {
+             mSensors.delete(sensor.getHandle());
++            mLatencies.delete(sensor.getHandle());
+             mSensorList.remove(sensor);
+             return mSensors.size();
+         }
+@@ -279,19 +305,23 @@ public class SystemSensorManager extends SensorManager {
+         }
+     }
+ 
+-    // jbr: the 4.2.2 HAL does not batch, so a flush only has to complete after the events already queued
++    // jbr [AC232]: with a HAL that flushes, completion comes back with the events; otherwise (nothing is batched) it
++    // only has to follow the events already queued
+     @Override
+     boolean flushImpl(final SensorEventListener listener) {
+         synchronized (sListeners) {
+             for (final ListenerDelegate i : sListeners) {
+                 if (i.getListener() != listener) continue;
+-                if (listener instanceof SensorEventListener2) {
+-                    for (final Sensor sensor : i.getSensors()) {
+-                        i.mHandler.post(new Runnable() {
+-                            public void run() {
+-                                ((SensorEventListener2) listener).onFlushCompleted(sensor);
+-                            }
+-                        });
++                for (final Sensor sensor : i.getSensors()) {
++                    if (sensors_flush(sQueue, sensor.getHandle())) {
++                        LinkedList<ListenerDelegate> waiting = sPendingFlushes.get(sensor.getHandle());
++                        if (waiting == null) {
++                            waiting = new LinkedList<ListenerDelegate>();
++                            sPendingFlushes.put(sensor.getHandle(), waiting);
++                        }
++                        waiting.add(i);
++                    } else {
++                        i.postFlushCompleted(sensor);
+                     }
+                 }
+                 return true;
+@@ -300,6 +330,78 @@ public class SystemSensorManager extends SensorManager {
+         return false;
+     }
+ 
++    // jbr [AC232]: one connection serves the process, so it gets the shortest delay of the sensor's listeners
++    @Override
++    void batchImpl(SensorEventListener listener, Sensor sensor, int maxReportLatencyUs) {
++        synchronized (sListeners) {
++            for (final ListenerDelegate i : sListeners) {
++                if (i.getListener() == listener && i.hasSensor(sensor)) {
++                    i.mLatencies.put(sensor.getHandle(), maxReportLatencyUs);
++                    sBatched.put(sensor.getHandle(), true);
++                    applyLatencyLocked(sensor.getHandle());
++                }
++            }
++        }
++    }
++
++    private void applyLatencyLocked(int handle) {
++        int shortest = Integer.MAX_VALUE;
++        for (final ListenerDelegate i : sListeners) {
++            if (i.mSensors.get(handle)) shortest = Math.min(shortest, i.mLatencies.get(handle));
++        }
++        if (shortest != Integer.MAX_VALUE) sensors_set_latency(sQueue, handle, shortest);
++    }
++
++    // jbr [AC232]: Android 4.4's one-shot sensors (significant motion)
++    private class Trigger implements SensorEventListener {
++        private final TriggerEventListener mTarget;
++        final Sensor mSensor;
++
++        Trigger(TriggerEventListener target, Sensor sensor) {
++            mTarget = target;
++            mSensor = sensor;
++        }
++
++        public void onSensorChanged(SensorEvent event) {
++            synchronized (mTriggers) {
++                if (mTriggers.get(mTarget) != this) return;
++                mTriggers.remove(mTarget);
++            }
++            unregisterListenerImpl(this, mSensor);
++            TriggerEvent trigger = new TriggerEvent(1);
++            trigger.values[0] = event.values[0];
++            trigger.sensor = event.sensor;
++            trigger.timestamp = event.timestamp;
++            mTarget.onTrigger(trigger);
++        }
++
++        public void onAccuracyChanged(Sensor sensor, int accuracy) { }
++    }
++
++    @Override
++    boolean requestTriggerImpl(TriggerEventListener listener, Sensor sensor) {
++        if (sensor.getReportingMode() != 2) return false;
++        synchronized (mTriggers) {
++            if (mTriggers.containsKey(listener)) return false;
++            Trigger trigger = new Trigger(listener, sensor);
++            if (!registerListenerImpl(trigger, sensor, 200000, null)) return false;
++            mTriggers.put(listener, trigger);
++            return true;
++        }
++    }
++
++    @Override
++    boolean cancelTriggerImpl(TriggerEventListener listener, Sensor sensor) {
++        Trigger trigger;
++        synchronized (mTriggers) {
++            trigger = mTriggers.get(listener);
++            if (trigger == null || (sensor != null && sensor != trigger.mSensor)) return false;
++            mTriggers.remove(listener);
++        }
++        unregisterListenerImpl(trigger, trigger.mSensor);
++        return true;
++    }
++
+     /** @hide */
+     @Override
+     protected List<Sensor> getFullSensorList() {
+@@ -313,6 +415,7 @@ public class SystemSensorManager extends SensorManager {
+                 String name = sensor.getName();
+                 int handle = sensor.getHandle();
+                 result = sensors_enable_sensor(sQueue, name, handle, delay);
++                if (result && sBatched.get(handle)) applyLatencyLocked(handle);     // jbr [AC232]
+                 break;
+             }
+         }
+@@ -335,6 +438,8 @@ public class SystemSensorManager extends SensorManager {
+     @Override
+     protected boolean registerListenerImpl(SensorEventListener listener, Sensor sensor,
+             int delay, Handler handler) {
++        // jbr [AC232]: trigger sensors use requestTriggerSensor
++        if (sensor.getReportingMode() == 2 && !(listener instanceof Trigger)) return false;
+         boolean result = true;
+         synchronized (sListeners) {
+             // look for this listener in our list
+@@ -416,4 +521,6 @@ public class SystemSensorManager extends SensorManager {
+     static native void sensors_destroy_queue(int queue);
+     static native boolean sensors_enable_sensor(int queue, String name, int sensor, int enable);
+     static native int sensors_data_poll(int queue, float[] values, int[] status, long[] timestamp);
++    static native boolean sensors_set_latency(int queue, int sensor, int latencyUs);
++    static native boolean sensors_flush(int queue, int sensor);
+ }
+diff --git a/core/java/android/os/PowerManager.java b/core/java/android/os/PowerManager.java
+index 784de505..1f4464ae 100644
+--- a/core/java/android/os/PowerManager.java
++++ b/core/java/android/os/PowerManager.java
+@@ -17,6 +17,8 @@
+ package android.os;
+ 
+ import android.content.Context;
++import android.hardware.Sensor;
++import android.hardware.SensorManager;
+ import android.util.Log;
+ 
+ /**
+@@ -340,7 +342,18 @@ public final class PowerManager {
+      * @hide
+      */
+     public static boolean useScreenAutoBrightnessAdjustmentFeature() {
+-        return SystemProperties.getBoolean("persist.power.useautobrightadj", false);
++        // jbr [AC232]: on by default, the slider shifts the curve while automatic is on (only with a light sensor)
++        return SystemProperties.getBoolean("persist.power.useautobrightadj", true);
++    }
++
++    /**
++     * jbr [AC232]: 4.2's automatic brightness is offered when the configuration allows it and there is a light sensor.
++     * @hide
++     */
++    public static boolean jbrAutoBrightnessAvailable(Context context) {
++        return context.getResources().getBoolean(com.android.internal.R.bool.config_automatic_brightness_available)
++                && ((SensorManager) context.getSystemService(Context.SENSOR_SERVICE))
++                        .getDefaultSensor(Sensor.TYPE_LIGHT) != null;
+     }
+ 
+     /**
+diff --git a/core/java/android/view/Display.java b/core/java/android/view/Display.java
+index f714f20a..cf62b57e 100644
+--- a/core/java/android/view/Display.java
++++ b/core/java/android/view/Display.java
+@@ -822,7 +822,7 @@ public final class Display {
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+      */
+-    public android.view.DisplayCutout getCutout() { return null; }
++    public android.view.DisplayCutout getCutout() { return DisplayCutout.jbrGet(this, null); }
+     /**
+      * jbr [compat stub]: API 18-29 method, default behaviour only.
+      * @hide
+diff --git a/core/java/android/view/DisplayCutout.java b/core/java/android/view/DisplayCutout.java
+index acbd1289..81e75ae4 100644
+--- a/core/java/android/view/DisplayCutout.java
++++ b/core/java/android/view/DisplayCutout.java
+@@ -2,6 +2,16 @@
+ 
+ package android.view;
+ 
++import android.content.res.Resources;
++import android.graphics.Matrix;
++import android.graphics.Path;
++import android.graphics.Point;
++import android.graphics.Rect;
++import android.graphics.RectF;
++import android.os.SystemProperties;
++import android.util.Log;
++import android.util.PathParser;
++
+ /**
+  * jbr [compat stub]: Android API class added after 4.2.2, stores safe insets and bounding rects (see scripts/api-stubgen-classes.py).
+  * @hide
+@@ -55,4 +65,143 @@ public final class DisplayCutout {
+     public int getSafeInsetLeft() { return mSafeInsets.left; }
+     public int getSafeInsetRight() { return mSafeInsets.right; }
+     public int getSafeInsetTop() { return mSafeInsets.top; }
++
++    @Override
++    public boolean equals(Object o) {
++        if (this == o) return true;
++        if (!(o instanceof DisplayCutout)) return false;
++        DisplayCutout c = (DisplayCutout) o;
++        return mSafeInsets.equals(c.mSafeInsets) && mBoundingRects.equals(c.mBoundingRects);
++    }
++    @Override
++    public int hashCode() { return mSafeInsets.hashCode() * 31 + mBoundingRects.hashCode(); }
++    @Override
++    public String toString() { return "DisplayCutout{insets=" + mSafeInsets + " boundingRect={Bounds=" + mBoundingRects + "}}"; }
++
++    // jbr [AC232]: the cutout of the built-in screen, from Android 10. Its shape is config_mainBuiltInDisplayCutout (empty on
++    // a screen without one) or, for testing apps, one of Android's simulated shapes named by the developer setting.
++
++    /** @hide the developer setting: "", "corner", "double" or "tall" */
++    public static final String JBR_PROPERTY = "persist.sys.jbr_cutout";
++
++    private static final String JBR_CORNER = "M 0,0 L -48,0 C -48,48 -48,48 0,48 Z @dp @right";
++    private static final String JBR_DOUBLE = "M 0,0 L -72,0 L -69.99,20.06 C -69.16,28.42 -65.2,32 -56.8,32 L 56.8,32 "
++            + "C 65.2,32 69.16,28.42 69.99,20.06 L 72,0 Z @bottom M 0,0 L -72,0 L -69.99,-20.06 C -69.16,-28.42 -65.2,-32 "
++            + "-56.8,-32 L 56.8,-32 C 65.2,-32 69.16,-28.42 69.99,-20.06 L 72,0 Z @dp";
++    private static final String JBR_TALL = "M 0,0 L -48,0 L -44.39,36.06 C -43.56,44.42 -39.6,48 -31.2,48 L 31.2,48 "
++            + "C 39.6,48 43.56,44.42 44.39,36.06 L 48,0 Z @dp";
++
++    private static String sJbrConfig;
++    private static String sJbrKey;
++    private static DisplayCutout sJbrCached;
++    private static Path sJbrCachedPath;
++
++    /** @hide true when the shape is a simulated one, which has to be painted black because the screen has its pixels */
++    public static boolean jbrSimulated() { return jbrSimulatedSpec() != null; }
++
++    private static String jbrSimulatedSpec() {
++        String sim = SystemProperties.get(JBR_PROPERTY);
++        return "corner".equals(sim) ? JBR_CORNER : "double".equals(sim) ? JBR_DOUBLE : "tall".equals(sim) ? JBR_TALL : null;
++    }
++
++    private static synchronized String jbrSpec() {
++        String sim = jbrSimulatedSpec();
++        if (sim != null) return sim;
++        if (sJbrConfig == null) {
++            sJbrConfig = Resources.getSystem().getString(com.android.internal.R.string.config_mainBuiltInDisplayCutout).trim();
++        }
++        return sJbrConfig;
++    }
++
++    /**
++     * @hide The cutout of a screen of natural size w x h in the coordinates of the given rotation, or null. outPath (or
++     * null) receives its outline.
++     */
++    public static synchronized DisplayCutout jbrGet(int w, int h, int rotation, float density, Path outPath) {
++        String spec = jbrSpec();
++        if (spec.length() == 0) return null;
++        String key = spec + w + "x" + h + "," + rotation + "," + density;
++        if (!key.equals(sJbrKey)) {
++            sJbrKey = key;
++            sJbrCachedPath = new Path();
++            sJbrCached = jbrParse(spec, w, h, rotation, density, sJbrCachedPath);
++        }
++        if (outPath != null && sJbrCached != null) outPath.set(sJbrCachedPath);
++        return sJbrCached;
++    }
++
++    /** @hide the cutout of this display in its current rotation, or null */
++    public static DisplayCutout jbrGet(Display display, Path outPath) {
++        if (display.getDisplayId() != Display.DEFAULT_DISPLAY || jbrSpec().length() == 0) return null;
++        Point size = new Point();
++        display.getRealSize(size);
++        int rotation = display.getRotation();
++        boolean turned = rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270;
++        return jbrGet(turned ? size.y : size.x, turned ? size.x : size.y, rotation,
++                Resources.getSystem().getDisplayMetrics().density, outPath);
++    }
++
++    private static DisplayCutout jbrParse(String spec, int w, int h, int rotation, float density, Path outPath) {
++        try {
++            float offsetX = w / 2f;
++            boolean inDp = false;
++            if (spec.endsWith("@right")) { offsetX = w; spec = spec.substring(0, spec.length() - 6).trim(); }
++            if (spec.endsWith("@dp")) { inDp = true; spec = spec.substring(0, spec.length() - 3); }
++            String[] parts = spec.split("@bottom", 2);
++            Matrix turn = new Matrix();
++            if (rotation == Surface.ROTATION_90) turn.setValues(new float[] { 0, 1, 0, -1, 0, w, 0, 0, 1 });
++            if (rotation == Surface.ROTATION_180) turn.setValues(new float[] { -1, 0, w, 0, -1, h, 0, 0, 1 });
++            if (rotation == Surface.ROTATION_270) turn.setValues(new float[] { 0, -1, h, 1, 0, 0, 0, 0, 1 });
++            boolean turned = rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270;
++            int width = turned ? h : w, height = turned ? w : h;
++            Rect safe = new Rect();
++            Rect[] bounds = { new Rect(), new Rect(), new Rect(), new Rect() };   // left, top, right, bottom
++            for (int i = 0; i < parts.length; i++) {
++                Path path = PathParser.createPathFromPathData(parts[i].trim());
++                Matrix m = new Matrix();
++                if (inDp) m.postScale(density, density);
++                m.postTranslate(offsetX, i == 1 ? h : 0);
++                m.postConcat(turn);
++                path.transform(m);
++                RectF f = new RectF();
++                path.computeBounds(f, false);
++                Rect r = new Rect();
++                f.round(r);
++                if (r.isEmpty()) continue;
++                // as Android 10: in portrait the insets are top and bottom, in landscape left and right
++                int side;
++                if (width <= height) {
++                    side = r.centerY() < height / 2 ? 1 : 3;
++                    if (side == 1) safe.top = r.bottom; else safe.bottom = height - r.top;
++                } else {
++                    side = r.centerX() < width / 2 ? 0 : 2;
++                    if (side == 0) safe.left = r.right; else safe.right = width - r.left;
++                }
++                bounds[side] = r;
++                outPath.addPath(path);
++            }
++            return new DisplayCutout(android.graphics.Insets.of(safe), bounds[0], bounds[1], bounds[2], bounds[3]);
++        } catch (RuntimeException e) {
++            Log.e("DisplayCutout", "bad cutout path: " + spec, e);
++            return null;
++        }
++    }
++
++    /** @hide This cutout as seen by a window at frame on a width x height screen, or null if they do not overlap. */
++    public DisplayCutout jbrInWindow(Rect frame, int width, int height) {
++        if (frame.isEmpty()) return null;
++        return jbrInset(frame.left, frame.top, width - frame.right, height - frame.bottom);
++    }
++
++    /** @hide the insets shrunk by these amounts and the bounds moved along; null when no inset is left */
++    public DisplayCutout jbrInset(int left, int top, int right, int bottom) {
++        Rect safe = new Rect(Math.max(0, mSafeInsets.left - left), Math.max(0, mSafeInsets.top - top),
++                Math.max(0, mSafeInsets.right - right), Math.max(0, mSafeInsets.bottom - bottom));
++        if (safe.left == 0 && safe.top == 0 && safe.right == 0 && safe.bottom == 0) return null;
++        Rect[] r = { new Rect(mLeftRect), new Rect(mTopRect), new Rect(mRightRect), new Rect(mBottomRect) };
++        for (Rect b : r) {
++            if (!b.isEmpty()) b.offset(-left, -top);
++        }
++        return new DisplayCutout(android.graphics.Insets.of(safe), r[0], r[1], r[2], r[3]);
++    }
+ }
+diff --git a/core/java/android/view/View.java b/core/java/android/view/View.java
+index fa36f260..52cf818f 100644
+--- a/core/java/android/view/View.java
++++ b/core/java/android/view/View.java
+@@ -5758,7 +5758,10 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+ 
+     private WindowInsets jbrWindowInsets(Rect insets) {
+         WindowInsets result = new WindowInsets(new Rect(insets));
+-        if (mAttachInfo != null && mAttachInfo.mViewRootImpl != null) mAttachInfo.mViewRootImpl.jbrAddGestureInsets(result);   // jbr [AC212]
++        if (mAttachInfo != null && mAttachInfo.mViewRootImpl != null) {
++            mAttachInfo.mViewRootImpl.jbrAddGestureInsets(result);   // jbr [AC212]
++            result.jbrSetDisplayCutout(mAttachInfo.mViewRootImpl.jbrCutout());   // jbr [AC232]
++        }
+         return result;
+     }
+ 
+diff --git a/core/java/android/view/ViewRootImpl.java b/core/java/android/view/ViewRootImpl.java
+index 0227013f..7459e90c 100644
+--- a/core/java/android/view/ViewRootImpl.java
++++ b/core/java/android/view/ViewRootImpl.java
+@@ -380,6 +380,18 @@ public final class ViewRootImpl implements ViewParent,
+         }
+     }
+ 
++    private DisplayCutout mJbrCutout;
++
++    /** jbr [AC232]: this window's part of the display cutout; null on a screen without one */
++    DisplayCutout jbrCutout() {
++        if (mTranslator != null) return null;   // a scaled app sees no screen pixels
++        DisplayCutout cutout = DisplayCutout.jbrGet(mDisplay, null);
++        if (cutout == null) return null;
++        Point size = new Point();
++        mDisplay.getRealSize(size);
++        return cutout.jbrInWindow(mWinFrame, size.x, size.y);
++    }
++
+     /** jbr [AC212]: with gesture navigation on, the areas the system takes swipes from, as Android 10 reports them. */
+     void jbrAddGestureInsets(WindowInsets insets) {
+         if (mView == null) return;
+@@ -1632,6 +1644,12 @@ public final class ViewRootImpl implements ViewParent,
+                     if (DEBUG_LAYOUT) Log.v(TAG, "Content insets changing to: "
+                             + mAttachInfo.mContentInsets);
+                 }
++                // jbr [AC232]: the cutout insets depend on the window's frame, which only the relayout gives
++                DisplayCutout cutout = jbrCutout();
++                if (!(cutout == null ? mJbrCutout == null : cutout.equals(mJbrCutout))) {
++                    mJbrCutout = cutout;
++                    mFitSystemWindowsRequested = true;
++                }
+                 if (contentInsetsChanged || mLastSystemUiVisibility !=
+                         mAttachInfo.mSystemUiVisibility || mFitSystemWindowsRequested) {
+                     mLastSystemUiVisibility = mAttachInfo.mSystemUiVisibility;
+diff --git a/core/java/android/view/WindowInsets.java b/core/java/android/view/WindowInsets.java
+index 202bbf9c..69c429c5 100644
+--- a/core/java/android/view/WindowInsets.java
++++ b/core/java/android/view/WindowInsets.java
+@@ -27,8 +27,12 @@ public final class WindowInsets {
+         mMandatoryGestureInsets = mandatory;
+     }
+ 
++    /** jbr [AC232]. @hide */
++    void jbrSetDisplayCutout(DisplayCutout cutout) { mDisplayCutout = cutout; }
++
+     private WindowInsets jbrKeepGesture(WindowInsets copy) {
+         copy.jbrSetGestureInsets(mGestureInsets, mMandatoryGestureInsets);
++        copy.mDisplayCutout = mDisplayCutout;
+         return copy;
+     }
+ 
+@@ -49,6 +53,7 @@ public final class WindowInsets {
+         this(src.mSystemWindowInsets, src.mStableInsets, src.mIsRound, src.mSystemWindowInsetsConsumed,
+                 src.mStableInsetsConsumed);
+         jbrSetGestureInsets(src.mGestureInsets, src.mMandatoryGestureInsets);
++        mDisplayCutout = src.mDisplayCutout;
+     }
+ 
+     /** @hide Rect form used inside the platform (API 20-28 returned android.graphics.Insets, see below). */
+@@ -82,8 +87,13 @@ public final class WindowInsets {
+     /**
+      * jbr [compat]. @hide
+      */
+-    public DisplayCutout getDisplayCutout() { return mDisplayCutout; }   // only a Builder sets one: no screen here has a cutout
+-    public WindowInsets consumeDisplayCutout() { return this; }
++    public DisplayCutout getDisplayCutout() { return mDisplayCutout; }
++    public WindowInsets consumeDisplayCutout() {
++        if (mDisplayCutout == null) return this;
++        WindowInsets copy = new WindowInsets(this);
++        copy.mDisplayCutout = null;
++        return copy;
++    }
+ 
+     public int getSystemWindowInsetLeft() { return mSystemWindowInsets.left; }
+     public int getSystemWindowInsetTop() { return mSystemWindowInsets.top; }
+@@ -133,9 +143,11 @@ public final class WindowInsets {
+         if (left < 0 || top < 0 || right < 0 || bottom < 0) {
+             throw new IllegalArgumentException("insets must be non-negative");
+         }
+-        return new WindowInsets(insetRect(mSystemWindowInsets, left, top, right, bottom),
++        WindowInsets copy = new WindowInsets(insetRect(mSystemWindowInsets, left, top, right, bottom),
+                 insetRect(mStableInsets, left, top, right, bottom), mIsRound,
+                 mSystemWindowInsetsConsumed, mStableInsetsConsumed);
++        if (mDisplayCutout != null) copy.mDisplayCutout = mDisplayCutout.jbrInset(left, top, right, bottom);
++        return copy;
+     }
+ 
+     private static Rect insetRect(Rect r, int left, int top, int right, int bottom) {
+@@ -153,7 +165,8 @@ public final class WindowInsets {
+         if (!(o instanceof WindowInsets)) return false;
+         WindowInsets other = (WindowInsets) o;
+         return mIsRound == other.mIsRound && mSystemWindowInsets.equals(other.mSystemWindowInsets)
+-                && mStableInsets.equals(other.mStableInsets);
++                && mStableInsets.equals(other.mStableInsets)
++                && (mDisplayCutout == null ? other.mDisplayCutout == null : mDisplayCutout.equals(other.mDisplayCutout));
+     }
+ 
+     @Override
+@@ -167,6 +180,7 @@ public final class WindowInsets {
+         return "WindowInsets{systemWindowInsets=" + getSystemWindowInsets()
+                 + " stableInsets=" + getStableInsets()
+                 + " sysGestureInsets=" + getSystemGestureInsets()
++                + (mDisplayCutout != null ? " cutout=" + mDisplayCutout : "")
+                 + (mIsRound ? " round" : "") + "}";
+     }
+ 
+diff --git a/core/java/android/view/WindowManager.java b/core/java/android/view/WindowManager.java
+index 7efc107d..afcba1bd 100644
+--- a/core/java/android/view/WindowManager.java
++++ b/core/java/android/view/WindowManager.java
+@@ -1215,7 +1215,7 @@ public interface WindowManager extends ViewManager {
+          */
+         public int screenOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+ 
+-        /** jbr [compat API 28]: display-cutout handling is not applicable here; stored only so apps can set it. */
++        /** jbr [compat API 28, AC232]: how the window keeps clear of a display cutout (PhoneWindowManager). */
+         public static final int LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT = 0;
+         public static final int LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES = 1;
+         public static final int LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER = 2;
+@@ -1386,6 +1386,7 @@ public interface WindowManager extends ViewManager {
+             out.writeInt(inputFeatures);
+             out.writeLong(userActivityTimeout);
+             out.writeInt(mJbrColorMode);
++            out.writeInt(layoutInDisplayCutoutMode);
+         }
+         
+         public static final Parcelable.Creator<LayoutParams> CREATOR
+@@ -1428,6 +1429,7 @@ public interface WindowManager extends ViewManager {
+             inputFeatures = in.readInt();
+             userActivityTimeout = in.readLong();
+             mJbrColorMode = in.readInt();
++            layoutInDisplayCutoutMode = in.readInt();
+         }
+     
+         @SuppressWarnings({"PointlessBitwiseExpression"})
+@@ -1584,6 +1586,11 @@ public interface WindowManager extends ViewManager {
+ 
+             mJbrColorMode = o.mJbrColorMode;   // jbr [behaviour]
+ 
++            if (layoutInDisplayCutoutMode != o.layoutInDisplayCutoutMode) {
++                layoutInDisplayCutoutMode = o.layoutInDisplayCutoutMode;
++                changes |= LAYOUT_CHANGED;
++            }
++
+             return changes;
+         }
+     
+diff --git a/core/jni/android_hardware_SensorManager.cpp b/core/jni/android_hardware_SensorManager.cpp
+index 0a493e66..3de65d7a 100644
+--- a/core/jni/android_hardware_SensorManager.cpp
++++ b/core/jni/android_hardware_SensorManager.cpp
+@@ -39,6 +39,8 @@ struct SensorOffsets
+     jfieldID    resolution;
+     jfieldID    power;
+     jfieldID    minDelay;
++    jfieldID    fifoReserved;   // jbr [AC232]
++    jfieldID    fifoMax;
+ } gSensorOffsets;
+ 
+ /*
+@@ -76,6 +78,8 @@ sensors_module_get_next_sensor(JNIEnv *env, jobject clazz, jobject sensor, jint
+     env->SetFloatField(sensor, sensorOffsets.resolution, list->getResolution());
+     env->SetFloatField(sensor, sensorOffsets.power,      list->getPowerUsage());
+     env->SetIntField(sensor, sensorOffsets.minDelay,     list->getMinDelay());
++    env->SetIntField(sensor, sensorOffsets.fifoReserved, list->getFifoReservedEventCount());
++    env->SetIntField(sensor, sensorOffsets.fifoMax,      list->getFifoMaxEventCount());
+     
+     next++;
+     return size_t(next) < count ? next : 0;
+@@ -115,6 +119,21 @@ sensors_enable_sensor(JNIEnv *env, jclass clazz,
+     return res == NO_ERROR ? true : false;
+ }
+ 
++// jbr [AC232]: batching; false when the HAL has none
++static jboolean
++sensors_set_latency(JNIEnv *env, jclass clazz, jint nativeQueue, jint sensor, jint latencyUs)
++{
++    sp<SensorEventQueue> queue(reinterpret_cast<SensorEventQueue *>(nativeQueue));
++    return queue != 0 && queue->setMaxLatency(sensor, latencyUs) == NO_ERROR;
++}
++
++static jboolean
++sensors_flush(JNIEnv *env, jclass clazz, jint nativeQueue, jint sensor)
++{
++    sp<SensorEventQueue> queue(reinterpret_cast<SensorEventQueue *>(nativeQueue));
++    return queue != 0 && queue->flush(sensor) == NO_ERROR;
++}
++
+ static jint
+ sensors_data_poll(JNIEnv *env, jclass clazz, jint nativeQueue,
+         jfloatArray values, jintArray status, jlongArray timestamp)
+@@ -139,6 +158,14 @@ sensors_data_poll(JNIEnv *env, jclass clazz, jint nativeQueue,
+     }
+ 
+     jint accuracy = event.vector.status;
++    // jbr [AC232]: flush complete (made by SensorService, see sendFlushComplete) and the step counter's uint64
++    if (event.type == 0 && event.reserved0 == 0x4a425246) {
++        accuracy = -1000;
++    } else if (event.type == 19) {
++        uint64_t steps;
++        memcpy(&steps, event.data, sizeof(steps));
++        event.data[0] = steps;
++    }
+     // jbr [compat API 18]: the game rotation vector has a fourth value (cos)
+     env->SetFloatArrayRegion(values, 0, 4, event.data);
+     env->SetIntArrayRegion(status, 0, 1, &accuracy);
+@@ -161,6 +188,8 @@ nativeClassInit (JNIEnv *_env, jclass _this)
+     sensorOffsets.resolution  = _env->GetFieldID(sensorClass, "mResolution","F");
+     sensorOffsets.power       = _env->GetFieldID(sensorClass, "mPower",     "F");
+     sensorOffsets.minDelay    = _env->GetFieldID(sensorClass, "mMinDelay",  "I");
++    sensorOffsets.fifoReserved = _env->GetFieldID(sensorClass, "mFifoReservedEventCount", "I");
++    sensorOffsets.fifoMax     = _env->GetFieldID(sensorClass, "mFifoMaxEventCount", "I");
+ }
+ 
+ static JNINativeMethod gMethods[] = {
+@@ -175,6 +204,8 @@ static JNINativeMethod gMethods[] = {
+                                             (void*)sensors_enable_sensor },
+ 
+     {"sensors_data_poll",  "(I[F[I[J)I",     (void*)sensors_data_poll },
++    {"sensors_set_latency",  "(III)Z",       (void*)sensors_set_latency },
++    {"sensors_flush",  "(II)Z",              (void*)sensors_flush },
+ };
+ 
+ }; // namespace android
+diff --git a/core/res/AndroidManifest.xml b/core/res/AndroidManifest.xml
+index 6686becd..dfe058be 100644
+--- a/core/res/AndroidManifest.xml
++++ b/core/res/AndroidManifest.xml
+@@ -807,6 +807,13 @@
+         android:description="@string/permdesc_changeWifiMulticastState"
+         android:label="@string/permlab_changeWifiMulticastState" />
+ 
++    <!-- jbr [AC232]: WindowManager tells SystemUI that the simulated display cutout changed -->
++    <protected-broadcast android:name="jbr.intent.action.CUTOUT_CHANGED" />
++
++    <!-- @hide jbr [AC232]: Android 4.4, the infrared transmitter -->
++    <permission android:name="android.permission.TRANSMIT_IR"
++        android:protectionLevel="normal" />
++
+     <!-- Allows access to the vibrator -->
+     <permission android:name="android.permission.VIBRATE"
+         android:permissionGroup="android.permission-group.AFFECTS_BATTERY"
+diff --git a/core/res/res/values/attrs.xml b/core/res/res/values/attrs.xml
+index 52b609ba..9f6b602b 100755
+--- a/core/res/res/values/attrs.xml
++++ b/core/res/res/values/attrs.xml
+@@ -1561,6 +1561,12 @@
+ 
+     <!-- The set of attributes that describe a Windows's theme. -->
+     <declare-styleable name="Window">
++        <!-- jbr [AC232]: Android 9, how the window keeps clear of a display cutout -->
++        <attr name="windowLayoutInDisplayCutoutMode">
++            <!-- "default" (0) is not a name this aapt takes; apps carry the number -->
++            <enum name="shortEdges" value="1" />
++            <enum name="never" value="2" />
++        </attr>
+         <attr name="windowBackground" />
+         <attr name="windowContentOverlay" />
+         <attr name="windowFrame" />
+diff --git a/core/res/res/values/config.xml b/core/res/res/values/config.xml
+index cb7804ca..db8c37d8 100755
+--- a/core/res/res/values/config.xml
++++ b/core/res/res/values/config.xml
+@@ -307,7 +307,8 @@
+ 
+     <!-- Flag indicating whether the we should enable the automatic brightness in Settings.
+          Software implementation will be used if config_hardware_auto_brightness_available is not set -->
+-    <bool name="config_automatic_brightness_available">false</bool>
++    <!-- jbr [AC232]: true with the default curves below; the feature appears only when there is a light sensor -->
++    <bool name="config_automatic_brightness_available">true</bool>
+ 
+     <!-- Don't name config resources like this.  It should look like config_annoyDianne -->
+     <bool name="config_annoy_dianne">true</bool>
+@@ -565,6 +566,12 @@
+ 
+          Must be overridden in platform specific overlays -->
+     <integer-array name="config_autoBrightnessLevels">
++        <item>10</item>
++        <item>50</item>
++        <item>200</item>
++        <item>1000</item>
++        <item>5000</item>
++        <item>20000</item>
+     </integer-array>
+ 
+     <!-- Minimum screen brightness setting allowed by the power manager.
+@@ -590,6 +597,13 @@
+          The brightness values must be between 0 and 255 and be non-decreasing.
+          This must be overridden in platform specific overlays -->
+     <integer-array name="config_autoBrightnessLcdBacklightValues">
++        <item>10</item>
++        <item>40</item>
++        <item>80</item>
++        <item>130</item>
++        <item>180</item>
++        <item>220</item>
++        <item>255</item>
+     </integer-array>
+ 
+     <!-- Array of output values for button backlight corresponding to the LUX values
+@@ -1024,4 +1038,8 @@
+ 
+     <!-- Flag indicating if the speed up audio on mt call code should be executed -->
+     <bool name="config_speed_up_audio_on_mt_calls">false</bool>
++    <!-- jbr [AC232]: Android 9. The outline of the built-in screen's cutout as SVG path data, in pixels of the natural
++         orientation with the origin at the top centre (markers: @dp, @right, @bottom). Empty: no cutout. A device overlay
++         should then also set status_bar_height to the cutout's height. -->
++    <string name="config_mainBuiltInDisplayCutout" translatable="false"></string>
+ </resources>
+diff --git a/core/res/res/values/public.xml b/core/res/res/values/public.xml
+index 884ad107..8961e0ba 100644
+--- a/core/res/res/values/public.xml
++++ b/core/res/res/values/public.xml
+@@ -2602,7 +2602,7 @@
+   <public-padding type="attr" name="jbr_attr_pub_583" start="0x01010583" end="0x01010583" />
+   <public-padding type="attr" name="jbr_attr_pub_584" start="0x01010584" end="0x01010584" />
+   <public-padding type="attr" name="jbr_attr_pub_585" start="0x01010585" end="0x01010585" />
+-  <public-padding type="attr" name="jbr_attr_pub_586" start="0x01010586" end="0x01010586" />
++  <public type="attr" name="windowLayoutInDisplayCutoutMode" id="0x01010586" />   <!-- jbr [AC232] -->
+   <public-padding type="attr" name="jbr_attr_pub_587" start="0x01010587" end="0x01010587" />
+   <public-padding type="attr" name="jbr_attr_pub_588" start="0x01010588" end="0x01010588" />
+   <public-padding type="attr" name="jbr_attr_pub_589" start="0x01010589" end="0x01010589" />
+diff --git a/core/res/res/values/symbols.xml b/core/res/res/values/symbols.xml
+index b4b8a543..3c8781d7 100644
+--- a/core/res/res/values/symbols.xml
++++ b/core/res/res/values/symbols.xml
+@@ -1248,6 +1248,7 @@
+   <java-symbol type="dimen" name="navigation_bar_height_landscape" />
+   <java-symbol type="dimen" name="navigation_bar_width" />
+   <java-symbol type="dimen" name="status_bar_height" />
++  <java-symbol type="string" name="config_mainBuiltInDisplayCutout" />
+   <java-symbol type="dimen" name="kg_widget_pager_horizontal_padding" />
+   <java-symbol type="dimen" name="kg_widget_pager_top_padding" />
+   <java-symbol type="dimen" name="kg_widget_pager_bottom_padding" />
+diff --git a/packages/SystemUI/src/com/android/systemui/JbrCutout.java b/packages/SystemUI/src/com/android/systemui/JbrCutout.java
+new file mode 100644
+index 00000000..ede67a22
+--- /dev/null
++++ b/packages/SystemUI/src/com/android/systemui/JbrCutout.java
+@@ -0,0 +1,92 @@
++/*
++ * Copyright (C) 2026 JB-Reborn. Licensed under the Apache License, Version 2.0.
++ */
++
++package com.android.systemui;
++
++import android.content.Context;
++import android.graphics.Canvas;
++import android.graphics.Color;
++import android.graphics.Paint;
++import android.graphics.Path;
++import android.graphics.PixelFormat;
++import android.graphics.Point;
++import android.graphics.Rect;
++import android.view.Display;
++import android.view.DisplayCutout;
++import android.view.Gravity;
++import android.view.View;
++import android.view.WindowManager;
++
++import java.util.ArrayList;
++
++/**
++ * jbr [AC232]: the status bar around a display cutout, and the black shapes of a simulated one (a real cutout has no
++ * pixels to paint).  Does nothing on a screen without a cutout.
++ */
++public class JbrCutout {
++    private final ArrayList<View> mShapes = new ArrayList<View>();
++    private boolean mPadded;
++
++    private static Display display(Context context) {
++        return ((WindowManager) context.getSystemService(Context.WINDOW_SERVICE)).getDefaultDisplay();
++    }
++
++    /** status_bar_height, or the height of a cutout at the top when that is larger */
++    public static int barHeight(Context context) {
++        int height = context.getResources().getDimensionPixelSize(com.android.internal.R.dimen.status_bar_height);
++        DisplayCutout cutout = DisplayCutout.jbrGet(display(context), null);
++        return cutout == null ? height : Math.max(height, cutout.getSafeInsetTop());
++    }
++
++    public void apply(View bar) {
++        Context context = bar.getContext();
++        WindowManager windows = (WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
++        for (View shape : mShapes) windows.removeView(shape);
++        mShapes.clear();
++        final Path path = new Path();
++        DisplayCutout cutout = DisplayCutout.jbrGet(display(context), path);
++        int left = 0, right = 0;
++        if (cutout != null) {
++            Point size = new Point();
++            display(context).getRealSize(size);
++            // shortcut: only a cutout in a corner pads the bar; a centred one can cover notification icons. Split the bar
++            // around it as Android 10 does when such a device appears.
++            Rect top = cutout.getBoundingRectTop();
++            if (!top.isEmpty() && top.left <= 0) left = top.right;
++            if (!top.isEmpty() && top.right >= size.x) right = top.width();
++            if (DisplayCutout.jbrSimulated()) {
++                for (Rect r : cutout.getBoundingRects()) add(context, windows, path, r);
++            }
++        }
++        if (cutout != null || mPadded) {
++            bar.setPadding(left, 0, right, 0);
++            mPadded = cutout != null;
++        }
++    }
++
++    private void add(Context context, WindowManager windows, final Path path, final Rect bounds) {
++        final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
++        paint.setColor(Color.BLACK);
++        View shape = new View(context) {
++            @Override
++            protected void onDraw(Canvas canvas) {
++                canvas.translate(-bounds.left, -bounds.top);
++                canvas.drawPath(path, paint);
++            }
++        };
++        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(bounds.width(), bounds.height(),
++                WindowManager.LayoutParams.TYPE_SYSTEM_OVERLAY,
++                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
++                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
++                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
++                PixelFormat.TRANSLUCENT);
++        lp.gravity = Gravity.LEFT | Gravity.TOP;
++        lp.x = bounds.left;
++        lp.y = bounds.top;
++        lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
++        lp.setTitle("JbrCutout");
++        windows.addView(shape, lp);
++        mShapes.add(shape);
++    }
++}
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java
+index 2413cf2d..f7435ca0 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/PhoneStatusBar.java
+@@ -77,6 +77,7 @@ import android.widget.TextView;
+ import com.android.internal.statusbar.StatusBarIcon;
+ import com.android.internal.statusbar.StatusBarNotification;
+ import com.android.systemui.JbrHeadsUp;
++import com.android.systemui.JbrCutout;
+ import com.android.systemui.R;
+ import com.android.systemui.statusbar.BaseStatusBar;
+ import com.android.systemui.statusbar.CommandQueue;
+@@ -728,8 +729,7 @@ public class PhoneStatusBar extends BaseStatusBar {
+     public int getStatusBarHeight() {
+         if (mNaturalBarHeight < 0) {
+             final Resources res = mContext.getResources();
+-            mNaturalBarHeight =
+-                    res.getDimensionPixelSize(com.android.internal.R.dimen.status_bar_height);
++            mNaturalBarHeight = JbrCutout.barHeight(mContext);   // jbr [AC232]
+         }
+         return mNaturalBarHeight;
+     }
+@@ -2353,6 +2353,30 @@ public class PhoneStatusBar extends BaseStatusBar {
+ 
+         makeStatusBarView();
+         mWindowManager.addView(mStatusBarWindow, lp);
++        jbrApplyCutout();   // jbr [AC232]
++        mContext.registerReceiver(new BroadcastReceiver() {
++            public void onReceive(Context context, Intent intent) {
++                jbrApplyCutout();
++            }
++        }, new IntentFilter("jbr.intent.action.CUTOUT_CHANGED"));
++    }
++
++    private final JbrCutout mJbrCutout = new JbrCutout();
++
++    /** jbr [AC232]: the status bar covers a top cutout; nothing changes on a screen without one */
++    private void jbrApplyCutout() {
++        mNaturalBarHeight = JbrCutout.barHeight(mContext);
++        LayoutParams barParams = mStatusBarView.getLayoutParams();
++        if (barParams.height != mNaturalBarHeight) {
++            barParams.height = mNaturalBarHeight;
++            mStatusBarView.setLayoutParams(barParams);
++        }
++        WindowManager.LayoutParams lp = (WindowManager.LayoutParams) mStatusBarWindow.getLayoutParams();
++        if (lp.height != ViewGroup.LayoutParams.MATCH_PARENT && lp.height != mNaturalBarHeight) {
++            lp.height = mNaturalBarHeight;
++            mWindowManager.updateViewLayout(mStatusBarWindow, lp);
++        }
++        mJbrCutout.apply(mStatusBarView);
+     }
+ 
+     void setNotificationIconVisibility(boolean visible, int anim) {
+@@ -2548,6 +2572,7 @@ public class PhoneStatusBar extends BaseStatusBar {
+                 mDisplay.getSize(mCurrentDisplaySize);
+ 
+                 updateResources();
++                jbrApplyCutout();   // jbr [AC232]
+                 repositionNavigationBar();
+                 updateExpandedViewPos(EXPANDED_LEAVE_ALONE);
+                 updateShowSearchHoldoff();
+@@ -2622,8 +2647,7 @@ public class PhoneStatusBar extends BaseStatusBar {
+     protected void loadDimens() {
+         final Resources res = mContext.getResources();
+ 
+-        mNaturalBarHeight = res.getDimensionPixelSize(
+-                com.android.internal.R.dimen.status_bar_height);
++        mNaturalBarHeight = JbrCutout.barHeight(mContext);   // jbr [AC232]
+ 
+         int newIconSize = res.getDimensionPixelSize(
+             com.android.internal.R.dimen.status_bar_icon_size);
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/policy/BrightnessController.java b/packages/SystemUI/src/com/android/systemui/statusbar/policy/BrightnessController.java
+index 8be0054d..96192e60 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/policy/BrightnessController.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/policy/BrightnessController.java
+@@ -44,6 +44,8 @@ public class BrightnessController implements ToggleSlider.Listener {
+     private final ImageView mIcon;
+     private final ToggleSlider mControl;
+     private final boolean mAutomaticAvailable;
++    private final boolean mAdjusts;     // jbr [AC232]: in automatic mode the slider shifts the curve
++    private boolean mAutomatic;
+     private final IPowerManager mPower;
+     private final CurrentUserTracker mUserTracker;
+ 
+@@ -64,8 +66,8 @@ public class BrightnessController implements ToggleSlider.Listener {
+         mMinimumBacklight = pm.getMinimumScreenBrightnessSetting();
+         mMaximumBacklight = pm.getMaximumScreenBrightnessSetting();
+ 
+-        mAutomaticAvailable = context.getResources().getBoolean(
+-                com.android.internal.R.bool.config_automatic_brightness_available);
++        mAutomaticAvailable = PowerManager.jbrAutoBrightnessAvailable(context);   // jbr [AC232]
++        mAdjusts = mAutomaticAvailable && PowerManager.useScreenAutoBrightnessAdjustmentFeature();
+         mPower = IPowerManager.Stub.asInterface(ServiceManager.getService("power"));
+ 
+         control.setOnChangedListener(this);
+@@ -84,6 +86,9 @@ public class BrightnessController implements ToggleSlider.Listener {
+ 
+     @Override
+     public void onInit(ToggleSlider control) {
++        // jbr [AC232]: filling the slider must not write an adjustment back
++        if (mAdjusts) control.setOnChangedListener(null);
++        control.jbrSetKeepAutomatic(mAdjusts);
+         if (mAutomaticAvailable) {
+             int automatic;
+             try {
+@@ -93,6 +98,7 @@ public class BrightnessController implements ToggleSlider.Listener {
+             } catch (SettingNotFoundException snfe) {
+                 automatic = 0;
+             }
++            mAutomatic = automatic != 0;
+             control.setChecked(automatic != 0);
+             updateIcon(automatic != 0);
+         } else {
+@@ -111,14 +117,25 @@ public class BrightnessController implements ToggleSlider.Listener {
+         }
+ 
+         control.setMax(mMaximumBacklight - mMinimumBacklight);
+-        control.setValue(value - mMinimumBacklight);
++        if (mAdjusts && mAutomatic) {
++            float adjustment = Settings.System.getFloatForUser(mContext.getContentResolver(),
++                    Settings.System.SCREEN_AUTO_BRIGHTNESS_ADJ, 0, mUserTracker.getCurrentUserId());
++            control.setValue(Math.round((adjustment + 1) / 2 * (mMaximumBacklight - mMinimumBacklight)));
++        } else {
++            control.setValue(value - mMinimumBacklight);
++        }
++        if (mAdjusts) control.setOnChangedListener(this);
+     }
+ 
+     public void onChanged(ToggleSlider view, boolean tracking, boolean automatic, int value) {
+         setMode(automatic ? Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC
+                 : Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL);
+         updateIcon(automatic);
+-        if (!automatic) {
++        if (mAdjusts && automatic != mAutomatic) {
++            onInit(view);   // jbr [AC232]: the slider now stands for the other value
++        } else if (mAdjusts && automatic) {
++            setAdjustment(2f * value / (mMaximumBacklight - mMinimumBacklight) - 1, tracking);
++        } else if (!automatic) {
+             final int val = value + mMinimumBacklight;
+             setBrightness(val);
+             if (!tracking) {
+@@ -137,6 +154,22 @@ public class BrightnessController implements ToggleSlider.Listener {
+         }
+     }
+ 
++    private void setAdjustment(final float adjustment, boolean tracking) {
++        try {
++            mPower.setTemporaryScreenAutoBrightnessAdjustmentSettingOverride(adjustment);
++        } catch (RemoteException ex) {
++        }
++        if (!tracking) {
++            AsyncTask.execute(new Runnable() {
++                public void run() {
++                    Settings.System.putFloatForUser(mContext.getContentResolver(),
++                            Settings.System.SCREEN_AUTO_BRIGHTNESS_ADJ, adjustment,
++                            mUserTracker.getCurrentUserId());
++                }
++            });
++        }
++    }
++
+     private void setMode(int mode) {
+         Settings.System.putIntForUser(mContext.getContentResolver(),
+                 Settings.System.SCREEN_BRIGHTNESS_MODE, mode,
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/policy/ToggleSlider.java b/packages/SystemUI/src/com/android/systemui/statusbar/policy/ToggleSlider.java
+index 39f8fcca..416a1ca2 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/policy/ToggleSlider.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/policy/ToggleSlider.java
+@@ -42,6 +42,7 @@ public class ToggleSlider extends RelativeLayout
+ 
+     private Listener mListener;
+     private boolean mTracking;
++    private boolean mKeepAutomatic;     // jbr [AC232]: touching the slider leaves the toggle on
+ 
+     private CompoundButton mToggle;
+     private SeekBar mSlider;
+@@ -88,7 +89,7 @@ public class ToggleSlider extends RelativeLayout
+         Drawable thumb;
+         Drawable slider;
+         final Resources res = getContext().getResources();
+-        if (checked) {
++        if (checked && !mKeepAutomatic) {
+             thumb = res.getDrawable(
+                     com.android.internal.R.drawable.scrubber_control_disabled_holo);
+             slider = res.getDrawable(
+@@ -118,7 +119,7 @@ public class ToggleSlider extends RelativeLayout
+         if (mListener != null) {
+             mListener.onChanged(this, mTracking, mToggle.isChecked(), mSlider.getProgress());
+         }
+-        mToggle.setChecked(false);
++        if (!mKeepAutomatic) mToggle.setChecked(false);
+     }
+ 
+     public void onStopTrackingTouch(SeekBar seekBar) {
+@@ -128,6 +129,11 @@ public class ToggleSlider extends RelativeLayout
+         }
+     }
+ 
++    /** jbr [AC232] */
++    public void jbrSetKeepAutomatic(boolean keep) {
++        mKeepAutomatic = keep;
++    }
++
+     public void setOnChangedListener(Listener l) {
+         mListener = l;
+     }
+diff --git a/policy/src/com/android/internal/policy/impl/PhoneWindow.java b/policy/src/com/android/internal/policy/impl/PhoneWindow.java
+index 2c42366a..3dbde5e7 100644
+--- a/policy/src/com/android/internal/policy/impl/PhoneWindow.java
++++ b/policy/src/com/android/internal/policy/impl/PhoneWindow.java
+@@ -2715,6 +2715,11 @@ public class PhoneWindow extends Window implements MenuBuilder.Callback {
+         
+         WindowManager.LayoutParams params = getAttributes();
+ 
++        // jbr [AC232]: Android 9
++        params.layoutInDisplayCutoutMode = a.getInt(
++                com.android.internal.R.styleable.Window_windowLayoutInDisplayCutoutMode,
++                params.layoutInDisplayCutoutMode);
++
+         if (!hasSoftInputMode()) {
+             params.softInputMode = a.getInt(
+                     com.android.internal.R.styleable.Window_windowSoftInputMode,
+diff --git a/policy/src/com/android/internal/policy/impl/PhoneWindowManager.java b/policy/src/com/android/internal/policy/impl/PhoneWindowManager.java
+index 482d8a60..11c2fb08 100755
+--- a/policy/src/com/android/internal/policy/impl/PhoneWindowManager.java
++++ b/policy/src/com/android/internal/policy/impl/PhoneWindowManager.java
+@@ -76,6 +76,7 @@ import android.util.Log;
+ import android.util.Slog;
+ import android.util.SparseArray;
+ import android.view.Display;
++import android.view.DisplayCutout;
+ import android.view.Gravity;
+ import android.view.HapticFeedbackConstants;
+ import android.view.IApplicationToken;
+@@ -1162,8 +1163,11 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+             }
+         }
+ 
+-        mStatusBarHeight = mContext.getResources().getDimensionPixelSize(
++        mJbrBarHeight = mContext.getResources().getDimensionPixelSize(
+                 com.android.internal.R.dimen.status_bar_height);
++        mJbrNaturalWidth = width;
++        mJbrNaturalHeight = height;
++        mStatusBarHeight = jbrBarHeight(jbrCutout(width, height, Surface.ROTATION_0));
+ 
+         // Height of the navigation bar when presented horizontally at bottom
+         mNavigationBarHeightForRotation[mPortraitRotation] =
+@@ -1817,7 +1821,8 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+         // we do want to exclude it since applications can't generally use that part
+         // of the screen.
+         if (!mHasSystemNavBar) {
+-            return getNonDecorDisplayHeight(fullWidth, fullHeight, rotation) - mStatusBarHeight;
++            return getNonDecorDisplayHeight(fullWidth, fullHeight, rotation)
++                    - jbrBarHeight(jbrCutout(fullWidth, fullHeight, rotation));
+         }
+         return getNonDecorDisplayHeight(fullWidth, fullHeight, rotation);
+     }
+@@ -2840,9 +2845,75 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+     }
+ 
+     /** {@inheritDoc} */
++    // jbr [AC232]: the display cutout (DisplayCutout.jbrGet is null without one, and then nothing here changes)
++    private int mJbrBarHeight;
++    private int mJbrNaturalWidth, mJbrNaturalHeight;
++    private boolean mJbrHasCutout;
++    private final Rect mJbrCutoutSafe = new Rect();
++
++    /** width and height are those of the given rotation */
++    private DisplayCutout jbrCutout(int width, int height, int rotation) {
++        boolean turned = rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270;
++        return DisplayCutout.jbrGet(turned ? height : width, turned ? width : height, rotation,
++                mContext.getResources().getDisplayMetrics().density, null);
++    }
++
++    /** the status bar covers a cutout at the top */
++    private int jbrBarHeight(DisplayCutout cutout) {
++        return cutout == null ? mJbrBarHeight : Math.max(mJbrBarHeight, cutout.getSafeInsetTop());
++    }
++
++    /** Android 10's rules (PhoneWindowManager.layoutWindowLw): keep a window out of the cutout unless it asks to be there. */
++    private void jbrAvoidCutout(WindowState win, WindowManager.LayoutParams attrs, WindowState attached,
++            boolean hasNavBar, Rect pf, Rect df) {
++        final int fl = attrs.flags;
++        final int sysUiFl = win.getSystemUiVisibility();
++        final int mode = attrs.layoutInDisplayCutoutMode;
++        if (mode == WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
++                || attrs.type == TYPE_WALLPAPER || attrs.type == TYPE_UNIVERSE_BACKGROUND
++                || attrs.type == TYPE_BOOT_PROGRESS || attrs.type == TYPE_SECURE_SYSTEM_OVERLAY) {
++            return;
++        }
++        final boolean layoutInScreen = (fl & FLAG_LAYOUT_IN_SCREEN) != 0;
++        final boolean insetDecor = (fl & FLAG_LAYOUT_INSET_DECOR) != 0;
++        final boolean byDefault = mode == WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT;
++        final Rect safe = new Rect(mJbrCutoutSafe);
++        if (layoutInScreen && insetDecor && byDefault) {
++            // under a status or navigation bar the app already expects an inset
++            if ((fl & FLAG_FULLSCREEN) == 0 && (sysUiFl & View.SYSTEM_UI_FLAG_FULLSCREEN) == 0) safe.top = -10000;
++            if (hasNavBar && (sysUiFl & View.SYSTEM_UI_FLAG_HIDE_NAVIGATION) == 0) safe.bottom = 10000;
++        }
++        if (mode == WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES) {
++            if (mUnrestrictedScreenWidth < mUnrestrictedScreenHeight) {
++                safe.top = -10000;
++                safe.bottom = 10000;
++            } else {
++                safe.left = -10000;
++                safe.right = 10000;
++            }
++        }
++        final boolean attachedInParent = attached != null && !layoutInScreen;
++        final boolean fillsScreen = attrs.x == 0 && attrs.y == 0
++                && attrs.width == WindowManager.LayoutParams.MATCH_PARENT
++                && attrs.height == WindowManager.LayoutParams.MATCH_PARENT;
++        final boolean floating = !fillsScreen && layoutInScreen && attrs.type != WindowManager.LayoutParams.TYPE_BASE_APPLICATION;
++        if (!attachedInParent && !floating) pf.intersect(safe);
++        df.intersect(safe);
++    }
++
+     @Override
+     public void beginLayoutLw(boolean isDefaultDisplay, int displayWidth, int displayHeight,
+                               int displayRotation) {
++        if (isDefaultDisplay) {
++            DisplayCutout cutout = jbrCutout(displayWidth, displayHeight, displayRotation);
++            mStatusBarHeight = jbrBarHeight(cutout);
++            mJbrCutoutSafe.set(0, 0, displayWidth, displayHeight);
++            mJbrHasCutout = cutout != null;
++            if (mJbrHasCutout) {
++                mJbrCutoutSafe.set(cutout.getSafeInsetLeft(), cutout.getSafeInsetTop(),
++                        displayWidth - cutout.getSafeInsetRight(), displayHeight - cutout.getSafeInsetBottom());
++            }
++        }
+         mUnrestrictedScreenLeft = mUnrestrictedScreenTop = 0;
+         mUnrestrictedScreenWidth = displayWidth;
+         mUnrestrictedScreenHeight = displayHeight;
+@@ -2970,6 +3041,10 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+                 pf.right = df.right = mUnrestrictedScreenWidth - mUnrestrictedScreenLeft;
+                 pf.bottom = df.bottom = mUnrestrictedScreenHeight - mUnrestrictedScreenTop;
+                 if (mJbrGestureNav != null) pf.bottom = df.bottom = mDockBottom;   // jbr [AC212]: shade above the bar
++                if (mJbrHasCutout) {   // jbr [AC232]: a cutout at the side (landscape)
++                    pf.left = df.left = Math.max(pf.left, mJbrCutoutSafe.left);
++                    pf.right = df.right = Math.min(pf.right, mJbrCutoutSafe.right);
++                }
+                 vf.left = mStableLeft;
+                 vf.top = mStableTop;
+                 vf.right = mStableRight;
+@@ -3369,6 +3444,8 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+                 + " pf=" + pf.toShortString() + " df=" + df.toShortString()
+                 + " cf=" + cf.toShortString() + " vf=" + vf.toShortString());
+ 
++        if (isDefaultDisplay && mJbrHasCutout) jbrAvoidCutout(win, attrs, attached, hasNavBar, pf, df);   // jbr [AC232]
++
+         win.computeFrameLw(pf, df, cf, vf);
+ 
+         // Dock windows carve out the bottom of the screen, so normal windows
+diff --git a/services/java/com/android/server/ConsumerIrService.java b/services/java/com/android/server/ConsumerIrService.java
+new file mode 100644
+index 00000000..81eedb09
+--- /dev/null
++++ b/services/java/com/android/server/ConsumerIrService.java
+@@ -0,0 +1,72 @@
++/*
++ * Copyright (C) 2013 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.server;
++
++import android.content.Context;
++import android.hardware.IConsumerIrService;
++import android.util.Slog;
++
++/** jbr [AC232]: from Android 4.4; added by SystemServer only when halOpen() found a transmitter. */
++public class ConsumerIrService extends IConsumerIrService.Stub {
++    private static final String TAG = "ConsumerIrService";
++    private static final int MAX_XMIT_TIME = 2000000; /* in microseconds */
++
++    /** the opened device, or 0 without a consumerir HAL */
++    static native long halOpen();
++    private static native int halTransmit(long hal, int carrierFrequency, int[] pattern);
++    private static native int[] halGetCarrierFrequencies(long hal);
++
++    private final Context mContext;
++    private final long mHal;
++    private final Object mHalLock = new Object();
++
++    ConsumerIrService(Context context, long hal) {
++        mContext = context;
++        mHal = hal;
++    }
++
++    private void checkPermission() {
++        mContext.enforceCallingOrSelfPermission(android.Manifest.permission.TRANSMIT_IR, "Requires TRANSMIT_IR permission");
++    }
++
++    public void transmit(int carrierFrequency, int[] pattern) {
++        checkPermission();
++        long totalXmitTime = 0;
++        for (int slice : pattern) {
++            if (slice <= 0) {
++                throw new IllegalArgumentException("Non-positive IR slice");
++            }
++            totalXmitTime += slice;
++        }
++        if (totalXmitTime > MAX_XMIT_TIME) {
++            throw new IllegalArgumentException("IR pattern too long");
++        }
++        synchronized (mHalLock) {
++            int err = halTransmit(mHal, carrierFrequency, pattern);
++            if (err < 0) {
++                Slog.e(TAG, "Error transmitting: " + err);
++            }
++        }
++    }
++
++    public int[] getCarrierFrequencies() {
++        checkPermission();
++        synchronized (mHalLock) {
++            return halGetCarrierFrequencies(mHal);
++        }
++    }
++}
+diff --git a/services/java/com/android/server/SystemServer.java b/services/java/com/android/server/SystemServer.java
+index b45781b8..6a5f7f6b 100644
+--- a/services/java/com/android/server/SystemServer.java
++++ b/services/java/com/android/server/SystemServer.java
+@@ -699,6 +699,17 @@ class ServerThread extends Thread {
+                 Slog.e(TAG, "Failure starting SerialService", e);
+             }
+ 
++            try {
++                // jbr [AC232]: only with a transmitter
++                long irHal = ConsumerIrService.halOpen();
++                if (irHal != 0) {
++                    Slog.i(TAG, "Consumer IR Service");
++                    ServiceManager.addService("consumer_ir", new ConsumerIrService(context, irHal));
++                }
++            } catch (Throwable e) {
++                Slog.e(TAG, "Failure starting ConsumerIrService", e);
++            }
++
+             try {
+                 Slog.i(TAG, "Twilight Service");
+                 twilight = new TwilightService(context);
+diff --git a/services/java/com/android/server/power/DisplayPowerController.java b/services/java/com/android/server/power/DisplayPowerController.java
+index b5010f2a..999ab58f 100644
+--- a/services/java/com/android/server/power/DisplayPowerController.java
++++ b/services/java/com/android/server/power/DisplayPowerController.java
+@@ -368,8 +368,10 @@ final class DisplayPowerController {
+                 com.android.internal.R.integer.config_screenBrightnessSettingMinimum),
+                 mScreenBrightnessDimConfig);
+ 
++        // jbr [AC232]: the default configuration allows it; without a light sensor nothing is set up
+         mUseSoftwareAutoBrightnessConfig = resources.getBoolean(
+-                com.android.internal.R.bool.config_automatic_brightness_available);
++                com.android.internal.R.bool.config_automatic_brightness_available)
++                && mSensorManager.getDefaultSensor(Sensor.TYPE_LIGHT) != null;
+         if (mUseSoftwareAutoBrightnessConfig) {
+             int[] lux = resources.getIntArray(
+                     com.android.internal.R.array.config_autoBrightnessLevels);
+diff --git a/services/java/com/android/server/wm/WindowManagerService.java b/services/java/com/android/server/wm/WindowManagerService.java
+index 62c7c547..71de982e 100755
+--- a/services/java/com/android/server/wm/WindowManagerService.java
++++ b/services/java/com/android/server/wm/WindowManagerService.java
+@@ -843,6 +843,7 @@ public class WindowManagerService extends IWindowManager.Stub
+ 
+         // Add ourself to the Watchdog monitors.
+         Watchdog.getInstance().addMonitor(this);
++        jbrWatchCutout();   // jbr [AC232]
+ 
+         Surface.openTransaction();
+         try {
+@@ -8066,6 +8067,29 @@ public class WindowManagerService extends IWindowManager.Stub
+     }
+ 
+     // displayContent must not be null
++    // jbr [AC232]: the developer setting that simulates a display cutout applies without a restart
++    private String mJbrCutout = SystemProperties.get(android.view.DisplayCutout.JBR_PROPERTY);
++
++    private void jbrWatchCutout() {
++        SystemProperties.addChangeCallback(new Runnable() {
++            public void run() {
++                String now = SystemProperties.get(android.view.DisplayCutout.JBR_PROPERTY);
++                if (now.equals(mJbrCutout)) return;
++                mJbrCutout = now;
++                mH.post(new Runnable() {
++                    public void run() {
++                        synchronized (mWindowMap) {
++                            DisplayContent displayContent = getDefaultDisplayContentLocked();
++                            if (displayContent != null) reconfigureDisplayLocked(displayContent);
++                        }
++                        mContext.sendBroadcastAsUser(new Intent("jbr.intent.action.CUTOUT_CHANGED"),
++                                android.os.UserHandle.ALL);
++                    }
++                });
++            }
++        });
++    }
++
+     private void reconfigureDisplayLocked(DisplayContent displayContent) {
+         // TODO: Multidisplay: for now only use with default display.
+         mPolicy.setInitialDisplaySize(displayContent.getDisplay(),
+diff --git a/services/jni/Android.mk b/services/jni/Android.mk
+index 6eb326b0..8e6324e8 100644
+--- a/services/jni/Android.mk
++++ b/services/jni/Android.mk
+@@ -4,6 +4,7 @@ include $(CLEAR_VARS)
+ LOCAL_SRC_FILES:= \
+     com_android_server_AlarmManagerService.cpp \
+     com_android_server_BatteryService.cpp \
++    com_android_server_ConsumerIrService.cpp \
+     com_android_server_input_InputApplicationHandle.cpp \
+     com_android_server_input_InputManagerService.cpp \
+     com_android_server_input_InputWindowHandle.cpp \
+diff --git a/services/jni/com_android_server_ConsumerIrService.cpp b/services/jni/com_android_server_ConsumerIrService.cpp
+new file mode 100644
+index 00000000..a293036e
+--- /dev/null
++++ b/services/jni/com_android_server_ConsumerIrService.cpp
+@@ -0,0 +1,88 @@
++/*
++ * Copyright (C) 2013 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#define LOG_TAG "ConsumerIrService"
++
++#include "jni.h"
++#include "JNIHelp.h"
++
++#include <errno.h>
++#include <utils/Log.h>
++#include <hardware/hardware.h>
++#include <hardware/consumerir.h>
++#include <ScopedPrimitiveArray.h>
++
++namespace android {
++
++static const size_t MAX_RANGES = 64;
++
++static jlong halOpen(JNIEnv* env, jclass clazz) {
++    hw_module_t const* module;
++    hw_device_t* dev;
++    if (hw_get_module(CONSUMERIR_HARDWARE_MODULE_ID, &module) != 0) {
++        return 0;   // no transmitter
++    }
++    int err = module->methods->open(module, CONSUMERIR_TRANSMITTER, &dev);
++    if (err != 0) {
++        ALOGW("Can't open consumer IR transmitter: %d", err);
++        return 0;
++    }
++    return reinterpret_cast<uintptr_t>(dev);
++}
++
++static jint halTransmit(JNIEnv* env, jclass clazz, jlong hal, jint carrierFrequency, jintArray pattern) {
++    consumerir_device_t* dev = reinterpret_cast<consumerir_device_t*>(static_cast<uintptr_t>(hal));
++    ScopedIntArrayRO cPattern(env, pattern);
++    if (cPattern.get() == NULL) {
++        return -EINVAL;
++    }
++    return dev->transmit(dev, carrierFrequency, cPattern.get(), cPattern.size());
++}
++
++static jintArray halGetCarrierFrequencies(JNIEnv* env, jclass clazz, jlong hal) {
++    consumerir_device_t* dev = reinterpret_cast<consumerir_device_t*>(static_cast<uintptr_t>(hal));
++    consumerir_freq_range_t ranges[MAX_RANGES];
++    int len = dev->get_num_carrier_freqs(dev);
++    if (len <= 0) {
++        return NULL;
++    }
++    if (size_t(len) > MAX_RANGES) len = MAX_RANGES;
++    len = dev->get_carrier_freqs(dev, len, ranges);
++    if (len <= 0 || size_t(len) > MAX_RANGES) {
++        return NULL;
++    }
++    jintArray result = env->NewIntArray(len * 2);
++    if (result != NULL) {
++        for (int i = 0; i < len; i++) {
++            jint range[2] = { ranges[i].min, ranges[i].max };
++            env->SetIntArrayRegion(result, i * 2, 2, range);
++        }
++    }
++    return result;
++}
++
++static JNINativeMethod method_table[] = {
++    { "halOpen", "()J", (void*) halOpen },
++    { "halTransmit", "(JI[I)I", (void*) halTransmit },
++    { "halGetCarrierFrequencies", "(J)[I", (void*) halGetCarrierFrequencies },
++};
++
++int register_android_server_ConsumerIrService(JNIEnv* env) {
++    return jniRegisterNativeMethods(env, "com/android/server/ConsumerIrService",
++            method_table, NELEM(method_table));
++}
++
++};
+diff --git a/services/jni/onload.cpp b/services/jni/onload.cpp
+index 60ab20f8..83ab1a71 100644
+--- a/services/jni/onload.cpp
++++ b/services/jni/onload.cpp
+@@ -22,6 +22,7 @@
+ namespace android {
+ int register_android_server_AlarmManagerService(JNIEnv* env);
+ int register_android_server_BatteryService(JNIEnv* env);
++int register_android_server_ConsumerIrService(JNIEnv* env);
+ int register_android_server_InputApplicationHandle(JNIEnv* env);
+ int register_android_server_InputWindowHandle(JNIEnv* env);
+ int register_android_server_InputManager(JNIEnv* env);
+@@ -58,6 +59,7 @@ extern "C" jint JNI_OnLoad(JavaVM* vm, void* reserved)
+     register_android_server_LightsService(env);
+     register_android_server_AlarmManagerService(env);
+     register_android_server_BatteryService(env);
++    register_android_server_ConsumerIrService(env);
+     register_android_server_UsbDeviceManager(env);
+     register_android_server_UsbHostManager(env);
+     register_android_server_VibratorService(env);
+-- 
+2.56.1
+

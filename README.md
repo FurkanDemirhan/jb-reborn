@@ -13,7 +13,7 @@ JB-Reborn takes the opposite route to a "port": keep the **original, known-good 
 
 **Why it matters**
 * **Less e-waste, longer hardware life.** A usable second life for a device that would otherwise be thrown away; the same recipe applies to other old devices (the memory tuner, ART fixes and compat layer are device agnostic; only a small device tree is per-device).
-* **Modern open-source apps on old phones.** F-Droid-style apps, messengers, a browser and even large apps run (the corpus has 375 apps, ~318 launch cleanly in the emulator), instead of "this app requires Android 5.0".
+* **Modern open-source apps on old phones.** F-Droid-style apps, messengers, a browser and even large apps run (the corpus has 375 apps, 324 launch cleanly in the emulator), instead of "this app requires Android 5.0".
 * **Security basics for old devices.** Current CA roots, TLS 1.3, time-zone data, and kernel security fixes can be backported without waiting for a vendor that no longer exists.
 * **Access and affordability.** Cheap or hand-me-down hardware stays useful for students, schools and low-income users; no Google account or services are needed.
 * **Privacy and independence.** The whole system is open source and inspectable, with no vendor telemetry, and it does not depend on a company's support window.

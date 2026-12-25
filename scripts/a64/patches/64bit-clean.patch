@@ -1,0 +1,425 @@
+--- a/frameworks/base/cmds/servicemanager/binder.c
++++ b/frameworks/base/cmds/servicemanager/binder.c
+@@ -145,7 +145,7 @@
+     int res;
+     bwr.write_size = len;
+     bwr.write_consumed = 0;
+-    bwr.write_buffer = (unsigned) data;
++    bwr.write_buffer = (uintptr_t) data;
+     bwr.read_size = 0;
+     bwr.read_consumed = 0;
+     bwr.read_buffer = 0;
+@@ -334,13 +334,13 @@
+ 
+     bwr.write_size = sizeof(writebuf);
+     bwr.write_consumed = 0;
+-    bwr.write_buffer = (unsigned) &writebuf;
++    bwr.write_buffer = (uintptr_t) &writebuf;
+     
+     hexdump(msg->data0, msg->data - msg->data0);
+     for (;;) {
+         bwr.read_size = sizeof(readbuf);
+         bwr.read_consumed = 0;
+-        bwr.read_buffer = (unsigned) readbuf;
++        bwr.read_buffer = (uintptr_t) readbuf;
+ 
+         res = ioctl(bs->fd, BINDER_WRITE_READ, &bwr);
+ 
+@@ -376,7 +376,7 @@
+     for (;;) {
+         bwr.read_size = sizeof(readbuf);
+         bwr.read_consumed = 0;
+-        bwr.read_buffer = (unsigned) readbuf;
++        bwr.read_buffer = (uintptr_t) readbuf;
+ 
+         res = ioctl(bs->fd, BINDER_WRITE_READ, &bwr);
+ 
+--- a/frameworks/native/libs/binder/Binder.cpp
++++ b/frameworks/native/libs/binder/Binder.cpp
+@@ -142,8 +142,7 @@
+ 
+     if (!e) {
+         e = new Extras;
+-        if (android_atomic_cmpxchg(0, reinterpret_cast<int32_t>(e),
+-                reinterpret_cast<volatile int32_t*>(&mExtras)) != 0) {
++        if (!__sync_bool_compare_and_swap(&mExtras, static_cast<void*>(0), static_cast<void*>(e))) {
+             delete e;
+             e = mExtras;
+         }
+--- a/frameworks/native/libs/binder/MemoryDealer.cpp
++++ b/frameworks/native/libs/binder/MemoryDealer.cpp
+@@ -446,7 +446,7 @@
+         int pn = ((cur->prev) && cur->prev->next != cur) ? 2 : 0;
+ 
+         snprintf(buffer, SIZE, "  %3u: %08x | 0x%08X | 0x%08X | %s %s\n",
+-            i, int(cur), int(cur->start*kMemoryAlign),
++            i, (unsigned int)(uintptr_t)cur, int(cur->start*kMemoryAlign),
+             int(cur->size*kMemoryAlign),
+                     int(cur->free) ? "F" : "A",
+                     errs[np|pn]);
+--- a/frameworks/native/opengl/libagl/context.h
++++ b/frameworks/native/opengl/libagl/context.h
+@@ -147,7 +147,11 @@
+ 
+     vec4_t          color;
+     vec4_t          texture[GGL_TEXTURE_UNIT_COUNT];
++#ifdef __LP64__
++    uint32_t        reserved1[2];
++#else
+     uint32_t        reserved1[4];
++#endif
+ 
+     inline void clear() {
+         flags = index = locked = mru = 0;
+@@ -578,10 +582,10 @@
+ #ifdef HAVE_ANDROID_OS
+     // We have a dedicated TLS slot in bionic
+     inline void setGlThreadSpecific(ogles_context_t *value) {
+-        ((uint32_t *)__get_tls())[TLS_SLOT_OPENGL] = (uint32_t)value;
++        ((void **)__get_tls())[TLS_SLOT_OPENGL] = value;
+     }
+     inline ogles_context_t* getGlThreadSpecific() {
+-        return (ogles_context_t *)(((unsigned *)__get_tls())[TLS_SLOT_OPENGL]);
++        return (ogles_context_t *)(((void **)__get_tls())[TLS_SLOT_OPENGL]);
+     }
+ #else
+     extern pthread_key_t gGLKey;
+--- a/frameworks/native/opengl/libagl/egl.cpp
++++ b/frameworks/native/opengl/libagl/egl.cpp
+@@ -85,7 +85,7 @@
+ static GLint getError() {
+     if (ggl_unlikely(gEGLErrorKey == -1))
+         return EGL_SUCCESS;
+-    GLint error = (GLint)pthread_getspecific(gEGLErrorKey);
++    GLint error = (GLint)(intptr_t)pthread_getspecific(gEGLErrorKey);
+     if (error == 0) {
+         // The TLS key has been created by another thread, but the value for
+         // this thread has not been initialized.
+@@ -1201,8 +1201,8 @@
+         EGLint attribute, EGLint *value)
+ {
+     size_t numConfigs =  NELEM(gConfigs);
+-    int index = (int)config;
+-    if (uint32_t(index) >= numConfigs)
++    int index = (int)(intptr_t)config;
++    if (uintptr_t(config) >= numConfigs)
+         return setError(EGL_BAD_CONFIG, EGL_FALSE);
+ 
+     int attrIndex;
+--- a/frameworks/native/opengl/libs/EGL/egl.cpp
++++ b/frameworks/native/opengl/libs/EGL/egl.cpp
+@@ -231,11 +231,9 @@
+     initEglTraceLevel();
+     initEglDebugLevel();
+ #endif
+-    uint32_t addr = (uint32_t)((void*)gl_no_context);
+-    android_memset32(
+-            (uint32_t*)(void*)&gHooksNoContext, 
+-            addr, 
+-            sizeof(gHooksNoContext));
++    for (size_t i=0 ; i<sizeof(gHooksNoContext)/sizeof(void*) ; i++) {
++        reinterpret_cast<void**>(&gHooksNoContext)[i] = (void*)gl_no_context;
++    }
+ 
+     setGLHooksThreadSpecific(&gHooksNoContext);
+ }
+--- a/frameworks/native/opengl/libs/EGL/eglApi.cpp
++++ b/frameworks/native/opengl/libs/EGL/eglApi.cpp
+@@ -266,7 +266,7 @@
+ {
+     clearError();
+ 
+-    uint32_t index = uint32_t(display);
++    uintptr_t index = uintptr_t(display);
+     if (index >= NUM_DISPLAYS) {
+         return setError(EGL_BAD_PARAMETER, EGL_NO_DISPLAY);
+     }
+--- a/frameworks/native/opengl/libs/hooks.h
++++ b/frameworks/native/opengl/libs/hooks.h
+@@ -45,7 +45,7 @@
+ #define MAX_NUMBER_OF_GL_EXTENSIONS 256
+ 
+ 
+-#if defined(HAVE_ANDROID_OS) && !USE_SLOW_BINDING && __OPTIMIZE__
++#if defined(HAVE_ANDROID_OS) && !USE_SLOW_BINDING && __OPTIMIZE__ && !defined(__aarch64__)
+ #define USE_FAST_TLS_KEY            1
+ #else
+ #define USE_FAST_TLS_KEY            0
+--- a/hardware/libhardware/modules/gralloc/gr.h
++++ b/hardware/libhardware/modules/gralloc/gr.h
+@@ -18,7 +18,7 @@
+ #define GR_H_
+ 
+ #include <stdint.h>
+-#ifdef HAVE_ANDROID_OS      // just want PAGE_SIZE define
++#if defined(HAVE_ANDROID_OS) && !defined(__aarch64__)      // just want PAGE_SIZE define
+ # include <asm/page.h>
+ #else
+ # include <sys/user.h>
+--- a/hardware/libhardware/modules/gralloc/gralloc_priv.h
++++ b/hardware/libhardware/modules/gralloc/gralloc_priv.h
+@@ -75,11 +75,12 @@
+     int     offset;
+ 
+     // FIXME: the attributes below should be out-of-line
+-    int     base;
++    uintptr_t base;
+     int     pid;
+ 
+ #ifdef __cplusplus
+-    static const int sNumInts = 6;
++    // two more ints (address and tail padding) with 64-bit pointers
++    static const int sNumInts = sizeof(void*) == 8 ? 8 : 6;
+     static const int sNumFds = 1;
+     static const int sMagic = 0x3141592;
+ 
+--- a/system/core/fs_mgr/fs_mgr.c
++++ b/system/core/fs_mgr/fs_mgr.c
+@@ -173,7 +173,7 @@
+  * then return an empty buffer.  This effectively ignores lines that are too long.
+  * On EOF, return null.
+  */
+-static char *getline(char *buf, int size, FILE *file)
++static char *fs_getline(char *buf, int size, FILE *file)
+ {
+     int cnt = 0;
+     int eof = 0;
+@@ -247,7 +247,7 @@
+     }
+ 
+     entries = 0;
+-    while (getline(line, sizeof(line), fstab_file)) {
++    while (fs_getline(line, sizeof(line), fstab_file)) {
+         /* if the last character is a newline, shorten the string by 1 byte */
+         len = strlen(line);
+         if (line[len - 1] == '\n') {
+@@ -274,7 +274,7 @@
+     fseek(fstab_file, 0, SEEK_SET);
+ 
+     cnt = 0;
+-    while (getline(line, sizeof(line), fstab_file)) {
++    while (fs_getline(line, sizeof(line), fstab_file)) {
+         /* if the last character is a newline, shorten the string by 1 byte */
+         len = strlen(line);
+         if (line[len - 1] == '\n') {
+--- /dev/null
++++ b/system/core/include/cutils/atomic-arm64.h
+@@ -0,0 +1,156 @@
++/*
++ * Copyright (C) 2014 The Android Open Source Project
++ * All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ *  * Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ *  * Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in
++ *    the documentation and/or other materials provided with the
++ *    distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
++ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
++ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
++ * FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
++ * COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
++ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
++ * BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS
++ * OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED
++ * AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT
++ * OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++ * SUCH DAMAGE.
++ */
++
++#ifndef ANDROID_CUTILS_ATOMIC_AARCH64_H
++#define ANDROID_CUTILS_ATOMIC_AARCH64_H
++
++#include <stdint.h>
++
++#ifndef ANDROID_ATOMIC_INLINE
++#define ANDROID_ATOMIC_INLINE inline __attribute__((always_inline))
++#endif
++
++/*
++   TODOAArch64: Revisit the below functions and check for potential
++   optimizations using assembly code or otherwise.
++*/
++
++extern ANDROID_ATOMIC_INLINE
++void android_compiler_barrier(void)
++{
++    __asm__ __volatile__ ("" : : : "memory");
++}
++
++extern ANDROID_ATOMIC_INLINE
++void android_memory_barrier(void)
++{
++    __asm__ __volatile__ ("dmb ish" : : : "memory");
++}
++
++extern ANDROID_ATOMIC_INLINE
++int32_t android_atomic_acquire_load(volatile const int32_t *ptr)
++{
++    int32_t value = *ptr;
++    android_memory_barrier();
++    return value;
++}
++
++extern ANDROID_ATOMIC_INLINE
++int32_t android_atomic_release_load(volatile const int32_t *ptr)
++{
++    android_memory_barrier();
++    return *ptr;
++}
++
++extern ANDROID_ATOMIC_INLINE
++void android_atomic_acquire_store(int32_t value, volatile int32_t *ptr)
++{
++    *ptr = value;
++    android_memory_barrier();
++}
++
++extern ANDROID_ATOMIC_INLINE
++void android_atomic_release_store(int32_t value, volatile int32_t *ptr)
++{
++    android_memory_barrier();
++    *ptr = value;
++}
++
++extern ANDROID_ATOMIC_INLINE
++int android_atomic_cas(int32_t old_value, int32_t new_value,
++                       volatile int32_t *ptr)
++{
++    return __sync_val_compare_and_swap(ptr, old_value, new_value) != old_value;
++}
++
++extern ANDROID_ATOMIC_INLINE
++int android_atomic_acquire_cas(int32_t old_value, int32_t new_value,
++                               volatile int32_t *ptr)
++{
++    int status = android_atomic_cas(old_value, new_value, ptr);
++    android_memory_barrier();
++    return status;
++}
++
++extern ANDROID_ATOMIC_INLINE
++int android_atomic_release_cas(int32_t old_value, int32_t new_value,
++                               volatile int32_t *ptr)
++{
++    android_memory_barrier();
++    return android_atomic_cas(old_value, new_value, ptr);
++}
++
++extern ANDROID_ATOMIC_INLINE
++int32_t android_atomic_add(int32_t increment, volatile int32_t *ptr)
++{
++    int32_t prev, status;
++    android_memory_barrier();
++    do {
++        prev = *ptr;
++        status = android_atomic_cas(prev, prev + increment, ptr);
++    } while (__builtin_expect(status != 0, 0));
++    return prev;
++}
++
++extern ANDROID_ATOMIC_INLINE
++int32_t android_atomic_inc(volatile int32_t *addr)
++{
++    return android_atomic_add(1, addr);
++}
++
++extern ANDROID_ATOMIC_INLINE
++int32_t android_atomic_dec(volatile int32_t *addr)
++{
++    return android_atomic_add(-1, addr);
++}
++
++extern ANDROID_ATOMIC_INLINE
++int32_t android_atomic_and(int32_t value, volatile int32_t *ptr)
++{
++    int32_t prev, status;
++    android_memory_barrier();
++    do {
++        prev = *ptr;
++        status = android_atomic_cas(prev, prev & value, ptr);
++    } while (__builtin_expect(status != 0, 0));
++    return prev;
++}
++
++extern ANDROID_ATOMIC_INLINE
++int32_t android_atomic_or(int32_t value, volatile int32_t *ptr)
++{
++    int32_t prev, status;
++    android_memory_barrier();
++    do {
++        prev = *ptr;
++        status = android_atomic_cas(prev, prev | value, ptr);
++    } while (__builtin_expect(status != 0, 0));
++    return prev;
++}
++
++#endif /* ANDROID_CUTILS_ATOMIC_AARCH64_H */
+--- a/system/core/include/cutils/atomic-inline.h
++++ b/system/core/include/cutils/atomic-inline.h
+@@ -47,6 +47,8 @@
+ #include <cutils/atomic-arm.h>
+ #elif defined(__i386__) || defined(__x86_64__)
+ #include <cutils/atomic-x86.h>
++#elif defined(__aarch64__)
++#include <cutils/atomic-arm64.h>
+ #elif defined(__mips__)
+ #include <cutils/atomic-mips.h>
+ #else
+--- a/system/core/init/devices.c
++++ b/system/core/init/devices.c
+@@ -38,7 +38,11 @@
+ 
+ #include <private/android_filesystem_config.h>
+ #include <sys/time.h>
++#ifdef __LP64__
++#include <limits.h>
++#else
+ #include <asm/page.h>
++#endif
+ #include <sys/wait.h>
+ 
+ #include <cutils/list.h>
+--- a/system/core/libcutils/android_reboot.c
++++ b/system/core/libcutils/android_reboot.c
+@@ -15,6 +15,7 @@
+  */
+ 
+ #include <unistd.h>
++#include <sys/syscall.h>
+ #include <sys/reboot.h>
+ #include <sys/types.h>
+ #include <sys/stat.h>
+@@ -121,7 +122,7 @@
+             break;
+ 
+         case ANDROID_RB_RESTART2:
+-            ret = __reboot(LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
++            ret = syscall(__NR_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
+                            LINUX_REBOOT_CMD_RESTART2, arg);
+             break;
+ 
+--- a/system/core/libcutils/iosched_policy.c
++++ b/system/core/libcutils/iosched_policy.c
+@@ -27,8 +27,15 @@
+ 
+ #include <cutils/iosched_policy.h>
+ 
++#ifdef __LP64__
++#include <sys/syscall.h>
++#define ioprio_set(which, who, ioprio) syscall(__NR_ioprio_set, which, who, ioprio)
++#define ioprio_get(which, who) syscall(__NR_ioprio_get, which, who)
++#else
+ extern int ioprio_set(int which, int who, int ioprio);
+ 
++#endif
++
+ enum {
+     WHO_PROCESS = 1,
+     WHO_PGRP,

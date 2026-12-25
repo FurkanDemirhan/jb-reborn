@@ -8,8 +8,13 @@
 
 package android.hardware.fingerprint;
 
+import android.content.Context;
+import android.os.Binder;
 import android.os.CancellationSignal;
 import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.RemoteException;
 
 import java.security.Signature;
 
@@ -17,10 +22,9 @@ import javax.crypto.Cipher;
 import javax.crypto.Mac;
 
 /**
- * jbr [compat API 23], hand-written: no fingerprint hardware on this platform
- * (getSystemService returns null). The public API surface of Android 10 is provided so that
- * apps which reference FingerprintManager and its inner classes link and then fail
- * gracefully instead of dying with NoClassDefFoundError.
+ * jbr [compat API 23], hand-written. With a fingerprint HAL the calls go to the fingerprint service; without one
+ * (getSystemService returns null for targets 26+) the public API surface of Android 10 is still there, so that apps which
+ * reference it link and then fail gracefully.
  *
  * @deprecated See {@link android.hardware.biometrics.BiometricPrompt}.
  */
@@ -51,8 +55,17 @@ public class FingerprintManager {
     public static final int FINGERPRINT_ACQUIRED_VENDOR = 6;
     public static final int FINGERPRINT_ACQUIRED_VENDOR_BASE = 1000;
 
+    private final Context mContext;
+    private final IFingerprintService mService;   // null without a sensor
+
     /** @hide */
-    public FingerprintManager() { }
+    public FingerprintManager() { this(null, null); }
+
+    /** @hide */
+    public FingerprintManager(Context context, IFingerprintService service) {
+        mContext = context;
+        mService = service;
+    }
 
     /**
      * Wrapper for the crypto objects supported by FingerprintManager.
@@ -132,21 +145,35 @@ public class FingerprintManager {
 
     /**
      * Determine if there is at least one fingerprint enrolled.
-     * @return always false: this platform has no fingerprint hardware.
+     * @return false without a sensor or without an enrolled finger.
      */
-    public boolean hasEnrolledFingerprints() { return false; }
+    public boolean hasEnrolledFingerprints() {
+        if (mService == null) return false;
+        try {
+            return mService.hasEnrolledFingerprints(mContext.getPackageName());
+        } catch (RemoteException e) {
+            return false;
+        }
+    }
 
     /**
      * Determine if fingerprint hardware is present and functional.
-     * @return always false: this platform has no fingerprint hardware.
+     * @return false without a sensor.
      */
-    public boolean isHardwareDetected() { return false; }
+    public boolean isHardwareDetected() {
+        if (mService == null) return false;
+        try {
+            return mService.isHardwareDetected(mContext.getPackageName());
+        } catch (RemoteException e) {
+            return false;
+        }
+    }
 
     /**
-     * Request authentication of a crypto object. There is no fingerprint hardware on this
-     * platform, so the callback is always notified with
+     * Request authentication of a crypto object. Without a sensor the callback is notified with
      * {@link #FINGERPRINT_ERROR_HW_UNAVAILABLE} (or {@link #FINGERPRINT_ERROR_CANCELED} if the
      * cancellation signal was already canceled). Never throws for the missing hardware.
+     * The crypto object comes back as it went in: no key of this platform is bound to a finger.
      *
      * @param crypto object associated with the call, or null
      * @param cancel an object that can be used to cancel authentication, or null
@@ -158,6 +185,11 @@ public class FingerprintManager {
     public void authenticate(CryptoObject crypto, CancellationSignal cancel, int flags,
             AuthenticationCallback callback, Handler handler) {
         if (callback == null) {
+            return;
+        }
+        if (mService != null && (cancel == null || !cancel.isCanceled())) {
+            authenticateWithSensor(crypto, cancel, callback,
+                    handler != null ? handler : new Handler(Looper.getMainLooper()));
             return;
         }
         final int error;
@@ -181,6 +213,96 @@ public class FingerprintManager {
             handler.post(deliver);
         } else {
             deliver.run();
+        }
+    }
+
+    private void authenticateWithSensor(final CryptoObject crypto, CancellationSignal cancel,
+            final AuthenticationCallback callback, final Handler handler) {
+        final IBinder token = new Binder();
+        IFingerprintServiceReceiver receiver = new IFingerprintServiceReceiver.Stub() {
+            public void onEnrollResult(int remaining) { }
+
+            public void onAcquired(final int acquired) {
+                handler.post(new Runnable() {
+                    public void run() {
+                        callback.onAuthenticationAcquired(acquired);
+                        String help = jbrHelpText(acquired);
+                        if (help != null) callback.onAuthenticationHelp(acquired, help);
+                    }
+                });
+            }
+
+            public void onAuthenticationSucceeded(int userId) {
+                handler.post(new Runnable() {
+                    public void run() {
+                        callback.onAuthenticationSucceeded(new AuthenticationResult(crypto));
+                    }
+                });
+            }
+
+            public void onAuthenticationFailed() {
+                handler.post(new Runnable() {
+                    public void run() {
+                        callback.onAuthenticationFailed();
+                    }
+                });
+            }
+
+            public void onError(final int error) {
+                handler.post(new Runnable() {
+                    public void run() {
+                        callback.onAuthenticationError(error, jbrErrorText(error));
+                    }
+                });
+            }
+        };
+        try {
+            mService.authenticate(token, receiver, mContext.getPackageName());
+        } catch (RemoteException e) {
+            try {
+                receiver.onError(FINGERPRINT_ERROR_HW_UNAVAILABLE);
+            } catch (RemoteException ignored) {
+                // a local call
+            }
+            return;
+        }
+        if (cancel != null) {
+            cancel.setOnCancelListener(new CancellationSignal.OnCancelListener() {
+                public void onCancel() {
+                    try {
+                        mService.cancel(token);
+                    } catch (RemoteException ignored) {
+                        // the service is gone, and with it the operation
+                    }
+                }
+            });
+        }
+    }
+
+    // shortcut: English only, like the rest of this file; move to framework resources before a real sensor ships.
+
+    /** @hide the text of an acquisition code, or null if the user has nothing to do */
+    public static String jbrHelpText(int acquired) {
+        switch (acquired) {
+            case FINGERPRINT_ACQUIRED_PARTIAL: return "Press the sensor again";
+            case FINGERPRINT_ACQUIRED_INSUFFICIENT: return "Could not read the fingerprint. Try again";
+            case FINGERPRINT_ACQUIRED_IMAGER_DIRTY: return "Clean the sensor and try again";
+            case FINGERPRINT_ACQUIRED_TOO_SLOW: return "Move your finger faster";
+            case FINGERPRINT_ACQUIRED_TOO_FAST: return "Move your finger slower";
+            default: return null;
+        }
+    }
+
+    /** @hide */
+    public static String jbrErrorText(int error) {
+        switch (error) {
+            case FINGERPRINT_ERROR_TIMEOUT: return "Fingerprint timed out";
+            case FINGERPRINT_ERROR_NO_SPACE: return "No more fingerprints can be added";
+            case FINGERPRINT_ERROR_CANCELED: return "Fingerprint operation canceled";
+            case FINGERPRINT_ERROR_LOCKOUT: return "Too many attempts. Try again later";
+            case FINGERPRINT_ERROR_NO_FINGERPRINTS: return "No fingerprints enrolled";
+            case FINGERPRINT_ERROR_UNABLE_TO_PROCESS: return "Fingerprint could not be processed";
+            default: return "Fingerprint hardware not available";
         }
     }
 }

@@ -1,0 +1,289 @@
+From 41a93e20f429718ea0a411297dc7d0f1c4777ba3 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 22:30:38 +0300
+Subject: [PATCH] jbr: fingerprint service, BiometricPrompt and lock screen,
+ asleep without a sensor (AC233)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ia9be61af040872ff7dbd454119d5e688bb73d2e6
+---
+ AndroidManifest.xml                           |   1 +
+ .../settings/JbrFingerprintSettings.java      | 232 ++++++++++++++++++
+ .../android/settings/SecuritySettings.java    |  10 +
+ 3 files changed, 243 insertions(+)
+ create mode 100644 src/com/android/settings/JbrFingerprintSettings.java
+
+diff --git a/AndroidManifest.xml b/AndroidManifest.xml
+index 5007a06..8153c70 100644
+--- a/AndroidManifest.xml
++++ b/AndroidManifest.xml
+@@ -63,6 +63,7 @@
+     <uses-permission android:name="android.permission.READ_PROFILE" />
+     <uses-permission android:name="android.permission.CONFIGURE_WIFI_DISPLAY" />
+     <uses-permission android:name="android.permission.SET_TIME" />
++    <uses-permission android:name="android.permission.MANAGE_FINGERPRINT" />
+ 
+     <application android:name="JbrTenUi$App"
+             android:label="@string/settings_label"
+diff --git a/src/com/android/settings/JbrFingerprintSettings.java b/src/com/android/settings/JbrFingerprintSettings.java
+new file mode 100644
+index 0000000..964cc72
+--- /dev/null
++++ b/src/com/android/settings/JbrFingerprintSettings.java
+@@ -0,0 +1,232 @@
++package com.android.settings;
++
++import android.app.Activity;
++import android.app.AlertDialog;
++import android.app.ProgressDialog;
++import android.app.admin.DevicePolicyManager;
++import android.content.DialogInterface;
++import android.content.Intent;
++import android.hardware.fingerprint.FingerprintManager;
++import android.hardware.fingerprint.IFingerprintService;
++import android.hardware.fingerprint.IFingerprintServiceReceiver;
++import android.os.Binder;
++import android.os.Bundle;
++import android.os.Handler;
++import android.os.IBinder;
++import android.os.RemoteException;
++import android.os.ServiceManager;
++import android.os.UserHandle;
++import android.preference.Preference;
++import android.preference.PreferenceScreen;
++import android.util.Log;
++import android.widget.EditText;
++import android.widget.Toast;
++
++import com.android.internal.widget.JbrFingerprintRules;
++import com.android.internal.widget.LockPatternUtils;
++
++/**
++ * jbr [AC233]: Settings > Security > Fingerprint, only with a sensor. The PIN, pattern or password is asked every time the
++ * page is opened, so that a phone left unlocked does not take a stranger's finger.
++ */
++public class JbrFingerprintSettings extends SettingsPreferenceFragment {
++    private static final String TAG = "JbrFingerprint";
++    private static final int CONFIRM_REQUEST = 1;
++
++    private final Handler mHandler = new Handler();
++    private IFingerprintService mService;
++    private boolean mConfirmed;
++    private boolean mConfirming;
++    private IBinder mEnrolling;
++    private AlertDialog mDialog;
++
++    @Override
++    public void onCreate(Bundle savedInstanceState) {
++        super.onCreate(savedInstanceState);
++        mService = IFingerprintService.Stub.asInterface(ServiceManager.getService("fingerprint"));
++        setPreferenceScreen(getPreferenceManager().createPreferenceScreen(getActivity()));
++    }
++
++    @Override
++    public void onResume() {
++        super.onResume();
++        if (mService == null) {
++            finish();
++            return;
++        }
++        LockPatternUtils lock = new LockPatternUtils(getActivity());
++        if (lock.isSecure() && !mConfirmed && !mConfirming) {
++            mConfirming = new ChooseLockSettingsHelper(getActivity(), this)
++                    .launchConfirmationActivity(CONFIRM_REQUEST, null, null);
++            if (!mConfirming) finish();
++        }
++        refresh();
++    }
++
++    @Override
++    public void onActivityResult(int requestCode, int resultCode, Intent data) {
++        super.onActivityResult(requestCode, resultCode, data);
++        if (requestCode != CONFIRM_REQUEST) return;
++        mConfirming = false;
++        mConfirmed = resultCode == Activity.RESULT_OK;
++        if (!mConfirmed) finish();
++    }
++
++    @Override
++    public void onStop() {
++        super.onStop();
++        if (mDialog != null) mDialog.dismiss();   // cancels an enrolment
++        mConfirmed = false;
++    }
++
++    private void refresh() {
++        PreferenceScreen screen = getPreferenceScreen();
++        screen.removeAll();
++        if (!new LockPatternUtils(getActivity()).isSecure()) {
++            add("Set a screen lock first", "A fingerprint needs a PIN, pattern or password as a backup",
++                    new Runnable() {
++                        public void run() {
++                            startActivity(new Intent(DevicePolicyManager.ACTION_SET_NEW_PASSWORD));
++                        }
++                    });
++            return;
++        }
++        if (!mConfirmed) return;
++        try {
++            final int user = UserHandle.myUserId();
++            int[] ids = mService.getFingerIds(user);
++            for (final int id : ids) {
++                final String name = mService.getFingerName(user, id);
++                add(name, null, new Runnable() {
++                    public void run() {
++                        edit(id, name);
++                    }
++                });
++            }
++            Preference more = add("Add fingerprint", ids.length >= JbrFingerprintRules.MAX_FINGERS
++                    ? "You can add up to " + JbrFingerprintRules.MAX_FINGERS : null, new Runnable() {
++                        public void run() {
++                            enroll();
++                        }
++                    });
++            more.setEnabled(ids.length < JbrFingerprintRules.MAX_FINGERS);
++        } catch (RemoteException e) {
++            Log.w(TAG, "fingerprint service", e);
++        }
++    }
++
++    private Preference add(CharSequence title, CharSequence summary, final Runnable click) {
++        Preference preference = new Preference(getActivity());
++        preference.setTitle(title);
++        preference.setSummary(summary);
++        preference.setOnPreferenceClickListener(new Preference.OnPreferenceClickListener() {
++            public boolean onPreferenceClick(Preference p) {
++                click.run();
++                return true;
++            }
++        });
++        getPreferenceScreen().addPreference(preference);
++        return preference;
++    }
++
++    private void edit(final int id, String name) {
++        final EditText text = new EditText(getActivity());
++        text.setSingleLine();
++        text.setText(name);
++        DialogInterface.OnClickListener click = new DialogInterface.OnClickListener() {
++            public void onClick(DialogInterface dialog, int which) {
++                try {
++                    if (which == DialogInterface.BUTTON_POSITIVE) {
++                        mService.rename(UserHandle.myUserId(), id, text.getText().toString());
++                    } else {
++                        mService.remove(UserHandle.myUserId(), id);
++                    }
++                } catch (RemoteException e) {
++                    Log.w(TAG, "fingerprint service", e);
++                }
++                refresh();
++            }
++        };
++        mDialog = new AlertDialog.Builder(getActivity()).setTitle("Fingerprint").setView(text)
++                .setPositiveButton("Rename", click).setNeutralButton("Delete", click)
++                .setNegativeButton(android.R.string.cancel, null).show();
++    }
++
++    private void enroll() {
++        final IBinder token = new Binder();
++        final ProgressDialog dialog = new ProgressDialog(getActivity());
++        dialog.setTitle("Add fingerprint");
++        dialog.setMessage("Touch the sensor, lift your finger and repeat");
++        dialog.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
++        dialog.setProgressNumberFormat(null);
++        dialog.setCanceledOnTouchOutside(false);
++        dialog.setButton(DialogInterface.BUTTON_NEGATIVE, getString(android.R.string.cancel),
++                (DialogInterface.OnClickListener) null);
++        dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
++            public void onDismiss(DialogInterface d) {
++                if (mEnrolling != token) return;
++                mEnrolling = null;
++                try {
++                    mService.cancel(token);
++                } catch (RemoteException e) {
++                    Log.w(TAG, "fingerprint service", e);
++                }
++            }
++        });
++        IFingerprintServiceReceiver receiver = new IFingerprintServiceReceiver.Stub() {
++            private int mSteps;
++
++            public void onEnrollResult(final int remaining) {
++                mHandler.post(new Runnable() {
++                    public void run() {
++                        if (mEnrolling != token) return;
++                        if (mSteps == 0) {
++                            mSteps = remaining + 1;
++                            dialog.setMax(mSteps);
++                        }
++                        dialog.setProgress(mSteps - remaining);
++                        if (remaining == 0) {
++                            mEnrolling = null;
++                            dialog.dismiss();
++                            refresh();
++                        }
++                    }
++                });
++            }
++
++            public void onAcquired(final int acquired) {
++                final String help = FingerprintManager.jbrHelpText(acquired);
++                mHandler.post(new Runnable() {
++                    public void run() {
++                        if (mEnrolling == token && help != null) dialog.setMessage(help);
++                    }
++                });
++            }
++
++            public void onError(final int error) {
++                mHandler.post(new Runnable() {
++                    public void run() {
++                        if (mEnrolling != token) return;
++                        mEnrolling = null;
++                        dialog.dismiss();
++                        Toast.makeText(dialog.getContext(), FingerprintManager.jbrErrorText(error),
++                                Toast.LENGTH_LONG).show();
++                    }
++                });
++            }
++
++            public void onAuthenticationSucceeded(int userId) { }
++
++            public void onAuthenticationFailed() { }
++        };
++        mDialog = dialog;
++        mEnrolling = token;
++        dialog.show();
++        try {
++            mService.enroll(token, receiver, UserHandle.myUserId());
++        } catch (RemoteException e) {
++            Log.w(TAG, "fingerprint service", e);
++            dialog.dismiss();
++        }
++    }
++}
+diff --git a/src/com/android/settings/SecuritySettings.java b/src/com/android/settings/SecuritySettings.java
+index 450044d..2065ef1 100644
+--- a/src/com/android/settings/SecuritySettings.java
++++ b/src/com/android/settings/SecuritySettings.java
+@@ -190,6 +190,16 @@ public class SecuritySettings extends SettingsPreferenceFragment
+             (category != null ? category : root).addPreference(smartLock);
+         }
+ 
++        // jbr [AC233]: only with a sensor (the feature exists only when the service found a HAL)
++        if (getPackageManager().hasSystemFeature("android.hardware.fingerprint")) {
++            Preference fingerprint = new Preference(getActivity());
++            fingerprint.setTitle("Fingerprint");
++            fingerprint.setSummary("Unlock with a finger instead of the PIN, pattern or password");
++            fingerprint.setFragment(JbrFingerprintSettings.class.getName());
++            PreferenceGroup category = (PreferenceGroup) root.findPreference("security_category");
++            (category != null ? category : root).addPreference(fingerprint);
++        }
++
+         // lock after preference
+         mLockAfter = (ListPreference) root.findPreference(KEY_LOCK_AFTER_TIMEOUT);
+         if (mLockAfter != null) {
+-- 
+2.56.1
+

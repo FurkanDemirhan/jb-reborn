@@ -40,8 +40,25 @@ PRODUCT_COPY_FILES += \
 PRODUCT_PACKAGES += libbt-vendor JbrBleTest
 endif
 
+# jbr [AC233]: a fake fingerprint sensor steered by "setprop debug.jbr.fp" (simulator only; off by default, so corpus
+# images stay as they are). Never add it to a phone.
+ifeq ($(JBR_QEMU_FP),true)
+PRODUCT_PACKAGES += fingerprint.jbrqemu
+endif
+
+# jbr [AC232]: fake sensor hub and infrared transmitter, silent unless persist.jbr.fakehal=1
+PRODUCT_PACKAGES += sensors.jbrqemu consumerir.jbrqemu
+
 # jbr [GVM]: optional host GPU rendering for the harness (off unless androidboot.jbr_gl=host)
 PRODUCT_COPY_FILES += \
     device/jbr/qemu_arm/init.jbrgl.host.rc:root/init.jbrgl.host.rc \
     device/jbr/qemu_arm/egl.cfg.host:root/egl.cfg.host
 PRODUCT_PACKAGES += libEGL_emulation libGLESv1_CM_emulation libGLESv2_emulation gralloc.hostgl
+
+# jbr [AC234]: a fake NFC chip inside the NFC app (NfcJbrFake, no native code) and a small card/reader test app
+# (simulator only; off by default, so corpus images stay as they are). The empty nfc_nci file only says "the chip
+# is there" to system_server. Never add it to a phone.
+ifeq ($(JBR_QEMU_NFC),true)
+PRODUCT_PACKAGES += NfcJbrFake JbrNfcTest
+PRODUCT_COPY_FILES += device/jbr/qemu_arm/nfc/nfc_nci.jbrqemu:system/lib/hw/nfc_nci.jbrqemu.so
+endif

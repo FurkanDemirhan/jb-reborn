@@ -1,0 +1,578 @@
+From a43f9beeccdf57dcfb52621986fd511e623ec850 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Fri, 25 Dec 2026 22:34:33 +0300
+Subject: [PATCH] jbr: display cutout, sensor batching, infrared, light sensor
+ brightness, asleep without hardware (AC232)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I1c16b95b929e9cf9d1c733af06790d0e69f9ae8c
+---
+ include/gui/BitTube.h                    |   2 +
+ include/gui/ISensorEventConnection.h     |   3 +
+ include/gui/Sensor.h                     |   5 ++
+ include/gui/SensorEventQueue.h           |   3 +
+ libs/gui/BitTube.cpp                     |   5 ++
+ libs/gui/ISensorEventConnection.cpp      |  36 +++++++-
+ libs/gui/Sensor.cpp                      |  21 ++++-
+ libs/gui/SensorEventQueue.cpp            |   8 ++
+ services/sensorservice/SensorDevice.cpp  |  50 +++++++++++-
+ services/sensorservice/SensorDevice.h    |  11 +++
+ services/sensorservice/SensorService.cpp | 100 ++++++++++++++++++++++-
+ services/sensorservice/SensorService.h   |   8 ++
+ 12 files changed, 243 insertions(+), 9 deletions(-)
+
+diff --git a/include/gui/BitTube.h b/include/gui/BitTube.h
+index 3022d05..cf822fa 100644
+--- a/include/gui/BitTube.h
++++ b/include/gui/BitTube.h
+@@ -43,6 +43,8 @@ public:
+     ssize_t read(void* vaddr, size_t size);
+ 
+     status_t writeToParcel(Parcel* reply) const;
++    // jbr [AC232]: room for a batch of events, on the sending side
++    void setSendBufferSize(int bytes);
+ 
+     template <typename T>
+     static ssize_t sendObjects(const sp<BitTube>& tube,
+diff --git a/include/gui/ISensorEventConnection.h b/include/gui/ISensorEventConnection.h
+index 749065e..e773650 100644
+--- a/include/gui/ISensorEventConnection.h
++++ b/include/gui/ISensorEventConnection.h
+@@ -38,6 +38,9 @@ public:
+     virtual sp<BitTube> getSensorChannel() const = 0;
+     virtual status_t enableDisable(int handle, bool enabled) = 0;
+     virtual status_t setEventRate(int handle, nsecs_t ns) = 0;
++    // jbr [AC232]: batching. Both fail when the HAL cannot do it
++    virtual status_t setMaxLatency(int handle, nsecs_t ns) = 0;
++    virtual status_t flush(int handle) = 0;
+ };
+ 
+ // ----------------------------------------------------------------------------
+diff --git a/include/gui/Sensor.h b/include/gui/Sensor.h
+index 2af2307..aba1680 100644
+--- a/include/gui/Sensor.h
++++ b/include/gui/Sensor.h
+@@ -67,6 +67,9 @@ public:
+     int32_t getMinDelay() const;
+     nsecs_t getMinDelayNs() const;
+     int32_t getVersion() const;
++    // jbr [AC232]: batching FIFO sizes, 0 without a FIFO
++    int32_t getFifoReservedEventCount() const;
++    int32_t getFifoMaxEventCount() const;
+ 
+     // LightFlattenable protocol
+     inline bool isFixedSize() const { return false; }
+@@ -85,6 +88,8 @@ private:
+     float   mPower;
+     int32_t mMinDelay;
+     int32_t mVersion;
++    int32_t mFifoReserved;      // jbr [AC232]: at the end, so the old offsets stay
++    int32_t mFifoMax;
+ };
+ 
+ // ----------------------------------------------------------------------------
+diff --git a/include/gui/SensorEventQueue.h b/include/gui/SensorEventQueue.h
+index 759b5cb..8f1297d 100644
+--- a/include/gui/SensorEventQueue.h
++++ b/include/gui/SensorEventQueue.h
+@@ -70,6 +70,9 @@ public:
+     // these are here only to support SensorManager.java
+     status_t enableSensor(int32_t handle, int32_t us) const;
+     status_t disableSensor(int32_t handle) const;
++    // jbr [AC232]
++    status_t setMaxLatency(int32_t handle, int64_t us) const;
++    status_t flush(int32_t handle) const;
+ 
+ private:
+     sp<Looper> getLooper() const;
+diff --git a/libs/gui/BitTube.cpp b/libs/gui/BitTube.cpp
+index cf44bb9..6456fd2 100644
+--- a/libs/gui/BitTube.cpp
++++ b/libs/gui/BitTube.cpp
+@@ -80,6 +80,11 @@ BitTube::~BitTube()
+         close(mReceiveFd);
+ }
+ 
++void BitTube::setSendBufferSize(int bytes)
++{
++    setsockopt(mSendFd, SOL_SOCKET, SO_SNDBUF, &bytes, sizeof(bytes));
++}
++
+ status_t BitTube::initCheck() const
+ {
+     if (mReceiveFd < 0) {
+diff --git a/libs/gui/ISensorEventConnection.cpp b/libs/gui/ISensorEventConnection.cpp
+index 0e51e8e..6b28de7 100644
+--- a/libs/gui/ISensorEventConnection.cpp
++++ b/libs/gui/ISensorEventConnection.cpp
+@@ -33,7 +33,9 @@ namespace android {
+ enum {
+     GET_SENSOR_CHANNEL = IBinder::FIRST_CALL_TRANSACTION,
+     ENABLE_DISABLE,
+-    SET_EVENT_RATE
++    SET_EVENT_RATE,
++    SET_MAX_LATENCY,
++    FLUSH
+ };
+ 
+ class BpSensorEventConnection : public BpInterface<ISensorEventConnection>
+@@ -71,6 +73,25 @@ public:
+         remote()->transact(SET_EVENT_RATE, data, &reply);
+         return reply.readInt32();
+     }
++
++    virtual status_t setMaxLatency(int handle, nsecs_t ns)
++    {
++        Parcel data, reply;
++        data.writeInterfaceToken(ISensorEventConnection::getInterfaceDescriptor());
++        data.writeInt32(handle);
++        data.writeInt64(ns);
++        remote()->transact(SET_MAX_LATENCY, data, &reply);
++        return reply.readInt32();
++    }
++
++    virtual status_t flush(int handle)
++    {
++        Parcel data, reply;
++        data.writeInterfaceToken(ISensorEventConnection::getInterfaceDescriptor());
++        data.writeInt32(handle);
++        remote()->transact(FLUSH, data, &reply);
++        return reply.readInt32();
++    }
+ };
+ 
+ IMPLEMENT_META_INTERFACE(SensorEventConnection, "android.gui.SensorEventConnection");
+@@ -103,6 +124,19 @@ status_t BnSensorEventConnection::onTransact(
+             reply->writeInt32(result);
+             return NO_ERROR;
+         } break;
++        case SET_MAX_LATENCY: {
++            CHECK_INTERFACE(ISensorEventConnection, data, reply);
++            int handle = data.readInt32();
++            nsecs_t ns = data.readInt64();
++            reply->writeInt32(setMaxLatency(handle, ns));
++            return NO_ERROR;
++        } break;
++        case FLUSH: {
++            CHECK_INTERFACE(ISensorEventConnection, data, reply);
++            int handle = data.readInt32();
++            reply->writeInt32(flush(handle));
++            return NO_ERROR;
++        } break;
+     }
+     return BBinder::onTransact(code, data, reply, flags);
+ }
+diff --git a/libs/gui/Sensor.cpp b/libs/gui/Sensor.cpp
+index c52a88f..e8690fe 100644
+--- a/libs/gui/Sensor.cpp
++++ b/libs/gui/Sensor.cpp
+@@ -32,7 +32,8 @@ namespace android {
+ Sensor::Sensor()
+     : mHandle(0), mType(0),
+       mMinValue(0), mMaxValue(0), mResolution(0),
+-      mPower(0), mMinDelay(0)
++      mPower(0), mMinDelay(0),
++      mFifoReserved(0), mFifoMax(0)
+ {
+ }
+ 
+@@ -48,6 +49,10 @@ Sensor::Sensor(struct sensor_t const* hwSensor)
+     mResolution = hwSensor->resolution;
+     mPower = hwSensor->power;
+     mMinDelay = hwSensor->minDelay;
++    int32_t fifo[2];    // Android 4.4's fifoReservedEventCount and fifoMaxEventCount (hardware/sensors.h)
++    memcpy(fifo, hwSensor->reserved, sizeof(fifo));
++    mFifoReserved = fifo[0];
++    mFifoMax = fifo[1];
+ }
+ 
+ Sensor::~Sensor()
+@@ -98,13 +103,21 @@ int32_t Sensor::getVersion() const {
+     return mVersion;
+ }
+ 
++int32_t Sensor::getFifoReservedEventCount() const {
++    return mFifoReserved;
++}
++
++int32_t Sensor::getFifoMaxEventCount() const {
++    return mFifoMax;
++}
++
+ size_t Sensor::getSize() const
+ {
+     return  sizeof(int32_t) + ((mName.length() + 3) & ~3) +
+             sizeof(int32_t) + ((mVendor.length() + 3) & ~3) +
+             sizeof(int32_t) * 3 +
+             sizeof(float) * 4 +
+-            sizeof(int32_t);
++            sizeof(int32_t) * 3;
+ }
+ 
+ static inline
+@@ -140,6 +153,8 @@ status_t Sensor::flatten(void* buffer) const
+     offset += write(buffer, offset, mResolution);
+     offset += write(buffer, offset, mPower);
+     offset += write(buffer, offset, mMinDelay);
++    offset += write(buffer, offset, mFifoReserved);
++    offset += write(buffer, offset, mFifoMax);
+     return NO_ERROR;
+ }
+ 
+@@ -177,6 +192,8 @@ status_t Sensor::unflatten(void const* buffer, size_t size)
+     offset += read(buffer, offset, &mResolution);
+     offset += read(buffer, offset, &mPower);
+     offset += read(buffer, offset, &mMinDelay);
++    offset += read(buffer, offset, &mFifoReserved);
++    offset += read(buffer, offset, &mFifoMax);
+     return NO_ERROR;
+ }
+ 
+diff --git a/libs/gui/SensorEventQueue.cpp b/libs/gui/SensorEventQueue.cpp
+index 8a1bf41..3bd781c 100644
+--- a/libs/gui/SensorEventQueue.cpp
++++ b/libs/gui/SensorEventQueue.cpp
+@@ -126,6 +126,14 @@ status_t SensorEventQueue::disableSensor(int32_t handle) const {
+     return mSensorEventConnection->enableDisable(handle, false);
+ }
+ 
++status_t SensorEventQueue::setMaxLatency(int32_t handle, int64_t us) const {
++    return mSensorEventConnection->setMaxLatency(handle, us2ns(us));
++}
++
++status_t SensorEventQueue::flush(int32_t handle) const {
++    return mSensorEventConnection->flush(handle);
++}
++
+ status_t SensorEventQueue::setEventRate(Sensor const* sensor, nsecs_t ns) const {
+     return mSensorEventConnection->setEventRate(sensor->getHandle(), ns);
+ }
+diff --git a/services/sensorservice/SensorDevice.cpp b/services/sensorservice/SensorDevice.cpp
+index a9e3ef4..e200fcb 100644
+--- a/services/sensorservice/SensorDevice.cpp
++++ b/services/sensorservice/SensorDevice.cpp
+@@ -60,6 +60,7 @@ SensorDevice::SensorDevice()
+             for (size_t i=0 ; i<size_t(count) ; i++) {
+                 mActivationCount.add(list[i].handle, model);
+                 mSensorDevice->activate(mSensorDevice, list[i].handle, 0);
++                if (list[i].type == SENSOR_TYPE_SIGNIFICANT_MOTION) mOneShot.add(list[i].handle);
+             }
+         }
+     }
+@@ -131,7 +132,8 @@ status_t SensorDevice::activate(void* ident, int handle, int enabled)
+ 
+         if (info.rates.indexOfKey(ident) < 0) {
+             info.rates.add(ident, DEFAULT_EVENTS_PERIOD);
+-            if (info.rates.size() == 1) {
++            // jbr [AC232]: a one-shot sensor has switched itself off since the others enabled it
++            if (info.rates.size() == 1 || mOneShot.indexOf(handle) >= 0) {
+                 actuateHardware = true;
+             }
+         } else {
+@@ -143,6 +145,7 @@ status_t SensorDevice::activate(void* ident, int handle, int enabled)
+                 info.rates.indexOfKey(ident));
+ 
+         ssize_t idx = info.rates.removeItem(ident);
++        info.latencies.removeItem(ident);
+         if (idx >= 0) {
+             if (info.rates.size() == 0) {
+                 actuateHardware = true;
+@@ -163,8 +166,7 @@ status_t SensorDevice::activate(void* ident, int handle, int enabled)
+ 
+     { // scope for the lock
+         Mutex::Autolock _l(mLock);
+-        nsecs_t ns = info.selectDelay();
+-        mSensorDevice->setDelay(mSensorDevice, handle, ns);
++        if (info.rates.size()) applyDelayLocked(handle, info);
+     }
+ 
+     return err;
+@@ -177,10 +179,50 @@ status_t SensorDevice::setDelay(void* ident, int handle, int64_t ns)
+     Info& info( mActivationCount.editValueFor(handle) );
+     status_t err = info.setDelayForIdent(ident, ns);
+     if (err < 0) return err;
+-    ns = info.selectDelay();
++    return applyDelayLocked(handle, info);
++}
++
++// jbr [AC232]
++sensors_poll_device_1_t* SensorDevice::batchDevice(uint32_t version) const {
++    if (!mSensorDevice || uint32_t(mSensorDevice->common.version) < version) return NULL;
++    return reinterpret_cast<sensors_poll_device_1_t*>(mSensorDevice);
++}
++
++status_t SensorDevice::applyDelayLocked(int handle, Info& info) {
++    sensors_poll_device_1_t* dev = batchDevice(SENSORS_DEVICE_API_VERSION_1_0);
++    nsecs_t ns = info.selectDelay();
++    if (dev) return dev->batch(dev, handle, 0, ns, info.selectLatency());
+     return mSensorDevice->setDelay(mSensorDevice, handle, ns);
+ }
+ 
++status_t SensorDevice::setMaxLatency(void* ident, int handle, int64_t ns)
++{
++    if (!batchDevice(SENSORS_DEVICE_API_VERSION_1_0)) return INVALID_OPERATION;
++    Mutex::Autolock _l(mLock);
++    Info& info( mActivationCount.editValueFor(handle) );
++    if (info.rates.indexOfKey(ident) < 0) return BAD_VALUE;
++    info.latencies.removeItem(ident);
++    info.latencies.add(ident, ns < 0 ? 0 : ns);
++    return applyDelayLocked(handle, info);
++}
++
++status_t SensorDevice::flush(int handle)
++{
++    sensors_poll_device_1_t* dev = batchDevice(SENSORS_DEVICE_API_VERSION_1_1);
++    return dev ? dev->flush(dev, handle) : INVALID_OPERATION;
++}
++
++// the shortest of what the clients allow
++nsecs_t SensorDevice::Info::selectLatency() const
++{
++    nsecs_t ns = -1;
++    for (size_t i=0 ; i<rates.size() ; i++) {
++        nsecs_t cur = latencies.valueFor(rates.keyAt(i));
++        if (ns < 0 || cur < ns) ns = cur;
++    }
++    return ns < 0 ? 0 : ns;
++}
++
+ // ---------------------------------------------------------------------------
+ 
+ status_t SensorDevice::Info::setDelayForIdent(void* ident, int64_t ns)
+diff --git a/services/sensorservice/SensorDevice.h b/services/sensorservice/SensorDevice.h
+index 728b6cb..b9ddd1c 100644
+--- a/services/sensorservice/SensorDevice.h
++++ b/services/sensorservice/SensorDevice.h
+@@ -21,10 +21,12 @@
+ #include <sys/types.h>
+ 
+ #include <utils/KeyedVector.h>
++#include <utils/SortedVector.h>
+ #include <utils/Singleton.h>
+ #include <utils/String8.h>
+ 
+ #include <gui/Sensor.h>
++#include <hardware/sensors.h>
+ 
+ // ---------------------------------------------------------------------------
+ 
+@@ -42,6 +44,8 @@ class SensorDevice : public Singleton<SensorDevice> {
+     struct Info {
+         Info() : delay(0) { }
+         KeyedVector<void*, nsecs_t> rates;
++        DefaultKeyedVector<void*, nsecs_t> latencies;   // jbr [AC232]: absent = report at once
++        nsecs_t selectLatency() const;
+         nsecs_t delay;
+         status_t setDelayForIdent(void* ident, int64_t ns);
+         nsecs_t selectDelay();
+@@ -49,7 +53,14 @@ class SensorDevice : public Singleton<SensorDevice> {
+     DefaultKeyedVector<int, Info> mActivationCount;
+ 
+     SensorDevice();
++    // jbr [AC232]: the HAL of Android 4.4, or NULL when this one is older
++    sensors_poll_device_1_t* batchDevice(uint32_t version) const;
++    status_t applyDelayLocked(int handle, Info& info);
++    SortedVector<int> mOneShot;     // handles that switch themselves off when they fire
+ public:
++    bool hasFlush() const { return batchDevice(SENSORS_DEVICE_API_VERSION_1_1) != NULL; }
++    status_t setMaxLatency(void* ident, int handle, int64_t ns);
++    status_t flush(int handle);
+     ssize_t getSensorList(sensor_t const** list);
+     status_t initCheck() const;
+     ssize_t poll(sensors_event_t* buffer, size_t count);
+diff --git a/services/sensorservice/SensorService.cpp b/services/sensorservice/SensorService.cpp
+index 416cbd0..824155a 100644
+--- a/services/sensorservice/SensorService.cpp
++++ b/services/sensorservice/SensorService.cpp
+@@ -255,6 +255,8 @@ bool SensorService::threadLoop()
+     sensors_event_t scratch[minBufferSize];
+     SensorDevice& device(SensorDevice::getInstance());
+     const size_t vcount = mVirtualSensorList.size();
++    const bool flushing = device.hasFlush();   // jbr [AC232]
++    int flushed[numEventMax];
+ 
+     ssize_t count;
+     do {
+@@ -264,7 +266,21 @@ bool SensorService::threadLoop()
+             break;
+         }
+ 
+-        recordLastValue(buffer, count);
++        // jbr [AC232]: take the flush complete events out; they are passed on after the events read with them
++        size_t nflushed = 0;
++        if (flushing) {
++            ssize_t kept = 0;
++            for (ssize_t i=0 ; i<count ; i++) {
++                if (buffer[i].type != SENSOR_TYPE_META_DATA) {
++                    buffer[kept++] = buffer[i];
++                } else if (buffer[i].meta_data.what == META_DATA_FLUSH_COMPLETE) {
++                    flushed[nflushed++] = buffer[i].meta_data.sensor;
++                }
++            }
++            count = kept;
++        }
++
++        if (count) recordLastValue(buffer, count);
+ 
+         // handle virtual sensors
+         if (count && vcount) {
+@@ -317,6 +333,9 @@ bool SensorService::threadLoop()
+                 connection->sendEvents(buffer, count, scratch);
+             }
+         }
++        for (size_t i=0 ; i<nflushed ; i++) {
++            completeFlush(flushed[i]);
++        }
+     } while (count >= 0 || Thread::exitPending());
+ 
+     ALOGW("Exiting SensorService::threadLoop => aborting...");
+@@ -456,7 +475,10 @@ status_t SensorService::enable(const sp<SensorEventConnection>& connection,
+                 // connection that uses it. Immediately send down the last
+                 // known value of the requested sensor if it's not a
+                 // "continuous" sensor.
+-                if (sensor->getSensor().getMinDelay() == 0) {
++                // jbr [AC232]: a step or a motion that happened earlier is not news to a new listener
++                const int type = sensor->getSensor().getType();
++                if (sensor->getSensor().getMinDelay() == 0 && type != SENSOR_TYPE_STEP_DETECTOR
++                        && type != SENSOR_TYPE_SIGNIFICANT_MOTION) {
+                     sensors_event_t scratch;
+                     sensors_event_t& event(mLastEventSeen.editValueFor(handle));
+                     if (event.version == sizeof(sensors_event_t)) {
+@@ -536,6 +558,54 @@ status_t SensorService::setEventRate(const sp<SensorEventConnection>& connection
+     return sensor->setDelay(connection.get(), handle, ns);
+ }
+ 
++// jbr [AC232]: batching
++status_t SensorService::setMaxLatency(const sp<SensorEventConnection>& connection,
++        int handle, nsecs_t ns)
++{
++    if (mInitCheck != NO_ERROR)
++        return mInitCheck;
++
++    Mutex::Autolock _l(mLock);
++    SensorInterface* sensor = mSensorMap.valueFor(handle);
++    if (!sensor || sensor->isVirtual() || !connection->hasSensor(handle))
++        return BAD_VALUE;
++    return SensorDevice::getInstance().setMaxLatency(connection.get(), handle, ns);
++}
++
++status_t SensorService::flush(const sp<SensorEventConnection>& connection, int handle)
++{
++    if (mInitCheck != NO_ERROR)
++        return mInitCheck;
++
++    Mutex::Autolock _l(mLock);
++    SensorInterface* sensor = mSensorMap.valueFor(handle);
++    SensorRecord* rec = mActiveSensors.valueFor(handle);
++    if (!sensor || sensor->isVirtual() || !rec || !connection->hasSensor(handle))
++        return BAD_VALUE;
++    if (rec->mPendingFlushes.size() >= 64)      // clients cannot grow this without bound
++        return WOULD_BLOCK;
++    status_t err = SensorDevice::getInstance().flush(handle);
++    if (err == NO_ERROR)
++        rec->mPendingFlushes.add(connection);
++    return err;
++}
++
++void SensorService::completeFlush(int handle)
++{
++    sp<SensorEventConnection> connection;
++    {
++        Mutex::Autolock _l(mLock);
++        SensorRecord* rec = mActiveSensors.valueFor(handle);
++        if (!rec || rec->mPendingFlushes.isEmpty())
++            return;
++        connection = rec->mPendingFlushes[0].promote();
++        rec->mPendingFlushes.removeAt(0);
++    }
++    // outside the lock: this may be the last reference, and its destructor takes the lock
++    if (connection != 0)
++        connection->sendFlushComplete(handle);
++}
++
+ // ---------------------------------------------------------------------------
+ 
+ SensorService::SensorRecord::SensorRecord(
+@@ -669,6 +739,32 @@ status_t SensorService::SensorEventConnection::setEventRate(
+     return mService->setEventRate(this, handle, ns);
+ }
+ 
++status_t SensorService::SensorEventConnection::setMaxLatency(int handle, nsecs_t ns)
++{
++    status_t err = mService->setMaxLatency(this, handle, ns);
++    // shortcut: a FIFO larger than this buffer holds (about 200 events) loses the rest of a burst; pace the
++    // sending, or batch several events per datagram, when a sensor hub with such a FIFO appears
++    if (err == NO_ERROR && ns > 0) mChannel->setSendBufferSize(128 * 1024);
++    return err;
++}
++
++status_t SensorService::SensorEventConnection::flush(int handle)
++{
++    return mService->flush(this, handle);
++}
++
++// an event of type META_DATA with a mark that no HAL event has (libandroid_runtime looks for it)
++void SensorService::SensorEventConnection::sendFlushComplete(int32_t handle)
++{
++    sensors_event_t event;
++    memset(&event, 0, sizeof(event));
++    event.version = sizeof(event);
++    event.sensor = handle;
++    event.type = SENSOR_TYPE_META_DATA;
++    event.reserved0 = 0x4a425246;
++    SensorEventQueue::write(mChannel, reinterpret_cast<ASensorEvent const*>(&event), 1);
++}
++
+ // ---------------------------------------------------------------------------
+ }; // namespace android
+ 
+diff --git a/services/sensorservice/SensorService.h b/services/sensorservice/SensorService.h
+index 18591bf..e811414 100644
+--- a/services/sensorservice/SensorService.h
++++ b/services/sensorservice/SensorService.h
+@@ -74,6 +74,8 @@ class SensorService :
+         virtual sp<BitTube> getSensorChannel() const;
+         virtual status_t enableDisable(int handle, bool enabled);
+         virtual status_t setEventRate(int handle, nsecs_t ns);
++        virtual status_t setMaxLatency(int handle, nsecs_t ns);     // jbr [AC232]
++        virtual status_t flush(int handle);
+ 
+         sp<SensorService> const mService;
+         sp<BitTube> const mChannel;
+@@ -92,6 +94,7 @@ class SensorService :
+         bool hasAnySensor() const;
+         bool addSensor(int32_t handle);
+         bool removeSensor(int32_t handle);
++        void sendFlushComplete(int32_t handle);     // jbr [AC232]
+ 
+         uid_t getUid() const { return mUid; }
+     };
+@@ -99,6 +102,8 @@ class SensorService :
+     class SensorRecord {
+         SortedVector< wp<SensorEventConnection> > mConnections;
+     public:
++        // jbr [AC232]: who asked for the flushes the HAL has not completed yet, oldest first
++        Vector< wp<SensorEventConnection> > mPendingFlushes;
+         SensorRecord(const sp<SensorEventConnection>& connection);
+         bool addConnection(const sp<SensorEventConnection>& connection);
+         bool removeConnection(const wp<SensorEventConnection>& connection);
+@@ -110,6 +115,7 @@ class SensorService :
+ 
+     String8 getSensorName(int handle) const;
+     void recordLastValue(sensors_event_t const * buffer, size_t count);
++    void completeFlush(int handle);
+     static void sortEventBuffer(sensors_event_t* buffer, size_t count);
+     void registerSensor(SensorInterface* sensor);
+     void registerVirtualSensor(SensorInterface* sensor);
+@@ -138,6 +144,8 @@ public:
+     status_t enable(const sp<SensorEventConnection>& connection, int handle);
+     status_t disable(const sp<SensorEventConnection>& connection, int handle);
+     status_t setEventRate(const sp<SensorEventConnection>& connection, int handle, nsecs_t ns);
++    status_t setMaxLatency(const sp<SensorEventConnection>& connection, int handle, nsecs_t ns);
++    status_t flush(const sp<SensorEventConnection>& connection, int handle);
+ };
+ 
+ // ---------------------------------------------------------------------------
+-- 
+2.56.1
+
