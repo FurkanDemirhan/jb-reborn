@@ -155,7 +155,13 @@ public class Ac203Tests {
         try {
             String path = dir.getPath();
             assertFalse("default", storage.isCacheBehaviorGroup(dir));
-            storage.setCacheBehaviorGroup(dir, true);
+            assertFalse("default tombstone", storage.isCacheBehaviorTombstone(dir));
+            try {
+                storage.setCacheBehaviorGroup(dir, true);
+            } catch (java.io.IOException e) {   // jbr [AC207]: /data without user_xattr
+                if (e.getMessage() != null && e.getMessage().contains("NOTSUP")) com.jbr.selftest.JbrCheck.skip("no user xattr");
+                throw e;
+            }
             assertTrue("set", storage.isCacheBehaviorGroup(dir));
             assertFalse("other flag", storage.isCacheBehaviorTombstone(dir));
             assertEquals("value", new byte[] {'1'}, android.system.Os.getxattr(path, "user.cache_group"));
@@ -252,7 +258,8 @@ public class Ac203Tests {
         ByteArrayOutputStream jpeg = new ByteArrayOutputStream();
         jpeg.write(new byte[] {(byte) 0xff, (byte) 0xd8, (byte) 0xff, (byte) 0xe1, 0, 56, 'E', 'x', 'i', 'f', 0, 0});
         jpeg.write(tiff.array());
-        jpeg.write(new byte[] {(byte) 0xff, (byte) 0xd9});
+        // jbr [AC207]: jhead only accepts a JPEG with a scan, as every real one has
+        jpeg.write(new byte[] {(byte) 0xff, (byte) 0xda, 0, 2, (byte) 0xff, (byte) 0xd9});
         File file = File.createTempFile("ac203", ".jpg");
         try {
             FileOutputStream out = new FileOutputStream(file);

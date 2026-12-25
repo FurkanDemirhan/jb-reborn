@@ -1357,8 +1357,11 @@ public class GraphicsTests {
 
     public void testOutlineSetOvalRadius() {
         Outline o = new Outline();
-        o.setOval(0, 0, 20, 10);
-        assertNear("oval radius is half the height", 5f, o.getRadius(), EPS);
+        o.setOval(0, 0, 10, 10);
+        assertNear("circle radius is half the height", 5f, o.getRadius(), EPS);
+        o.setOval(0, 0, 20, 10);   // jbr [AC207]: Android 10 keeps a non-circle as a path
+        assertTrue("oval has no radius", o.getRadius() == Float.NEGATIVE_INFINITY);
+        assertFalse("oval has no rect", o.getRect(new Rect()));
     }
 
     public void testOutlineAlpha() {

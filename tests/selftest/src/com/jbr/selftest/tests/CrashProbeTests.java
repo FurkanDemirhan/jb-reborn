@@ -338,6 +338,12 @@ public class CrashProbeTests {
                 android.hardware.SensorEventListener.class, android.hardware.Sensor.class, int.class, int.class);
     }
 
+    private static android.content.Context systemContext() throws Exception {
+        if (android.os.Looper.myLooper() == null) android.os.Looper.prepare();
+        Class<?> at = Class.forName("android.app.ActivityThread");
+        return (android.content.Context) at.getMethod("getSystemContext").invoke(at.getMethod("systemMain").invoke(null));
+    }
+
     public void testGeminiMediaG07G08() throws Throwable {
         Class<?> cmdCls = Class.forName("android.media.Session2Command");
         Object cmd = cmdCls.getConstructor(String.class, android.os.Bundle.class)
@@ -367,10 +373,10 @@ public class CrashProbeTests {
         assertTrue("unparceled hasCommand", ((Boolean) grpCls.getMethod("hasCommand", cmdCls).invoke(grp2, cmd)).booleanValue());
 
         Class<?> tokCls = Class.forName("android.media.Session2Token");
-        android.content.ComponentName cn = new android.content.ComponentName("com.example.pkg", "com.example.Svc");
+        android.content.ComponentName cn = new android.content.ComponentName("android", "com.example.Svc");
         Object tok = tokCls.getConstructor(android.content.Context.class, android.content.ComponentName.class)
-                .newInstance(null, cn);
-        assertEquals("pkgName", "com.example.pkg", tokCls.getMethod("getPackageName").invoke(tok));
+                .newInstance(systemContext(), cn);   // jbr [AC207]: as Android 10, context and package must exist
+        assertEquals("pkgName", "android", tokCls.getMethod("getPackageName").invoke(tok));
         assertEquals("svcName", "com.example.Svc", tokCls.getMethod("getServiceName").invoke(tok));
 
         Class<?> cfgCls = Class.forName("android.media.VolumeShaper$Configuration");

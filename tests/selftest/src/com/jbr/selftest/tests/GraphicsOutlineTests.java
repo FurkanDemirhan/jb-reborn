@@ -276,10 +276,7 @@ public class GraphicsOutlineTests {
     public void testGetRectAfterSetOval() {
         Outline outline = new Outline();
         outline.setOval(0, 0, 20, 10);
-        Rect rect = new Rect();
-        assertTrue("oval has rect", outline.getRect(rect));
-        assertEquals("oval right", 20, rect.right);
-        assertEquals("oval bottom", 10, rect.bottom);
+        assertFalse("jbr [AC207] a non-circle oval is a path", outline.getRect(new Rect()));
     }
 
     // --- offset ---
@@ -393,30 +390,32 @@ public class GraphicsOutlineTests {
 
     public void testSetOvalStoresBounds() {
         Outline outline = new Outline();
-        outline.setOval(2, 3, 22, 13);
+        outline.setOval(2, 3, 12, 13);   // jbr [AC207]: only a circle is a round rect
         Rect rect = new Rect();
         assertTrue("oval has rect", outline.getRect(rect));
         assertEquals("oval left", 2, rect.left);
         assertEquals("oval top", 3, rect.top);
-        assertEquals("oval right", 22, rect.right);
+        assertEquals("oval right", 12, rect.right);
         assertEquals("oval bottom", 13, rect.bottom);
     }
 
     public void testSetOvalRadiusIsHalfHeight() {
         Outline outline = new Outline();
+        outline.setOval(0, 0, 10, 10);
+        assertEquals("circle radius", 5.0f, outline.getRadius(), 0.0f);
         outline.setOval(0, 0, 20, 10);
-        assertEquals("oval radius", 5.0f, outline.getRadius(), 0.0f);
+        assertEquals("oval radius", Float.NEGATIVE_INFINITY, outline.getRadius(), 0.0f);   // jbr [AC207]
     }
 
     public void testSetOvalRadiusOddHeight() {
         Outline outline = new Outline();
-        outline.setOval(0, 0, 10, 5);
-        assertEquals("odd oval radius", 2.5f, outline.getRadius(), 0.0f);
+        outline.setOval(0, 0, 5, 5);
+        assertEquals("odd circle radius", 2.5f, outline.getRadius(), 0.0f);
     }
 
     public void testSetOvalRectOverload() {
         Outline outline = new Outline();
-        outline.setOval(new Rect(0, 2, 8, 6));
+        outline.setOval(new Rect(0, 2, 4, 6));
         Rect rect = new Rect();
         assertTrue("oval overload has rect", outline.getRect(rect));
         assertEquals("oval overload top", 2, rect.top);
@@ -514,7 +513,7 @@ public class GraphicsOutlineTests {
         Outline outline = new Outline();
         outline.setRoundRect(0, 0, 10, 20, 1.0f);
         outline.setOval(0, 0, 10, 20);
-        assertEquals("oval after round rect radius", 10.0f, outline.getRadius(), 0.0f);
+        assertEquals("oval after round rect radius", Float.NEGATIVE_INFINITY, outline.getRadius(), 0.0f);   // jbr [AC207]
     }
 
     public void testSetRoundRectAfterRectUpdatesRadius() {

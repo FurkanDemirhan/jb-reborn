@@ -157,8 +157,10 @@ public class InsetsOutlineTests {
 
     public void testSetOvalRadiusIsHalfHeight() {
         Outline o = new Outline();
-        o.setOval(0, 0, 20, 10);
-        assertEquals("oval radius", 5.0, o.getRadius(), 1e-4);
+        o.setOval(0, 0, 10, 10);
+        assertEquals("circle radius", 5.0, o.getRadius(), 1e-4);
+        o.setOval(0, 0, 20, 10);   // jbr [AC207]: Android 10 keeps a non-circle as a path
+        assertTrue("oval has no radius", o.getRadius() == Float.NEGATIVE_INFINITY);
         assertFalse("oval is not empty", o.isEmpty());
     }
 

@@ -37,7 +37,9 @@ public class BehaviourApiTests {
     public void testRenderRequest() {
         HardwareRenderer.FrameRenderRequest r = new HardwareRenderer().createRenderRequest();
         assertNotNull("request", r);
-        assertEquals("sync", HardwareRenderer.SYNC_OK, r.setWaitForPresent(true).syncAndDraw());
+        // jbr [AC207]: without a surface Android 10 (DrawFrameTask) reports a lost surface and drops the frame
+        assertEquals("sync", HardwareRenderer.SYNC_LOST_SURFACE_REWARD_IF_FOUND | HardwareRenderer.SYNC_FRAME_DROPPED,
+                r.setWaitForPresent(true).syncAndDraw());
     }
 
     public void testUnlistedCodecType() {

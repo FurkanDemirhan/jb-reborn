@@ -49,9 +49,18 @@ public final class Main {
                     p++; if (verbose) System.out.println("JBRTEST PASS " + id);
                 } catch (InvocationTargetException ite) {
                     Throwable t = ite.getCause();
+                    // jbr [AC207]: a test that calls through reflection fails or skips like any other
+                    String at = "";
+                    while (t instanceof InvocationTargetException && t.getCause() != null) {
+                        t = t.getCause();
+                        for (StackTraceElement frame : t.getStackTrace()) {
+                            String n = frame.getClassName();
+                            if (n.startsWith("com.jbr.") || n.startsWith("android.") || n.startsWith("com.android.")) { at = " at " + frame; break; }
+                        }
+                    }
                     if (t instanceof JbrCheck.Skip) { s++; System.out.println("JBRTEST SKIP " + id + ": " + t.getMessage()); }
                     else if (t instanceof AssertionError) { f++; System.out.println("JBRTEST FAIL " + id + ": " + t.getMessage()); }
-                    else { e++; System.out.println("JBRTEST ERROR " + id + ": " + t); }
+                    else { e++; System.out.println("JBRTEST ERROR " + id + ": " + t + at); }
                 } catch (Throwable t) { e++; System.out.println("JBRTEST ERROR " + id + ": " + t); }
             }
             System.out.println("JBRTEST CLASS " + c.getSimpleName() + " pass=" + p + " fail=" + f + " error=" + e + " skip=" + s);

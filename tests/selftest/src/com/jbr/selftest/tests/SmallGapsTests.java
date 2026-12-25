@@ -25,7 +25,9 @@ public class SmallGapsTests {
         assertTrue("a click keeps it available", (Boolean) available.invoke(controller));
         event.invoke(controller, 0);
         assertTrue("unavailable again", !(Boolean) available.invoke(controller));
-        type.getMethod("registerAccessibilityButtonCallback", callbackType).invoke(controller, new Object[] { null });
+        // jbr [AC207]: the one-argument form needs the main looper, which app_process has none of
+        type.getMethod("registerAccessibilityButtonCallback", callbackType, android.os.Handler.class)
+                .invoke(controller, new Object[] { null, null });
         event.invoke(controller, 2);   // a null callback was not stored
     }
 
