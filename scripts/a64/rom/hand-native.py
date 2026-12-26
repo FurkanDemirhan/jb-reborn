@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Target-only source fixes on the overlay tree (setup.sh runs it; a fix already there is skipped). usage: hand-native.py TREE"""
+import re
 import sys
 
 FIXES = [
@@ -37,6 +38,16 @@ FIXES = [
     ("frameworks/base/core/jni/AndroidRuntime.cpp", "        if (array[i].mProc(env) < 0) {\n",
      "        if (array[i].mProc(env) < 0) {\n            ALOGE(\"a64: JNI registration %d of %d failed\", (int) i, (int) count);\n"
      "            if (env->ExceptionCheck()) env->ExceptionDescribe();\n"),
+    # no audioflinger: AudioTrack/AudioRecord of an app must get an error, not wait for the service for ever
+    ("frameworks/av/media/libmedia/AudioSystem.cpp", '            ALOGW("AudioFlinger not published, waiting...");\n',
+     "            return gAudioFlinger;   // a64: null, there is none\n"),
+    ("frameworks/av/media/libmedia/AudioSystem.cpp", '            ALOGW("AudioPolicyService not published, waiting...");\n',
+     "            gLock.unlock(); return gAudioPolicyService;   // a64: null, there is none\n"),
+    # getService itself retries for 5 s
+    ("frameworks/av/media/libmedia/AudioSystem.cpp", 'sm->getService(String16("media.audio_flinger"))',
+     'sm->checkService(String16("media.audio_flinger"))'),
+    ("frameworks/av/media/libmedia/AudioSystem.cpp", 'sm->getService(String16("media.audio_policy"))',
+     'sm->checkService(String16("media.audio_policy"))'),
 ]
 
 for path, old, new in FIXES:
@@ -46,3 +57,23 @@ for path, old, new in FIXES:
         continue
     assert old in s, (path, old)
     open(p, "w").write(s.replace(old, new))
+
+# installd hardcodes the phone's instruction set for ART's cache and dex2oat
+for path, old, new in (("frameworks/base/cmds/installd/installd.h", "/data/dalvik-cache/arm/", "/data/dalvik-cache/arm64/"),
+                       ("frameworks/base/cmds/installd/commands.c", "--instruction-set=arm\"", "--instruction-set=arm64\""),
+                       ("frameworks/base/cmds/installd/commands.c", "/data/dalvik-cache/arm/.jbr", "/data/dalvik-cache/arm64/.jbr")):
+    p = sys.argv[1] + "/" + path
+    s = open(p).read()
+    assert old in s or new in s, (path, old)
+    open(p, "w").write(s.replace(old, new))
+
+# no audioflinger in this image: the Java AudioSystem's natives answer "done" at once instead of waiting for it, so that
+# AudioService can run (SystemUI and most apps ask it for the ringer mode and volumes)
+p = sys.argv[1] + "/frameworks/base/core/jni/android_media_AudioSystem.cpp"
+s = open(p).read()
+if "JBR_NO_AUDIO" not in s:
+    s = s.replace("AudioSystem::getParameters(0, c_keys8)", "String8()")
+    s, n = re.subn(r"\bAudioSystem::\w+\(", "JBR_NO_AUDIO(", s)
+    assert n > 10, n
+    s = s.replace("static const char* const kClassPathName", "#define JBR_NO_AUDIO(...) 0\nstatic const char* const kClassPathName", 1)
+    open(p, "w").write(s)

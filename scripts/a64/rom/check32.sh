@@ -8,7 +8,7 @@ mountpoint -q /aosp32 || mount -t overlay overlay -o lowerdir=/w/aosp-art,upperd
 sed -i 's/^LOCAL_SHARED_LIBRARIES += libhardware_legacy$/#&/; s/^LOCAL_CFLAGS += -DWITH_LIB_HARDWARE$/#&/' /aosp32/system/core/libpixelflinger/Android.mk
 export BUILD_HOST_64bit=1 WITH_HOST_DALVIK=false WITH_DEXPREOPT=false DISABLE_DEXPREOPT=true LC_ALL=C.UTF-8 OUT_DIR=/work/a32out
 cd /aosp32 && . build/envsetup.sh >/dev/null 2>&1 && lunch jbr_qemu_arm-eng >/dev/null || exit 1
-export ONE_SHOT_MAKEFILE="$(for d in bionic external/compiler-rt external/stlport external/protobuf external/liblzf $(sed 's/#.*//' /w/scripts/a64/rom/modules.txt | grep -v jbr-a64); do printf '%s ' $d/Android.mk; done)"
+export ONE_SHOT_MAKEFILE="$(for d in bionic external/compiler-rt external/stlport external/protobuf external/liblzf libnativehelper external/openssl $(sed 's/#.*//' /w/scripts/a64/rom/modules.txt | grep -v -E 'jbr-a64|external/stlport'); do printf '%s ' $d/Android.mk; done)"
 P=/work/a32out/target/product/qemu_arm
 # module outputs (objects alone would get no compiler variables from the build system)
 mkdir -p $OUT_DIR/host/linux-x86/bin; [ -x $OUT_DIR/host/linux-x86/bin/acp ] || cp /work/rom-out/host/linux-x86/bin/acp $OUT_DIR/host/linux-x86/bin/

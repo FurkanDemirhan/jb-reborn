@@ -46,6 +46,10 @@ CFG := build/core/combo/include/arch/linux-arm64
 GLOBAL_CFLAGS := -DANDROID -DNDEBUG -O2 -g0 -w -fPIC -fno-strict-aliasing -fstack-protector -ffunction-sections -fdata-sections -funwind-tables \
   -Wa,--noexecstack -fno-short-enums -no-canonical-prefixes -fno-canonical-system-headers -fno-strict-volatile-bitfields -include $(CFG)/AndroidConfig.h -I$(CFG)
 GLOBAL_LDFLAGS := -Wl,-z,noexecstack -Wl,-z,relro -Wl,-z,now -Wl,-maarch64linux
+# 16 KB pages: segments are 64 KB aligned already, but the RELRO end follows common-page-size (4 KB by default)
+ifneq ($(A64_PAGE16),)
+GLOBAL_LDFLAGS += -Wl,-z,common-page-size=16384
+endif
 
 .DEFAULT_GOAL := all
 MODULES :=

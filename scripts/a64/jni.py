@@ -116,7 +116,7 @@ FIELD_ID = re.compile(r"([\w.>-]+)\s*=\s*(?:\w+(?:->|\.|::))?[Gg]et(?:Static)?Fi
 # the same lookup through a GET_FIELD_ID(var, clazz, "name", "I") helper macro, or with the name in a #define
 FIELD_MACRO = re.compile(r"\bGET_FIELD_ID\s*\(\s*([\w.>-]+)\s*,\s*([^,;\"]+?|\"[\w/$]+\")\s*,\s*\"(\w+)\"\s*,\s*\"([IJ])\"")
 FIELD_NAMED = re.compile(r"([\w.>-]+)\s*=\s*(?:\w+(?:->|\.|::))?[Gg]et(?:Static)?FieldID\w*\s*\(\s*(?:env\s*,\s*)?([^,;\"]+?)\s*,\s*([A-Z][A-Z0-9_]+)\s*,\s*\"([IJ])\"")
-HEADER_NAMES = {"ANDROID_VIEW_SURFACE_JNI_ID": "mNativeSurface"}     # field names defined in a header
+HEADER_NAMES = {"ANDROID_VIEW_SURFACE_JNI_ID": "mNativeSurface", "ANDROID_GRAPHICS_SURFACETEXTURE_JNI_ID": "mSurfaceTexture"}     # field names defined in a header
 
 
 class Found:
@@ -189,6 +189,7 @@ def analyse(s, e, d, diaglines):
             pos.append("R")
             how["R"] = "direct"
         elif re.search(r"return\b[^;]*reinterpret_cast\s*<\s*(?:jint|int)\s*>", body) or any("return" in c for c, _ in casts) or \
+                re.search(r"return\s*\(\s*jint\s*\)\s*(?:\w+\.release\(\)|ssl_session\s*;)", body) or \
                 re.search(r"return\s*\(\s*(?:jint|int)\s*\)\s*(?:new\b|\(?\s*\w*(?:[Pp]tr|[Oo]bj|Context|Handle)\w*\s*\)?\s*;)", body):
             pos.append("R")
             how["R"] = "cast"

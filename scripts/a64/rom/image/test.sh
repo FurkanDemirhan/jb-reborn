@@ -1,5 +1,6 @@
 export PATH=/sbin:/system/bin
 b=/sbin/busybox
+$b ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up
 $b sleep 4
 echo "M2 prop ro.hardware=$($b cat /proc/cmdline | $b grep -o 'androidboot.hardware=[a-z]*') init.svc: $($b ps | $b grep -c -E 'servicemanager|surfaceflinger')"
 $b ls -l /dev/binder /dev/graphics/fb0 /dev/__properties__ /dev/log
@@ -16,16 +17,18 @@ if [ -f /art.sh ]; then
 fi
 # M4: only with the framework in the image (image.sh); SECONDS_Z = how long zygote and system_server may run
 if [ -f /zygote.sh ]; then
-  $b cat /dev/log/main > /data/main.log & L1=$!
-  $b cat /dev/log/system > /data/system.log & L2=$!
-  $b touch /data/go
-  $b sleep ${SECONDS_Z:-40}
+  logcat -v brief -b main -b system > /data/logcat.txt & L1=$!
+  $b touch /dev/go
+  Z=$($b sed -n 's/.*androidboot.zsec=\([0-9]*\).*/\1/p' /proc/cmdline)
+  $b sleep ${Z:-40}
   $b ps | $b grep -E "zygote|system_server|app_process|com\.|android\." | $b grep -v grep
-  kill $L1 $L2
-  for l in main system; do echo "== boot log $l"; $b strings /data/$l.log | $b grep -v "^ *at " | $b grep -B1 -A2 -E "preload|System server|Entered|FATAL|Exception|Error|error|died|avc|WindowManager|ActivityManager|PackageManager|Boot" | $b tail -n 120; done
-  $b strings /data/main.log | $b grep -A25 -m3 -E "FATAL|Fatal signal|Check failed|JNI DETECTED"
+  kill $L1
+  $b grep -q "Displayed com.android.launcher" /data/logcat.txt && H=PASS || H=FAIL
+  echo "HOME $H, crashes: $($b grep -c -E 'FATAL EXCEPTION|Fatal signal' /data/logcat.txt)"
+  echo "== boot log"; $b grep -E "^[FE]/|a64|preload|Preload|System server|Entered|Exception|died|Boot|START |Displayed" /data/logcat.txt | $b grep -v -E "^E/dalvikvm-heap|Connector\(" | $b head -n 300
+  $b grep -A40 -m2 -E "FATAL|Fatal signal|Check failed|JNI DETECTED|Runtime aborting" /data/logcat.txt
 fi
-for l in main system; do echo "== log $l"; $b timeout 2 $b cat /dev/log/$l | $b strings | $b tail -40; done
+echo "== log tail"; logcat -d -v brief -b main -b system | $b tail -n 30
 [ $rc = 0 ] || $b dmesg | $b tail -30
 echo A64DONE
 $b poweroff -f

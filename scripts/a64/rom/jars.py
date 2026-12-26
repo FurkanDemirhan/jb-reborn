@@ -9,7 +9,7 @@ work, out = sys.argv[1:]
 P = "/o/target/product/qemu_arm/system/framework/"
 I = "/o/target/common/obj/JAVA_LIBRARIES/%s_intermediates/classes.jar"
 # parts this image leaves out: their classes must not be initialised by zygote's preload (missing natives are an Error there)
-DROP = re.compile(r"^(android\.(webkit|renderscript|media|filterfw)\.|.*[Ww]eb[Vv]iew|android\.hardware\.Camera)")
+DROP = re.compile(r"^(android\.(webkit|renderscript|media|filterfw|drm|mtp|speech\.srec)\.|.*[Ww]eb[Vv]iew|android\.hardware\.Camera)")
 
 ours = zipfile.ZipFile(work + "/cls-after.jar")
 mods = {m.split("/")[-1]: f for m, f in json.load(open(work + "/units-boot.json"))["java"].items() if m.startswith("JAVA_LIBRARIES/")}

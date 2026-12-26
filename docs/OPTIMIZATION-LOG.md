@@ -101,3 +101,12 @@ MemTotal 871,692 -> 928,912 kB (+56 MB). Photo saved 0.76 -> 0.63 s, camera star
 | empty app, cold start / dirty memory | 334, 350 ms / 7.4, 7.5 | 331, 330 ms / 7.5, 7.3 |
 
 No difference above the noise: the limits of docs/LOOK-TEN.md hold.
+
+### 2026-12-26 — class lookup in ART, KSM scan rate (AC238, r154 against r155/r156)
+| cold start, median of 5 to 7 | r154 | new |
+|---|---|---|
+| Aurora Store | 3190 ms (3092 to 3239) | **2925** (2874 to 3388, r155) |
+| F-Droid | 4993 ms (4909 to 5208) | **4699** (4662 to 4761, r156) |
+| Settings, Contacts, Gallery, Clock, Calculator | 679, 815, 707, 687, 515 | 663, 835, 756, 710, 526 (noise) |
+
+ksmd with the screen on and nothing to merge: 2,880 -> 400 ms CPU per minute, phone 6.3 -> 2.5 % busy (one run each, measured before flashing); on r155 the rate reaches 4 s by itself. Merged pages after a fresh boot 11.5k. Not measured: a day of use.

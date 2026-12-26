@@ -1,0 +1,1024 @@
+16 KB page scaffold (docs/spikes/A64-page16k.md). Applied only with A64_PAGE16=1: bionic/ hunks to /work/tree (build-userspace.sh),
+art/ hunks to /work/artsrc (build-art.sh), after the other arm64 patches. One build runs on 4 KB and 16 KB kernels.
+diff -urN a/art/runtime/gc/allocator/rosalloc.cc b/art/runtime/gc/allocator/rosalloc.cc
+--- a/art/runtime/gc/allocator/rosalloc.cc	2026-12-26 14:22:59
++++ b/art/runtime/gc/allocator/rosalloc.cc	2026-12-26 14:22:59
+@@ -43,6 +43,8 @@
+ size_t RosAlloc::bulkFreeBitMapOffsets[kNumOfSizeBrackets];
+ size_t RosAlloc::threadLocalFreeBitMapOffsets[kNumOfSizeBrackets];
+ bool RosAlloc::initialized_ = false;
++const size_t gPageSize = sysconf(_SC_PAGE_SIZE);
++
+ size_t RosAlloc::dedicated_full_run_storage_[kPageSize / sizeof(size_t)] = { 0 };
+ RosAlloc::Run* RosAlloc::dedicated_full_run_ =
+     reinterpret_cast<RosAlloc::Run*>(dedicated_full_run_storage_);
+@@ -55,10 +57,10 @@
+       bulk_free_lock_("rosalloc bulk free lock", kRosAllocBulkFreeLock),
+       page_release_mode_(page_release_mode),
+       page_release_size_threshold_(page_release_size_threshold) {
+-  DCHECK_EQ(RoundUp(capacity, kPageSize), capacity);
+-  DCHECK_EQ(RoundUp(max_capacity, kPageSize), max_capacity);
++  DCHECK_EQ(RoundUp(capacity, gPageSize), capacity);
++  DCHECK_EQ(RoundUp(max_capacity, gPageSize), max_capacity);
+   CHECK_LE(capacity, max_capacity);
+-  CHECK(IsAligned<kPageSize>(page_release_size_threshold_));
++  CHECK((static_cast<size_t>(page_release_size_threshold_) % gPageSize == 0));
+   if (!initialized_) {
+     Initialize();
+   }
+@@ -74,10 +76,10 @@
+     current_runs_[i] = dedicated_full_run_;
+   }
+   DCHECK_EQ(footprint_, capacity_);
+-  size_t num_of_pages = footprint_ / kPageSize;
+-  size_t max_num_of_pages = max_capacity_ / kPageSize;
++  size_t num_of_pages = footprint_ / gPageSize;
++  size_t max_num_of_pages = max_capacity_ / gPageSize;
+   std::string error_msg;
+-  page_map_mem_map_.reset(MemMap::MapAnonymous("rosalloc page map", NULL, RoundUp(max_num_of_pages, kPageSize),
++  page_map_mem_map_.reset(MemMap::MapAnonymous("rosalloc page map", NULL, RoundUp(max_num_of_pages, gPageSize),
+                                                PROT_READ | PROT_WRITE, false, &error_msg));
+   CHECK(page_map_mem_map_.get() != nullptr) << "Couldn't allocate the page map : " << error_msg;
+   page_map_ = page_map_mem_map_->Begin();
+@@ -89,7 +91,7 @@
+     free_pages->magic_num_ = kMagicNumFree;
+   }
+   free_pages->SetByteSize(this, capacity_);
+-  DCHECK_EQ(capacity_ % kPageSize, static_cast<size_t>(0));
++  DCHECK_EQ(capacity_ % gPageSize, static_cast<size_t>(0));
+   DCHECK(free_pages->IsFree());
+   free_pages->ReleasePages(this);
+   DCHECK(free_pages->IsFree());
+@@ -111,13 +113,13 @@
+   lock_.AssertHeld(self);
+   DCHECK(page_map_type == kPageMapRun || page_map_type == kPageMapLargeObject);
+   FreePageRun* res = NULL;
+-  const size_t req_byte_size = num_pages * kPageSize;
++  const size_t req_byte_size = num_pages * gPageSize;
+   // Find the lowest address free page run that's large enough.
+   for (auto it = free_page_runs_.begin(); it != free_page_runs_.end(); ) {
+     FreePageRun* fpr = *it;
+     DCHECK(fpr->IsFree());
+     size_t fpr_byte_size = fpr->ByteSize(this);
+-    DCHECK_EQ(fpr_byte_size % kPageSize, static_cast<size_t>(0));
++    DCHECK_EQ(fpr_byte_size % gPageSize, static_cast<size_t>(0));
+     if (req_byte_size <= fpr_byte_size) {
+       // Found one.
+       free_page_runs_.erase(it++);
+@@ -133,7 +135,7 @@
+           remainder->magic_num_ = kMagicNumFree;
+         }
+         remainder->SetByteSize(this, fpr_byte_size - req_byte_size);
+-        DCHECK_EQ(remainder->ByteSize(this) % kPageSize, static_cast<size_t>(0));
++        DCHECK_EQ(remainder->ByteSize(this) % gPageSize, static_cast<size_t>(0));
+         // Don't need to call madvise on remainder here.
+         free_page_runs_.insert(remainder);
+         if (kTraceRosAlloc) {
+@@ -142,7 +144,7 @@
+                     << " into free_page_runs_";
+         }
+         fpr->SetByteSize(this, req_byte_size);
+-        DCHECK_EQ(fpr->ByteSize(this) % kPageSize, static_cast<size_t>(0));
++        DCHECK_EQ(fpr->ByteSize(this) % gPageSize, static_cast<size_t>(0));
+       }
+       res = fpr;
+       break;
+@@ -170,9 +172,9 @@
+       // If we grow the heap, we can allocate it.
+       size_t increment = std::min(std::max(2 * MB, req_byte_size - last_free_page_run_size),
+                                   capacity_ - footprint_);
+-      DCHECK_EQ(increment % kPageSize, static_cast<size_t>(0));
++      DCHECK_EQ(increment % gPageSize, static_cast<size_t>(0));
+       size_t new_footprint = footprint_ + increment;
+-      size_t new_num_of_pages = new_footprint / kPageSize;
++      size_t new_num_of_pages = new_footprint / gPageSize;
+       DCHECK_LT(page_map_size_, new_num_of_pages);
+       DCHECK_LT(free_page_run_size_map_.size(), new_num_of_pages);
+       page_map_size_ = new_num_of_pages;
+@@ -183,7 +185,7 @@
+         // There was a free page run at the end. Expand its size.
+         DCHECK_EQ(last_free_page_run_size, last_free_page_run->ByteSize(this));
+         last_free_page_run->SetByteSize(this, last_free_page_run_size + increment);
+-        DCHECK_EQ(last_free_page_run->ByteSize(this) % kPageSize, static_cast<size_t>(0));
++        DCHECK_EQ(last_free_page_run->ByteSize(this) % gPageSize, static_cast<size_t>(0));
+         DCHECK_EQ(last_free_page_run->End(this), base_ + new_footprint);
+       } else {
+         // Otherwise, insert a new free page run at the end.
+@@ -192,7 +194,7 @@
+           new_free_page_run->magic_num_ = kMagicNumFree;
+         }
+         new_free_page_run->SetByteSize(this, increment);
+-        DCHECK_EQ(new_free_page_run->ByteSize(this) % kPageSize, static_cast<size_t>(0));
++        DCHECK_EQ(new_free_page_run->ByteSize(this) % gPageSize, static_cast<size_t>(0));
+         free_page_runs_.insert(new_free_page_run);
+         DCHECK_EQ(*free_page_runs_.rbegin(), new_free_page_run);
+         if (kTraceRosAlloc) {
+@@ -217,7 +219,7 @@
+         DCHECK_EQ(last_free_page_run, fpr);
+       }
+       size_t fpr_byte_size = fpr->ByteSize(this);
+-      DCHECK_EQ(fpr_byte_size % kPageSize, static_cast<size_t>(0));
++      DCHECK_EQ(fpr_byte_size % gPageSize, static_cast<size_t>(0));
+       DCHECK_LE(req_byte_size, fpr_byte_size);
+       free_page_runs_.erase(fpr);
+       if (kTraceRosAlloc) {
+@@ -231,7 +233,7 @@
+           remainder->magic_num_ = kMagicNumFree;
+         }
+         remainder->SetByteSize(this, fpr_byte_size - req_byte_size);
+-        DCHECK_EQ(remainder->ByteSize(this) % kPageSize, static_cast<size_t>(0));
++        DCHECK_EQ(remainder->ByteSize(this) % gPageSize, static_cast<size_t>(0));
+         free_page_runs_.insert(remainder);
+         if (kTraceRosAlloc) {
+           LOG(INFO) << "RosAlloc::AllocPages() : Inserted run 0x" << std::hex
+@@ -239,7 +241,7 @@
+                     << " into free_page_runs_";
+         }
+         fpr->SetByteSize(this, req_byte_size);
+-        DCHECK_EQ(fpr->ByteSize(this) % kPageSize, static_cast<size_t>(0));
++        DCHECK_EQ(fpr->ByteSize(this) % gPageSize, static_cast<size_t>(0));
+       }
+       res = fpr;
+     }
+@@ -269,12 +271,12 @@
+     }
+     if (kIsDebugBuild) {
+       // Clear the first page since it is not madvised due to the magic number.
+-      memset(res, 0, kPageSize);
++      memset(res, 0, gPageSize);
+     }
+     if (kTraceRosAlloc) {
+       LOG(INFO) << "RosAlloc::AllocPages() : 0x" << std::hex << reinterpret_cast<intptr_t>(res)
+-                << "-0x" << (reinterpret_cast<intptr_t>(res) + num_pages * kPageSize)
+-                << "(" << std::dec << (num_pages * kPageSize) << ")";
++                << "-0x" << (reinterpret_cast<intptr_t>(res) + num_pages * gPageSize)
++                << "(" << std::dec << (num_pages * gPageSize) << ")";
+     }
+     return res;
+   }
+@@ -316,7 +318,7 @@
+     num_pages++;
+     idx++;
+   }
+-  const size_t byte_size = num_pages * kPageSize;
++  const size_t byte_size = num_pages * gPageSize;
+   if (already_zero) {
+     if (kCheckZeroMemory) {
+       const uword* word_ptr = reinterpret_cast<uword*>(ptr);
+@@ -331,7 +333,7 @@
+   if (kTraceRosAlloc) {
+     LOG(INFO) << __PRETTY_FUNCTION__ << " : 0x" << std::hex << reinterpret_cast<intptr_t>(ptr)
+               << "-0x" << (reinterpret_cast<intptr_t>(ptr) + byte_size)
+-              << "(" << std::dec << (num_pages * kPageSize) << ")";
++              << "(" << std::dec << (num_pages * gPageSize) << ")";
+   }
+ 
+   // Turn it into a free run.
+@@ -340,7 +342,7 @@
+     fpr->magic_num_ = kMagicNumFree;
+   }
+   fpr->SetByteSize(this, byte_size);
+-  DCHECK(IsAligned<kPageSize>(fpr->ByteSize(this)));
++  DCHECK((static_cast<size_t>(fpr->ByteSize(this)) % gPageSize == 0));
+ 
+   DCHECK(free_page_runs_.find(fpr) == free_page_runs_.end());
+   if (!free_page_runs_.empty()) {
+@@ -355,7 +357,7 @@
+     if (higher_it != free_page_runs_.end()) {
+       for (auto it = higher_it; it != free_page_runs_.end(); ) {
+         FreePageRun* h = *it;
+-        DCHECK_EQ(h->ByteSize(this) % kPageSize, static_cast<size_t>(0));
++        DCHECK_EQ(h->ByteSize(this) % gPageSize, static_cast<size_t>(0));
+         if (kTraceRosAlloc) {
+           LOG(INFO) << "RosAlloc::FreePages() : trying to coalesce with a higher free page run 0x"
+                     << std::hex << reinterpret_cast<uintptr_t>(h) << " [" << std::dec << ToPageMapIndex(h) << "] -0x"
+@@ -377,7 +379,7 @@
+                       << " from free_page_runs_";
+           }
+           fpr->SetByteSize(this, fpr->ByteSize(this) + h->ByteSize(this));
+-          DCHECK_EQ(fpr->ByteSize(this) % kPageSize, static_cast<size_t>(0));
++          DCHECK_EQ(fpr->ByteSize(this) % gPageSize, static_cast<size_t>(0));
+         } else {
+           // Not adjacent. Stop.
+           if (kTraceRosAlloc) {
+@@ -397,7 +399,7 @@
+         bool to_exit_loop = it == free_page_runs_.begin();
+ 
+         FreePageRun* l = *it;
+-        DCHECK_EQ(l->ByteSize(this) % kPageSize, static_cast<size_t>(0));
++        DCHECK_EQ(l->ByteSize(this) % gPageSize, static_cast<size_t>(0));
+         if (kTraceRosAlloc) {
+           LOG(INFO) << "RosAlloc::FreePages() : trying to coalesce with a lower free page run 0x"
+                     << std::hex << reinterpret_cast<uintptr_t>(l) << " [" << std::dec << ToPageMapIndex(l) << "] -0x"
+@@ -415,7 +417,7 @@
+                       << " from free_page_runs_";
+           }
+           l->SetByteSize(this, l->ByteSize(this) + fpr->ByteSize(this));
+-          DCHECK_EQ(l->ByteSize(this) % kPageSize, static_cast<size_t>(0));
++          DCHECK_EQ(l->ByteSize(this) % gPageSize, static_cast<size_t>(0));
+           // Clear magic num since this is no longer the start of a free page run.
+           if (kIsDebugBuild) {
+             fpr->magic_num_ = 0;
+@@ -436,7 +438,7 @@
+   }
+ 
+   // Insert it.
+-  DCHECK_EQ(fpr->ByteSize(this) % kPageSize, static_cast<size_t>(0));
++  DCHECK_EQ(fpr->ByteSize(this) % gPageSize, static_cast<size_t>(0));
+   DCHECK(free_page_runs_.find(fpr) == free_page_runs_.end());
+   DCHECK(fpr->IsFree());
+   fpr->ReleasePages(this);
+@@ -452,7 +454,7 @@
+ 
+ void* RosAlloc::AllocLargeObject(Thread* self, size_t size, size_t* bytes_allocated) {
+   DCHECK_GT(size, kLargeSizeThreshold);
+-  size_t num_pages = RoundUp(size, kPageSize) / kPageSize;
++  size_t num_pages = RoundUp(size, gPageSize) / gPageSize;
+   void* r;
+   {
+     MutexLock mu(self, lock_);
+@@ -464,12 +466,12 @@
+     }
+     return nullptr;
+   }
+-  const size_t total_bytes = num_pages * kPageSize;
++  const size_t total_bytes = num_pages * gPageSize;
+   *bytes_allocated = total_bytes;
+   if (kTraceRosAlloc) {
+     LOG(INFO) << "RosAlloc::AllocLargeObject() : 0x" << std::hex << reinterpret_cast<intptr_t>(r)
+-              << "-0x" << (reinterpret_cast<intptr_t>(r) + num_pages * kPageSize)
+-              << "(" << std::dec << (num_pages * kPageSize) << ")";
++              << "-0x" << (reinterpret_cast<intptr_t>(r) + num_pages * gPageSize)
++              << "(" << std::dec << (num_pages * gPageSize) << ")";
+   }
+   // Check if the returned memory is really all zero.
+   if (kCheckZeroMemory) {
+@@ -505,11 +507,11 @@
+         // Find the beginning of the run.
+         do {
+           --pm_idx;
+-          DCHECK_LT(pm_idx, capacity_ / kPageSize);
++          DCHECK_LT(pm_idx, capacity_ / gPageSize);
+         } while (page_map_[pm_idx] != kPageMapRun);
+         // Fall-through.
+       case kPageMapRun:
+-        run = reinterpret_cast<Run*>(base_ + pm_idx * kPageSize);
++        run = reinterpret_cast<Run*>(base_ + pm_idx * gPageSize);
+         DCHECK_EQ(run->magic_num_, kMagicNum);
+         break;
+       case kPageMapReleased:
+@@ -1118,7 +1120,7 @@
+   byte* slot_base = reinterpret_cast<byte*>(this) + headerSizes[idx];
+   size_t num_slots = numOfSlots[idx];
+   size_t bracket_size = IndexToBracketSize(idx);
+-  DCHECK_EQ(slot_base + num_slots * bracket_size, reinterpret_cast<byte*>(this) + numOfPages[idx] * kPageSize);
++  DCHECK_EQ(slot_base + num_slots * bracket_size, reinterpret_cast<byte*>(this) + numOfPages[idx] * gPageSize);
+   size_t num_vec = RoundUp(num_slots, 32) / 32;
+   size_t slots = 0;
+   for (size_t v = 0; v < num_vec; v++, slots += 32) {
+@@ -1177,15 +1179,15 @@
+                   << ", page_map_entry=" << static_cast<int>(page_map_entry);
+       }
+       if (LIKELY(page_map_entry == kPageMapRun)) {
+-        run = reinterpret_cast<Run*>(base_ + pm_idx * kPageSize);
++        run = reinterpret_cast<Run*>(base_ + pm_idx * gPageSize);
+       } else if (LIKELY(page_map_entry == kPageMapRunPart)) {
+         size_t pi = pm_idx;
+         // Find the beginning of the run.
+         do {
+           --pi;
+-          DCHECK_LT(pi, capacity_ / kPageSize);
++          DCHECK_LT(pi, capacity_ / gPageSize);
+         } while (page_map_[pi] != kPageMapRun);
+-        run = reinterpret_cast<Run*>(base_ + pi * kPageSize);
++        run = reinterpret_cast<Run*>(base_ + pi * gPageSize);
+       } else if (page_map_entry == kPageMapLargeObject) {
+         MutexLock mu(self, lock_);
+         freed_bytes += FreePages(self, ptr, false);
+@@ -1204,15 +1206,15 @@
+                   << ", page_map_entry=" << static_cast<int>(page_map_entry);
+       }
+       if (LIKELY(page_map_entry == kPageMapRun)) {
+-        run = reinterpret_cast<Run*>(base_ + pm_idx * kPageSize);
++        run = reinterpret_cast<Run*>(base_ + pm_idx * gPageSize);
+       } else if (LIKELY(page_map_entry == kPageMapRunPart)) {
+         size_t pi = pm_idx;
+         // Find the beginning of the run.
+         do {
+           --pi;
+-          DCHECK_LT(pi, capacity_ / kPageSize);
++          DCHECK_LT(pi, capacity_ / gPageSize);
+         } while (page_map_[pi] != kPageMapRun);
+-        run = reinterpret_cast<Run*>(base_ + pi * kPageSize);
++        run = reinterpret_cast<Run*>(base_ + pi * gPageSize);
+       } else if (page_map_entry == kPageMapLargeObject) {
+         freed_bytes += FreePages(self, ptr, false);
+         continue;
+@@ -1361,7 +1363,7 @@
+       case kPageMapReleased:
+         // Fall-through.
+       case kPageMapEmpty: {
+-        FreePageRun* fpr = reinterpret_cast<FreePageRun*>(base_ + i * kPageSize);
++        FreePageRun* fpr = reinterpret_cast<FreePageRun*>(base_ + i * gPageSize);
+         if (free_page_runs_.find(fpr) != free_page_runs_.end()) {
+           // Encountered a fresh free page run.
+           DCHECK_EQ(remaining_curr_fpr_size, static_cast<size_t>(0));
+@@ -1370,8 +1372,8 @@
+           DCHECK_EQ(curr_fpr_size, static_cast<size_t>(0));
+           curr_fpr = fpr;
+           curr_fpr_size = fpr->ByteSize(this);
+-          DCHECK_EQ(curr_fpr_size % kPageSize, static_cast<size_t>(0));
+-          remaining_curr_fpr_size = curr_fpr_size - kPageSize;
++          DCHECK_EQ(curr_fpr_size % gPageSize, static_cast<size_t>(0));
++          remaining_curr_fpr_size = curr_fpr_size - gPageSize;
+           stream << "[" << i << "]=" << (pm == kPageMapReleased ? "Released" : "Empty")
+                  << " (FPR start) fpr_size=" << curr_fpr_size
+                  << " remaining_fpr_size=" << remaining_curr_fpr_size << std::endl;
+@@ -1386,9 +1388,9 @@
+           // Still part of the current free page run.
+           DCHECK_NE(num_running_empty_pages, static_cast<size_t>(0));
+           DCHECK(curr_fpr != NULL && curr_fpr_size > 0 && remaining_curr_fpr_size > 0);
+-          DCHECK_EQ(remaining_curr_fpr_size % kPageSize, static_cast<size_t>(0));
+-          DCHECK_GE(remaining_curr_fpr_size, static_cast<size_t>(kPageSize));
+-          remaining_curr_fpr_size -= kPageSize;
++          DCHECK_EQ(remaining_curr_fpr_size % gPageSize, static_cast<size_t>(0));
++          DCHECK_GE(remaining_curr_fpr_size, static_cast<size_t>(gPageSize));
++          remaining_curr_fpr_size -= gPageSize;
+           stream << "[" << i << "]=Empty (FPR part)"
+                  << " remaining_fpr_size=" << remaining_curr_fpr_size << std::endl;
+           if (remaining_curr_fpr_size == 0) {
+@@ -1414,7 +1416,7 @@
+       case kPageMapRun: {
+         DCHECK_EQ(remaining_curr_fpr_size, static_cast<size_t>(0));
+         num_running_empty_pages = 0;
+-        Run* run = reinterpret_cast<Run*>(base_ + i * kPageSize);
++        Run* run = reinterpret_cast<Run*>(base_ + i * gPageSize);
+         size_t idx = run->size_bracket_idx_;
+         stream << "[" << i << "]=Run (start)"
+                << " idx=" << idx
+@@ -1457,7 +1459,7 @@
+         num_pages++;
+         idx++;
+       }
+-      return num_pages * kPageSize;
++      return num_pages * gPageSize;
+     }
+     case kPageMapLargeObjectPart:
+       LOG(FATAL) << "Unreachable - " << __PRETTY_FUNCTION__ << ": pm_idx=" << pm_idx << ", ptr="
+@@ -1468,10 +1470,10 @@
+       // Find the beginning of the run.
+       while (page_map_[pm_idx] != kPageMapRun) {
+         pm_idx--;
+-        DCHECK_LT(pm_idx, capacity_ / kPageSize);
++        DCHECK_LT(pm_idx, capacity_ / gPageSize);
+       }
+       DCHECK_EQ(page_map_[pm_idx], kPageMapRun);
+-      Run* run = reinterpret_cast<Run*>(base_ + pm_idx * kPageSize);
++      Run* run = reinterpret_cast<Run*>(base_ + pm_idx * gPageSize);
+       DCHECK_EQ(run->magic_num_, kMagicNum);
+       size_t idx = run->size_bracket_idx_;
+       size_t offset_from_slot_base = reinterpret_cast<byte*>(ptr)
+@@ -1490,28 +1492,28 @@
+ bool RosAlloc::Trim() {
+   MutexLock mu(Thread::Current(), lock_);
+   FreePageRun* last_free_page_run;
+-  DCHECK_EQ(footprint_ % kPageSize, static_cast<size_t>(0));
++  DCHECK_EQ(footprint_ % gPageSize, static_cast<size_t>(0));
+   auto it = free_page_runs_.rbegin();
+   if (it != free_page_runs_.rend() && (last_free_page_run = *it)->End(this) == base_ + footprint_) {
+     // Remove the last free page run, if any.
+     DCHECK(last_free_page_run->IsFree());
+     DCHECK(IsFreePage(ToPageMapIndex(last_free_page_run)));
+-    DCHECK_EQ(last_free_page_run->ByteSize(this) % kPageSize, static_cast<size_t>(0));
++    DCHECK_EQ(last_free_page_run->ByteSize(this) % gPageSize, static_cast<size_t>(0));
+     DCHECK_EQ(last_free_page_run->End(this), base_ + footprint_);
+     free_page_runs_.erase(last_free_page_run);
+     size_t decrement = last_free_page_run->ByteSize(this);
+     size_t new_footprint = footprint_ - decrement;
+-    DCHECK_EQ(new_footprint % kPageSize, static_cast<size_t>(0));
+-    size_t new_num_of_pages = new_footprint / kPageSize;
++    DCHECK_EQ(new_footprint % gPageSize, static_cast<size_t>(0));
++    size_t new_num_of_pages = new_footprint / gPageSize;
+     DCHECK_GE(page_map_size_, new_num_of_pages);
+     // Zero out the tail of the page map.
+     byte* zero_begin = const_cast<byte*>(page_map_) + new_num_of_pages;
+-    byte* madvise_begin = AlignUp(zero_begin, kPageSize);
++    byte* madvise_begin = AlignUp(zero_begin, gPageSize);
+     DCHECK_LE(madvise_begin, page_map_mem_map_->End());
+     size_t madvise_size = page_map_mem_map_->End() - madvise_begin;
+     if (madvise_size > 0) {
+-      DCHECK_ALIGNED(madvise_begin, kPageSize);
+-      DCHECK_EQ(RoundUp(madvise_size, kPageSize), madvise_size);
++      DCHECK_EQ(reinterpret_cast<uintptr_t>(madvise_begin) % gPageSize, static_cast<uintptr_t>(0));
++      DCHECK_EQ(RoundUp(madvise_size, gPageSize), madvise_size);
+       if (!kMadviseZeroes) {
+         memset(madvise_begin, 0, madvise_size);
+       }
+@@ -1552,25 +1554,25 @@
+         // Fall-through.
+       case kPageMapEmpty: {
+         // The start of a free page run.
+-        FreePageRun* fpr = reinterpret_cast<FreePageRun*>(base_ + i * kPageSize);
++        FreePageRun* fpr = reinterpret_cast<FreePageRun*>(base_ + i * gPageSize);
+         DCHECK(free_page_runs_.find(fpr) != free_page_runs_.end());
+         size_t fpr_size = fpr->ByteSize(this);
+-        DCHECK(IsAligned<kPageSize>(fpr_size));
++        DCHECK((static_cast<size_t>(fpr_size) % gPageSize == 0));
+         void* start = fpr;
+         if (kIsDebugBuild) {
+           // In the debug build, the first page of a free page run
+           // contains a magic number for debugging. Exclude it.
+-          start = reinterpret_cast<byte*>(fpr) + kPageSize;
++          start = reinterpret_cast<byte*>(fpr) + gPageSize;
+         }
+         void* end = reinterpret_cast<byte*>(fpr) + fpr_size;
+         handler(start, end, 0, arg);
+-        size_t num_pages = fpr_size / kPageSize;
++        size_t num_pages = fpr_size / gPageSize;
+         if (kIsDebugBuild) {
+           for (size_t j = i + 1; j < i + num_pages; ++j) {
+             DCHECK(IsFreePage(j));
+           }
+         }
+-        i += fpr_size / kPageSize;
++        i += fpr_size / gPageSize;
+         DCHECK_LE(i, pm_end);
+         break;
+       }
+@@ -1582,9 +1584,9 @@
+           num_pages++;
+           idx++;
+         }
+-        void* start = base_ + i * kPageSize;
+-        void* end = base_ + (i + num_pages) * kPageSize;
+-        size_t used_bytes = num_pages * kPageSize;
++        void* start = base_ + i * gPageSize;
++        void* end = base_ + (i + num_pages) * gPageSize;
++        size_t used_bytes = num_pages * gPageSize;
+         handler(start, end, used_bytes, arg);
+         if (kIsDebugBuild) {
+           for (size_t j = i + 1; j < i + num_pages; ++j) {
+@@ -1600,7 +1602,7 @@
+         break;
+       case kPageMapRun: {
+         // The start of a run.
+-        Run* run = reinterpret_cast<Run*>(base_ + i * kPageSize);
++        Run* run = reinterpret_cast<Run*>(base_ + i * gPageSize);
+         DCHECK_EQ(run->magic_num_, kMagicNum);
+         // The dedicated full run doesn't contain any real allocations, don't visit the slots in
+         // there.
+@@ -1637,7 +1639,7 @@
+ 
+ void RosAlloc::SetFootprintLimit(size_t new_capacity) {
+   MutexLock mu(Thread::Current(), lock_);
+-  DCHECK_EQ(RoundUp(new_capacity, kPageSize), new_capacity);
++  DCHECK_EQ(RoundUp(new_capacity, gPageSize), new_capacity);
+   // Only growing is supported here. But Trim() is supported.
+   if (capacity_ < new_capacity) {
+     CHECK_LE(new_capacity, max_capacity_);
+@@ -1788,10 +1790,14 @@
+       LOG(INFO) << "numOfPages[" << i << "]=" << numOfPages[i];
+     }
+   }
++  // jbr: the table above is in 4 KB units
++  for (size_t i = 0; i < kNumOfSizeBrackets; i++) {
++    numOfPages[i] = std::max<size_t>(1, numOfPages[i] * 4096 / gPageSize);
++  }
+   // Compute numOfSlots and slotOffsets.
+   for (size_t i = 0; i < kNumOfSizeBrackets; i++) {
+     size_t bracket_size = bracketSizes[i];
+-    size_t run_size = kPageSize * numOfPages[i];
++    size_t run_size = gPageSize * numOfPages[i];
+     size_t max_num_of_slots = run_size / bracket_size;
+     // Compute the actual number of slots by taking the header and
+     // alignment into account.
+@@ -1887,14 +1893,14 @@
+           // Fall-through.
+         case kPageMapEmpty: {
+           // The start of a free page run.
+-          FreePageRun* fpr = reinterpret_cast<FreePageRun*>(base_ + i * kPageSize);
++          FreePageRun* fpr = reinterpret_cast<FreePageRun*>(base_ + i * gPageSize);
+           DCHECK_EQ(fpr->magic_num_, kMagicNumFree);
+           CHECK(free_page_runs_.find(fpr) != free_page_runs_.end())
+               << "An empty page must belong to the free page run set";
+           size_t fpr_size = fpr->ByteSize(this);
+-          CHECK(IsAligned<kPageSize>(fpr_size))
++          CHECK((static_cast<size_t>(fpr_size) % gPageSize == 0))
+               << "A free page run size isn't page-aligned : " << fpr_size;
+-          size_t num_pages = fpr_size / kPageSize;
++          size_t num_pages = fpr_size / gPageSize;
+           CHECK_GT(num_pages, static_cast<uintptr_t>(0))
+               << "A free page run size must be > 0 : " << fpr_size;
+           for (size_t j = i + 1; j < i + num_pages; ++j) {
+@@ -1917,14 +1923,14 @@
+             num_pages++;
+             idx++;
+           }
+-          void* start = base_ + i * kPageSize;
++          void* start = base_ + i * gPageSize;
+           mirror::Object* obj = reinterpret_cast<mirror::Object*>(start);
+           size_t obj_size = obj->SizeOf();
+           CHECK_GT(obj_size, kLargeSizeThreshold)
+               << "A rosalloc large object size must be > " << kLargeSizeThreshold;
+-          CHECK_EQ(num_pages, RoundUp(obj_size, kPageSize) / kPageSize)
++          CHECK_EQ(num_pages, RoundUp(obj_size, gPageSize) / gPageSize)
+               << "A rosalloc large object size " << obj_size
+-              << " does not match the page map table " << (num_pages * kPageSize)
++              << " does not match the page map table " << (num_pages * gPageSize)
+               << std::endl << DumpPageMap();
+           i += num_pages;
+           CHECK_LE(i, pm_end) << "Page map index " << i << " out of range < " << pm_end
+@@ -1936,7 +1942,7 @@
+           break;
+         case kPageMapRun: {
+           // The start of a run.
+-          Run* run = reinterpret_cast<Run*>(base_ + i * kPageSize);
++          Run* run = reinterpret_cast<Run*>(base_ + i * gPageSize);
+           DCHECK_EQ(run->magic_num_, kMagicNum);
+           size_t idx = run->size_bracket_idx_;
+           CHECK_LT(idx, kNumOfSizeBrackets) << "Out of range size bracket index : " << idx;
+@@ -2002,7 +2008,7 @@
+   CHECK_GT(num_vec, 0U);
+   size_t bracket_size = IndexToBracketSize(idx);
+   CHECK_EQ(slot_base + num_slots * bracket_size,
+-           reinterpret_cast<byte*>(this) + numOfPages[idx] * kPageSize)
++           reinterpret_cast<byte*>(this) + numOfPages[idx] * gPageSize)
+       << "Mismatch in the end address of the run " << Dump();
+   // Check that the bulk free bitmap is clean. It's only used during BulkFree().
+   CHECK(IsBulkFreeBitmapClean()) << "The bulk free bit map isn't clean " << Dump();
+@@ -2123,17 +2129,17 @@
+         if (IsFreePage(i)) {
+           // Free page runs can start with a released page if we coalesced a released page free
+           // page run with an empty page run.
+-          FreePageRun* fpr = reinterpret_cast<FreePageRun*>(base_ + i * kPageSize);
++          FreePageRun* fpr = reinterpret_cast<FreePageRun*>(base_ + i * gPageSize);
+           // There is a race condition where FreePage can coalesce fpr with the previous
+           // free page run before we acquire lock_. In that case free_page_runs_.find will not find
+           // a run starting at fpr. To handle this race, we skip reclaiming the page range and go
+           // to the next page.
+           if (free_page_runs_.find(fpr) != free_page_runs_.end()) {
+             size_t fpr_size = fpr->ByteSize(this);
+-            DCHECK(IsAligned<kPageSize>(fpr_size));
++            DCHECK((static_cast<size_t>(fpr_size) % gPageSize == 0));
+             byte* start = reinterpret_cast<byte*>(fpr);
+             reclaimed_bytes += ReleasePageRange(start, start + fpr_size);
+-            size_t pages = fpr_size / kPageSize;
++            size_t pages = fpr_size / gPageSize;
+             CHECK_GT(pages, 0U) << "Infinite loop probable";
+             i += pages;
+             DCHECK_LE(i, page_map_size_);
+@@ -2157,13 +2163,13 @@
+ }
+ 
+ size_t RosAlloc::ReleasePageRange(byte* start, byte* end) {
+-  DCHECK_ALIGNED(start, kPageSize);
+-  DCHECK_ALIGNED(end, kPageSize);
++  DCHECK_EQ(reinterpret_cast<uintptr_t>(start) % gPageSize, static_cast<uintptr_t>(0));
++  DCHECK_EQ(reinterpret_cast<uintptr_t>(end) % gPageSize, static_cast<uintptr_t>(0));
+   DCHECK_LT(start, end);
+   if (kIsDebugBuild) {
+     // In the debug build, the first page of a free page run
+     // contains a magic number for debugging. Exclude it.
+-    start += kPageSize;
++    start += gPageSize;
+   }
+   if (!kMadviseZeroes) {
+     // TODO: Do this when we resurrect the page instead.
+@@ -2173,12 +2179,12 @@
+   size_t pm_idx = ToPageMapIndex(start);
+   size_t reclaimed_bytes = 0;
+   // Calculate reclaimed bytes and upate page map.
+-  const size_t max_idx = pm_idx + (end - start) / kPageSize;
++  const size_t max_idx = pm_idx + (end - start) / gPageSize;
+   for (; pm_idx < max_idx; ++pm_idx) {
+     DCHECK(IsFreePage(pm_idx));
+     if (page_map_[pm_idx] == kPageMapEmpty) {
+       // Mark the page as released and update how many bytes we released.
+-      reclaimed_bytes += kPageSize;
++      reclaimed_bytes += gPageSize;
+       page_map_[pm_idx] = kPageMapReleased;
+     }
+   }
+@@ -2196,7 +2202,7 @@
+   }
+   if (failed_alloc_bytes > kLargeSizeThreshold) {
+     // Large allocation.
+-    size_t required_bytes = RoundUp(failed_alloc_bytes, kPageSize);
++    size_t required_bytes = RoundUp(failed_alloc_bytes, gPageSize);
+     if (required_bytes > largest_continuous_free_pages) {
+       os << "; failed due to fragmentation (required continguous free "
+          << required_bytes << " bytes where largest contiguous free "
+@@ -2204,7 +2210,7 @@
+     }
+   } else {
+     // Non-large allocation.
+-    size_t required_bytes = numOfPages[SizeToIndex(failed_alloc_bytes)] * kPageSize;
++    size_t required_bytes = numOfPages[SizeToIndex(failed_alloc_bytes)] * gPageSize;
+     if (required_bytes > largest_continuous_free_pages) {
+       os << "; failed due to fragmentation (required continguous free "
+          << required_bytes << " bytes for a new buffer where largest contiguous free "
+diff -urN a/art/runtime/gc/allocator/rosalloc.h b/art/runtime/gc/allocator/rosalloc.h
+--- a/art/runtime/gc/allocator/rosalloc.h	2026-12-26 14:22:59
++++ b/art/runtime/gc/allocator/rosalloc.h	2026-12-26 14:22:59
+@@ -38,6 +38,8 @@
+ namespace allocator {
+ 
+ // A runs-of-slots memory allocator.
++extern const size_t gPageSize;   // jbr: the kernel's page size
++
+ class RosAlloc {
+  private:
+   // Represents a run of free pages.
+@@ -53,12 +55,12 @@
+       size_t pm_idx = rosalloc->ToPageMapIndex(fpr_base);
+       size_t byte_size = rosalloc->free_page_run_size_map_[pm_idx];
+       DCHECK_GE(byte_size, static_cast<size_t>(0));
+-      DCHECK_EQ(byte_size % kPageSize, static_cast<size_t>(0));
++      DCHECK_EQ(byte_size % gPageSize, static_cast<size_t>(0));
+       return byte_size;
+     }
+     void SetByteSize(RosAlloc* rosalloc, size_t byte_size)
+         EXCLUSIVE_LOCKS_REQUIRED(rosalloc->lock_) {
+-      DCHECK_EQ(byte_size % kPageSize, static_cast<size_t>(0));
++      DCHECK_EQ(byte_size % gPageSize, static_cast<size_t>(0));
+       byte* fpr_base = reinterpret_cast<byte*>(this);
+       size_t pm_idx = rosalloc->ToPageMapIndex(fpr_base);
+       rosalloc->free_page_run_size_map_[pm_idx] = byte_size;
+@@ -99,7 +101,7 @@
+     void ReleasePages(RosAlloc* rosalloc) EXCLUSIVE_LOCKS_REQUIRED(rosalloc->lock_) {
+       byte* start = reinterpret_cast<byte*>(this);
+       size_t byte_size = ByteSize(rosalloc);
+-      DCHECK_EQ(byte_size % kPageSize, static_cast<size_t>(0));
++      DCHECK_EQ(byte_size % gPageSize, static_cast<size_t>(0));
+       if (ShouldReleasePages(rosalloc)) {
+         rosalloc->ReleasePageRange(start, start + byte_size);
+       }
+@@ -187,7 +189,7 @@
+       return reinterpret_cast<uint32_t*>(reinterpret_cast<byte*>(this) + threadLocalFreeBitMapOffsets[size_bracket_idx_]);
+     }
+     void* End() {
+-      return reinterpret_cast<byte*>(this) + kPageSize * numOfPages[size_bracket_idx_];
++      return reinterpret_cast<byte*>(this) + gPageSize * numOfPages[size_bracket_idx_];
+     }
+     // Returns the number of bitmap words per run.
+     size_t NumberOfBitmapVectors() const {
+@@ -356,13 +358,13 @@
+   size_t ToPageMapIndex(const void* addr) const {
+     DCHECK(base_ <= addr && addr < base_ + capacity_);
+     size_t byte_offset = reinterpret_cast<const byte*>(addr) - base_;
+-    DCHECK_EQ(byte_offset % static_cast<size_t>(kPageSize), static_cast<size_t>(0));
+-    return byte_offset / kPageSize;
++    DCHECK_EQ(byte_offset % static_cast<size_t>(gPageSize), static_cast<size_t>(0));
++    return byte_offset / gPageSize;
+   }
+   // Returns the page map index from an address with rounding.
+   size_t RoundDownToPageMapIndex(void* addr) const {
+     DCHECK(base_ <= addr && addr < reinterpret_cast<byte*>(base_) + capacity_);
+-    return (reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(base_)) / kPageSize;
++    return (reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(base_)) / gPageSize;
+   }
+ 
+   // A memory allocation request larger than this size is treated as a large object and allocated
+@@ -541,7 +543,7 @@
+   // Returns the size of the allocated slot for a given size.
+   size_t UsableSize(size_t bytes) {
+     if (UNLIKELY(bytes > kLargeSizeThreshold)) {
+-      return RoundUp(bytes, kPageSize);
++      return RoundUp(bytes, gPageSize);
+     } else {
+       return RoundToBracketSize(bytes);
+     }
+@@ -575,7 +577,7 @@
+     return dedicated_full_run_;
+   }
+   bool IsFreePage(size_t idx) const {
+-    DCHECK_LT(idx, capacity_ / kPageSize);
++    DCHECK_LT(idx, capacity_ / gPageSize);
+     byte pm_type = page_map_[idx];
+     return pm_type == kPageMapReleased || pm_type == kPageMapEmpty;
+   }
+diff -urN a/art/runtime/gc/heap.h b/art/runtime/gc/heap.h
+--- a/art/runtime/gc/heap.h	2026-12-26 14:22:59
++++ b/art/runtime/gc/heap.h	2026-12-26 14:22:59
+@@ -129,7 +129,7 @@
+   // If true, measure the total allocation time.
+   static constexpr bool kMeasureAllocationTime = false;
+   // Primitive arrays larger than this size are put in the large object space.
+-  static constexpr size_t kDefaultLargeObjectThreshold = 3 * kPageSize;
++  static constexpr size_t kDefaultLargeObjectThreshold = 3 * 4096;
+   static constexpr size_t kDefaultStartingSize = kPageSize;
+   static constexpr size_t kDefaultInitialSize = 2 * MB;
+   static constexpr size_t kDefaultMaximumSize = 256 * MB;
+diff -urN a/art/runtime/globals.h b/art/runtime/globals.h
+--- a/art/runtime/globals.h	2026-12-26 14:22:59
++++ b/art/runtime/globals.h	2026-12-26 14:22:59
+@@ -46,7 +46,8 @@
+ 
+ // System page size. We check this against sysconf(_SC_PAGE_SIZE) at runtime, but use a simple
+ // compile-time constant so the compiler can generate better code.
+-static constexpr int kPageSize = 4096;
++// jbr: the largest supported page: oat/image layout and heap spaces are the same on 4 KB and 16 KB kernels.
++static constexpr int kPageSize = 16384;
+ 
+ // Required object alignment
+ static constexpr size_t kObjectAlignment = 8;
+diff -urN a/art/runtime/mem_map.cc b/art/runtime/mem_map.cc
+--- a/art/runtime/mem_map.cc	2026-12-26 14:22:59
++++ b/art/runtime/mem_map.cc	2026-12-26 14:22:59
+@@ -313,11 +313,12 @@
+       }
+ 
+       uintptr_t tail_ptr;
++      const size_t real_page = sysconf(_SC_PAGE_SIZE);
+ 
+       // Check pages are free.
+       bool safe = true;
+-      for (tail_ptr = ptr; tail_ptr < ptr + page_aligned_byte_count; tail_ptr += kPageSize) {
+-        if (msync(reinterpret_cast<void*>(tail_ptr), kPageSize, 0) == 0) {
++      for (tail_ptr = ptr; tail_ptr < ptr + page_aligned_byte_count; tail_ptr += real_page) {
++        if (msync(reinterpret_cast<void*>(tail_ptr), real_page, 0) == 0) {
+           safe = false;
+           break;
+         } else {
+@@ -342,7 +343,7 @@
+         }
+       } else {
+         // Skip over last page.
+-        ptr = tail_ptr;
++        ptr = RoundDown(tail_ptr, kPageSize);
+       }
+     }
+ 
+diff -urN a/art/runtime/runtime.cc b/art/runtime/runtime.cc
+--- a/art/runtime/runtime.cc	2026-12-26 14:22:59
++++ b/art/runtime/runtime.cc	2026-12-26 14:22:59
+@@ -667,7 +667,7 @@
+ }
+ 
+ bool Runtime::Init(const RuntimeOptions& raw_options, bool ignore_unrecognized) {
+-  CHECK_EQ(sysconf(_SC_PAGE_SIZE), kPageSize);
++  CHECK_EQ(kPageSize % sysconf(_SC_PAGE_SIZE), 0);
+ 
+   MemMap::Init();
+ 
+diff -urN a/art/runtime/thread.cc b/art/runtime/thread.cc
+--- a/art/runtime/thread.cc	2026-12-26 14:22:59
++++ b/art/runtime/thread.cc	2026-12-26 14:22:59
+@@ -76,6 +76,7 @@
+ bool Thread::is_started_ = false;
+ pthread_key_t Thread::pthread_key_self_;
+ ConditionVariable* Thread::resume_cond_ = nullptr;
++const size_t Thread::kStackOverflowProtectedSize = sysconf(_SC_PAGE_SIZE);
+ const size_t Thread::kStackOverflowImplicitCheckSize = GetStackOverflowReservedBytes(kRuntimeISA);
+ 
+ static const char* kThreadNameDuringStartup = "<native thread without managed peer>";
+@@ -255,7 +256,7 @@
+   byte* pregion = tlsPtr_.stack_begin - kStackOverflowProtectedSize;
+   byte* stack_himem = tlsPtr_.stack_end;
+   byte* stack_top = reinterpret_cast<byte*>(reinterpret_cast<uintptr_t>(&stack_himem) &
+-      ~(kPageSize - 1));    // Page containing current top of stack.
++      ~(kStackOverflowProtectedSize - 1));    // Page containing current top of stack.
+ 
+   // First remove the protection on the protected region as will want to read and
+   // write it.  This may fail (on the first attempt when the stack is not mapped)
+@@ -268,7 +269,7 @@
+   // a segv.
+ 
+   // Read every page from the high address to the low.
+-  for (byte* p = stack_top; p >= pregion; p -= kPageSize) {
++  for (byte* p = stack_top; p >= pregion; p -= kStackOverflowProtectedSize) {
+     dont_optimize_this = *p;
+   }
+ 
+@@ -281,7 +282,7 @@
+ 
+   // Tell the kernel that we won't be needing these pages any more.
+   // NB. madvise will probably write zeroes into the memory (on linux it does).
+-  uint32_t unwanted_size = stack_top - pregion - kPageSize;
++  uint32_t unwanted_size = stack_top - pregion - kStackOverflowProtectedSize;
+   madvise(pregion, unwanted_size, MADV_DONTNEED);
+ }
+ 
+diff -urN a/art/runtime/thread.h b/art/runtime/thread.h
+--- a/art/runtime/thread.h	2026-12-26 14:22:59
++++ b/art/runtime/thread.h	2026-12-26 14:22:59
+@@ -129,7 +129,7 @@
+   // of the stack (lowest memory).  The higher portion of the memory
+   // is protected against reads and the lower is available for use while
+   // throwing the StackOverflow exception.
+-  static constexpr size_t kStackOverflowProtectedSize = 4 * KB;
++  static const size_t kStackOverflowProtectedSize;   // jbr: one page
+   static const size_t kStackOverflowImplicitCheckSize;
+ 
+   // Creates a new native thread corresponding to the given managed peer.
+diff -urN a/bionic/libc/bionic/libc_init_static.cpp b/bionic/libc/bionic/libc_init_static.cpp
+--- a/bionic/libc/bionic/libc_init_static.cpp	2026-12-26 14:22:59
++++ b/bionic/libc/bionic/libc_init_static.cpp	2026-12-26 14:22:59
+@@ -51,6 +51,7 @@
+ 
+ #include "private/bionic_tls.h"
+ #include "private/KernelArgumentBlock.h"
++#include "private/jbr_page.h"
+ 
+ // Returns the address of the page containing address 'x'.
+ #define PAGE_START(x)  ((x) & PAGE_MASK)
+diff -urN a/bionic/libc/bionic/pthread_attr.cpp b/bionic/libc/bionic/pthread_attr.cpp
+--- a/bionic/libc/bionic/pthread_attr.cpp	2026-12-26 14:22:59
++++ b/bionic/libc/bionic/pthread_attr.cpp	2026-12-26 14:22:59
+@@ -37,6 +37,7 @@
+ #include "private/ErrnoRestorer.h"
+ #include "private/libc_logging.h"
+ #include "pthread_internal.h"
++#include "private/jbr_page.h"
+ 
+ int pthread_attr_init(pthread_attr_t* attr) {
+   attr->flags = 0;
+diff -urN a/bionic/libc/bionic/pthread_create.cpp b/bionic/libc/bionic/pthread_create.cpp
+--- a/bionic/libc/bionic/pthread_create.cpp	2026-12-26 14:22:59
++++ b/bionic/libc/bionic/pthread_create.cpp	2026-12-26 14:22:59
+@@ -40,6 +40,7 @@
+ #include "private/libc_logging.h"
+ #include "private/ErrnoRestorer.h"
+ #include "private/ScopedPthreadMutexLocker.h"
++#include "private/jbr_page.h"
+ 
+ // x86 uses segment descriptors rather than a direct pointer to TLS.
+ #if __i386__
+@@ -174,6 +175,11 @@
+   // Make sure the stack size and guard size are multiples of PAGE_SIZE.
+   thread->attr.stack_size = BIONIC_ALIGN(thread->attr.stack_size, PAGE_SIZE);
+   thread->attr.guard_size = BIONIC_ALIGN(thread->attr.guard_size, PAGE_SIZE);
++
++  // 16 KB pages: the guard is carved from the stack size, a PTHREAD_STACK_MIN stack would be all guard.
++  if (thread->attr.stack_base == NULL && PAGE_SIZE > 4096 && thread->attr.stack_size < thread->attr.guard_size + PTHREAD_STACK_MIN) {
++    thread->attr.stack_size = thread->attr.guard_size + BIONIC_ALIGN(PTHREAD_STACK_MIN, PAGE_SIZE);
++  }
+ 
+   if (thread->attr.stack_base == NULL) {
+     // The caller didn't provide a stack, so allocate one.
+diff -urN a/bionic/libc/bionic/stubs.cpp b/bionic/libc/bionic/stubs.cpp
+--- a/bionic/libc/bionic/stubs.cpp	2026-12-26 14:22:59
++++ b/bionic/libc/bionic/stubs.cpp	2026-12-26 14:22:59
+@@ -40,6 +40,7 @@
+ #include "private/android_filesystem_config.h"
+ #include "private/ErrnoRestorer.h"
+ #include "private/libc_logging.h"
++#include <sys/auxv.h>
+ 
+ // Thread-specific state for the non-reentrant functions.
+ static pthread_once_t stubs_once = PTHREAD_ONCE_INIT;
+@@ -460,5 +461,5 @@
+ // Portable code should use sysconf(_SC_PAGE_SIZE) directly instead.
+ int getpagesize() {
+   // We dont use sysconf(3) here because that drags in stdio, which makes static binaries fat.
+-  return PAGE_SIZE;
++  return getauxval(AT_PAGESZ);
+ }
+diff -urN a/bionic/libc/bionic/sysconf.cpp b/bionic/libc/bionic/sysconf.cpp
+--- a/bionic/libc/bionic/sysconf.cpp	2026-12-26 14:22:59
++++ b/bionic/libc/bionic/sysconf.cpp	2026-12-26 14:22:59
+@@ -40,6 +40,7 @@
+ 
+ #include "private/bionic_tls.h"
+ #include "private/ScopedReaddir.h"
++#include "private/jbr_page.h"
+ 
+ /* seems to be the default on Linux, per the GLibc sources and my own digging */
+ 
+diff -urN a/bionic/libc/private/jbr_page.h b/bionic/libc/private/jbr_page.h
+--- a/bionic/libc/private/jbr_page.h	1970-01-01 02:00:00
++++ b/bionic/libc/private/jbr_page.h	2026-12-26 14:22:59
+@@ -0,0 +1,11 @@
++// Include after all system headers: PAGE_SIZE (and so PAGE_MASK) is the kernel's page size inside this file.
++#ifndef JBR_PAGE_H
++#define JBR_PAGE_H
++#include <limits.h>
++#include <pthread.h>
++#include <unistd.h>
++#undef PTHREAD_STACK_MIN
++#define PTHREAD_STACK_MIN (4 * 4096)   // the value apps were compiled with
++#undef PAGE_SIZE
++#define PAGE_SIZE (static_cast<size_t>(getpagesize()))
++#endif
+diff -urN a/bionic/linker/linker.cpp b/bionic/linker/linker.cpp
+--- a/bionic/linker/linker.cpp	2026-12-26 14:22:59
++++ b/bionic/linker/linker.cpp	2026-12-26 14:22:59
+@@ -2583,9 +2583,12 @@
+  * relocations, any attempt to reference an extern variable, extern
+  * function, or other GOT reference will generate a segfault.
+  */
++size_t g_jbr_page_size;
++
+ extern "C" ElfW(Addr) __linker_init(void* raw_args) {
+   KernelArgumentBlock args(raw_args);
+ 
++  g_jbr_page_size = args.getauxval(AT_PAGESZ);
+   ElfW(Addr) linker_addr = args.getauxval(AT_BASE);
+   ElfW(Addr) entry_point = args.getauxval(AT_ENTRY);
+   ElfW(Ehdr)* elf_hdr = reinterpret_cast<ElfW(Ehdr)*>(linker_addr);
+diff -urN a/bionic/linker/linker.h b/bionic/linker/linker.h
+--- a/bionic/linker/linker.h	2026-12-26 14:22:59
++++ b/bionic/linker/linker.h	2026-12-26 14:22:59
+@@ -74,6 +74,11 @@
+ #define ELF64_R_TYPE(info)  (((info) >> 56) & 0xff)
+ #endif
+ 
++// jbr: the kernel's page size, set by __linker_init before anything else.
++extern __LIBC_HIDDEN__ size_t g_jbr_page_size;
++#undef PAGE_SIZE
++#define PAGE_SIZE g_jbr_page_size
++
+ // Returns the address of the page containing address 'x'.
+ #define PAGE_START(x)  ((x) & PAGE_MASK)
+ 
+diff -urN a/bionic/linker/linker_allocator.cpp b/bionic/linker/linker_allocator.cpp
+--- a/bionic/linker/linker_allocator.cpp	2026-12-26 14:22:59
++++ b/bionic/linker/linker_allocator.cpp	2026-12-26 14:22:59
+@@ -20,9 +20,12 @@
+ 
+ #include "private/bionic_prctl.h"
+ 
++// jbr: not the page size (mmap and mprotect round it up to one page), a fixed block that fits the struct below.
++static const size_t kAllocatorBlock = 4096;
++
+ struct LinkerAllocatorPage {
+   LinkerAllocatorPage* next;
+-  uint8_t bytes[PAGE_SIZE-sizeof(LinkerAllocatorPage*)];
++  uint8_t bytes[kAllocatorBlock-sizeof(LinkerAllocatorPage*)];
+ };
+ 
+ struct FreeBlockInfo {
+@@ -86,26 +89,26 @@
+ 
+ void LinkerBlockAllocator::protect_all(int prot) {
+   for (LinkerAllocatorPage* page = page_list_; page != nullptr; page = page->next) {
+-    if (mprotect(page, PAGE_SIZE, prot) == -1) {
++    if (mprotect(page, kAllocatorBlock, prot) == -1) {
+       abort();
+     }
+   }
+ }
+ 
+ void LinkerBlockAllocator::create_new_page() {
+-  LinkerAllocatorPage* page = reinterpret_cast<LinkerAllocatorPage*>(mmap(nullptr, PAGE_SIZE,
++  LinkerAllocatorPage* page = reinterpret_cast<LinkerAllocatorPage*>(mmap(nullptr, kAllocatorBlock,
+       PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, 0, 0));
+   if (page == MAP_FAILED) {
+     abort(); // oom
+   }
+ 
+-  prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, page, PAGE_SIZE, "linker_alloc");
++  prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, page, kAllocatorBlock, "linker_alloc");
+ 
+-  memset(page, 0, PAGE_SIZE);
++  memset(page, 0, kAllocatorBlock);
+ 
+   FreeBlockInfo* first_block = reinterpret_cast<FreeBlockInfo*>(page->bytes);
+   first_block->next_block = free_block_list_;
+-  first_block->num_free_blocks = (PAGE_SIZE - sizeof(LinkerAllocatorPage*))/block_size_;
++  first_block->num_free_blocks = (kAllocatorBlock - sizeof(LinkerAllocatorPage*))/block_size_;
+ 
+   free_block_list_ = first_block;
+ 
+@@ -121,7 +124,7 @@
+   LinkerAllocatorPage* page = page_list_;
+   while (page != nullptr) {
+     const uint8_t* page_ptr = reinterpret_cast<const uint8_t*>(page);
+-    if (block >= (page_ptr + sizeof(page->next)) && block < (page_ptr + PAGE_SIZE)) {
++    if (block >= (page_ptr + sizeof(page->next)) && block < (page_ptr + kAllocatorBlock)) {
+       return page;
+     }
+ 
+diff -urN a/bionic/linker/linker_phdr.cpp b/bionic/linker/linker_phdr.cpp
+--- a/bionic/linker/linker_phdr.cpp	2026-12-26 14:22:59
++++ b/bionic/linker/linker_phdr.cpp	2026-12-26 14:22:59
+@@ -340,6 +340,11 @@
+       continue;
+     }
+ 
++    if (PAGE_OFFSET(phdr->p_vaddr) != PAGE_OFFSET(phdr->p_offset)) {
++      DL_ERR("\"%s\": segments not aligned for %zu-byte pages", name_, static_cast<size_t>(PAGE_SIZE));
++      return false;
++    }
++
+     // Segment addresses in memory.
+     ElfW(Addr) seg_start = phdr->p_vaddr + load_bias_;
+     ElfW(Addr) seg_end   = seg_start + phdr->p_memsz;
+@@ -490,6 +495,17 @@
+     //       that it starts on a page boundary.
+     ElfW(Addr) seg_page_start = PAGE_START(phdr->p_vaddr) + load_bias;
+     ElfW(Addr) seg_page_end   = PAGE_END(phdr->p_vaddr + phdr->p_memsz) + load_bias;
++    if (PAGE_SIZE > 4096) {
++      ElfW(Addr) end = phdr->p_vaddr + phdr->p_memsz;
++      for (size_t i = 0; i < phdr_count; i++) {
++        const ElfW(Phdr)* l = phdr_table + i;
++        if (l->p_type == PT_LOAD && (l->p_flags & PF_W) != 0 && l->p_vaddr + l->p_memsz > end && l->p_vaddr < PAGE_END(end)) {
++          seg_page_end = PAGE_START(end) + load_bias;
++          break;
++        }
++      }
++      if (seg_page_end <= seg_page_start) continue;
++    }
+ 
+     int ret = mprotect(reinterpret_cast<void*>(seg_page_start),
+                        seg_page_end - seg_page_start,

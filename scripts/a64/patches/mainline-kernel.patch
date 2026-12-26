@@ -1,0 +1,905 @@
+diff -ruN a/frameworks/base/core/jni/android_util_EventLog.cpp b/frameworks/base/core/jni/android_util_EventLog.cpp
+--- a/frameworks/base/core/jni/android_util_EventLog.cpp
++++ b/frameworks/base/core/jni/android_util_EventLog.cpp
+@@ -20,6 +20,7 @@
+ #include "android_runtime/AndroidRuntime.h"
+ #include "jni.h"
+ #include "cutils/logger.h"
++#include "cutils/jbr_logsock.h"
+ 
+ // The size of the tag number comes out of the payload size.
+ #define MAX_EVENT_PAYLOAD (LOGGER_ENTRY_MAX_PAYLOAD - sizeof(int32_t))
+@@ -152,7 +153,8 @@
+         return;
+     }
+ 
+-    int fd = open("/dev/" LOGGER_LOG_EVENTS, O_RDONLY | O_NONBLOCK);
++    int fd = jbr_logsock_mode() ? jbr_logsock_open("/dev/" LOGGER_LOG_EVENTS, 'r')
++            : open("/dev/" LOGGER_LOG_EVENTS, O_RDONLY | O_NONBLOCK);
+     if (fd < 0) {
+         jniThrowIOException(env, errno);
+         return;
+diff -ruN a/frameworks/base/core/jni/com_android_internal_os_Zygote.cpp b/frameworks/base/core/jni/com_android_internal_os_Zygote.cpp
+--- a/frameworks/base/core/jni/com_android_internal_os_Zygote.cpp
++++ b/frameworks/base/core/jni/com_android_internal_os_Zygote.cpp
+@@ -530,6 +530,10 @@
+         }
+     }
+ 
++    if (is_system_server && access("/dev/alarm", F_OK) != 0) {   // jbr: timerfd wake alarms (AlarmManagerService)
++      permittedCapabilities |= 1LL << 35;   // CAP_WAKE_ALARM
++      effectiveCapabilities |= 1LL << 35;
++    }
+     SetCapabilities(env, permittedCapabilities, effectiveCapabilities);
+ 
+     SetSchedulerPolicy(env);
+diff -ruN a/frameworks/base/services/jni/com_android_server_AlarmManagerService.cpp b/frameworks/base/services/jni/com_android_server_AlarmManagerService.cpp
+--- a/frameworks/base/services/jni/com_android_server_AlarmManagerService.cpp
++++ b/frameworks/base/services/jni/com_android_server_AlarmManagerService.cpp
+@@ -34,9 +34,85 @@
+ #include <unistd.h>
+ #include <linux/ioctl.h>
+ #include <linux/android_alarm.h>
++#include <stdint.h>
++#include <sys/epoll.h>
++#include <sys/syscall.h>
+ 
+ namespace android {
+ 
++// jbr: mainline has no alarm driver. One timerfd per alarm type (RTC_WAKEUP, RTC, ELAPSED_WAKEUP, ELAPSED) and one that reports
++// a change of the wall clock (ANDROID_ALARM_TIME_CHANGE_MASK); the fd handed to Java is the epoll set over them.
++#ifndef __NR_timerfd_create
++#if defined(__arm__)
++#define __NR_timerfd_create 350
++#define __NR_timerfd_settime 353
++#endif
++#endif
++#define JBR_TIMERS 4
++static const int kTimeChangeMask = 1 << 16;
++static int sTimer[JBR_TIMERS + 1];
++static bool sUseTimerfd;
++
++static void armTimeChange()
++{
++    struct itimerspec its;
++    memset(&its, 0, sizeof(its));
++    its.it_value.tv_sec = 0x7fffffff;
++    syscall(__NR_timerfd_settime, sTimer[JBR_TIMERS], 1 /* TFD_TIMER_ABSTIME */ | 2 /* TFD_TIMER_CANCEL_ON_SET */, &its, NULL);
++}
++
++static int initTimerfd()
++{
++    // CLOCK_REALTIME_ALARM, CLOCK_REALTIME, CLOCK_BOOTTIME_ALARM, CLOCK_BOOTTIME, and CLOCK_REALTIME for the change
++    static const int clocks[JBR_TIMERS + 1] = { 8, 0, 9, 7, 0 };
++    int ep = epoll_create(JBR_TIMERS + 1);
++    if (ep < 0) return -1;
++    for (int i = 0; i <= JBR_TIMERS; i++) {
++        sTimer[i] = syscall(__NR_timerfd_create, clocks[i], 0);
++        if (sTimer[i] < 0 && (clocks[i] == 8 || clocks[i] == 9)) {
++            // no CAP_WAKE_ALARM or no RTC: the alarm still fires, but does not wake a suspended system
++            ALOGE("no wake alarms: timerfd_create(%d): %s", clocks[i], strerror(errno));
++            sTimer[i] = syscall(__NR_timerfd_create, clocks[i] == 8 ? 0 : 7, 0);
++        }
++        struct epoll_event ev;
++        memset(&ev, 0, sizeof(ev));
++        ev.events = EPOLLIN;
++        ev.data.u32 = i;
++        if (sTimer[i] < 0 || epoll_ctl(ep, EPOLL_CTL_ADD, sTimer[i], &ev) < 0) {
++            ALOGE("timerfd %d: %s", i, strerror(errno));
++            close(ep);
++            return -1;
++        }
++    }
++    armTimeChange();
++    sUseTimerfd = true;
++    return ep;
++}
++
++static int waitTimerfd(int ep)
++{
++    int result = 0;
++    while (result == 0) {
++        struct epoll_event events[JBR_TIMERS + 1];
++        int n = epoll_wait(ep, events, JBR_TIMERS + 1, -1);
++        if (n < 0 && errno != EINTR) return -1;
++        for (int i = 0; i < n; i++) {
++            int type = events[i].data.u32;
++            uint64_t count;
++            ssize_t r = read(sTimer[type], &count, sizeof(count));
++            if (type == JBR_TIMERS) {
++                if (r < 0 && errno == ECANCELED) {
++                    result |= kTimeChangeMask;
++                    armTimeChange();
++                }
++            } else if (r == sizeof(count)) {
++                result |= 1 << type;
++            }
++        }
++    }
++    return result;
++}
++
+ static jint android_server_AlarmManagerService_setKernelTimezone(JNIEnv* env, jobject obj, jint fd, jint minswest)
+ {
+     struct timezone tz;
+@@ -57,7 +133,9 @@
+ 
+ static jint android_server_AlarmManagerService_init(JNIEnv* env, jobject obj)
+ {
+-    return open("/dev/alarm", O_RDWR);
++    int fd = open("/dev/alarm", O_RDWR);
++    if (fd < 0 && errno == ENOENT) fd = initTimerfd();
++    return fd;
+ }
+ 
+ static void android_server_AlarmManagerService_close(JNIEnv* env, jobject obj, jint fd)
+@@ -71,7 +149,17 @@
+     ts.tv_sec = seconds;
+     ts.tv_nsec = nanoseconds;
+ 
+-	int result = ioctl(fd, ANDROID_ALARM_SET(type), &ts);
++    int result;
++    if (sUseTimerfd) {
++        struct itimerspec its;
++        memset(&its, 0, sizeof(its));
++        its.it_value = ts;
++        if (ts.tv_sec == 0 && ts.tv_nsec == 0) its.it_value.tv_nsec = 1;    // zero would disarm; the driver fires at once
++        result = type >= 0 && type < JBR_TIMERS
++                ? syscall(__NR_timerfd_settime, sTimer[type], 1 /* TFD_TIMER_ABSTIME */, &its, NULL) : -1;
++    } else {
++        result = ioctl(fd, ANDROID_ALARM_SET(type), &ts);
++    }
+ 	if (result < 0)
+ 	{
+         ALOGE("Unable to set alarm to %lld.%09lld: %s\n", seconds, nanoseconds, strerror(errno));
+@@ -82,6 +170,9 @@
+ {
+ 	int result = 0;
+ 
++    if (sUseTimerfd) {
++        result = waitTimerfd(fd);
++    } else
+ 	do
+ 	{
+ 		result = ioctl(fd, ANDROID_ALARM_WAIT);
+diff -ruN a/frameworks/native/libs/utils/SystemClock.cpp b/frameworks/native/libs/utils/SystemClock.cpp
+--- a/frameworks/native/libs/utils/SystemClock.cpp
++++ b/frameworks/native/libs/utils/SystemClock.cpp
+@@ -68,6 +68,11 @@
+ 
+ #ifdef HAVE_ANDROID_OS
+     fd = open("/dev/alarm", O_RDWR);
++    if(fd < 0 && errno == ENOENT) {     // jbr: mainline has no alarm driver
++        if (settimeofday(&tv, NULL) == 0) return 0;
++        ALOGW("Unable to set clock to %ld: %s\n", (long) tv.tv_sec, strerror(errno));
++        return -1;
++    }
+     if(fd < 0) {
+         ALOGW("Unable to open alarm driver: %s\n", strerror(errno));
+         return -1;
+@@ -178,9 +183,14 @@
+ 
+     if (s_fd == -1) {
+         int fd = open("/dev/alarm", O_RDONLY);
++        if (fd < 0 && errno == ENOENT) fd = -2;     // jbr: no alarm driver, do not look again
+         if (android_atomic_cmpxchg(-1, fd, &s_fd)) {
+             close(fd);
+         }
++    }
++
++    if (s_fd == -2 && clock_gettime(7 /* CLOCK_BOOTTIME */, &ts) == 0) {
++        return seconds_to_nanoseconds(ts.tv_sec) + ts.tv_nsec;
+     }
+ 
+     result = ioctl(s_fd,
+diff -ruN a/system/core/include/cutils/jbr_logsock.h b/system/core/include/cutils/jbr_logsock.h
+--- /dev/null
++++ b/system/core/include/cutils/jbr_logsock.h
+@@ -0,0 +1,81 @@
++/*
++ * jbr: the Android log without the logger driver (mainline kernels). system/core/jbrlogd keeps the ring buffers.
++ * Used only when /dev/log/main does not exist. Writers send one datagram per record: jbr_log_header + the bytes they would have
++ * written to /dev/log/<buffer> (the record format of Android 5's logdw). Readers use a SEQPACKET socket, send {buffer, command}
++ * and get one struct logger_entry per packet, exactly what read() on the driver returns.
++ * Commands: 'r' dump then close, 'f' dump and follow, 's' answer int[2]{size, used}, 'c' clear and answer one byte.
++ */
++#ifndef _CUTILS_JBR_LOGSOCK_H
++#define _CUTILS_JBR_LOGSOCK_H
++
++#include <errno.h>
++#include <fcntl.h>
++#include <stdint.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#include <sys/poll.h>
++#include <sys/socket.h>
++#include <sys/uio.h>
++#include <sys/un.h>
++
++#define JBR_LOGSOCK_WRITE "/dev/socket/logdw"
++#define JBR_LOGSOCK_READ  "/dev/socket/jbrlogr"
++
++struct jbr_log_header {
++    uint8_t id;
++    uint16_t tid;
++    uint32_t sec;
++    uint32_t nsec;
++} __attribute__((packed));
++
++static inline int jbr_logsock_mode(void)
++{
++    static int mode = -1;
++    if (mode < 0)
++        mode = access("/dev/log/main", F_OK) != 0 && access(JBR_LOGSOCK_READ, F_OK) == 0;
++    return mode;
++}
++
++static inline int jbr_logsock_connect(const char *path, int type)
++{
++    struct sockaddr_un addr;
++    int fd = socket(AF_UNIX, type, 0);
++    if (fd < 0)
++        return -1;
++    fcntl(fd, F_SETFD, FD_CLOEXEC);
++    memset(&addr, 0, sizeof(addr));
++    addr.sun_family = AF_UNIX;
++    strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
++    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
++        int e = errno;
++        close(fd);
++        errno = e;
++        return -1;
++    }
++    return fd;
++}
++
++/* device: "/dev/log/main" and so on; cmd 0 = connect only (the command is sent later) */
++static inline int jbr_logsock_open(const char *device, int cmd)
++{
++    const char *name = strrchr(device, '/');
++    char req[2];
++    int fd;
++
++    name = name ? name + 1 : device;
++    req[0] = !strcmp(name, "main") ? 0 : !strcmp(name, "radio") ? 1 : !strcmp(name, "events") ? 2 : !strcmp(name, "system") ? 3 : -1;
++    req[1] = cmd;
++    if (req[0] < 0) {
++        errno = ENOENT;
++        return -1;
++    }
++    fd = jbr_logsock_connect(JBR_LOGSOCK_READ, SOCK_SEQPACKET);
++    if (fd >= 0 && send(fd, req, cmd ? 2 : 1, 0) < 0) {
++        close(fd);
++        return -1;
++    }
++    return fd;
++}
++
++#endif
+diff -ruN a/system/core/jbrlogd/Android.mk b/system/core/jbrlogd/Android.mk
+--- /dev/null
++++ b/system/core/jbrlogd/Android.mk
+@@ -0,0 +1,5 @@
++LOCAL_PATH := $(call my-dir)
++include $(CLEAR_VARS)
++LOCAL_SRC_FILES := jbrlogd.c
++LOCAL_MODULE := jbrlogd
++include $(BUILD_EXECUTABLE)
+diff -ruN a/system/core/jbrlogd/jbrlogd.c b/system/core/jbrlogd/jbrlogd.c
+--- /dev/null
++++ b/system/core/jbrlogd/jbrlogd.c
+@@ -0,0 +1,257 @@
++/*
++ * jbr: the log ring buffers in userspace, for kernels without the Android logger driver (mainline). Protocol: cutils/jbr_logsock.h.
++ * With /dev/log/main (3.4, 3.18) it exits at once. Same limits as the driver: 256 KB per buffer, 4076 bytes per record,
++ * anyone writes, root and group log read. init.rc: service jbrlogd /system/bin/jbrlogd, class core, oneshot, before the others.
++ */
++#define _GNU_SOURCE
++#include <errno.h>
++#include <poll.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <cutils/jbr_logsock.h>
++#include <cutils/logger.h>
++
++#define BUFS 4
++#define SIZE (256 * 1024)
++#define CLIENTS 32
++#define GID_LOG 1007
++
++#ifndef SO_PASSCRED
++#define SO_PASSCRED 16
++#endif
++
++struct ring {
++    uint64_t head, tail;    /* byte positions of the oldest record and of the next one; never wrap */
++    char data[SIZE];
++};
++
++struct client {
++    int fd, buf, mode;      /* mode 0 = no dump asked yet, 'r' or 'f' */
++    uint64_t pos, end;      /* next record to send; 'r' stops at end (the tail when it asked) */
++};
++
++struct record {
++    struct logger_entry e;
++    char payload[LOGGER_ENTRY_MAX_PAYLOAD];
++};
++
++static struct ring rings[BUFS];
++static struct client clients[CLIENTS];
++
++static void ring_copy(struct ring *r, uint64_t pos, void *out, const void *in, size_t n)
++{
++    size_t at = pos % SIZE, first = n < SIZE - at ? n : SIZE - at;
++    if (in) {
++        memcpy(r->data + at, in, first);
++        memcpy(r->data, (const char *)in + first, n - first);
++    } else {
++        memcpy(out, r->data + at, first);
++        memcpy((char *)out + first, r->data, n - first);
++    }
++}
++
++static size_t record_size(struct ring *r, uint64_t pos)
++{
++    uint16_t len;
++    ring_copy(r, pos, &len, NULL, sizeof(len));
++    return sizeof(struct logger_entry) + len;
++}
++
++static void append(struct ring *r, const struct record *rec)
++{
++    size_t n = sizeof(rec->e) + rec->e.len;
++    while (r->tail + n - r->head > SIZE)
++        r->head += record_size(r, r->head);
++    ring_copy(r, r->tail, NULL, rec, n);
++    r->tail += n;
++}
++
++/* one datagram from a writer; 0 when there is none */
++static int receive(int fd)
++{
++    struct record rec;
++    struct jbr_log_header h;
++    char control[CMSG_SPACE(sizeof(struct ucred))];
++    struct iovec vec[2] = { { &h, sizeof(h) }, { rec.payload, sizeof(rec.payload) } };
++    struct msghdr msg;
++    struct cmsghdr *c;
++    ssize_t n;
++
++    memset(&msg, 0, sizeof(msg));
++    msg.msg_iov = vec;
++    msg.msg_iovlen = 2;
++    msg.msg_control = control;
++    msg.msg_controllen = sizeof(control);
++    n = recvmsg(fd, &msg, MSG_DONTWAIT);
++    if (n < 0)
++        return 0;
++    if (n <= (ssize_t)sizeof(h))
++        return 1;
++    memset(&rec.e, 0, sizeof(rec.e));
++    for (c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c))
++        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_CREDENTIALS)
++            rec.e.pid = ((struct ucred *)CMSG_DATA(c))->pid;    /* from the kernel, not from the writer */
++    rec.e.len = n - sizeof(h);
++    rec.e.tid = h.tid;
++    rec.e.sec = h.sec;
++    rec.e.nsec = h.nsec;
++    append(&rings[h.id < BUFS ? h.id : 0], &rec);
++    return 1;
++}
++
++static void drop(struct client *c)
++{
++    close(c->fd);
++    c->fd = -1;
++}
++
++/* a few records to one reader; returns 1 while it still has some to get */
++static int feed(struct client *c)
++{
++    struct ring *r = &rings[c->buf];
++    struct record rec;
++    int i;
++
++    for (i = 0; i < 64; i++) {
++        uint64_t stop = c->mode == 'r' ? c->end : r->tail;
++        size_t n;
++        if (c->pos < r->head)
++            c->pos = r->head;   /* overwritten while the reader was slow, as in the driver */
++        if (c->pos >= stop) {
++            if (c->mode == 'r')
++                drop(c);
++            return 0;
++        }
++        n = record_size(r, c->pos);
++        ring_copy(r, c->pos, &rec, NULL, n);
++        if (send(c->fd, &rec, n, MSG_DONTWAIT | MSG_NOSIGNAL) < 0) {
++            if (errno != EAGAIN)
++                drop(c);
++            return errno == EAGAIN;
++        }
++        c->pos += n;
++    }
++    return 1;
++}
++
++static void command(struct client *c)
++{
++    char req[2];
++    int cmd;
++    ssize_t n = recv(c->fd, req, sizeof(req), MSG_DONTWAIT);
++
++    if (n <= 0) {
++        drop(c);
++        return;
++    }
++    if (c->buf < 0) {       /* first packet: the buffer, maybe with the command */
++        c->buf = req[0];
++        if (c->buf < 0 || c->buf >= BUFS) {
++            drop(c);
++            return;
++        }
++        if (n == 1)
++            return;
++        cmd = req[1];
++    } else {
++        cmd = req[0];
++    }
++    if (cmd == 'r' || cmd == 'f') {
++        c->mode = cmd;
++        c->pos = rings[c->buf].head;
++        c->end = rings[c->buf].tail;
++    } else if (cmd == 's') {
++        int st[2] = { SIZE, (int)(rings[c->buf].tail - rings[c->buf].head) };
++        send(c->fd, st, sizeof(st), MSG_DONTWAIT | MSG_NOSIGNAL);
++    } else if (cmd == 'c') {
++        rings[c->buf].head = rings[c->buf].tail;
++        send(c->fd, "c", 1, MSG_DONTWAIT | MSG_NOSIGNAL);
++    }
++}
++
++static int bound(const char *path, int type, mode_t mode, gid_t gid)
++{
++    struct sockaddr_un addr;
++    int on = 1, fd = socket(AF_UNIX, type, 0);
++
++    memset(&addr, 0, sizeof(addr));
++    addr.sun_family = AF_UNIX;
++    strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
++    unlink(path);
++    if (fd < 0 || (type == SOCK_DGRAM && setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &on, sizeof(on)) < 0)
++            || bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || chown(path, 0, gid) < 0 || chmod(path, mode) < 0) {
++        perror(path);
++        exit(1);
++    }
++    return fd;
++}
++
++int main(void)
++{
++    struct pollfd p[2 + CLIENTS];
++    int writer, listener, i;
++    FILE *f;
++
++    if (access("/dev/log/main", F_OK) == 0)
++        return 0;
++    /* a burst of writers must fit (10 by default on old kernels, Android's init sets 300); applies to sockets made after */
++    f = fopen("/proc/sys/net/unix/max_dgram_qlen", "w");
++    if (f) {
++        fputs("600", f);
++        fclose(f);
++    }
++    mkdir("/dev/socket", 0755);
++    writer = bound(JBR_LOGSOCK_WRITE, SOCK_DGRAM, 0222, 0);
++    listener = bound(JBR_LOGSOCK_READ, SOCK_SEQPACKET, 0660, GID_LOG);
++    if (listen(listener, 8) < 0 || setgid(GID_LOG) < 0 || setuid(GID_LOG) < 0) {
++        perror("jbrlogd");
++        return 1;
++    }
++    for (i = 0; i < CLIENTS; i++)
++        clients[i].fd = -1;
++
++    for (;;) {
++        int busy = 0;
++        p[0].fd = writer;
++        p[0].events = POLLIN;
++        p[1].fd = listener;
++        p[1].events = POLLIN;
++        for (i = 0; i < CLIENTS; i++) {
++            struct client *c = &clients[i];
++            p[2 + i].fd = c->fd;        /* -1 is skipped by poll */
++            p[2 + i].events = POLLIN;
++            if (c->fd >= 0 && c->mode && c->pos < (c->mode == 'r' ? c->end : rings[c->buf].tail))
++                p[2 + i].events |= POLLOUT;
++            else if (c->fd >= 0 && c->mode == 'r')
++                busy = 1;               /* an empty buffer: feed() closes it */
++        }
++        if (poll(p, 2 + CLIENTS, busy ? 0 : -1) < 0)
++            continue;
++        /* writers first: they drop records when this socket is full */
++        for (i = 0; i < 256 && receive(writer); i++)
++            ;
++        for (i = 0; i < CLIENTS; i++) {
++            struct client *c = &clients[i];
++            if (c->fd >= 0 && (p[2 + i].revents & (POLLIN | POLLHUP | POLLERR)))
++                command(c);
++            if (c->fd >= 0 && c->mode && (c->mode == 'r' || c->pos < rings[c->buf].tail))
++                feed(c);
++        }
++        if (p[1].revents & POLLIN) {
++            int fd = accept(listener, NULL, NULL);
++            for (i = 0; fd >= 0 && i < CLIENTS && clients[i].fd >= 0; i++)
++                ;
++            if (fd >= 0 && i == CLIENTS) {
++                close(fd);
++            } else if (fd >= 0) {
++                memset(&clients[i], 0, sizeof(clients[i]));
++                clients[i].fd = fd;
++                clients[i].buf = -1;
++            }
++        }
++    }
++}
+diff -ruN a/system/core/libcutils/ashmem-dev.c b/system/core/libcutils/ashmem-dev.c
+--- a/system/core/libcutils/ashmem-dev.c
++++ b/system/core/libcutils/ashmem-dev.c
+@@ -25,7 +25,10 @@
+ #include <sys/types.h>
+ #include <sys/stat.h>
+ #include <sys/ioctl.h>
++#include <sys/mman.h>
+ #include <fcntl.h>
++#include <errno.h>
++#include <sys/syscall.h>
+ 
+ #include <linux/ashmem.h>
+ #include <cutils/ashmem.h>
+@@ -33,6 +36,63 @@
+ #define ASHMEM_DEVICE	"/dev/ashmem"
+ 
+ /*
++ * jbr: kernels without ashmem (mainline 5.18+) get the same API on a sealed memfd. Chosen once per process: with /dev/ashmem
++ * (3.4, 3.18) every call is the ioctl it was. memfd regions are never purged, so pin/unpin report "not purged".
++ */
++#ifndef __NR_memfd_create
++#if defined(__aarch64__)
++#define __NR_memfd_create 279
++#elif defined(__arm__)
++#define __NR_memfd_create 385
++#elif defined(__i386__)
++#define __NR_memfd_create 356
++#elif defined(__x86_64__)
++#define __NR_memfd_create 319
++#endif
++#endif
++#define JBR_F_ADD_SEALS 1033
++#define JBR_F_GET_SEALS 1034
++#define JBR_F_SEAL_SHRINK 0x2
++#define JBR_F_SEAL_GROW 0x4
++#define JBR_F_SEAL_FUTURE_WRITE 0x10
++#define JBR_SIZE_SEALS (JBR_F_SEAL_SHRINK | JBR_F_SEAL_GROW)
++
++static int jbr_has_ashmem(void)
++{
++	static int has = -1;
++	if (has < 0)
++		has = access(ASHMEM_DEVICE, F_OK) == 0;
++	return has;
++}
++
++/* the seals of a region made by jbr_memfd_region; -1 with ENOTTY for any other fd, as the ashmem ioctls answer */
++static int jbr_memfd_seals(int fd)
++{
++	int seals = fcntl(fd, JBR_F_GET_SEALS);
++	if (seals < 0 || (seals & JBR_SIZE_SEALS) != JBR_SIZE_SEALS) {
++		errno = ENOTTY;
++		return -1;
++	}
++	return seals;
++}
++
++static int jbr_memfd_region(const char *name, size_t size)
++{
++	char buf[250];	/* the kernel's limit for a memfd name */
++	int fd;
++
++	strlcpy(buf, name ? name : "ashmem", sizeof(buf));
++	fd = syscall(__NR_memfd_create, buf, 2 /* MFD_ALLOW_SEALING */);
++	if (fd < 0)
++		return fd;
++	if (ftruncate(fd, size) < 0 || fcntl(fd, JBR_F_ADD_SEALS, JBR_SIZE_SEALS) < 0) {
++		close(fd);
++		return -1;
++	}
++	return fd;
++}
++
++/*
+  * ashmem_create_region - creates a new ashmem region and returns the file
+  * descriptor, or <0 on error
+  *
+@@ -43,6 +103,9 @@
+ {
+ 	int fd, ret;
+ 
++	if (!jbr_has_ashmem())
++		return jbr_memfd_region(name, size);
++
+ 	fd = open(ASHMEM_DEVICE, O_RDWR);
+ 	if (fd < 0)
+ 		return fd;
+@@ -69,22 +132,45 @@
+ 
+ int ashmem_set_prot_region(int fd, int prot)
+ {
++	if (!jbr_has_ashmem()) {
++		/* like the mask, this cannot be undone; mappings that exist stay writable */
++		int seals = jbr_memfd_seals(fd);
++		if (seals < 0)
++			return -1;
++		if (!(prot & PROT_WRITE))
++			return fcntl(fd, JBR_F_ADD_SEALS, JBR_F_SEAL_FUTURE_WRITE);
++		if (seals & JBR_F_SEAL_FUTURE_WRITE) {
++			errno = EINVAL;
++			return -1;
++		}
++		return 0;
++	}
+ 	return ioctl(fd, ASHMEM_SET_PROT_MASK, prot);
+ }
+ 
+ int ashmem_pin_region(int fd, size_t offset, size_t len)
+ {
+ 	struct ashmem_pin pin = { offset, len };
++	if (!jbr_has_ashmem())
++		return jbr_memfd_seals(fd) < 0 ? -1 : ASHMEM_NOT_PURGED;
+ 	return ioctl(fd, ASHMEM_PIN, &pin);
+ }
+ 
+ int ashmem_unpin_region(int fd, size_t offset, size_t len)
+ {
+ 	struct ashmem_pin pin = { offset, len };
++	if (!jbr_has_ashmem())
++		return jbr_memfd_seals(fd) < 0 ? -1 : ASHMEM_IS_UNPINNED;
+ 	return ioctl(fd, ASHMEM_UNPIN, &pin);
+ }
+ 
+ int ashmem_get_size_region(int fd)
+ {
++  if (!jbr_has_ashmem()) {
++    struct stat st;
++    if (jbr_memfd_seals(fd) < 0 || fstat(fd, &st) < 0)
++      return -1;
++    return st.st_size;
++  }
+   return ioctl(fd, ASHMEM_GET_SIZE, NULL);
+ }
+diff -ruN a/system/core/liblog/logd_write.c b/system/core/liblog/logd_write.c
+--- a/system/core/liblog/logd_write.c
++++ b/system/core/liblog/logd_write.c
+@@ -26,6 +26,9 @@
+ #include <stdarg.h>
+ 
+ #include <cutils/logger.h>
++#if !FAKE_LOG_DEVICE
++#include <cutils/jbr_logsock.h>
++#endif
+ #include <cutils/logd.h>
+ #include <cutils/log.h>
+ 
+@@ -61,7 +64,11 @@
+ int __android_log_dev_available(void)
+ {
+     if (g_log_status == kLogUninitialized) {
+-        if (access("/dev/"LOGGER_LOG_MAIN, W_OK) == 0)
++        if (access("/dev/"LOGGER_LOG_MAIN, W_OK) == 0
++#if !FAKE_LOG_DEVICE
++                || access(JBR_LOGSOCK_WRITE, W_OK) == 0
++#endif
++                )
+             g_log_status = kLogAvailable;
+         else
+             g_log_status = kLogNotAvailable;
+@@ -93,8 +100,42 @@
+     return ret;
+ }
+ 
++#if !FAKE_LOG_DEVICE
++/* jbr: no logger driver (mainline): the same records go to jbrlogd as datagrams (cutils/jbr_logsock.h) */
++static int __write_to_log_socket(log_id_t log_id, struct iovec *vec, size_t nr)
++{
++    struct iovec v[8];
++    struct jbr_log_header h;
++    struct timespec ts;
++    ssize_t ret;
++    size_t i;
++
++    if (nr > 7)
++        return -EINVAL;
++    clock_gettime(CLOCK_REALTIME, &ts);
++    h.id = log_id;
++    h.tid = gettid();
++    h.sec = ts.tv_sec;
++    h.nsec = ts.tv_nsec;
++    v[0].iov_base = &h;
++    v[0].iov_len = sizeof(h);
++    for (i = 0; i < nr; i++)
++        v[i + 1] = vec[i];
++    ret = writev(log_fds[LOG_ID_MAIN], v, nr + 1);
++    if (ret < 0 && errno == EAGAIN) {   /* the daemon is behind: give it 10 ms, then drop rather than block the caller */
++        struct pollfd p = { log_fds[LOG_ID_MAIN], POLLOUT, 0 };
++        poll(&p, 1, 10);
++        ret = writev(log_fds[LOG_ID_MAIN], v, nr + 1);
++    }
++    return ret < 0 ? -errno : ret - (ssize_t)sizeof(h);
++}
++#endif
++
+ static int __write_to_log_init(log_id_t log_id, struct iovec *vec, size_t nr)
+ {
++#if !FAKE_LOG_DEVICE
++    int no_socket = 0;
++#endif
+ #ifdef HAVE_PTHREADS
+     pthread_mutex_lock(&log_init_lock);
+ #endif
+@@ -121,10 +162,26 @@
+         if (log_fds[LOG_ID_SYSTEM] < 0) {
+             log_fds[LOG_ID_SYSTEM] = log_fds[LOG_ID_MAIN];
+         }
++#if !FAKE_LOG_DEVICE
++        if (write_to_log == __write_to_log_null && access("/dev/"LOGGER_LOG_MAIN, F_OK) != 0) {
++            log_fds[LOG_ID_MAIN] = jbr_logsock_connect(JBR_LOGSOCK_WRITE, SOCK_DGRAM);
++            if (log_fds[LOG_ID_MAIN] >= 0) {
++                fcntl(log_fds[LOG_ID_MAIN], F_SETFL, O_NONBLOCK);
++                write_to_log = __write_to_log_socket;
++            } else {
++                write_to_log = __write_to_log_init;     /* jbrlogd not up yet: try again at the next line */
++                no_socket = 1;
++            }
++        }
++#endif
+     }
+ 
+ #ifdef HAVE_PTHREADS
+     pthread_mutex_unlock(&log_init_lock);
++#endif
++#if !FAKE_LOG_DEVICE
++    if (no_socket)
++        return -1;
+ #endif
+ 
+     return write_to_log(log_id, vec, nr);
+diff -ruN a/system/core/logcat/logcat.cpp b/system/core/logcat/logcat.cpp
+--- a/system/core/logcat/logcat.cpp
++++ b/system/core/logcat/logcat.cpp
+@@ -1,6 +1,7 @@
+ // Copyright 2006 The Android Open Source Project
+ 
+ #include <cutils/logger.h>
++#include <cutils/jbr_logsock.h>
+ #include <cutils/logd.h>
+ #include <cutils/sockets.h>
+ #include <cutils/logprint.h>
+@@ -257,8 +258,12 @@
+ 
+     int result;
+     fd_set readset;
++    // jbr: from jbrlogd (no logger driver) a dump ends with EOF, so wait for that instead of a 5 ms silence
++    bool sock = jbr_logsock_mode();
++    int open_devs = 0;
+ 
+     for (dev=devices; dev; dev = dev->next) {
++        open_devs++;
+         if (dev->fd > max) {
+             max = dev->fd;
+         }
+@@ -269,14 +274,14 @@
+             timeval timeout = { 0, 5000 /* 5ms */ }; // If we oversleep it's ok, i.e. ignore EINTR.
+             FD_ZERO(&readset);
+             for (dev=devices; dev; dev = dev->next) {
+-                FD_SET(dev->fd, &readset);
++                if (dev->fd >= 0) FD_SET(dev->fd, &readset);
+             }
+-            result = select(max + 1, &readset, NULL, NULL, sleep ? NULL : &timeout);
++            result = select(max + 1, &readset, NULL, NULL, sleep || (sock && g_nonblock) ? NULL : &timeout);
+         } while (result == -1 && errno == EINTR);
+ 
+         if (result >= 0) {
+             for (dev=devices; dev; dev = dev->next) {
+-                if (FD_ISSET(dev->fd, &readset)) {
++                if (dev->fd >= 0 && FD_ISSET(dev->fd, &readset)) {
+                     queued_entry_t* entry = new queued_entry_t();
+                     /* NOTE: driver guarantees we read exactly one full entry */
+                     ret = read(dev->fd, entry->buf, LOGGER_ENTRY_MAX_LEN);
+@@ -292,6 +297,25 @@
+                         perror("logcat read");
+                         exit(EXIT_FAILURE);
+                     }
++                    else if (!ret && sock && g_nonblock) {
++                        delete entry;
++                        close(dev->fd);
++                        dev->fd = -1;
++                        if (--open_devs == 0) {     // the dump is complete: print what is queued
++                            while (true) {
++                                log_device_t* first;
++                                chooseFirst(devices, &first);
++                                if (first == NULL) return;
++                                if (g_tail_lines == 0 || queued_lines <= g_tail_lines) {
++                                    printNextEntry(first);
++                                } else {
++                                    skipNextEntry(first);
++                                }
++                                --queued_lines;
++                            }
++                        }
++                        continue;
++                    }
+                     else if (!ret) {
+                         fprintf(stderr, "read: Unexpected EOF!\n");
+                         exit(EXIT_FAILURE);
+@@ -352,20 +376,34 @@
+     }
+ }
+ 
++// jbr: the three ioctls, asked of jbrlogd when the fd is one of its sockets
++static int socketStat(int logfd, int what)
++{
++    int st[2];
++    if (send(logfd, "s", 1, 0) != 1 || recv(logfd, st, sizeof(st), 0) != sizeof(st)) return -1;
++    return st[what];
++}
++
+ static int clearLog(int logfd)
+ {
++    if (jbr_logsock_mode()) {
++        char done;
++        return send(logfd, "c", 1, 0) == 1 && recv(logfd, &done, 1, 0) == 1 ? 0 : -1;
++    }
+     return ioctl(logfd, LOGGER_FLUSH_LOG);
+ }
+ 
+ /* returns the total size of the log's ring buffer */
+ static int getLogSize(int logfd)
+ {
++    if (jbr_logsock_mode()) return socketStat(logfd, 0);
+     return ioctl(logfd, LOGGER_GET_LOG_BUF_SIZE);
+ }
+ 
+ /* returns the readable size of the log's ring buffer (that is, amount of the log consumed) */
+ static int getLogReadableSize(int logfd)
+ {
++    if (jbr_logsock_mode()) return socketStat(logfd, 1);
+     return ioctl(logfd, LOGGER_GET_LOG_LEN);
+ }
+ 
+@@ -665,7 +703,7 @@
+                   (mode & O_RDONLY) ? R_OK : 0
+                 | (mode & O_WRONLY) ? W_OK : 0;
+         // only add this if it's available
+-        if (0 == access("/dev/"LOGGER_LOG_SYSTEM, accessmode)) {
++        if (jbr_logsock_mode() || 0 == access("/dev/"LOGGER_LOG_SYSTEM, accessmode)) {
+             devices->next = new log_device_t(strdup("/dev/"LOGGER_LOG_SYSTEM), false, 's');
+             android::g_devCount++;
+         }
+@@ -729,7 +767,12 @@
+ 
+     dev = devices;
+     while (dev) {
+-        dev->fd = open(dev->device, mode);
++        if (jbr_logsock_mode()) {
++            // 'r' dump, 'f' dump and follow; for -c and -g only connect: the command is sent below
++            dev->fd = jbr_logsock_open(dev->device, clearLog || getLogSize ? 0 : g_nonblock ? 'r' : 'f');
++        } else {
++            dev->fd = open(dev->device, mode);
++        }
+         if (dev->fd < 0) {
+             fprintf(stderr, "Unable to open log device '%s': %s\n",
+                 dev->device, strerror(errno));

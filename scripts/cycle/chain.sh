@@ -9,7 +9,10 @@ docker run --rm --platform linux/amd64 -v jbr-out-art:/out -v $PWD:/w -w /w jbr-
 grep -q "^exit 0" /tmp/art-target-build.log || { echo "target art build failed" > /tmp/r$N.bad; exit 1; }
 docker run --rm --platform linux/amd64 -v jbr-out-art:/out:ro -v $PWD:/w -w /w jbr-builder /w/scripts/art/run-libcore-build.sh > /tmp/art-libcore-build.log 2>&1
 grep -q "^exit 0" /tmp/art-libcore-build.log || { echo "libcore native build failed" > /tmp/r$N.bad; exit 1; }
-cmp -s artifacts/art/arm/libjavacore.so aosp-art/libcore/art-prebuilt/libjavacore.so || cp artifacts/art/arm/libjavacore.so aosp-art/libcore/art-prebuilt/
+# all of them: until r155 the phone kept the dex2oat of 2026-12-07 next to new libraries
+for f in libjavacore.so libart.so libart-compiler.so dex2oat; do
+  cmp -s artifacts/art/arm/$f aosp-art/libcore/art-prebuilt/$f || cp artifacts/art/arm/$f aosp-art/libcore/art-prebuilt/
+done
 JBR_JOBS=4 JBR_RELEASE=r$N ART_OUT=device-art-r$N scripts/art/build-device-image.sh > /tmp/dev-r$N.log 2>&1
 if [ ! -s artifacts/device-art-r$N/system.img ]; then echo "device build failed" > /tmp/r$N.bad; exit 1; fi
 if grep -q "error:" /Volumes/Android-Source/artifacts/logs/art-device-build.log; then echo "java compile errors in art-device-build.log" > /tmp/r$N.bad; exit 1; fi

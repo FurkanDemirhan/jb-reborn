@@ -1,0 +1,101 @@
+jbr D-042: enforce the INTERNET permission where the kernel has no paranoid network (seccomp filter set by zygote).
+docs/spikes/A64-kernel74.md. Apply to aosp-art with patch -p1 (also after 64bit-clean.patch and mainline-kernel.patch).
+
+diff -ruN a/frameworks/base/core/jni/com_android_internal_os_Zygote.cpp b/frameworks/base/core/jni/com_android_internal_os_Zygote.cpp
+--- a/frameworks/base/core/jni/com_android_internal_os_Zygote.cpp	2026-12-26 13:14:26
++++ b/frameworks/base/core/jni/com_android_internal_os_Zygote.cpp	2026-12-26 13:37:57
+@@ -44,6 +44,9 @@
+ #include <private/android_filesystem_config.h>
+ #include <utils/String8.h>
+ #include <selinux/android.h>
++#include <linux/filter.h>    // jbr: RestrictNetwork
++#include <sys/socket.h>
++#include <sys/syscall.h>
+ #include <inttypes.h>
+ 
+ #include "android_runtime/AndroidRuntime.h"
+@@ -457,6 +460,75 @@
+   }
+ }
+ 
++// jbr (D-042): the INTERNET permission on kernels without Android's paranoid network patch (mainline). The permission is
++// membership of group inet; Android kernels refuse internet sockets to everyone else, mainline lets everyone open them.
++// struct seccomp_data: int nr; u32 arch; u64 ip; u64 args[6]. Numbers are spelled out: the 4.2.2 headers lack most of them,
++// and the filter needs both ARM architectures whatever this library is built for (an app may exec the other kind).
++#define JBR_AID_INET 3003
++#define JBR_AT(at, k, to) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (k), (to) - (at) - 1, 0)
++static bool InstallSocketFilter() {
++  enum { ARM = 4, ARM64 = 10, FAMILY = 15, ALLOW = 19, DENY = 20, NOSYS = 21 };
++  struct sock_filter filter[] = {
++    /*  0 */ BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 4),                   // arch
++    /*  1 */ JBR_AT(1, 0x40000028, ARM),                             // AUDIT_ARCH_ARM
++    /*  2 */ JBR_AT(2, 0xC00000B7, ARM64),                           // AUDIT_ARCH_AARCH64
++    /*  3 */ BPF_STMT(BPF_RET | BPF_K, 0),                           // any other ABI: kill
++    /*  4 */ BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0),                   // nr
++    /*  5 */ JBR_AT(5, 281, FAMILY),                                 // socket
++    /*  6 */ JBR_AT(6, 288, FAMILY),                                 // socketpair
++    /*  7 */ JBR_AT(7, 102, DENY),                                   // socketcall (OABI): family is behind a pointer
++    /*  8 */ JBR_AT(8, 425, NOSYS),                                  // io_uring_setup: a ring can open sockets
++    /*  9 */ BPF_STMT(BPF_RET | BPF_K, 0x7fff0000),
++    /* 10 */ BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0),
++    /* 11 */ JBR_AT(11, 198, FAMILY),                                // socket
++    /* 12 */ JBR_AT(12, 199, FAMILY),                                // socketpair
++    /* 13 */ JBR_AT(13, 425, NOSYS),
++    /* 14 */ BPF_STMT(BPF_RET | BPF_K, 0x7fff0000),
++    /* 15 */ BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 16),                  // args[0], low word: the address family
++    /* 16 */ JBR_AT(16, 1, ALLOW),                                   // AF_UNIX. Allow list: AF_SMC, AF_RXRPC ... reach
++    /* 17 */ JBR_AT(17, 16, ALLOW),                                  // AF_NETLINK     the network too
++    /* 18 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 31, 0, DENY - 19),  // AF_BLUETOOTH
++    /* 19 */ BPF_STMT(BPF_RET | BPF_K, 0x7fff0000),
++    /* 20 */ BPF_STMT(BPF_RET | BPF_K, 0x00050000 | EACCES),
++    /* 21 */ BPF_STMT(BPF_RET | BPF_K, 0x00050000 | ENOSYS),
++  };
++  struct sock_fprog prog = { sizeof(filter) / sizeof(filter[0]), filter };
++  // still root: no PR_SET_NO_NEW_PRIVS needed, so su keeps working
++  return prctl(PR_SET_SECCOMP, 2 /* SECCOMP_MODE_FILTER */, &prog) == 0;
++}
++
++// Runs in the child, still uid 0, with the app's groups set.
++static void RestrictNetwork(JNIEnv* env, uid_t uid, gid_t gid, jintArray javaGids) {
++  if (uid % AID_USER < AID_APP || gid == JBR_AID_INET) {
++    return;   // system processes keep the network
++  }
++  if (javaGids != NULL) {
++    ScopedIntArrayRO gids(env, javaGids);
++    for (size_t i = 0; gids.get() != NULL && i < gids.size(); i++) {
++      if (gids[i] == JBR_AID_INET) return;
++    }
++  }
++  // Does the kernel refuse by itself? Ask it, without CAP_NET_RAW (root's exemption; setresuid drops all anyway).
++  __user_cap_header_struct header;
++  __user_cap_data_struct data[2];
++  memset(&header, 0, sizeof(header));
++  header.version = _LINUX_CAPABILITY_VERSION_3;
++  if (syscall(__NR_capget, &header, data) == 0) {
++    data[0].effective &= ~(1u << 13);   // CAP_NET_RAW
++    syscall(__NR_capset, &header, data);
++  }
++  int fd = socket(AF_INET, SOCK_DGRAM, 0);
++  if (fd < 0 && errno == EACCES) {
++    return;   // Android kernel (the 3.4 phone): nothing to add
++  }
++  if (fd >= 0) close(fd);
++  if (InstallSocketFilter()) return;
++  // no seccomp filters (arm64 before 3.19): a network namespace with nothing in it (abstract unix sockets go too)
++  if (unshare(0x40000000 /* CLONE_NEWNET */) == 0) return;
++  ALOGE("uid %d has no INTERNET permission and the kernel cannot enforce it (%s): not starting", uid, strerror(errno));
++  RuntimeAbort(env);
++}
++
+ // Utility routine to fork zygote and specialize the child process.
+ static pid_t ForkAndSpecializeCommon(JNIEnv* env, uid_t uid, gid_t gid, jintArray javaGids,
+                                      jint debug_flags, jobjectArray javaRlimits,
+@@ -514,6 +586,8 @@
+       ALOGE("setresgid(%d) failed", gid);
+       RuntimeAbort(env);
+     }
++
++    RestrictNetwork(env, uid, gid, javaGids);
+ 
+     rc = setresuid(uid, uid, uid);
+     if (rc == -1) {

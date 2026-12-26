@@ -13,4 +13,5 @@ GOALS=$(sed 's/#.*//' /w/scripts/a64/rom/goals.txt)
 make -k -j${J:-4} "$@" > $OUT_DIR/build.log 2>&1
 rc=$?
 grep -E " error:|Error [0-9]|: undefined reference|No rule to make|\*\*\*" $OUT_DIR/build.log | cut -c1-250 | head -${H:-30}
+python3 /w/scripts/a64/rom/truncation.py $OUT_DIR/build.log /aosp || rc=1
 echo "make rc=$rc"; exit $rc

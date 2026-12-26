@@ -2,7 +2,7 @@
 # Inside the container: write the two patches from what differs between the overlay (/aosp) and aosp-art. usage: make-patches.sh > nothing
 # 64bit-clean.patch = right for both word sizes (merge into the phone tree); arm64.patch = only for this test target.
 ARM64="build/core/llvm_config.mk external/libpng/Android.mk frameworks/native/opengl/libs/Android.mk system/core/libcorkscrew/Android.mk
-system/core/init/init.c system/core/init/property_service.c"
+system/core/init/init.c system/core/init/property_service.c system/core/toolbox/Android.mk"
 [ ! -f ${A:-/work/rom}/converted ] || { echo "tree holds the converted C++: its diff would end up in the patches. Edit the patches by hand."; exit 1; }
 cd ${A:-/work/rom}/up || exit 1
 files=$(find . -type f ! -path './jbr-a64/*' ! -path './device/*' ! -path './build/core/combo/*' ! -path './out/*' | sed 's#^\./##' | sort)

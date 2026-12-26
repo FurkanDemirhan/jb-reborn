@@ -12,3 +12,17 @@ old = "    Push32(buf, (data >> 32) & 0xFFFFFFFF);\n"
 assert s.count(old) == 1
 open(p, "w").write(s.replace(old, "    Push32(buf, 0);   // jbr a64 [1]: see scripts/a64/patch-art-a64.sh\n", 1))
 PY
+# a64 [2]: lost wakeup in art::Mutex / ReaderWriterMutex (dex2oat hung, "Thread suspension timed out"). Unlock releases with a
+# sequentially consistent CAS and then reads the waiter count relaxed. arm64 (ldaxr/stlxr, then a plain ldr) may do that read before the
+# store is visible: the unlocker sees no waiter, the waiter sees the lock still held and sleeps for good. ldar (seq_cst) keeps the order.
+# 32-bit ARM brackets the CAS with dmb, so the phone does not have this.
+python3 - "$A" <<'PY'
+import sys
+for f, names, n in (("mutex.cc", ("num_contenders_.LoadRelaxed() > 0", "num_pending_readers_.LoadRelaxed() > 0", "num_pending_writers_.LoadRelaxed() > 0"), 3),
+                    ("mutex-inl.h", ("num_pending_writers_.LoadRelaxed() > 0", "num_pending_readers_.LoadRelaxed() > 0"), 2)):
+    p = sys.argv[1] + "/runtime/base/" + f
+    s = open(p).read()
+    assert sum(s.count(x) for x in names) == n, f
+    for x in names: s = s.replace(x, x.replace("LoadRelaxed", "LoadSequentiallyConsistent"))
+    open(p, "w").write(s)
+PY

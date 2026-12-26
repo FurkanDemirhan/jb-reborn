@@ -558,3 +558,52 @@ new = r'''      if (obsolete_file_cleanup_failed) {
 assert s.count(old) == 1
 open(p, "w").write(s.replace(old, new, 1))
 PY
+# jbr [AC238]: DexFile::FindClassDef scanned all class_defs for every successful lookup: the upstream index is only built after 100 MISSES, which an app's
+# own dex file never has (boot classes are looked up first), so every app class load walked thousands of entries (top symbol of app starts: 8-15 %).
+# A type index -> class_def table (2 bytes per type id, built at the first lookup) makes it constant time. First definition wins, as in the loop.
+python3 - "$A" <<'PY'
+import sys
+r = sys.argv[1] + "/runtime/"
+def sub(path, old, new):
+    s = open(r + path).read()
+    assert s.count(old) == 1, (path, old[:60])
+    open(r + path, "w").write(s.replace(old, new, 1))
+sub("dex_file.h", "  mutable Atomic<Index*> class_def_index_;\n",
+    "  mutable Atomic<Index*> class_def_index_;\n"
+    "  mutable Atomic<uint16_t*> jbr_class_def_by_type_;   // jbr [AC238]: class_def index + 1, 0 = not defined here\n")
+sub("dex_file.cc", "      class_def_index_(nullptr),\n", "      class_def_index_(nullptr),\n      jbr_class_def_by_type_(nullptr),\n")
+sub("dex_file.cc", "  delete class_def_index_.LoadRelaxed();\n",
+    "  delete class_def_index_.LoadRelaxed();\n  free(jbr_class_def_by_type_.LoadRelaxed());   // jbr [AC238]\n")
+# by descriptor: use the lookup by type (same result as the loop it replaces)
+s = open(r + "dex_file.cc").read()
+a = s.index("      uint16_t type_idx = GetIndexForTypeId(*type_id);\n      for (size_t i = 0;")
+b = s.index("  // A miss. If we've had", a)
+s = (s[:a] + "      const ClassDef* class_def = FindClassDef(GetIndexForTypeId(*type_id));   // jbr [AC238]\n"
+     "      if (class_def != nullptr) {\n        return class_def;\n      }\n    }\n  }\n" + s[b:])
+open(r + "dex_file.cc", "w").write(s)
+sub("dex_file.cc", "const DexFile::ClassDef* DexFile::FindClassDef(uint16_t type_idx) const {\n  size_t num_class_defs = NumClassDefs();\n",
+    "const DexFile::ClassDef* DexFile::FindClassDef(uint16_t type_idx) const {\n  size_t num_class_defs = NumClassDefs();\n"
+    "  // jbr [AC238]\n"
+    "  if (num_class_defs != 0 && num_class_defs < 0xffff && type_idx < NumTypeIds()) {\n"
+    "    uint16_t* table = jbr_class_def_by_type_.LoadSequentiallyConsistent();\n"
+    "    if (table == nullptr) {\n"
+    "      MutexLock mu(Thread::Current(), build_class_def_index_mutex_);\n"
+    "      table = jbr_class_def_by_type_.LoadSequentiallyConsistent();\n"
+    "      if (table == nullptr) {\n"
+    "        table = reinterpret_cast<uint16_t*>(calloc(NumTypeIds(), sizeof(uint16_t)));\n"
+    "        if (table != nullptr) {\n"
+    "          for (size_t i = num_class_defs; i-- > 0;) {   // downwards: the first definition wins\n"
+    "            uint16_t t = GetClassDef(i).class_idx_;\n"
+    "            if (t < NumTypeIds()) {\n"
+    "              table[t] = i + 1;\n"
+    "            }\n"
+    "          }\n"
+    "          jbr_class_def_by_type_.StoreSequentiallyConsistent(table);\n"
+    "        }\n"
+    "      }\n"
+    "    }\n"
+    "    if (table != nullptr) {\n"
+    "      return table[type_idx] == 0 ? nullptr : &GetClassDef(table[type_idx] - 1);\n"
+    "    }\n"
+    "  }\n")
+PY

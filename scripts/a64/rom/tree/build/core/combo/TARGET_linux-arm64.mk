@@ -25,9 +25,15 @@ TARGET_ANDROID_CONFIG_CFLAGS := -include $(android_config_h) -I $(dir $(android_
 TARGET_GLOBAL_CFLAGS += $(TARGET_ANDROID_CONFIG_CFLAGS)
 
 TARGET_GLOBAL_LDFLAGS += -Wl,-z,noexecstack -Wl,-z,relro -Wl,-z,now -Wl,-maarch64linux $(arch_variant_ldflags)
+# 16 KB pages (A64_PAGE16=1): the RELRO end follows common-page-size
+ifneq ($(A64_PAGE16),)
+TARGET_GLOBAL_LDFLAGS += -Wl,-z,common-page-size=16384
+endif
 # shortcut: pointer->int casts only warn, so that left-out parts (hwui headers, RS) do not stop the build. Every such warning is a
 # truncation candidate: list them with grep "loses precision" $OUT_DIR/build.log
 TARGET_GLOBAL_CPPFLAGS += -fvisibility-inlines-hidden -fpermissive
+# jlong/intptr_t passed to an int parameter is silent otherwise: truncation.py reads these warnings (C and C++)
+TARGET_GLOBAL_CFLAGS += -Wconversion -Wno-sign-conversion -Wno-error=conversion
 TARGET_RELEASE_CFLAGS := -DNDEBUG -O2 -fno-strict-aliasing
 
 libc_root := bionic/libc

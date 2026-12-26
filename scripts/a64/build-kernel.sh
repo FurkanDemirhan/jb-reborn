@@ -23,6 +23,11 @@ grep -q 'a64: group 1' $F || sed -i \
 # 3.18 reads the FP field of ID_AA64PFR0 as "0 or absent"; 1 (FP16, every Apple core) means present too. Only 0xf means no FP.
 sed -i 's/if (pfr & (0xf << 16)) {/if (((pfr >> 16) \& 0xf) == 0xf) {/; s/if (pfr & (0xf << 20))$/if (((pfr >> 20) \& 0xf) == 0xf)/; s/if (pfr & (0xf << 20)) {/if (((pfr >> 20) \& 0xf) == 0xf) {/' arch/arm64/kernel/fpsimd.c
 grep -q '(pfr >> 16) & 0xf' arch/arm64/kernel/fpsimd.c; grep -q '(pfr >> 20) & 0xf' arch/arm64/kernel/fpsimd.c
+# The dex2oat SIGSEGV (docs/spikes/A64-corpus.md): 3.18 loads a PIE in the mmap area and then moves its brk up by up to 1 GB, which can
+# put the heap right below the main stack; the 1 MB stack guard gap then refuses to grow the stack. Load PIEs at ELF_ET_DYN_BASE (mainline 4.13).
+F=fs/binfmt_elf.c
+sed -i 's|if (current->flags \& PF_RANDOMIZE)$|if ((current->flags \& PF_RANDOMIZE) \&\& !elf_interpreter)	/* a64: brk */|' $F
+[ $(grep -c 'a64: brk' $F) = 1 ]
 make -s O=/work/kout defconfig
 cat > /tmp/a64.fragment <<F
 CONFIG_COMPAT=y
@@ -34,6 +39,7 @@ CONFIG_HW_RANDOM_VIRTIO=y
 CONFIG_DEVTMPFS=y
 CONFIG_DEVTMPFS_MOUNT=y
 CONFIG_VIRTIO_CONSOLE=y
+CONFIG_NET_NS=y
 F
 ./scripts/kconfig/merge_config.sh -m -O /work/kout /work/kout/.config /in/android-qemu.fragment /tmp/a64.fragment >/dev/null
 make -s O=/work/kout olddefconfig

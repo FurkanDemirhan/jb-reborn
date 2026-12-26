@@ -29,6 +29,8 @@ python3 -I "$A/hand-graphics.py" "$W/copy"
 [ -z "${HAND-}" ] || python3 -I "$HAND" "$W/copy"
 echo "== javac after"; compile after; wc -l < "$W/javac-after.err"
 echo "new javac errors:"; comm -13 "$W/javac-before.err" "$W/javac-after.err" | tee "$W/javac-new.err"
+# a public signature must survive the conversion (only meaningful when everything compiled)
+[ -s "$W/javac-after.err" ] || python3 -I "$A/apicheck.py" "$W/javap-before.txt" "$W/javap-after.txt" "$R/docs/api-tracker/members.csv" > "$W/apicheck.log" || { cat "$W/apicheck.log"; exit 1; }
 [ -z "${JAVA_ONLY-}" ] || exit 0
 echo "== check of the UNCONVERTED C++ against the converted Java (must fail)"
 python3 -I "$A/cxx.py" check "$TREE" "$W/units-boot.json" "$W/slice.tsv" "$W/javap-after.txt" > "$W/check-before.log" && exit 1; tail -1 "$W/check-before.log"

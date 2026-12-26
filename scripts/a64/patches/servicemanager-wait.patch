@@ -1,0 +1,48 @@
+jbr: wait for servicemanager (AOSP 5.0 behaviour). An addService sent before it became context manager was lost: the boot
+hang near wintest (docs/spikes/A64-kernel74.md). Apply to aosp-art with patch -p1, after binder-both.patch.
+
+diff -ruN a/frameworks/base/cmds/servicemanager/service_manager.c b/frameworks/base/cmds/servicemanager/service_manager.c
+--- a/frameworks/base/cmds/servicemanager/service_manager.c	2026-12-26 13:34:07
++++ b/frameworks/base/cmds/servicemanager/service_manager.c	2026-12-26 13:34:07
+@@ -216,6 +216,9 @@
+     if ((void*) (uintptr_t) txn->target != svcmgr_handle)
+         return -1;
+ 
++    if (txn->code == B_PACK_CHARS('_','P','N','G'))   // jbr: PING_TRANSACTION (is the context manager there?)
++        return 0;
++
+     // Equivalent to Parcel::enforceInterface(), reading the RPC
+     // header with the strict mode policy mask and the interface name.
+     // Note that we ignore the strict_policy and don't propagate it
+diff -ruN a/frameworks/native/libs/binder/IServiceManager.cpp b/frameworks/native/libs/binder/IServiceManager.cpp
+--- a/frameworks/native/libs/binder/IServiceManager.cpp	2026-12-26 13:34:07
++++ b/frameworks/native/libs/binder/IServiceManager.cpp	2026-12-26 13:34:07
+@@ -37,9 +37,10 @@
+     
+     {
+         AutoMutex _l(gDefaultServiceManagerLock);
+-        if (gDefaultServiceManager == NULL) {
++        while (gDefaultServiceManager == NULL) {
+             gDefaultServiceManager = interface_cast<IServiceManager>(
+                 ProcessState::self()->getContextObject(NULL));
++            if (gDefaultServiceManager == NULL) usleep(50000);   // jbr: servicemanager is not up yet
+         }
+     }
+     
+diff -ruN a/frameworks/native/libs/binder/ProcessState.cpp b/frameworks/native/libs/binder/ProcessState.cpp
+--- a/frameworks/native/libs/binder/ProcessState.cpp	2026-12-26 13:15:53
++++ b/frameworks/native/libs/binder/ProcessState.cpp	2026-12-26 13:34:07
+@@ -194,6 +194,13 @@
+         // in getWeakProxyForHandle() for more info about this.
+         IBinder* b = e->binder;
+         if (b == NULL || !e->refs->attemptIncWeak(this)) {
++            if (handle == 0) {
++                // jbr (AOSP 5.0): while nobody is the context manager, a proxy would answer DEAD_OBJECT once and then be
++                // dead for good: an early addService (surfaceflinger at boot) was lost without a word.
++                Parcel data;
++                if (IPCThreadState::self()->transact(0, IBinder::PING_TRANSACTION, data, NULL, 0) == DEAD_OBJECT)
++                    return NULL;
++            }
+             b = new BpBinder(handle); 
+             e->binder = b;
+             if (b) e->refs = b->getWeakRefs();

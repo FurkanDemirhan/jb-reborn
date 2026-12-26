@@ -31,6 +31,8 @@ if [ ! -f $A/done ]; then
   for p in $W/patches/64bit-clean.patch $W/rom/arm64.patch; do [ ! -s $p ] || patch -d /aosp -p1 --no-backup-if-mismatch -s < $p; done
   touch $A/done
 fi
+# kernels without ashmem, logger and alarm (mainline): run-time fallbacks, own marker so that an existing tree gets them too
+[ -f $A/done-mainline ] || { patch -d /aosp -p1 --no-backup-if-mismatch -s < $W/patches/mainline-kernel.patch; touch $A/done-mainline; }
 # host libcutils compiles bionic's dlmalloc stubs against glibc: keep the 4.2.2 private header
 cp /w/aosp-art/bionic/libc/bionic/dlmalloc.h /aosp/bionic/libc/bionic/dlmalloc.h
 # kernel headers 5.1 no longer ships (android_pmem.h, ...): 4.2.2's, searched last
@@ -38,10 +40,14 @@ mkdir -p /aosp/jbr-a64/kheaders && cp -a /w/aosp-art/bionic/libc/kernel/common/.
 # the converted C++ (scripts/a64/rom/java.sh), as a diff so that the patches above survive
 cp $W/jbr_jlong.h /aosp/jbr-a64/kheaders/
 C=/w/artifacts/scratch/a64/m4/copy
-if [ -s $C/converted-cxx.txt ] && [ ! -f $A/converted ]; then
-  for f in $(cat $C/converted-cxx.txt); do
-    diff -u /w/aosp-art/$f $C/$f > /tmp/conv.diff || patch -s --no-backup-if-mismatch /aosp/$f < /tmp/conv.diff
-  done
+if [ -s $C/converted-cxx.txt ]; then
+  # every C++ source the converter or hand-all.py changed; $A/converted lists what this tree already has
   touch $A/converted
+  for f in $(cd $C && find . -type f \( -name '*.cpp' -o -name '*.cc' -o -name '*.c' \) ! -path './out*' | sed 's|^\./||'); do
+    cmp -s /w/aosp-art/$f $C/$f && continue
+    grep -qx "$f" $A/converted && continue
+    diff -u /w/aosp-art/$f $C/$f > /tmp/conv.diff || patch -s --no-backup-if-mismatch /aosp/$f < /tmp/conv.diff
+    echo "$f" >> $A/converted
+  done
 fi
 python3 $W/rom/hand-native.py /aosp

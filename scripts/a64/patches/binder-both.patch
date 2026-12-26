@@ -1,0 +1,586 @@
+jbr D-042: libbinder and servicemanager speak binder protocol 7 and 8, chosen at run time (docs/spikes/A64-kernel74.md).
+Apply to aosp-art with patch -p1 (also on top of 64bit-clean.patch).
+
+diff -ruN -x *Zygote.cpp a/frameworks/base/cmds/servicemanager/Android.mk b/frameworks/base/cmds/servicemanager/Android.mk
+--- a/frameworks/base/cmds/servicemanager/Android.mk	2026-12-26 13:14:26
++++ b/frameworks/base/cmds/servicemanager/Android.mk	2026-12-26 13:15:53
+@@ -9,4 +9,17 @@
+ LOCAL_SHARED_LIBRARIES := liblog
+ LOCAL_SRC_FILES := service_manager.c binder.c
+ LOCAL_MODULE := servicemanager
++# jbr: the protocol 8 build of the same sources, for 64-bit and mainline kernels; servicemanager execs it
++ifneq ($(TARGET_USES_64_BIT_BINDER),true)
++LOCAL_REQUIRED_MODULES := servicemanager8
++endif
+ include $(BUILD_EXECUTABLE)
++
++ifneq ($(TARGET_USES_64_BIT_BINDER),true)
++include $(CLEAR_VARS)
++LOCAL_SHARED_LIBRARIES := liblog
++LOCAL_SRC_FILES := service_manager.c binder.c
++LOCAL_CFLAGS := -UBINDER_IPC_32BIT
++LOCAL_MODULE := servicemanager8
++include $(BUILD_EXECUTABLE)
++endif
+diff -ruN -x *Zygote.cpp a/frameworks/base/cmds/servicemanager/binder.c b/frameworks/base/cmds/servicemanager/binder.c
+--- a/frameworks/base/cmds/servicemanager/binder.c	2026-12-26 13:14:26
++++ b/frameworks/base/cmds/servicemanager/binder.c	2026-12-26 13:15:53
+@@ -7,6 +7,7 @@
+ #include <unistd.h>
+ #include <fcntl.h>
+ #include <sys/mman.h>
++#include <string.h>
+ 
+ #include "binder.h"
+ 
+@@ -108,6 +109,18 @@
+         goto fail_open;
+     }
+ 
++#ifdef BINDER_IPC_32BIT
++    {   /* jbr: a protocol 8 kernel (mainline) gets the same sources built for it */
++        int vers = 0;
++        if (ioctl(bs->fd, BINDER_VERSION, &vers) == 0 && vers == 8) {
++            close(bs->fd);
++            execl("/system/bin/servicemanager8", "servicemanager8", (char*) NULL);
++            ALOGE("cannot run servicemanager8 (%s)", strerror(errno));
++            goto fail_open;
++        }
++    }
++#endif
++
+     bs->mapsize = mapsize;
+     bs->mapped = mmap(NULL, mapsize, PROT_READ, MAP_PRIVATE, bs->fd, 0);
+     if (bs->mapped == MAP_FAILED) {
+@@ -115,8 +128,6 @@
+                 strerror(errno));
+         goto fail_map;
+     }
+-
+-        /* TODO: check version */
+ 
+     return bs;
+ 
+diff -ruN -x *Zygote.cpp a/frameworks/native/include/binder/IPCThreadState.h b/frameworks/native/include/binder/IPCThreadState.h
+--- a/frameworks/native/include/binder/IPCThreadState.h	2026-12-26 13:14:26
++++ b/frameworks/native/include/binder/IPCThreadState.h	2026-12-26 13:15:53
+@@ -95,7 +95,8 @@
+                                                      int32_t handle,
+                                                      uint32_t code,
+                                                      const Parcel& data,
+-                                                     status_t* statusBuffer);
++                                                     status_t* statusBuffer,
++                                                     Vector<uint64_t>* wireOffsets);
+             status_t            executeCommand(int32_t command);
+             
+             void                clearCaller();
+diff -ruN -x *Zygote.cpp a/frameworks/native/include/private/binder/binder_module.h b/frameworks/native/include/private/binder/binder_module.h
+--- a/frameworks/native/include/private/binder/binder_module.h	2026-12-26 13:14:26
++++ b/frameworks/native/include/private/binder/binder_module.h	2026-12-26 13:15:53
+@@ -35,6 +35,42 @@
+ typedef binder_uintptr_t binder_ptr_t;
+ #endif
+ 
++#ifdef BINDER_IPC_32BIT
++/* jbr: a protocol 7 build also speaks protocol 8 (mainline kernels have no other), chosen once per process from
++ * BINDER_VERSION. The Parcel API stays protocol 7 (size_t offsets, this flat_binder_object). In the data of a protocol 8
++ * process a flat object is 24 bytes instead of 16: type, flags and binder/handle stay where they are, the 64-bit cookie
++ * moves from byte 12 to byte 16. IPCThreadState converts the driver structures and the offsets array. */
++extern size_t gBinderFlatSize;          /* 0 until ProcessState has asked the driver, then 16 or 24 */
++size_t binderAskFlatSize();             /* ProcessState::self(), then gBinderFlatSize */
++
++static inline size_t binderFlatSize() {
++    const size_t n = gBinderFlatSize;
++    return __builtin_expect(n != 0, 1) ? n : binderAskFlatSize();
++}
++static inline binder_ptr_t* binderCookie(const void* flat) {
++    return (binder_ptr_t*)((const uint8_t*)flat + binderFlatSize() / 2 + 4);
++}
++static inline bool binderWire8() { return __builtin_expect(gBinderFlatSize == 24, 0); }
++
++struct binder_write_read8 {
++    uint64_t write_size, write_consumed, write_buffer, read_size, read_consumed, read_buffer;
++};
++struct binder_transaction_data8 {
++    uint64_t target, cookie;
++    uint32_t code, flags;
++    int32_t sender_pid;
++    uint32_t sender_euid;
++    uint64_t data_size, offsets_size, buffer, offsets;
++};
++#define BINDER_PROTOCOL_8 8
++#define BINDER_WRITE_READ8 _IOWR('b', 1, struct binder_write_read8)
++#else
++static inline size_t binderFlatSize() { return sizeof(flat_binder_object); }
++static inline binder_ptr_t* binderCookie(const void* flat) {
++    return (binder_ptr_t*)&((const flat_binder_object*)flat)->cookie;
++}
++#endif
++
+ #ifdef __cplusplus
+ }   // namespace android
+ #endif
+diff -ruN -x *Zygote.cpp a/frameworks/native/libs/binder/IPCThreadState.cpp b/frameworks/native/libs/binder/IPCThreadState.cpp
+--- a/frameworks/native/libs/binder/IPCThreadState.cpp	2026-12-26 13:14:26
++++ b/frameworks/native/libs/binder/IPCThreadState.cpp	2026-12-26 13:15:53
+@@ -31,6 +31,7 @@
+ 
+ #include <sys/ioctl.h>
+ #include <signal.h>
++#include <stdlib.h>
+ #include <errno.h>
+ #include <stdio.h>
+ #include <unistd.h>
+@@ -74,24 +75,136 @@
+ static const void* printReturnCommand(TextOutput& out, const void* _cmd);
+ static const void* printCommand(TextOutput& out, const void* _cmd);
+ 
+-// jbr: pointer-sized words of the driver stream: 4 bytes with protocol 7, 8 with protocol 8.
++// jbr: the driver stream and structures of protocol 7 or 8. In a BINDER_IPC_32BIT build the code below works with the
++// protocol 7 types and command numbers; these few functions translate at the driver when the kernel speaks 8.
++#ifdef BINDER_IPC_32BIT
+ static inline uintptr_t readPtr(Parcel& in)
+ {
+-#ifdef BINDER_IPC_32BIT
+-    return in.readInt32();
+-#else
+-    return (uintptr_t)in.readInt64();
+-#endif
++    return binderWire8() ? (uintptr_t)in.readInt64() : (uintptr_t)in.readInt32();
+ }
+ 
+ static inline void writePtr(Parcel& out, const void* p)
+ {
+-#ifdef BINDER_IPC_32BIT
+-    out.writeInt32((int32_t)p);
+-#else
+-    out.writeInt64((uintptr_t)p);
++    if (binderWire8()) out.writeInt64((uintptr_t)p);
++    else out.writeInt32((int32_t)p);
++}
++
++// a BC_ command: protocol 8 encodes other payload sizes in the number
++static inline int32_t bc(int32_t cmd)
++{
++    if (!binderWire8()) return cmd;
++    switch (cmd) {
++        case BC_TRANSACTION: return (int32_t)_IOW('c', 0, binder_transaction_data8);
++        case BC_REPLY: return (int32_t)_IOW('c', 1, binder_transaction_data8);
++        case BC_FREE_BUFFER: return (int32_t)_IOW('c', 3, uint64_t);
++        case BC_INCREFS_DONE: return (int32_t)_IOC(_IOC_WRITE, 'c', 8, 16);
++        case BC_ACQUIRE_DONE: return (int32_t)_IOC(_IOC_WRITE, 'c', 9, 16);
++        case BC_REQUEST_DEATH_NOTIFICATION: return (int32_t)_IOC(_IOC_WRITE, 'c', 14, 12);
++        case BC_CLEAR_DEATH_NOTIFICATION: return (int32_t)_IOC(_IOC_WRITE, 'c', 15, 12);
++        case BC_DEAD_BINDER_DONE: return (int32_t)_IOW('c', 16, uint64_t);
++        default: return cmd;
++    }
++}
++
++// a BR_ command from the driver, back to the protocol 7 number
++static inline int32_t br(int32_t cmd)
++{
++    if (!binderWire8()) return cmd;
++    switch (_IOC_NR(cmd)) {
++        case 2: return BR_TRANSACTION;
++        case 3: return BR_REPLY;
++        case 7: return BR_INCREFS;
++        case 8: return BR_ACQUIRE;
++        case 9: return BR_RELEASE;
++        case 10: return BR_DECREFS;
++        case 11: return BR_ATTEMPT_ACQUIRE;
++        case 15: return BR_DEAD_BINDER;
++        case 16: return BR_CLEAR_DEATH_NOTIFICATION_DONE;
++        default: return cmd;
++    }
++}
++
++static status_t readTransaction(Parcel& in, binder_transaction_data* tr)
++{
++    if (!binderWire8()) return in.read(tr, sizeof(*tr));
++    binder_transaction_data8 w;
++    const status_t err = in.read(&w, sizeof(w));
++    if (err != NO_ERROR) return err;
++    const size_t n = (size_t)w.offsets_size / sizeof(uint64_t);
++    size_t* offsets = NULL;   // the driver's buffer is read-only: a narrowed copy, freed by freeBuffer()
++    if (n) {
++        const uint64_t* from = reinterpret_cast<const uint64_t*>((uintptr_t)w.offsets);
++        offsets = (size_t*)malloc(n * sizeof(size_t));
++        LOG_ALWAYS_FATAL_IF(offsets == NULL, "no memory for %u binder offsets", (unsigned)n);
++        for (size_t i = 0; i < n; i++) offsets[i] = (size_t)from[i];
++    }
++    tr->target.ptr = (binder_ptr_t)(uintptr_t)w.target;
++    tr->cookie = (binder_ptr_t)(uintptr_t)w.cookie;
++    tr->code = w.code;
++    tr->flags = w.flags;
++    tr->sender_pid = w.sender_pid;
++    tr->sender_euid = w.sender_euid;
++    tr->data_size = (size_t)w.data_size;
++    tr->offsets_size = n * sizeof(size_t);
++    tr->data.ptr.buffer = (binder_ptr_t)(uintptr_t)w.buffer;
++    tr->data.ptr.offsets = (binder_ptr_t)offsets;
++    return NO_ERROR;
++}
++
++// wire: storage for the widened offsets, must live until the driver has read the command (the caller's waitForResponse)
++static void writeTransaction(Parcel& out, int32_t cmd, const binder_transaction_data& tr, Vector<uint64_t>* wire)
++{
++    out.writeInt32(bc(cmd));
++    if (!binderWire8()) {
++        out.write(&tr, sizeof(tr));
++        return;
++    }
++    const size_t n = tr.offsets_size / sizeof(size_t);
++    const size_t* from = reinterpret_cast<const size_t*>((uintptr_t)tr.data.ptr.offsets);
++    for (size_t i = 0; i < n; i++) wire->add((uint64_t)from[i]);
++    binder_transaction_data8 w;
++    w.target = (uintptr_t)tr.target.ptr;
++    w.cookie = (uintptr_t)tr.cookie;
++    w.code = tr.code;
++    w.flags = tr.flags;
++    w.sender_pid = tr.sender_pid;
++    w.sender_euid = tr.sender_euid;
++    w.data_size = tr.data_size;
++    w.offsets_size = n * sizeof(uint64_t);
++    w.buffer = (uintptr_t)tr.data.ptr.buffer;
++    w.offsets = n ? (uintptr_t)wire->array() : 0;
++    out.write(&w, sizeof(w));
++}
++
++#if defined(HAVE_ANDROID_OS)
++static int writeRead(int fd, binder_write_read* bwr)
++{
++    if (!binderWire8()) return ioctl(fd, BINDER_WRITE_READ, bwr);
++    binder_write_read8 w = { (uint32_t)bwr->write_size, (uint32_t)bwr->write_consumed, (uintptr_t)bwr->write_buffer,
++                             (uint32_t)bwr->read_size, (uint32_t)bwr->read_consumed, (uintptr_t)bwr->read_buffer };
++    const int res = ioctl(fd, BINDER_WRITE_READ8, &w);
++    const int err = errno;
++    bwr->write_consumed = (long)w.write_consumed;
++    bwr->read_consumed = (long)w.read_consumed;
++    errno = err;
++    return res;
++}
+ #endif
++#else
++static inline uintptr_t readPtr(Parcel& in) { return (uintptr_t)in.readInt64(); }
++static inline void writePtr(Parcel& out, const void* p) { out.writeInt64((uintptr_t)p); }
++static inline int32_t bc(int32_t cmd) { return cmd; }
++static inline int32_t br(int32_t cmd) { return cmd; }
++static status_t readTransaction(Parcel& in, binder_transaction_data* tr) { return in.read(tr, sizeof(*tr)); }
++static void writeTransaction(Parcel& out, int32_t cmd, const binder_transaction_data& tr, Vector<uint64_t>*)
++{
++    out.writeInt32(cmd);
++    out.write(&tr, sizeof(tr));
+ }
++#if defined(HAVE_ANDROID_OS)
++static int writeRead(int fd, binder_write_read* bwr) { return ioctl(fd, BINDER_WRITE_READ, bwr); }
++#endif
++#endif
+ 
+ // This will result in a missing symbol failure if the IF_LOG_COMMANDS()
+ // conditionals don't get stripped...  but that is probably what we want.
+@@ -484,7 +597,7 @@
+         if (result >= NO_ERROR) {
+             size_t IN = mIn.dataAvail();
+             if (IN < sizeof(int32_t)) continue;
+-            cmd = mIn.readInt32();
++            cmd = br(mIn.readInt32());
+             IF_LOG_COMMANDS() {
+                 alog << "Processing top-level Command: "
+                     << getReturnString(cmd) << endl;
+@@ -534,6 +647,7 @@
+     status_t err = data.errorCheck();
+ 
+     flags |= TF_ACCEPT_FDS;
++    Vector<uint64_t> wire;
+ 
+     IF_LOG_TRANSACTIONS() {
+         TextOutput::Bundle _b(alog);
+@@ -545,7 +659,7 @@
+     if (err == NO_ERROR) {
+         LOG_ONEWAY(">>>> SEND from pid %d uid %d %s", getpid(), getuid(),
+             (flags & TF_ONE_WAY) == 0 ? "READ REPLY" : "ONE WAY");
+-        err = writeTransactionData(BC_TRANSACTION, flags, handle, code, data, NULL);
++        err = writeTransactionData(BC_TRANSACTION, flags, handle, code, data, NULL, &wire);
+     }
+     
+     if (err != NO_ERROR) {
+@@ -645,7 +759,7 @@
+ 
+ status_t IPCThreadState::requestDeathNotification(int32_t handle, BpBinder* proxy)
+ {
+-    mOut.writeInt32(BC_REQUEST_DEATH_NOTIFICATION);
++    mOut.writeInt32(bc(BC_REQUEST_DEATH_NOTIFICATION));
+     mOut.writeInt32((int32_t)handle);
+     writePtr(mOut, proxy);
+     return NO_ERROR;
+@@ -653,7 +767,7 @@
+ 
+ status_t IPCThreadState::clearDeathNotification(int32_t handle, BpBinder* proxy)
+ {
+-    mOut.writeInt32(BC_CLEAR_DEATH_NOTIFICATION);
++    mOut.writeInt32(bc(BC_CLEAR_DEATH_NOTIFICATION));
+     mOut.writeInt32((int32_t)handle);
+     writePtr(mOut, proxy);
+     return NO_ERROR;
+@@ -679,7 +793,8 @@
+ {
+     status_t err;
+     status_t statusBuffer;
+-    err = writeTransactionData(BC_REPLY, flags, -1, 0, reply, &statusBuffer);
++    Vector<uint64_t> wire;
++    err = writeTransactionData(BC_REPLY, flags, -1, 0, reply, &statusBuffer, &wire);
+     if (err < NO_ERROR) return err;
+     
+     return waitForResponse(NULL, NULL);
+@@ -696,7 +811,7 @@
+         if (err < NO_ERROR) break;
+         if (mIn.dataAvail() == 0) continue;
+         
+-        cmd = mIn.readInt32();
++        cmd = br(mIn.readInt32());
+         
+         IF_LOG_COMMANDS() {
+             alog << "Processing waitForResponse Command: "
+@@ -728,7 +843,7 @@
+         case BR_REPLY:
+             {
+                 binder_transaction_data tr;
+-                err = mIn.read(&tr, sizeof(tr));
++                err = readTransaction(mIn, &tr);
+                 ALOG_ASSERT(err == NO_ERROR, "Not enough command data for brREPLY");
+                 if (err != NO_ERROR) goto finish;
+ 
+@@ -829,7 +944,7 @@
+             alog << "About to read/write, write size = " << mOut.dataSize() << endl;
+         }
+ #if defined(HAVE_ANDROID_OS)
+-        if (ioctl(mProcess->mDriverFD, BINDER_WRITE_READ, &bwr) >= 0)
++        if (writeRead(mProcess->mDriverFD, &bwr) >= 0)
+             err = NO_ERROR;
+         else
+             err = -errno;
+@@ -878,7 +993,7 @@
+ }
+ 
+ status_t IPCThreadState::writeTransactionData(int32_t cmd, uint32_t binderFlags,
+-    int32_t handle, uint32_t code, const Parcel& data, status_t* statusBuffer)
++    int32_t handle, uint32_t code, const Parcel& data, status_t* statusBuffer, Vector<uint64_t>* wire)
+ {
+     binder_transaction_data tr;
+ 
+@@ -907,8 +1022,7 @@
+         return (mLastError = err);
+     }
+     
+-    mOut.writeInt32(cmd);
+-    mOut.write(&tr, sizeof(tr));
++    writeTransaction(mOut, cmd, tr, wire);
+     
+     return NO_ERROR;
+ }
+@@ -945,7 +1059,7 @@
+             LOG_REMOTEREFS("BR_ACQUIRE from driver on %p", obj);
+             obj->printRefs();
+         }
+-        mOut.writeInt32(BC_ACQUIRE_DONE);
++        mOut.writeInt32(bc(BC_ACQUIRE_DONE));
+         writePtr(mOut, refs);
+         writePtr(mOut, obj);
+         break;
+@@ -967,7 +1081,7 @@
+         refs = (RefBase::weakref_type*)readPtr(mIn);
+         obj = (BBinder*)readPtr(mIn);
+         refs->incWeak(mProcess.get());
+-        mOut.writeInt32(BC_INCREFS_DONE);
++        mOut.writeInt32(bc(BC_INCREFS_DONE));
+         writePtr(mOut, refs);
+         writePtr(mOut, obj);
+         break;
+@@ -1002,7 +1116,7 @@
+     case BR_TRANSACTION:
+         {
+             binder_transaction_data tr;
+-            result = mIn.read(&tr, sizeof(tr));
++            result = readTransaction(mIn, &tr);
+             ALOG_ASSERT(result == NO_ERROR,
+                 "Not enough command data for brTRANSACTION");
+             if (result != NO_ERROR) break;
+@@ -1090,7 +1204,7 @@
+         {
+             BpBinder *proxy = (BpBinder*)readPtr(mIn);
+             proxy->sendObituary();
+-            mOut.writeInt32(BC_DEAD_BINDER_DONE);
++            mOut.writeInt32(bc(BC_DEAD_BINDER_DONE));
+             writePtr(mOut, proxy);
+         } break;
+         
+@@ -1150,8 +1264,11 @@
+     ALOG_ASSERT(data != NULL, "Called with NULL data");
+     if (parcel != NULL) parcel->closeFileDescriptors();
+     IPCThreadState* state = self();
+-    state->mOut.writeInt32(BC_FREE_BUFFER);
++    state->mOut.writeInt32(bc(BC_FREE_BUFFER));
+     writePtr(state->mOut, data);
++#ifdef BINDER_IPC_32BIT
++    if (binderWire8()) free(const_cast<binder_offset_t*>(objects));   // readTransaction()'s copy
++#endif
+ }
+ 
+ }; // namespace android
+diff -ruN -x *Zygote.cpp a/frameworks/native/libs/binder/Parcel.cpp b/frameworks/native/libs/binder/Parcel.cpp
+--- a/frameworks/native/libs/binder/Parcel.cpp	2026-12-26 13:14:26
++++ b/frameworks/native/libs/binder/Parcel.cpp	2026-12-26 13:15:53
+@@ -75,8 +75,8 @@
+     switch (obj.type) {
+         case BINDER_TYPE_BINDER:
+             if (obj.binder) {
+-                LOG_REFS("Parcel %p acquiring reference on local %p", who, obj.cookie);
+-                reinterpret_cast<IBinder*>((uintptr_t)obj.cookie)->incStrong(who);
++                LOG_REFS("Parcel %p acquiring reference on local %p", who, *binderCookie(&obj));
++                reinterpret_cast<IBinder*>((uintptr_t)*binderCookie(&obj))->incStrong(who);
+             }
+             return;
+         case BINDER_TYPE_WEAK_BINDER:
+@@ -112,8 +112,8 @@
+     switch (obj.type) {
+         case BINDER_TYPE_BINDER:
+             if (obj.binder) {
+-                LOG_REFS("Parcel %p releasing reference on local %p", who, obj.cookie);
+-                reinterpret_cast<IBinder*>((uintptr_t)obj.cookie)->decStrong(who);
++                LOG_REFS("Parcel %p releasing reference on local %p", who, *binderCookie(&obj));
++                reinterpret_cast<IBinder*>((uintptr_t)*binderCookie(&obj))->decStrong(who);
+             }
+             return;
+         case BINDER_TYPE_WEAK_BINDER:
+@@ -134,7 +134,7 @@
+             return;
+         }
+         case BINDER_TYPE_FD: {
+-            if (obj.cookie != 0) close(obj.handle);
++            if (*binderCookie(&obj) != 0) close(obj.handle);
+             return;
+         }
+     }
+@@ -243,7 +243,7 @@
+     if (flat) {
+         switch (flat->type) {
+             case BINDER_TYPE_BINDER:
+-                *out = reinterpret_cast<IBinder*>((uintptr_t)flat->cookie);
++                *out = reinterpret_cast<IBinder*>((uintptr_t)*binderCookie(flat));
+                 return finish_unflatten_binder(NULL, *flat, in);
+             case BINDER_TYPE_HANDLE:
+                 *out = proc->getStrongProxyForHandle(flat->handle);
+@@ -262,12 +262,12 @@
+     if (flat) {
+         switch (flat->type) {
+             case BINDER_TYPE_BINDER:
+-                *out = reinterpret_cast<IBinder*>((uintptr_t)flat->cookie);
++                *out = reinterpret_cast<IBinder*>((uintptr_t)*binderCookie(flat));
+                 return finish_unflatten_binder(NULL, *flat, in);
+             case BINDER_TYPE_WEAK_BINDER:
+                 if (flat->binder != 0) {
+                     out->set_object_and_refs(
+-                        reinterpret_cast<IBinder*>((uintptr_t)flat->cookie),
++                        reinterpret_cast<IBinder*>((uintptr_t)*binderCookie(flat)),
+                         reinterpret_cast<RefBase::weakref_type*>((uintptr_t)flat->binder));
+                 } else {
+                     *out = NULL;
+@@ -437,7 +437,7 @@
+                 // new Parcel now owns its own fd, and can declare that we
+                 // officially know we have fds.
+                 flat->handle = dup(flat->handle);
+-                flat->cookie = (binder_ptr_t)1;
++                *binderCookie(flat) = (binder_ptr_t)1;
+                 mHasFds = mFdsKnown = true;
+                 if (!mAllowFds) {
+                     err = FDS_NOT_ALLOWED;
+@@ -822,16 +822,24 @@
+ 
+ status_t Parcel::writeObject(const flat_binder_object& val, bool nullMetaData)
+ {
+-    const bool enoughData = (mDataPos+sizeof(val)) <= mDataCapacity;
++    const size_t flatSize = binderFlatSize();
++    const bool enoughData = (mDataPos+flatSize) <= mDataCapacity;
+     const bool enoughObjects = mObjectsSize < mObjectsCapacity;
+     if (enoughData && enoughObjects) {
+ restart_write:
+-        *reinterpret_cast<flat_binder_object*>(mData+mDataPos) = val;
++        flat_binder_object* const wire = reinterpret_cast<flat_binder_object*>(mData+mDataPos);
++        *wire = val;
++#ifdef BINDER_IPC_32BIT
++        if (binderWire8()) {   // widen: zero the high words, the cookie moves up
++            memset(mData+mDataPos+12, 0, 12);
++            *binderCookie(wire) = (binder_ptr_t)val.cookie;
++        }
++#endif
+         
+         // Need to write meta-data?
+         if (nullMetaData || val.binder != 0) {
+             mObjects[mObjectsSize] = mDataPos;
+-            acquire_object(ProcessState::self(), val, this);
++            acquire_object(ProcessState::self(), *wire, this);
+             mObjectsSize++;
+         }
+         
+@@ -843,11 +851,11 @@
+             mHasFds = mFdsKnown = true;
+         }
+ 
+-        return finishWrite(sizeof(flat_binder_object));
++        return finishWrite(flatSize);
+     }
+ 
+     if (!enoughData) {
+-        const status_t err = growData(sizeof(val));
++        const status_t err = growData(flatSize);
+         if (err != NO_ERROR) return err;
+     }
+     if (!enoughObjects) {
+@@ -1168,11 +1176,12 @@
+ const flat_binder_object* Parcel::readObject(bool nullMetaData) const
+ {
+     const size_t DPOS = mDataPos;
+-    if ((DPOS+sizeof(flat_binder_object)) <= mDataSize) {
++    const size_t flatSize = binderFlatSize();
++    if ((DPOS+flatSize) <= mDataSize) {
+         const flat_binder_object* obj
+                 = reinterpret_cast<const flat_binder_object*>(mData+DPOS);
+-        mDataPos = DPOS + sizeof(flat_binder_object);
+-        if (!nullMetaData && (obj->cookie == 0 && obj->binder == 0)) {
++        mDataPos = DPOS + flatSize;
++        if (!nullMetaData && (*binderCookie(obj) == 0 && obj->binder == 0)) {
+             // When transferring a NULL object, we don't write it into
+             // the object list, so we don't want to check for it when
+             // reading.
+diff -ruN -x *Zygote.cpp a/frameworks/native/libs/binder/ProcessState.cpp b/frameworks/native/libs/binder/ProcessState.cpp
+--- a/frameworks/native/libs/binder/ProcessState.cpp	2026-12-26 13:14:26
++++ b/frameworks/native/libs/binder/ProcessState.cpp	2026-12-26 13:15:53
+@@ -304,6 +304,15 @@
+     return result;
+ }
+ 
++#ifdef BINDER_IPC_32BIT
++size_t gBinderFlatSize = 0;
++size_t binderAskFlatSize()
++{
++    ProcessState::self();   // open_driver() sets it, or the process aborts there
++    return gBinderFlatSize;
++}
++#endif
++
+ static int open_driver()
+ {
+     int fd = open("/dev/binder", O_RDWR);
+@@ -316,7 +325,12 @@
+             close(fd);
+             fd = -1;
+         }
++#ifdef BINDER_IPC_32BIT
++        if (result == 0) gBinderFlatSize = vers == BINDER_PROTOCOL_8 ? 24 : 16;
++        if (result != 0 || (vers != BINDER_CURRENT_PROTOCOL_VERSION && vers != BINDER_PROTOCOL_8)) {
++#else
+         if (result != 0 || vers != BINDER_CURRENT_PROTOCOL_VERSION) {
++#endif
+             ALOGE("Binder driver protocol does not match user space protocol!");
+             close(fd);
+             fd = -1;
