@@ -1,9 +1,9 @@
 # API tracker summary
 
-Generated 2026-12-25 by scripts/api-tracker.py from the built jars (newest: 2026-12-25).
+Generated 2026-12-26 by scripts/api-tracker.py from the built jars (newest: 2026-12-25).
 Percentages are of members (methods, constructors, fields, constants); absent constants are counted apart.
 'implemented' means the code exists, not that it was verified against Android 10 behaviour. Overloads share one row.
-Behaviour check (BEHAVIOUR.md): match 12687, untested 1028, differs 490, ran 314, lenient 180, tostring 144, timeout 4.
+Behaviour check (BEHAVIOUR.md): match 12713, untested 1028, differs 463, ran 314, lenient 180, tostring 144, timeout 4, crash 1.
 
 | area | members | base | done | partial | stub | missing | % implemented | % stubbed | % missing | missing constants (harmless) |
 |---|---|---|---|---|---|---|---|---|---|---|

@@ -23,6 +23,8 @@ for lib, files in [("libmediandk", ["ndk_mediandk.c"]), ("libvulkan", ["ndk_vulk
                    ("libbinder_ndk", ["ndk_binder.c"])]:
     mk += ["include $(CLEAR_VARS)", "LOCAL_SRC_FILES := " + " ".join(files), "LOCAL_MODULE := " + lib, "LOCAL_MODULE_TAGS := eng optional",
            "LOCAL_CFLAGS := -std=gnu99 -fno-builtin -Wno-unused-function", "LOCAL_SHARED_LIBRARIES := libdl libc", "include $(BUILD_SHARED_LIBRARY)", ""]
+# jbr [AC237]: libamidi is real and needs jni.h
+mk[mk.index("LOCAL_MODULE := libamidi") + 3] = "LOCAL_C_INCLUDES := $(JNI_H_INCLUDE)\nLOCAL_SHARED_LIBRARIES := libc"
 # jbr [AC213]: libaaudio is real (C++ on libmedia), ndk_aaudio.cpp
 mk += ["include $(CLEAR_VARS)", "LOCAL_SRC_FILES := ndk_aaudio.cpp", "LOCAL_MODULE := libaaudio", "LOCAL_MODULE_TAGS := eng optional",
        "LOCAL_C_INCLUDES := frameworks/av/include", "LOCAL_LDFLAGS := -Wl,--version-script=$(LOCAL_PATH)/aaudio.map",

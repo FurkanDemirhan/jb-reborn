@@ -1,0 +1,4669 @@
+From fe96d27ba9f294e0a8357aeb42e357b0f8301a16 Mon Sep 17 00:00:00 2001
+From: Furkan Demirhan <user@Furkans-MacBook-Pro.local>
+Date: Sat, 26 Dec 2026 03:05:34 +0300
+Subject: [PATCH] AC237: MIDI (virtual devices, USB, native AMidi), cutout
+ insets only on short edges
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I67928960fcf45aa741951c4a527b4d848c12d6fa
+---
+ Android.mk                                    |   4 +
+ core/java/android/app/ContextImpl.java        |   7 +-
+ core/java/android/content/Context.java        |   5 +
+ .../android/content/pm/PackageManager.java    |   5 +
+ .../media/midi/IMidiDeviceListener.aidl       |  28 +
+ .../media/midi/IMidiDeviceOpenCallback.aidl   |  25 +
+ .../android/media/midi/IMidiDeviceServer.aidl |  39 +
+ .../java/android/media/midi/IMidiManager.aidl |  61 ++
+ core/java/android/media/midi/MidiDevice.java  | 289 +++++-
+ .../android/media/midi/MidiDeviceInfo.aidl    |   3 +
+ .../android/media/midi/MidiDeviceInfo.java    | 404 +++++++-
+ .../android/media/midi/MidiDeviceServer.java  | 454 ++++++++
+ .../android/media/midi/MidiDeviceService.java | 149 ++-
+ .../android/media/midi/MidiDeviceStatus.aidl  |  19 +
+ .../android/media/midi/MidiDeviceStatus.java  |   1 -
+ .../android/media/midi/MidiInputPort.java     | 174 +++-
+ core/java/android/media/midi/MidiManager.java | 331 +++++-
+ .../android/media/midi/MidiOutputPort.java    | 168 ++-
+ .../java/android/media/midi/MidiPortImpl.java | 141 +++
+ .../java/android/media/midi/MidiReceiver.java |   1 -
+ core/java/android/media/midi/MidiSender.java  |   1 -
+ core/java/android/view/DisplayCutout.java     |  18 +-
+ .../android/internal/midi/EventScheduler.java | 251 +++++
+ .../android/internal/midi/MidiConstants.java  | 112 ++
+ .../android/internal/midi/MidiDispatcher.java | 118 +++
+ .../internal/midi/MidiEventScheduler.java     | 123 +++
+ .../com/android/internal/midi/MidiFramer.java | 123 +++
+ core/res/AndroidManifest.xml                  |   4 +
+ .../java/com/android/server/SystemServer.java |   7 +
+ .../com/android/server/midi/JbrUsbMidi.java   | 257 +++++
+ .../com/android/server/midi/MidiService.java  | 980 ++++++++++++++++++
+ .../server/pm/PackageManagerService.java      |   3 +-
+ 32 files changed, 4204 insertions(+), 101 deletions(-)
+ create mode 100644 core/java/android/media/midi/IMidiDeviceListener.aidl
+ create mode 100644 core/java/android/media/midi/IMidiDeviceOpenCallback.aidl
+ create mode 100644 core/java/android/media/midi/IMidiDeviceServer.aidl
+ create mode 100644 core/java/android/media/midi/IMidiManager.aidl
+ create mode 100644 core/java/android/media/midi/MidiDeviceInfo.aidl
+ create mode 100644 core/java/android/media/midi/MidiDeviceServer.java
+ create mode 100644 core/java/android/media/midi/MidiDeviceStatus.aidl
+ create mode 100644 core/java/android/media/midi/MidiPortImpl.java
+ create mode 100644 core/java/com/android/internal/midi/EventScheduler.java
+ create mode 100644 core/java/com/android/internal/midi/MidiConstants.java
+ create mode 100644 core/java/com/android/internal/midi/MidiDispatcher.java
+ create mode 100644 core/java/com/android/internal/midi/MidiEventScheduler.java
+ create mode 100644 core/java/com/android/internal/midi/MidiFramer.java
+ create mode 100644 services/java/com/android/server/midi/JbrUsbMidi.java
+ create mode 100644 services/java/com/android/server/midi/MidiService.java
+
+diff --git a/Android.mk b/Android.mk
+index 2acbf0ca..2bc7b3c5 100644
+--- a/Android.mk
++++ b/Android.mk
+@@ -141,6 +141,10 @@ LOCAL_SRC_FILES += \
+ 	core/java/android/net/nsd/INsdManager.aidl \
+ 	core/java/android/nfc/INdefPushCallback.aidl \
+ 	core/java/android/nfc/INfcAdapter.aidl \
++	core/java/android/media/midi/IMidiDeviceListener.aidl \
++	core/java/android/media/midi/IMidiDeviceOpenCallback.aidl \
++	core/java/android/media/midi/IMidiDeviceServer.aidl \
++	core/java/android/media/midi/IMidiManager.aidl \
+ 	core/java/android/nfc/INfcAdapterExtras.aidl \
+ 	core/java/android/nfc/INfcTag.aidl \
+ 	core/java/android/nfc/ITagReaderCallback.aidl \
+diff --git a/core/java/android/app/ContextImpl.java b/core/java/android/app/ContextImpl.java
+index 088ab9da..9cc418c9 100644
+--- a/core/java/android/app/ContextImpl.java
++++ b/core/java/android/app/ContextImpl.java
+@@ -558,8 +558,11 @@ class ContextImpl extends Context {
+                 public Object createService(ContextImpl ctx) { return new android.app.AppOpsManager(); }});
+         registerService("restrictions", new ServiceFetcher() {   // jbr [compat API 21]
+                 public Object createService(ContextImpl ctx) { return new android.content.RestrictionsManager(); }});
+-        registerService("midi", new ServiceFetcher() {   // jbr [compat API 23]: no MIDI devices on this platform; callers get an empty MidiManager
+-                public Object createService(ContextImpl ctx) { return new android.media.midi.MidiManager(); }});
++        registerService("midi", new ServiceFetcher() {   // jbr [AC237]: MIDI (Android 6); the service wakes on its first call
++                public Object createService(ContextImpl ctx) {
++                    IBinder b = ServiceManager.getService("midi");
++                    return b == null ? null : new android.media.midi.MidiManager(android.media.midi.IMidiManager.Stub.asInterface(b));
++                }});
+         registerService("telephony_subscription_service", new ServiceFetcher() {   // jbr [compat API 22]
+                 public Object createService(ContextImpl ctx) { return new android.telephony.SubscriptionManager(); }});
+ 
+diff --git a/core/java/android/content/Context.java b/core/java/android/content/Context.java
+index cefa0567..daeb88a5 100644
+--- a/core/java/android/content/Context.java
++++ b/core/java/android/content/Context.java
+@@ -2302,6 +2302,11 @@ public abstract class Context {
+     /** jbr [compat API 19]: backed by an AppOpsManager that allows every operation (ContextImpl). */
+     public static final String APP_OPS_SERVICE = "appops";
+ 
++    /**
++     * Use with {@link #getSystemService} to retrieve a {@link android.media.midi.MidiManager}.
++     */
++    public static final String MIDI_SERVICE = "midi";
++
+     /**
+      * Use with {@link #getSystemService} to retrieve a
+      * {@link android.nfc.NfcManager} for using NFC.
+diff --git a/core/java/android/content/pm/PackageManager.java b/core/java/android/content/pm/PackageManager.java
+index d643b00f..3d39c3b1 100644
+--- a/core/java/android/content/pm/PackageManager.java
++++ b/core/java/android/content/pm/PackageManager.java
+@@ -970,6 +970,11 @@ public abstract class PackageManager {
+     @SdkConstant(SdkConstantType.FEATURE)
+     public static final String FEATURE_USB_HOST = "android.hardware.usb.host";
+ 
++    /**
++     * Feature for {@link #getSystemAvailableFeatures} and {@link #hasSystemFeature}: the MIDI API.
++     */
++    public static final String FEATURE_MIDI = "android.software.midi";
++
+     /**
+      * Feature for {@link #getSystemAvailableFeatures} and
+      * {@link #hasSystemFeature}: The device supports connecting to USB accessories.
+diff --git a/core/java/android/media/midi/IMidiDeviceListener.aidl b/core/java/android/media/midi/IMidiDeviceListener.aidl
+new file mode 100644
+index 00000000..31c66e3f
+--- /dev/null
++++ b/core/java/android/media/midi/IMidiDeviceListener.aidl
+@@ -0,0 +1,28 @@
++/*
++ * Copyright (C) 2014 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.media.midi;
++
++import android.media.midi.MidiDeviceInfo;
++import android.media.midi.MidiDeviceStatus;
++
++/** @hide */
++oneway interface IMidiDeviceListener
++{
++    void onDeviceAdded(in MidiDeviceInfo device);
++    void onDeviceRemoved(in MidiDeviceInfo device);
++    void onDeviceStatusChanged(in MidiDeviceStatus status);
++}
+diff --git a/core/java/android/media/midi/IMidiDeviceOpenCallback.aidl b/core/java/android/media/midi/IMidiDeviceOpenCallback.aidl
+new file mode 100644
+index 00000000..6e3dbbf1
+--- /dev/null
++++ b/core/java/android/media/midi/IMidiDeviceOpenCallback.aidl
+@@ -0,0 +1,25 @@
++/*
++ * Copyright (C) 2015 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.media.midi;
++
++import android.media.midi.IMidiDeviceServer;
++
++/** @hide */
++oneway interface IMidiDeviceOpenCallback
++{
++    void onDeviceOpened(in IMidiDeviceServer server, IBinder token);
++}
+diff --git a/core/java/android/media/midi/IMidiDeviceServer.aidl b/core/java/android/media/midi/IMidiDeviceServer.aidl
+new file mode 100644
+index 00000000..377a7027
+--- /dev/null
++++ b/core/java/android/media/midi/IMidiDeviceServer.aidl
+@@ -0,0 +1,39 @@
++/*
++ * Copyright (C) 2014 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.media.midi;
++
++import android.os.ParcelFileDescriptor;
++
++import android.media.midi.MidiDeviceInfo;
++
++/** @hide */
++interface IMidiDeviceServer
++{
++    ParcelFileDescriptor openInputPort(IBinder token, int portNumber);
++    ParcelFileDescriptor openOutputPort(IBinder token, int portNumber);
++    void closePort(IBinder token);
++    oneway void closeDevice();
++
++    // connects the input port pfd to the specified output port
++    // Returns the PID of the called process.
++    int connectPorts(IBinder token, in ParcelFileDescriptor fd, int outputPortNumber);
++
++    MidiDeviceInfo getDeviceInfo();
++
++    // For use by MidiService.
++    oneway void setDeviceInfo(in MidiDeviceInfo deviceInfo);
++}
+diff --git a/core/java/android/media/midi/IMidiManager.aidl b/core/java/android/media/midi/IMidiManager.aidl
+new file mode 100644
+index 00000000..d3c8e0ad
+--- /dev/null
++++ b/core/java/android/media/midi/IMidiManager.aidl
+@@ -0,0 +1,61 @@
++/*
++ * Copyright (C) 2014 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.media.midi;
++
++import android.bluetooth.BluetoothDevice;
++import android.media.midi.IMidiDeviceListener;
++import android.media.midi.IMidiDeviceOpenCallback;
++import android.media.midi.IMidiDeviceServer;
++import android.media.midi.IMidiDeviceServer;
++import android.media.midi.MidiDeviceInfo;
++import android.media.midi.MidiDeviceStatus;
++import android.os.Bundle;
++import android.os.IBinder;
++
++/** @hide */
++interface IMidiManager
++{
++    MidiDeviceInfo[] getDevices();
++
++    // for device creation & removal notifications
++    void registerListener(IBinder clientToken, in IMidiDeviceListener listener);
++    void unregisterListener(IBinder clientToken, in IMidiDeviceListener listener);
++
++    void openDevice(IBinder clientToken, in MidiDeviceInfo device, in IMidiDeviceOpenCallback callback);
++    void openBluetoothDevice(IBinder clientToken, in BluetoothDevice bluetoothDevice,
++            in IMidiDeviceOpenCallback callback);
++    void closeDevice(IBinder clientToken, IBinder deviceToken);
++
++    // for registering built-in MIDI devices
++    MidiDeviceInfo registerDeviceServer(in IMidiDeviceServer server, int numInputPorts,
++            int numOutputPorts, in String[] inputPortNames, in String[] outputPortNames,
++            in Bundle properties, int type);
++
++    // for unregistering built-in MIDI devices
++    void unregisterDeviceServer(in IMidiDeviceServer server);
++
++    // used by MidiDeviceService to access the MidiDeviceInfo that was created based on its
++    // manifest's meta-data
++    MidiDeviceInfo getServiceDeviceInfo(String packageName, String className);
++
++    // used for client's to retrieve a device's MidiDeviceStatus
++    MidiDeviceStatus getDeviceStatus(in MidiDeviceInfo deviceInfo);
++
++    // used by MIDI devices to report their status
++    // the token is used by MidiService for death notification
++    void setDeviceStatus(in IMidiDeviceServer server, in MidiDeviceStatus status);
++}
+diff --git a/core/java/android/media/midi/MidiDevice.java b/core/java/android/media/midi/MidiDevice.java
+index ff174181..8b3eab08 100644
+--- a/core/java/android/media/midi/MidiDevice.java
++++ b/core/java/android/media/midi/MidiDevice.java
+@@ -1,21 +1,286 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/*
++ * Copyright (C) 2014 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
+ 
+ package android.media.midi;
+ 
++import android.os.Binder;
++import android.os.IBinder;
++import android.os.ParcelFileDescriptor;
++import android.os.Process;
++import android.os.RemoteException;
++import android.util.Log;
++
++import dalvik.system.CloseGuard;
++
++import libcore.io.IoUtils;
++
++import java.io.Closeable;
++import java.io.FileDescriptor;
++import java.io.IOException;
++
++import java.util.HashSet;
++
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
+- * @hide
++ * This class is used for sending and receiving data to and from a MIDI device
++ * Instances of this class are created by {@link MidiManager#openDevice}.
+  */
+-public final class MidiDevice implements java.io.Closeable {
+-    public void close() throws java.io.IOException {  }
+-    public android.media.midi.MidiDevice.MidiConnection connectPorts(android.media.midi.MidiInputPort p0, int p1) { return null; }
+-    public android.media.midi.MidiDeviceInfo getInfo() { return null; }
+-    public android.media.midi.MidiInputPort openInputPort(int p0) { return null; }
+-    public android.media.midi.MidiOutputPort openOutputPort(int p0) { return null; }
++public final class MidiDevice implements Closeable {
++    private static final String TAG = "MidiDevice";
++
++    private final MidiDeviceInfo mDeviceInfo;    // accessed from native code
++    private final IMidiDeviceServer mDeviceServer;
++    private final IBinder mDeviceServerBinder;    // accessed from native code
++    private final IMidiManager mMidiManager;
++    private final IBinder mClientToken;
++    private final IBinder mDeviceToken;
++    private boolean mIsDeviceClosed;    // accessed from native code
++
++    private long mNativeHandle;    // accessed from native code
++
++    private final CloseGuard mGuard = CloseGuard.get();
++
++    /**
++     * This class represents a connection between the output port of one device
++     * and the input port of another. Created by {@link #connectPorts}.
++     * Close this object to terminate the connection.
++     */
++    public class MidiConnection implements Closeable {
++        private final IMidiDeviceServer mInputPortDeviceServer;
++        private final IBinder mInputPortToken;
++        private final IBinder mOutputPortToken;
++        private final CloseGuard mGuard = CloseGuard.get();
++        private boolean mIsClosed;
++
++        MidiConnection(IBinder outputPortToken, MidiInputPort inputPort) {
++            mInputPortDeviceServer = inputPort.getDeviceServer();
++            mInputPortToken = inputPort.getToken();
++            mOutputPortToken = outputPortToken;
++            mGuard.open("close");
++        }
++
++        @Override
++        public void close() throws IOException {
++            synchronized (mGuard) {
++                if (mIsClosed) return;
++                mGuard.close();
++                try {
++                    // close input port
++                    mInputPortDeviceServer.closePort(mInputPortToken);
++                    // close output port
++                    mDeviceServer.closePort(mOutputPortToken);
++                } catch (RemoteException e) {
++                    Log.e(TAG, "RemoteException in MidiConnection.close");
++                }
++                mIsClosed = true;
++            }
++        }
++
++        @Override
++        protected void finalize() throws Throwable {
++            try {
++                if (mGuard != null) {
++                    mGuard.warnIfOpen();
++                }
++
++                close();
++            } finally {
++                super.finalize();
++            }
++        }
++    }
++
++    /* package */ MidiDevice(MidiDeviceInfo deviceInfo, IMidiDeviceServer server,
++            IMidiManager midiManager, IBinder clientToken, IBinder deviceToken) {
++        mDeviceInfo = deviceInfo;
++        mDeviceServer = server;
++        mDeviceServerBinder = mDeviceServer.asBinder();
++        mMidiManager = midiManager;
++        mClientToken = clientToken;
++        mDeviceToken = deviceToken;
++        mGuard.open("close");
++    }
++
++    /**
++     * Returns a {@link MidiDeviceInfo} object, which describes this device.
++     *
++     * @return the {@link MidiDeviceInfo} object
++     */
++    public MidiDeviceInfo getInfo() {
++        return mDeviceInfo;
++    }
++
+     /**
+-     * jbr [compat stub]. @hide
++     * Called to open a {@link MidiInputPort} for the specified port number.
++     *
++     * An input port can only be used by one sender at a time.
++     * Opening an input port will fail if another application has already opened it for use.
++     * A {@link MidiDeviceStatus} can be used to determine if an input port is already open.
++     *
++     * @param portNumber the number of the input port to open
++     * @return the {@link MidiInputPort} if the open is successful,
++     *         or null in case of failure.
+      */
+-    public class MidiConnection implements java.io.Closeable {
+-        public void close() throws java.io.IOException {  }
++    public MidiInputPort openInputPort(int portNumber) {
++        if (mIsDeviceClosed) {
++            return null;
++        }
++        try {
++            IBinder token = new Binder();
++            ParcelFileDescriptor fd = mDeviceServer.openInputPort(token, portNumber);
++            if (fd == null) {
++                return null;
++            }
++            return new MidiInputPort(mDeviceServer, token, MidiPortImpl.take(fd), portNumber);
++        } catch (RemoteException e) {
++            Log.e(TAG, "RemoteException in openInputPort");
++            return null;
++        }
++    }
++
++    /**
++     * Called to open a {@link MidiOutputPort} for the specified port number.
++     *
++     * An output port may be opened by multiple applications.
++     *
++     * @param portNumber the number of the output port to open
++     * @return the {@link MidiOutputPort} if the open is successful,
++     *         or null in case of failure.
++     */
++    public MidiOutputPort openOutputPort(int portNumber) {
++        if (mIsDeviceClosed) {
++            return null;
++        }
++        try {
++            IBinder token = new Binder();
++            ParcelFileDescriptor fd = mDeviceServer.openOutputPort(token, portNumber);
++            if (fd == null) {
++                return null;
++            }
++            return new MidiOutputPort(mDeviceServer, token, MidiPortImpl.take(fd), portNumber);
++        } catch (RemoteException e) {
++            Log.e(TAG, "RemoteException in openOutputPort");
++            return null;
++        }
++    }
++
++    /**
++     * Connects the supplied {@link MidiInputPort} to the output port of this device
++     * with the specified port number. Once the connection is made, the MidiInput port instance
++     * can no longer receive data via its {@link MidiReceiver#onSend} method.
++     * This method returns a {@link MidiDevice.MidiConnection} object, which can be used
++     * to close the connection.
++     *
++     * @param inputPort the inputPort to connect
++     * @param outputPortNumber the port number of the output port to connect inputPort to.
++     * @return {@link MidiDevice.MidiConnection} object if the connection is successful,
++     *         or null in case of failure.
++     */
++    public MidiConnection connectPorts(MidiInputPort inputPort, int outputPortNumber) {
++        if (outputPortNumber < 0 || outputPortNumber >= mDeviceInfo.getOutputPortCount()) {
++            throw new IllegalArgumentException("outputPortNumber out of range");
++        }
++        if (mIsDeviceClosed) {
++            return null;
++        }
++
++        FileDescriptor fd = inputPort.claimFileDescriptor();
++        if (fd == null) {
++            return null;
++        }
++        try {
++            IBinder token = new Binder();
++            ParcelFileDescriptor wrapper = new ParcelFileDescriptor(fd);
++            int calleePid = mDeviceServer.connectPorts(token, wrapper, outputPortNumber);
++            // If the service is a different Process then it will duplicate the fd
++            // and we can safely close this one.
++            // But if the service is in the same Process then closing the fd will
++            // kill the connection. So don't do that.
++            if (calleePid != Process.myPid()) {
++                // close our copy of the file descriptor
++                IoUtils.closeQuietly(wrapper);    // the same process took it over
++            }
++
++            return new MidiConnection(token, inputPort);
++        } catch (RemoteException e) {
++            Log.e(TAG, "RemoteException in connectPorts");
++            return null;
++        }
++    }
++
++    /**
++     * jbr [AC237]: for libamidi (no native binder interface here): opens a port and hands its socket to the caller,
++     * -1 on failure.
++     * @hide
++     */
++    public int jbrOpenNativePort(IBinder token, int portNumber, boolean input) {
++        if (mIsDeviceClosed) return -1;
++        try {
++            ParcelFileDescriptor fd = input ? mDeviceServer.openInputPort(token, portNumber)
++                    : mDeviceServer.openOutputPort(token, portNumber);
++            return fd == null ? -1 : fd.detachFd();
++        } catch (RemoteException e) {
++            Log.e(TAG, "RemoteException in jbrOpenNativePort");
++            return -1;
++        }
++    }
++
++    /** @hide */
++    public void jbrCloseNativePort(IBinder token) {
++        try {
++            mDeviceServer.closePort(token);
++        } catch (RemoteException e) {
++            Log.e(TAG, "RemoteException in jbrCloseNativePort");
++        }
++    }
++
++    @Override
++    public void close() throws IOException {
++        synchronized (mGuard) {
++            // What if there is a native reference to this?
++            if (mNativeHandle != 0) {
++                Log.w(TAG, "MidiDevice#close() called while there is an outstanding native client 0x"
++                           + Long.toHexString(mNativeHandle));
++            }
++            if (!mIsDeviceClosed && mNativeHandle == 0) {
++                mGuard.close();
++                mIsDeviceClosed = true;
++                try {
++                    mMidiManager.closeDevice(mClientToken, mDeviceToken);
++                } catch (RemoteException e) {
++                    Log.e(TAG, "RemoteException in closeDevice");
++                }
++            }
++        }
++    }
++
++    @Override
++    protected void finalize() throws Throwable {
++        try {
++            if (mGuard != null) {
++                mGuard.warnIfOpen();
++            }
++
++            close();
++        } finally {
++            super.finalize();
++        }
++    }
++
++    @Override
++    public String toString() {
++        return ("MidiDevice: " + mDeviceInfo.toString());
+     }
+ }
+diff --git a/core/java/android/media/midi/MidiDeviceInfo.aidl b/core/java/android/media/midi/MidiDeviceInfo.aidl
+new file mode 100644
+index 00000000..824850d2
+--- /dev/null
++++ b/core/java/android/media/midi/MidiDeviceInfo.aidl
+@@ -0,0 +1,3 @@
++package android.media.midi;
++
++parcelable MidiDeviceInfo;
+diff --git a/core/java/android/media/midi/MidiDeviceInfo.java b/core/java/android/media/midi/MidiDeviceInfo.java
+index 0cdedd4d..ab8af2a8 100644
+--- a/core/java/android/media/midi/MidiDeviceInfo.java
++++ b/core/java/android/media/midi/MidiDeviceInfo.java
+@@ -1,44 +1,390 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/*
++ * Copyright (C) 2014 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
+ 
+ package android.media.midi;
+ 
++import android.os.Bundle;
++import android.os.Parcel;
++import android.os.Parcelable;
++
++import android.util.Log;
++
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
+- * @hide
++ * This class contains information to describe a MIDI device.
++ * For now we only have information that can be retrieved easily for USB devices,
++ * but we will probably expand this in the future.
++ *
++ * This class is just an immutable object to encapsulate the MIDI device description.
++ * Use the MidiDevice class to actually communicate with devices.
+  */
+-public final class MidiDeviceInfo implements android.os.Parcelable {
+-    public static final android.os.Parcelable.Creator<android.media.midi.MidiDeviceInfo> CREATOR =
+-            new android.os.Parcelable.Creator<android.media.midi.MidiDeviceInfo>() {
+-        public android.media.midi.MidiDeviceInfo createFromParcel(android.os.Parcel in) { return new MidiDeviceInfo(); }
+-        public android.media.midi.MidiDeviceInfo[] newArray(int size) { return new android.media.midi.MidiDeviceInfo[size]; }
+-    };
+-    public static final String PROPERTY_BLUETOOTH_DEVICE = "bluetooth_device";
+-    public static final String PROPERTY_MANUFACTURER = "manufacturer";
++public final class MidiDeviceInfo implements Parcelable {
++
++    private static final String TAG = "MidiDeviceInfo";
++
++    /*
++     * Please note that constants and (un)marshalling code need to be kept in sync
++     * with the native implementation (MidiDeviceInfo.h|cpp)
++     */
++
++    /**
++     * Constant representing USB MIDI devices for {@link #getType}
++     */
++    public static final int TYPE_USB = 1;
++
++    /**
++     * Constant representing virtual (software based) MIDI devices for {@link #getType}
++     */
++    public static final int TYPE_VIRTUAL = 2;
++
++    /**
++     * Constant representing Bluetooth MIDI devices for {@link #getType}
++     */
++    public static final int TYPE_BLUETOOTH = 3;
++
++    /**
++     * Bundle key for the device's user visible name property.
++     * The value for this property is of type {@link java.lang.String}.
++     * Used with the {@link android.os.Bundle} returned by {@link #getProperties}.
++     * For USB devices, this is a concatenation of the manufacturer and product names.
++     */
+     public static final String PROPERTY_NAME = "name";
++
++    /**
++     * Bundle key for the device's manufacturer name property.
++     * The value for this property is of type {@link java.lang.String}.
++     * Used with the {@link android.os.Bundle} returned by {@link #getProperties}.
++     * Matches the USB device manufacturer name string for USB MIDI devices.
++     */
++    public static final String PROPERTY_MANUFACTURER = "manufacturer";
++
++    /**
++     * Bundle key for the device's product name property.
++     * The value for this property is of type {@link java.lang.String}.
++     * Used with the {@link android.os.Bundle} returned by {@link #getProperties}
++     * Matches the USB device product name string for USB MIDI devices.
++     */
+     public static final String PROPERTY_PRODUCT = "product";
++
++    /**
++     * Bundle key for the device's version property.
++     * The value for this property is of type {@link java.lang.String}.
++     * Used with the {@link android.os.Bundle} returned by {@link #getProperties}
++     * Matches the USB device version number for USB MIDI devices.
++     */
++    public static final String PROPERTY_VERSION = "version";
++
++    /**
++     * Bundle key for the device's serial number property.
++     * The value for this property is of type {@link java.lang.String}.
++     * Used with the {@link android.os.Bundle} returned by {@link #getProperties}
++     * Matches the USB device serial number for USB MIDI devices.
++     */
+     public static final String PROPERTY_SERIAL_NUMBER = "serial_number";
++
++    /**
++     * Bundle key for the device's corresponding USB device.
++     * The value for this property is of type {@link android.hardware.usb.UsbDevice}.
++     * Only set for USB MIDI devices.
++     * Used with the {@link android.os.Bundle} returned by {@link #getProperties}
++     */
+     public static final String PROPERTY_USB_DEVICE = "usb_device";
+-    public static final String PROPERTY_VERSION = "version";
+-    public static final int TYPE_BLUETOOTH = 3;
+-    public static final int TYPE_USB = 1;
+-    public static final int TYPE_VIRTUAL = 2;
+-    public int describeContents() { return 0; }
+-    public int getId() { return 0; }
+-    public int getInputPortCount() { return 0; }
+-    public int getOutputPortCount() { return 0; }
+-    public android.media.midi.MidiDeviceInfo.PortInfo[] getPorts() { return new android.media.midi.MidiDeviceInfo.PortInfo[0]; }
+-    public android.os.Bundle getProperties() { return null; }
+-    public int getType() { return 0; }
+-    public boolean isPrivate() { return false; }
+-    public void writeToParcel(android.os.Parcel p0, int p1) {  }
+-    /**
+-     * jbr [compat stub]. @hide
++
++    /**
++     * Bundle key for the device's corresponding Bluetooth device.
++     * The value for this property is of type {@link android.bluetooth.BluetoothDevice}.
++     * Only set for Bluetooth MIDI devices.
++     * Used with the {@link android.os.Bundle} returned by {@link #getProperties}
++     */
++    public static final String PROPERTY_BLUETOOTH_DEVICE = "bluetooth_device";
++
++    /**
++     * Bundle key for the device's ALSA card number.
++     * The value for this property is an integer.
++     * Only set for USB MIDI devices.
++     * Used with the {@link android.os.Bundle} returned by {@link #getProperties}
++     *
++     * @hide
++     */
++    public static final String PROPERTY_ALSA_CARD = "alsa_card";
++
++    /**
++     * Bundle key for the device's ALSA device number.
++     * The value for this property is an integer.
++     * Only set for USB MIDI devices.
++     * Used with the {@link android.os.Bundle} returned by {@link #getProperties}
++     *
++     * @hide
++     */
++    public static final String PROPERTY_ALSA_DEVICE = "alsa_device";
++
++    /**
++     * ServiceInfo for the service hosting the device implementation.
++     * The value for this property is of type {@link android.content.pm.ServiceInfo}.
++     * Only set for Virtual MIDI devices.
++     * Used with the {@link android.os.Bundle} returned by {@link #getProperties}
++     *
++     * @hide
++     */
++    public static final String PROPERTY_SERVICE_INFO = "service_info";
++
++    /**
++     * Contains information about an input or output port.
+      */
+     public static final class PortInfo {
++        /**
++         * Port type for input ports
++         */
+         public static final int TYPE_INPUT = 1;
++
++        /**
++         * Port type for output ports
++         */
+         public static final int TYPE_OUTPUT = 2;
+-        public String getName() { return null; }
+-        public int getPortNumber() { return 0; }
+-        public int getType() { return 0; }
++
++        private final int mPortType;
++        private final int mPortNumber;
++        private final String mName;
++
++        PortInfo(int type, int portNumber, String name) {
++            mPortType = type;
++            mPortNumber = portNumber;
++            mName = (name == null ? "" : name);
++        }
++
++        /**
++         * Returns the port type of the port (either {@link #TYPE_INPUT} or {@link #TYPE_OUTPUT})
++         * @return the port type
++         */
++        public int getType() {
++            return mPortType;
++        }
++
++        /**
++         * Returns the port number of the port
++         * @return the port number
++         */
++        public int getPortNumber() {
++            return mPortNumber;
++        }
++
++        /**
++         * Returns the name of the port, or empty string if the port has no name
++         * @return the port name
++         */
++        public String getName() {
++            return mName;
++        }
++    }
++
++    private final int mType;    // USB or virtual
++    private final int mId;      // unique ID generated by MidiService. Accessed from native code.
++    private final int mInputPortCount;
++    private final int mOutputPortCount;
++    private final String[] mInputPortNames;
++    private final String[] mOutputPortNames;
++    private final Bundle mProperties;
++    private final boolean mIsPrivate;
++
++    /**
++     * MidiDeviceInfo should only be instantiated by MidiService implementation
++     * @hide
++     */
++    public MidiDeviceInfo(int type, int id, int numInputPorts, int numOutputPorts,
++            String[] inputPortNames, String[] outputPortNames, Bundle properties,
++            boolean isPrivate) {
++        mType = type;
++        mId = id;
++        mInputPortCount = numInputPorts;
++        mOutputPortCount = numOutputPorts;
++        if (inputPortNames == null) {
++            mInputPortNames = new String[numInputPorts];
++        } else {
++            mInputPortNames = inputPortNames;
++        }
++        if (outputPortNames == null) {
++            mOutputPortNames = new String[numOutputPorts];
++        } else {
++            mOutputPortNames = outputPortNames;
++        }
++        mProperties = properties;
++        mIsPrivate = isPrivate;
++    }
++
++    /**
++     * Returns the type of the device.
++     *
++     * @return the device's type
++     */
++    public int getType() {
++        return mType;
++    }
++
++    /**
++     * Returns the ID of the device.
++     * This ID is generated by the MIDI service and is not persistent across device unplugs.
++     *
++     * @return the device's ID
++     */
++    public int getId() {
++        return mId;
++    }
++
++    /**
++     * Returns the device's number of input ports.
++     *
++     * @return the number of input ports
++     */
++    public int getInputPortCount() {
++        return mInputPortCount;
++    }
++
++    /**
++     * Returns the device's number of output ports.
++     *
++     * @return the number of output ports
++     */
++    public int getOutputPortCount() {
++        return mOutputPortCount;
+     }
++
++    /**
++     * Returns information about the device's ports.
++     * The ports are in unspecified order.
++     *
++     * @return array of {@link PortInfo}
++     */
++    public PortInfo[] getPorts() {
++        PortInfo[] ports = new PortInfo[mInputPortCount + mOutputPortCount];
++
++        int index = 0;
++        for (int i = 0; i < mInputPortCount; i++) {
++            ports[index++] = new PortInfo(PortInfo.TYPE_INPUT, i, mInputPortNames[i]);
++        }
++        for (int i = 0; i < mOutputPortCount; i++) {
++            ports[index++] = new PortInfo(PortInfo.TYPE_OUTPUT, i, mOutputPortNames[i]);
++        }
++
++        return ports;
++    }
++
++    /**
++     * Returns the {@link android.os.Bundle} containing the device's properties.
++     *
++     * @return the device's properties
++     */
++    public Bundle getProperties() {
++        return mProperties;
++    }
++
++    /**
++     * Returns true if the device is private.  Private devices are only visible and accessible
++     * to clients with the same UID as the application that is hosting the device.
++     *
++     * @return true if the device is private
++     */
++    public boolean isPrivate() {
++        return mIsPrivate;
++    }
++
++    @Override
++    public boolean equals(Object o) {
++        if (o instanceof MidiDeviceInfo) {
++            return (((MidiDeviceInfo)o).mId == mId);
++        } else {
++            return false;
++        }
++    }
++
++    @Override
++    public int hashCode() {
++        return mId;
++    }
++
++    @Override
++    public String toString() {
++        // This is a hack to force the mProperties Bundle to unparcel so we can
++        // print all the names and values.
++        mProperties.getString(PROPERTY_NAME);
++        return ("MidiDeviceInfo[mType=" + mType +
++                ",mInputPortCount=" + mInputPortCount +
++                ",mOutputPortCount=" + mOutputPortCount +
++                ",mProperties=" + mProperties +
++                ",mIsPrivate=" + mIsPrivate);
++    }
++
++    public static final Parcelable.Creator<MidiDeviceInfo> CREATOR =
++        new Parcelable.Creator<MidiDeviceInfo>() {
++        public MidiDeviceInfo createFromParcel(Parcel in) {
++            // Needs to be kept in sync with code in MidiDeviceInfo.cpp
++            int type = in.readInt();
++            int id = in.readInt();
++            int inputPortCount = in.readInt();
++            int outputPortCount = in.readInt();
++            String[] inputPortNames = in.createStringArray();
++            String[] outputPortNames = in.createStringArray();
++            boolean isPrivate = (in.readInt() == 1);
++            Bundle basicPropertiesIgnored = in.readBundle();
++            Bundle properties = in.readBundle();
++            return new MidiDeviceInfo(type, id, inputPortCount, outputPortCount,
++                    inputPortNames, outputPortNames, properties, isPrivate);
++        }
++
++        public MidiDeviceInfo[] newArray(int size) {
++            return new MidiDeviceInfo[size];
++        }
++    };
++
++    public int describeContents() {
++        return 0;
++    }
++
++    private Bundle getBasicProperties(String[] keys) {
++        Bundle basicProperties = new Bundle();
++        for (String key : keys) {
++            Object val = mProperties.get(key);
++            if (val != null) {
++                if (val instanceof String) {
++                    basicProperties.putString(key, (String) val);
++                } else if (val instanceof Integer) {
++                    basicProperties.putInt(key, (Integer) val);
++                } else {
++                    Log.w(TAG, "Unsupported property type: " + val.getClass().getName());
++                }
++            }
++        }
++        return basicProperties;
++    }
++
++    public void writeToParcel(Parcel parcel, int flags) {
++        // Needs to be kept in sync with code in MidiDeviceInfo.cpp
++        parcel.writeInt(mType);
++        parcel.writeInt(mId);
++        parcel.writeInt(mInputPortCount);
++        parcel.writeInt(mOutputPortCount);
++        parcel.writeStringArray(mInputPortNames);
++        parcel.writeStringArray(mOutputPortNames);
++        parcel.writeInt(mIsPrivate ? 1 : 0);
++        // "Basic" properties only contain properties of primitive types
++        // and thus can be read back by native code. "Extra" properties is
++        // a superset that contains all properties.
++        parcel.writeBundle(getBasicProperties(new String[] {
++            PROPERTY_NAME, PROPERTY_MANUFACTURER, PROPERTY_PRODUCT, PROPERTY_VERSION,
++            PROPERTY_SERIAL_NUMBER, PROPERTY_ALSA_CARD, PROPERTY_ALSA_DEVICE
++        }));
++        // Must be serialized last so native code can safely ignore it.
++        parcel.writeBundle(mProperties);
++   }
+ }
+diff --git a/core/java/android/media/midi/MidiDeviceServer.java b/core/java/android/media/midi/MidiDeviceServer.java
+new file mode 100644
+index 00000000..cd50a529
+--- /dev/null
++++ b/core/java/android/media/midi/MidiDeviceServer.java
+@@ -0,0 +1,454 @@
++/*
++ * Copyright (C) 2014 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.media.midi;
++
++import android.os.Binder;
++import android.os.IBinder;
++import android.os.ParcelFileDescriptor;
++import android.os.Process;
++import android.os.RemoteException;
++import android.system.ErrnoException;
++import android.system.Os;
++import android.system.OsConstants;
++import android.util.Log;
++
++import com.android.internal.midi.MidiDispatcher;
++
++import dalvik.system.CloseGuard;
++
++import libcore.io.IoUtils;
++
++import java.io.Closeable;
++import java.io.FileDescriptor;
++import java.io.IOException;
++import java.util.HashMap;
++import java.util.concurrent.CopyOnWriteArrayList;
++
++/**
++ * Internal class used for providing an implementation for a MIDI device.
++ *
++ * @hide
++ */
++public final class MidiDeviceServer implements Closeable {
++    private static final String TAG = "MidiDeviceServer";
++
++    private final IMidiManager mMidiManager;
++
++    // MidiDeviceInfo for the device implemented by this server
++    private MidiDeviceInfo mDeviceInfo;
++    private final int mInputPortCount;
++    private final int mOutputPortCount;
++
++    // MidiReceivers for receiving data on our input ports
++    private final MidiReceiver[] mInputPortReceivers;
++
++    // MidiDispatchers for sending data on our output ports
++    private MidiDispatcher[] mOutputPortDispatchers;
++
++    // MidiOutputPorts for clients connected to our input ports
++    private final MidiOutputPort[] mInputPortOutputPorts;
++
++    // List of all MidiInputPorts we created
++    private final CopyOnWriteArrayList<MidiInputPort> mInputPorts
++            = new CopyOnWriteArrayList<MidiInputPort>();
++
++
++    // for reporting device status
++    private final boolean[] mInputPortOpen;
++    private final int[] mOutputPortOpenCount;
++
++    private final CloseGuard mGuard = CloseGuard.get();
++    private boolean mIsClosed;
++
++    private final Callback mCallback;
++
++    private final HashMap<IBinder, PortClient> mPortClients = new HashMap<IBinder, PortClient>();
++    private final HashMap<MidiInputPort, PortClient> mInputPortClients =
++            new HashMap<MidiInputPort, PortClient>();
++
++    public interface Callback {
++        /**
++         * Called to notify when an our device status has changed
++         * @param server the {@link MidiDeviceServer} that changed
++         * @param status the {@link MidiDeviceStatus} for the device
++         */
++        public void onDeviceStatusChanged(MidiDeviceServer server, MidiDeviceStatus status);
++
++        /**
++         * Called to notify when the device is closed
++         */
++        public void onClose();
++    }
++
++    abstract private class PortClient implements IBinder.DeathRecipient {
++        final IBinder mToken;
++
++        PortClient(IBinder token) {
++            mToken = token;
++
++            try {
++                token.linkToDeath(this, 0);
++            } catch (RemoteException e) {
++                close();
++            }
++        }
++
++        abstract void close();
++
++        MidiInputPort getInputPort() {
++            return null;
++        }
++
++        @Override
++        public void binderDied() {
++            close();
++        }
++    }
++
++    private class InputPortClient extends PortClient {
++        private final MidiOutputPort mOutputPort;
++
++        InputPortClient(IBinder token, MidiOutputPort outputPort) {
++            super(token);
++            mOutputPort = outputPort;
++        }
++
++        @Override
++        void close() {
++            mToken.unlinkToDeath(this, 0);
++            synchronized (mInputPortOutputPorts) {
++                int portNumber = mOutputPort.getPortNumber();
++                mInputPortOutputPorts[portNumber] = null;
++                mInputPortOpen[portNumber] = false;
++                updateDeviceStatus();
++            }
++            IoUtils.closeQuietly(mOutputPort);
++        }
++    }
++
++    private class OutputPortClient extends PortClient {
++        private final MidiInputPort mInputPort;
++
++        OutputPortClient(IBinder token, MidiInputPort inputPort) {
++            super(token);
++            mInputPort = inputPort;
++        }
++
++        @Override
++        void close() {
++            mToken.unlinkToDeath(this, 0);
++            int portNumber = mInputPort.getPortNumber();
++            MidiDispatcher dispatcher = mOutputPortDispatchers[portNumber];
++            synchronized (dispatcher) {
++                dispatcher.getSender().disconnect(mInputPort);
++                int openCount = dispatcher.getReceiverCount();
++                mOutputPortOpenCount[portNumber] = openCount;
++                updateDeviceStatus();
++           }
++
++            mInputPorts.remove(mInputPort);
++            IoUtils.closeQuietly(mInputPort);
++        }
++
++        @Override
++        MidiInputPort getInputPort() {
++            return mInputPort;
++        }
++    }
++
++    private static FileDescriptor[] createSeqPacketSocketPair() throws IOException {
++        try {
++            final FileDescriptor fd0 = new FileDescriptor();
++            final FileDescriptor fd1 = new FileDescriptor();
++            Os.socketpair(OsConstants.AF_UNIX, OsConstants.SOCK_SEQPACKET, 0, fd0, fd1);
++            return new FileDescriptor[] { fd0, fd1 };
++        } catch (ErrnoException e) {
++            throw e.rethrowAsIOException();
++        }
++    }
++
++    // Binder interface stub for receiving connection requests from clients
++    private final IMidiDeviceServer mServer = new IMidiDeviceServer.Stub() {
++
++        @Override
++        public ParcelFileDescriptor openInputPort(IBinder token, int portNumber) {
++            if (mDeviceInfo.isPrivate()) {
++                if (Binder.getCallingUid() != Process.myUid()) {
++                    throw new SecurityException("Can't access private device from different UID");
++                }
++            }
++
++            if (portNumber < 0 || portNumber >= mInputPortCount) {
++                Log.e(TAG, "portNumber out of range in openInputPort: " + portNumber);
++                return null;
++            }
++
++            synchronized (mInputPortOutputPorts) {
++                if (mInputPortOutputPorts[portNumber] != null) {
++                    Log.d(TAG, "port " + portNumber + " already open");
++                    return null;
++                }
++
++                try {
++                    FileDescriptor[] pair = createSeqPacketSocketPair();
++                    MidiOutputPort outputPort = new MidiOutputPort(pair[0], portNumber);
++                    mInputPortOutputPorts[portNumber] = outputPort;
++                    outputPort.connect(mInputPortReceivers[portNumber]);
++                    InputPortClient client = new InputPortClient(token, outputPort);
++                    synchronized (mPortClients) {
++                        mPortClients.put(token, client);
++                    }
++                    mInputPortOpen[portNumber] = true;
++                    updateDeviceStatus();
++                    return new ParcelFileDescriptor(pair[1]);
++                } catch (IOException e) {
++                    Log.e(TAG, "unable to create FileDescriptors in openInputPort");
++                    return null;
++                }
++            }
++        }
++
++        @Override
++        public ParcelFileDescriptor openOutputPort(IBinder token, int portNumber) {
++            if (mDeviceInfo.isPrivate()) {
++                if (Binder.getCallingUid() != Process.myUid()) {
++                    throw new SecurityException("Can't access private device from different UID");
++                }
++            }
++
++            if (portNumber < 0 || portNumber >= mOutputPortCount) {
++                Log.e(TAG, "portNumber out of range in openOutputPort: " + portNumber);
++                return null;
++            }
++
++            try {
++                FileDescriptor[] pair = createSeqPacketSocketPair();
++                MidiInputPort inputPort = new MidiInputPort(pair[0], portNumber);
++                // Undo the default blocking-mode of the server-side socket for
++                // physical devices to avoid stalling the Java device handler if
++                // client app code gets stuck inside 'onSend' handler.
++                if (mDeviceInfo.getType() != MidiDeviceInfo.TYPE_VIRTUAL) {
++                    IoUtils.setBlocking(pair[0], false);
++                }
++                MidiDispatcher dispatcher = mOutputPortDispatchers[portNumber];
++                synchronized (dispatcher) {
++                    dispatcher.getSender().connect(inputPort);
++                    int openCount = dispatcher.getReceiverCount();
++                    mOutputPortOpenCount[portNumber] = openCount;
++                    updateDeviceStatus();
++                }
++
++                mInputPorts.add(inputPort);
++                OutputPortClient client = new OutputPortClient(token, inputPort);
++                synchronized (mPortClients) {
++                    mPortClients.put(token, client);
++                }
++                synchronized (mInputPortClients) {
++                    mInputPortClients.put(inputPort, client);
++                }
++                return new ParcelFileDescriptor(pair[1]);
++            } catch (IOException e) {
++                Log.e(TAG, "unable to create FileDescriptors in openOutputPort");
++                return null;
++            }
++        }
++
++        @Override
++        public void closePort(IBinder token) {
++            MidiInputPort inputPort = null;
++            synchronized (mPortClients) {
++                PortClient client = mPortClients.remove(token);
++                if (client != null) {
++                    inputPort = client.getInputPort();
++                    client.close();
++                }
++            }
++            if (inputPort != null) {
++                synchronized (mInputPortClients) {
++                    mInputPortClients.remove(inputPort);
++                }
++            }
++        }
++
++        @Override
++        public void closeDevice() {
++            if (mCallback != null) {
++                mCallback.onClose();
++            }
++            IoUtils.closeQuietly(MidiDeviceServer.this);
++        }
++
++        @Override
++        public int connectPorts(IBinder token, ParcelFileDescriptor wrapper,
++                int outputPortNumber) {
++            FileDescriptor fd = MidiPortImpl.take(wrapper);
++            MidiInputPort inputPort = new MidiInputPort(fd, outputPortNumber);
++            MidiDispatcher dispatcher = mOutputPortDispatchers[outputPortNumber];
++            synchronized (dispatcher) {
++                dispatcher.getSender().connect(inputPort);
++                int openCount = dispatcher.getReceiverCount();
++                mOutputPortOpenCount[outputPortNumber] = openCount;
++                updateDeviceStatus();
++            }
++
++            mInputPorts.add(inputPort);
++            OutputPortClient client = new OutputPortClient(token, inputPort);
++            synchronized (mPortClients) {
++                mPortClients.put(token, client);
++            }
++            synchronized (mInputPortClients) {
++                mInputPortClients.put(inputPort, client);
++            }
++            return Process.myPid(); // for caller to detect same process ID
++        }
++
++        @Override
++        public MidiDeviceInfo getDeviceInfo() {
++            return mDeviceInfo;
++        }
++
++        @Override
++        public void setDeviceInfo(MidiDeviceInfo deviceInfo) {
++            if (Binder.getCallingUid() != Process.SYSTEM_UID) {
++                throw new SecurityException("setDeviceInfo should only be called by MidiService");
++            }
++            if (mDeviceInfo != null) {
++                throw new IllegalStateException("setDeviceInfo should only be called once");
++            }
++            mDeviceInfo = deviceInfo;
++        }
++    };
++
++    // Constructor for MidiManager.createDeviceServer()
++    /* package */ MidiDeviceServer(IMidiManager midiManager, MidiReceiver[] inputPortReceivers,
++            int numOutputPorts, Callback callback) {
++        mMidiManager = midiManager;
++        mInputPortReceivers = inputPortReceivers;
++        mInputPortCount = inputPortReceivers.length;
++        mOutputPortCount = numOutputPorts;
++        mCallback = callback;
++
++        mInputPortOutputPorts = new MidiOutputPort[mInputPortCount];
++
++        mOutputPortDispatchers = new MidiDispatcher[numOutputPorts];
++        for (int i = 0; i < numOutputPorts; i++) {
++            mOutputPortDispatchers[i] = new MidiDispatcher(mInputPortFailureHandler);
++        }
++
++        mInputPortOpen = new boolean[mInputPortCount];
++        mOutputPortOpenCount = new int[numOutputPorts];
++
++        mGuard.open("close");
++    }
++
++    private final MidiDispatcher.MidiReceiverFailureHandler mInputPortFailureHandler =
++            new MidiDispatcher.MidiReceiverFailureHandler() {
++                public void onReceiverFailure(MidiReceiver receiver, IOException failure) {
++                    Log.e(TAG, "MidiInputPort failed to send data", failure);
++                    PortClient client = null;
++                    synchronized (mInputPortClients) {
++                        client = mInputPortClients.remove(receiver);
++                    }
++                    if (client != null) {
++                        client.close();
++                    }
++                }
++            };
++
++    // Constructor for MidiDeviceService.onCreate()
++    /* package */ MidiDeviceServer(IMidiManager midiManager, MidiReceiver[] inputPortReceivers,
++           MidiDeviceInfo deviceInfo, Callback callback) {
++        this(midiManager, inputPortReceivers, deviceInfo.getOutputPortCount(), callback);
++        mDeviceInfo = deviceInfo;
++    }
++
++    /* package */ IMidiDeviceServer getBinderInterface() {
++        return mServer;
++    }
++
++    public IBinder asBinder() {
++        return mServer.asBinder();
++    }
++
++    private void updateDeviceStatus() {
++        // clear calling identity, since we may be in a Binder call from one of our clients
++        long identityToken = Binder.clearCallingIdentity();
++
++        MidiDeviceStatus status = new MidiDeviceStatus(mDeviceInfo, mInputPortOpen,
++                mOutputPortOpenCount);
++        if (mCallback != null) {
++            mCallback.onDeviceStatusChanged(this, status);
++        }
++        try {
++            mMidiManager.setDeviceStatus(mServer, status);
++        } catch (RemoteException e) {
++            Log.e(TAG, "RemoteException in updateDeviceStatus");
++        } finally {
++            Binder.restoreCallingIdentity(identityToken);
++        }
++    }
++
++    @Override
++    public void close() throws IOException {
++        synchronized (mGuard) {
++            if (mIsClosed) return;
++            mGuard.close();
++
++            for (int i = 0; i < mInputPortCount; i++) {
++                MidiOutputPort outputPort = mInputPortOutputPorts[i];
++                if (outputPort != null) {
++                    IoUtils.closeQuietly(outputPort);
++                    mInputPortOutputPorts[i] = null;
++                }
++            }
++            for (MidiInputPort inputPort : mInputPorts) {
++                IoUtils.closeQuietly(inputPort);
++            }
++            mInputPorts.clear();
++            try {
++                mMidiManager.unregisterDeviceServer(mServer);
++            } catch (RemoteException e) {
++                Log.e(TAG, "RemoteException in unregisterDeviceServer");
++            }
++            mIsClosed = true;
++        }
++    }
++
++    @Override
++    protected void finalize() throws Throwable {
++        try {
++            if (mGuard != null) {
++                mGuard.warnIfOpen();
++            }
++
++            close();
++        } finally {
++            super.finalize();
++        }
++    }
++
++    /**
++     * Returns an array of {@link MidiReceiver} for the device's output ports.
++     * Clients can use these receivers to send data out the device's output ports.
++     * @return array of MidiReceivers
++     */
++    public MidiReceiver[] getOutputPortReceivers() {
++        MidiReceiver[] receivers = new MidiReceiver[mOutputPortCount];
++        System.arraycopy(mOutputPortDispatchers, 0, receivers, 0, mOutputPortCount);
++        return receivers;
++    }
++}
+diff --git a/core/java/android/media/midi/MidiDeviceService.java b/core/java/android/media/midi/MidiDeviceService.java
+index 9f9e6cbc..388d95bb 100644
+--- a/core/java/android/media/midi/MidiDeviceService.java
++++ b/core/java/android/media/midi/MidiDeviceService.java
+@@ -1,18 +1,145 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/*
++ * Copyright (C) 2015 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
+ 
+ package android.media.midi;
+ 
++import android.app.Service;
++import android.content.Context;
++import android.content.Intent;
++import android.os.IBinder;
++import android.os.RemoteException;
++import android.os.ServiceManager;
++import android.util.Log;
++
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
+- * @hide
++ * A service that implements a virtual MIDI device.
++ * Subclasses must implement the {@link #onGetInputPortReceivers} method to provide a
++ * list of {@link MidiReceiver}s to receive data sent to the device's input ports.
++ * Similarly, subclasses can call {@link #getOutputPortReceivers} to fetch a list
++ * of {@link MidiReceiver}s for sending data out the output ports.
++ *
++ * <p>To extend this class, you must declare the service in your manifest file with
++ * an intent filter with the {@link #SERVICE_INTERFACE} action
++ * and meta-data to describe the virtual device.
++ For example:</p>
++ * <pre>
++ * &lt;service android:name=".VirtualDeviceService"
++ *          android:label="&#64;string/service_name">
++ *     &lt;intent-filter>
++ *         &lt;action android:name="android.media.midi.MidiDeviceService" />
++ *     &lt;/intent-filter>
++ *           &lt;meta-data android:name="android.media.midi.MidiDeviceService"
++                android:resource="@xml/device_info" />
++ * &lt;/service></pre>
+  */
+-public abstract class MidiDeviceService extends android.app.Service {
++abstract public class MidiDeviceService extends Service {
++    private static final String TAG = "MidiDeviceService";
++
+     public static final String SERVICE_INTERFACE = "android.media.midi.MidiDeviceService";
+-    public MidiDeviceService() { }
+-    public android.media.midi.MidiDeviceInfo getDeviceInfo() { return null; }
+-    public android.media.midi.MidiReceiver[] getOutputPortReceivers() { return new android.media.midi.MidiReceiver[0]; }
+-    public android.os.IBinder onBind(android.content.Intent p0) { return null; }
+-    public void onClose() {  }
+-    public void onDeviceStatusChanged(android.media.midi.MidiDeviceStatus p0) {  }
+-    public abstract android.media.midi.MidiReceiver[] onGetInputPortReceivers();
++
++    private IMidiManager mMidiManager;
++    private MidiDeviceServer mServer;
++    private MidiDeviceInfo mDeviceInfo;
++
++    private final MidiDeviceServer.Callback mCallback = new MidiDeviceServer.Callback() {
++        @Override
++        public void onDeviceStatusChanged(MidiDeviceServer server, MidiDeviceStatus status) {
++            MidiDeviceService.this.onDeviceStatusChanged(status);
++        }
++
++        @Override
++        public void onClose() {
++            MidiDeviceService.this.onClose();
++        }
++    };
++
++    @Override
++    public void onCreate() {
++        mMidiManager = IMidiManager.Stub.asInterface(
++                    ServiceManager.getService(Context.MIDI_SERVICE));
++        MidiDeviceServer server;
++        try {
++            MidiDeviceInfo deviceInfo = mMidiManager.getServiceDeviceInfo(getPackageName(),
++                    this.getClass().getName());
++            if (deviceInfo == null) {
++                Log.e(TAG, "Could not find MidiDeviceInfo for MidiDeviceService " + this);
++                return;
++            }
++            mDeviceInfo = deviceInfo;
++            MidiReceiver[] inputPortReceivers = onGetInputPortReceivers();
++            if (inputPortReceivers == null) {
++                inputPortReceivers = new MidiReceiver[0];
++            }
++            server = new MidiDeviceServer(mMidiManager, inputPortReceivers, deviceInfo, mCallback);
++        } catch (RemoteException e) {
++            Log.e(TAG, "RemoteException in IMidiManager.getServiceDeviceInfo");
++            server = null;
++        }
++        mServer = server;
++   }
++
++    /**
++     * Returns an array of {@link MidiReceiver} for the device's input ports.
++     * Subclasses must override this to provide the receivers which will receive
++     * data sent to the device's input ports. An empty array should be returned if
++     * the device has no input ports.
++     * @return array of MidiReceivers
++     */
++    abstract public MidiReceiver[] onGetInputPortReceivers();
++
++    /**
++     * Returns an array of {@link MidiReceiver} for the device's output ports.
++     * These can be used to send data out the device's output ports.
++     * @return array of MidiReceivers
++     */
++    public final MidiReceiver[] getOutputPortReceivers() {
++        if (mServer == null) {
++            return null;
++        } else {
++            return mServer.getOutputPortReceivers();
++        }
++    }
++
++    /**
++     * returns the {@link MidiDeviceInfo} instance for this service
++     * @return our MidiDeviceInfo
++     */
++    public final MidiDeviceInfo getDeviceInfo() {
++        return mDeviceInfo;
++    }
++
++    /**
++     * Called to notify when an our {@link MidiDeviceStatus} has changed
++     * @param status the number of the port that was opened
++     */
++    public void onDeviceStatusChanged(MidiDeviceStatus status) {
++    }
++
++    /**
++     * Called to notify when our device has been closed by all its clients
++     */
++    public void onClose() {
++    }
++
++    @Override
++    public IBinder onBind(Intent intent) {
++        if (SERVICE_INTERFACE.equals(intent.getAction()) && mServer != null) {
++             return mServer.getBinderInterface().asBinder();
++        } else {
++             return null;
++       }
++    }
+ }
+diff --git a/core/java/android/media/midi/MidiDeviceStatus.aidl b/core/java/android/media/midi/MidiDeviceStatus.aidl
+new file mode 100644
+index 00000000..1a848c06
+--- /dev/null
++++ b/core/java/android/media/midi/MidiDeviceStatus.aidl
+@@ -0,0 +1,19 @@
++/*
++ * Copyright (C) 2015, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.media.midi;
++
++parcelable MidiDeviceStatus;
+diff --git a/core/java/android/media/midi/MidiDeviceStatus.java b/core/java/android/media/midi/MidiDeviceStatus.java
+index 991fb487..acb54de0 100644
+--- a/core/java/android/media/midi/MidiDeviceStatus.java
++++ b/core/java/android/media/midi/MidiDeviceStatus.java
+@@ -22,7 +22,6 @@ import android.os.Parcelable;
+ /**
+  * This is an immutable class that describes the current status of a MIDI device's ports.
+  */
+-/** @hide */
+ public final class MidiDeviceStatus implements Parcelable {
+ 
+     private static final String TAG = "MidiDeviceStatus";
+diff --git a/core/java/android/media/midi/MidiInputPort.java b/core/java/android/media/midi/MidiInputPort.java
+index d938456c..a300886e 100644
+--- a/core/java/android/media/midi/MidiInputPort.java
++++ b/core/java/android/media/midi/MidiInputPort.java
+@@ -1,13 +1,173 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/*
++ * Copyright (C) 2014 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
+ 
+ package android.media.midi;
+ 
++import android.os.IBinder;
++import android.os.RemoteException;
++import android.util.Log;
++
++import dalvik.system.CloseGuard;
++
++import libcore.io.IoUtils;
++
++import java.io.Closeable;
++import java.io.FileDescriptor;
++import java.io.FileOutputStream;
++import java.io.IOException;
++
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
+- * @hide
++ * This class is used for sending data to a port on a MIDI device
+  */
+-public final class MidiInputPort extends android.media.midi.MidiReceiver implements java.io.Closeable {
+-    public void close() throws java.io.IOException {  }
+-    public int getPortNumber() { return 0; }
+-    public void onSend(byte[] p0, int p1, int p2, long p3) throws java.io.IOException {  }
++public final class MidiInputPort extends MidiReceiver implements Closeable {
++    private static final String TAG = "MidiInputPort";
++
++    private IMidiDeviceServer mDeviceServer;
++    private final IBinder mToken;
++    private final int mPortNumber;
++    private FileDescriptor mFileDescriptor;
++    private FileOutputStream mOutputStream;
++
++    private final CloseGuard mGuard = CloseGuard.get();
++    private boolean mIsClosed;
++
++    // buffer to use for sending data out our output stream
++    private final byte[] mBuffer = new byte[MidiPortImpl.MAX_PACKET_SIZE];
++
++    /* package */ MidiInputPort(IMidiDeviceServer server, IBinder token,
++            FileDescriptor fd, int portNumber) {
++        super(MidiPortImpl.MAX_PACKET_DATA_SIZE);
++
++        mDeviceServer = server;
++        mToken = token;
++        mFileDescriptor = fd;
++        mPortNumber = portNumber;
++        mOutputStream = new FileOutputStream(fd);
++        mGuard.open("close");
++    }
++
++    /* package */ MidiInputPort(FileDescriptor fd, int portNumber) {
++        this(null, null, fd, portNumber);
++    }
++
++    /**
++     * Returns the port number of this port
++     *
++     * @return the port's port number
++     */
++    public final int getPortNumber() {
++        return mPortNumber;
++    }
++
++    @Override
++    public void onSend(byte[] msg, int offset, int count, long timestamp) throws IOException {
++        if (offset < 0 || count < 0 || offset + count > msg.length) {
++            throw new IllegalArgumentException("offset or count out of range");
++        }
++        if (count > MidiPortImpl.MAX_PACKET_DATA_SIZE) {
++            throw new IllegalArgumentException("count exceeds max message size");
++        }
++
++        synchronized (mBuffer) {
++            if (mOutputStream == null) {
++                throw new IOException("MidiInputPort is closed");
++            }
++            int length = MidiPortImpl.packData(msg, offset, count, timestamp, mBuffer);
++            mOutputStream.write(mBuffer, 0, length);
++        }
++    }
++
++    @Override
++    public void onFlush() throws IOException {
++        synchronized (mBuffer) {
++            if (mOutputStream == null) {
++                throw new IOException("MidiInputPort is closed");
++            }
++            int length = MidiPortImpl.packFlush(mBuffer);
++            mOutputStream.write(mBuffer, 0, length);
++        }
++    }
++
++    // used by MidiDevice.connectInputPort() to connect our socket directly to another device
++    /* package */ FileDescriptor claimFileDescriptor() {
++        synchronized (mGuard) {
++            FileDescriptor fd;
++            synchronized (mBuffer) {
++                fd = mFileDescriptor;
++                if (fd == null) return null;
++                IoUtils.closeQuietly(mOutputStream);
++                mFileDescriptor = null;
++                mOutputStream = null;
++            }
++
++            // Set mIsClosed = true so we will not call mDeviceServer.closePort() in close().
++            // MidiDevice.MidiConnection.close() will do the cleanup instead.
++            mIsClosed = true;
++            return fd;
++        }
++    }
++
++    // used by MidiDevice.MidiConnection to close this port after the connection is closed
++    /* package */ IBinder getToken() {
++        return mToken;
++    }
++
++    // used by MidiDevice.MidiConnection to close this port after the connection is closed
++    /* package */ IMidiDeviceServer getDeviceServer() {
++        return mDeviceServer;
++    }
++
++    @Override
++    public void close() throws IOException {
++        synchronized (mGuard) {
++            if (mIsClosed) return;
++            mGuard.close();
++            synchronized (mBuffer) {
++                if (mFileDescriptor != null) {
++                    IoUtils.closeQuietly(mFileDescriptor);
++                    mFileDescriptor = null;
++                }
++                if (mOutputStream != null) {
++                    mOutputStream.close();
++                    mOutputStream = null;
++                }
++            }
++            if (mDeviceServer != null) {
++                try {
++                    mDeviceServer.closePort(mToken);
++                } catch (RemoteException e) {
++                    Log.e(TAG, "RemoteException in MidiInputPort.close()");
++                }
++            }
++            mIsClosed = true;
++        }
++    }
++
++    @Override
++    protected void finalize() throws Throwable {
++        try {
++            if (mGuard != null) {
++                mGuard.warnIfOpen();
++            }
++
++            // not safe to make binder calls from finalize()
++            mDeviceServer = null;
++            close();
++        } finally {
++            super.finalize();
++        }
++    }
+ }
+diff --git a/core/java/android/media/midi/MidiManager.java b/core/java/android/media/midi/MidiManager.java
+index c2f521e3..f6ad1c92 100644
+--- a/core/java/android/media/midi/MidiManager.java
++++ b/core/java/android/media/midi/MidiManager.java
+@@ -1,37 +1,326 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/*
++ * Copyright (C) 2014 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
+ 
+ package android.media.midi;
+ 
++import android.bluetooth.BluetoothDevice;
++import android.content.Context;
++import android.content.pm.PackageManager;
++import android.os.Binder;
++import android.os.IBinder;
++import android.os.Bundle;
++import android.os.Handler;
++import android.os.RemoteException;
++import android.util.Log;
++
++import java.util.concurrent.ConcurrentHashMap;
++
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
+- * @hide
++ * This class is the public application interface to the MIDI service.
+  */
+ public final class MidiManager {
+-    public android.media.midi.MidiDeviceInfo[] getDevices() { return new android.media.midi.MidiDeviceInfo[0]; }
+-    public void openBluetoothDevice(android.bluetooth.BluetoothDevice p0, final android.media.midi.MidiManager.OnDeviceOpenedListener p1, android.os.Handler p2) {
+-        // jbr [compat API 23]: no MIDI over Bluetooth: report the failed open, as Android 10 does
+-        if (p1 == null) return;
+-        android.os.Handler handler = p2 != null ? p2 : new android.os.Handler(android.os.Looper.getMainLooper());
+-        handler.post(new Runnable() {
+-            public void run() { p1.onDeviceOpened(null); }
+-        });
++    private static final String TAG = "MidiManager";
++
++    /**
++     * Intent for starting BluetoothMidiService
++     * @hide
++     */
++    public static final String BLUETOOTH_MIDI_SERVICE_INTENT =
++                "android.media.midi.BluetoothMidiService";
++
++    /**
++     * BluetoothMidiService package name
++     * @hide
++     */
++    public static final String BLUETOOTH_MIDI_SERVICE_PACKAGE = "com.android.bluetoothmidiservice";
++
++    /**
++     * BluetoothMidiService class name
++     * @hide
++     */
++    public static final String BLUETOOTH_MIDI_SERVICE_CLASS =
++                "com.android.bluetoothmidiservice.BluetoothMidiService";
++
++    private final IMidiManager mService;
++    private final IBinder mToken = new Binder();
++
++    private ConcurrentHashMap<DeviceCallback,DeviceListener> mDeviceListeners =
++        new ConcurrentHashMap<DeviceCallback,DeviceListener>();
++
++    // Binder stub for receiving device notifications from MidiService
++    private class DeviceListener extends IMidiDeviceListener.Stub {
++        private final DeviceCallback mCallback;
++        private final Handler mHandler;
++
++        public DeviceListener(DeviceCallback callback, Handler handler) {
++            mCallback = callback;
++            mHandler = handler;
++        }
++
++        @Override
++        public void onDeviceAdded(MidiDeviceInfo device) {
++            if (mHandler != null) {
++                final MidiDeviceInfo deviceF = device;
++                mHandler.post(new Runnable() {
++                        @Override public void run() {
++                            mCallback.onDeviceAdded(deviceF);
++                        }
++                    });
++            } else {
++                mCallback.onDeviceAdded(device);
++            }
++        }
++
++        @Override
++        public void onDeviceRemoved(MidiDeviceInfo device) {
++            if (mHandler != null) {
++                final MidiDeviceInfo deviceF = device;
++                mHandler.post(new Runnable() {
++                        @Override public void run() {
++                            mCallback.onDeviceRemoved(deviceF);
++                        }
++                    });
++            } else {
++                mCallback.onDeviceRemoved(device);
++            }
++        }
++
++        @Override
++        public void onDeviceStatusChanged(MidiDeviceStatus status) {
++            if (mHandler != null) {
++                final MidiDeviceStatus statusF = status;
++                mHandler.post(new Runnable() {
++                        @Override public void run() {
++                            mCallback.onDeviceStatusChanged(statusF);
++                        }
++                    });
++            } else {
++                mCallback.onDeviceStatusChanged(status);
++            }
++        }
+     }
+-    public void openDevice(android.media.midi.MidiDeviceInfo p0, android.media.midi.MidiManager.OnDeviceOpenedListener p1, android.os.Handler p2) {  }
+-    public void registerDeviceCallback(android.media.midi.MidiManager.DeviceCallback p0, android.os.Handler p1) {  }
+-    public void unregisterDeviceCallback(android.media.midi.MidiManager.DeviceCallback p0) {  }
++
+     /**
+-     * jbr [compat stub]. @hide
++     * Callback class used for clients to receive MIDI device added and removed notifications
+      */
+     public static class DeviceCallback {
+-        public DeviceCallback() { }
+-        public void onDeviceAdded(android.media.midi.MidiDeviceInfo p0) {  }
+-        public void onDeviceRemoved(android.media.midi.MidiDeviceInfo p0) {  }
+-        public void onDeviceStatusChanged(android.media.midi.MidiDeviceStatus p0) {  }
++        /**
++         * Called to notify when a new MIDI device has been added
++         *
++         * @param device a {@link MidiDeviceInfo} for the newly added device
++         */
++        public void onDeviceAdded(MidiDeviceInfo device) {
++        }
++
++        /**
++         * Called to notify when a MIDI device has been removed
++         *
++         * @param device a {@link MidiDeviceInfo} for the removed device
++         */
++        public void onDeviceRemoved(MidiDeviceInfo device) {
++        }
++
++        /**
++         * Called to notify when the status of a MIDI device has changed
++         *
++         * @param status a {@link MidiDeviceStatus} for the changed device
++         */
++        public void onDeviceStatusChanged(MidiDeviceStatus status) {
++        }
+     }
++
+     /**
+-     * jbr [compat stub]. @hide
++     * Listener class used for receiving the results of {@link #openDevice} and
++     * {@link #openBluetoothDevice}
+      */
+     public interface OnDeviceOpenedListener {
+-        void onDeviceOpened(android.media.midi.MidiDevice p0);
++        /**
++         * Called to respond to a {@link #openDevice} request
++         *
++         * @param device a {@link MidiDevice} for opened device, or null if opening failed
++         */
++        abstract public void onDeviceOpened(MidiDevice device);
++    }
++
++    /**
++     * @hide
++     */
++    public MidiManager(IMidiManager service) {
++        mService = service;
++    }
++
++    /**
++     * Registers a callback to receive notifications when MIDI devices are added and removed.
++     *
++     * The {@link  DeviceCallback#onDeviceStatusChanged} method will be called immediately
++     * for any devices that have open ports. This allows applications to know which input
++     * ports are already in use and, therefore, unavailable.
++     *
++     * Applications should call {@link #getDevices} before registering the callback
++     * to get a list of devices already added.
++     *
++     * @param callback a {@link DeviceCallback} for MIDI device notifications
++     * @param handler The {@link android.os.Handler Handler} that will be used for delivering the
++     *                device notifications. If handler is null, then the thread used for the
++     *                callback is unspecified.
++     */
++    public void registerDeviceCallback(DeviceCallback callback, Handler handler) {
++        DeviceListener deviceListener = new DeviceListener(callback, handler);
++        try {
++            mService.registerListener(mToken, deviceListener);
++        } catch (RemoteException e) {
++            throw new RuntimeException("MidiService is dead", e);
++        }
++        mDeviceListeners.put(callback, deviceListener);
++    }
++
++    /**
++     * Unregisters a {@link DeviceCallback}.
++      *
++     * @param callback a {@link DeviceCallback} to unregister
++     */
++    public void unregisterDeviceCallback(DeviceCallback callback) {
++        DeviceListener deviceListener = mDeviceListeners.remove(callback);
++        if (deviceListener != null) {
++            try {
++                mService.unregisterListener(mToken, deviceListener);
++            } catch (RemoteException e) {
++                throw new RuntimeException("MidiService is dead", e);
++            }
++        }
++    }
++
++    /**
++     * Gets the list of all connected MIDI devices.
++     *
++     * @return an array of all MIDI devices
++     */
++    public MidiDeviceInfo[] getDevices() {
++        try {
++           return mService.getDevices();
++        } catch (RemoteException e) {
++            throw new RuntimeException("MidiService is dead", e);
++        }
++    }
++
++    private void sendOpenDeviceResponse(final MidiDevice device,
++            final OnDeviceOpenedListener listener, Handler handler) {
++        if (handler != null) {
++            handler.post(new Runnable() {
++                    @Override public void run() {
++                        listener.onDeviceOpened(device);
++                    }
++                });
++        } else {
++            listener.onDeviceOpened(device);
++        }
++    }
++
++    /**
++     * Opens a MIDI device for reading and writing.
++     *
++     * @param deviceInfo a {@link android.media.midi.MidiDeviceInfo} to open
++     * @param listener a {@link MidiManager.OnDeviceOpenedListener} to be called
++     *                 to receive the result
++     * @param handler the {@link android.os.Handler Handler} that will be used for delivering
++     *                the result. If handler is null, then the thread used for the
++     *                listener is unspecified.
++     */
++    public void openDevice(MidiDeviceInfo deviceInfo, OnDeviceOpenedListener listener,
++            Handler handler) {
++        final MidiDeviceInfo deviceInfoF = deviceInfo;
++        final OnDeviceOpenedListener listenerF = listener;
++        final Handler handlerF = handler;
++
++        IMidiDeviceOpenCallback callback = new IMidiDeviceOpenCallback.Stub() {
++            @Override
++            public void onDeviceOpened(IMidiDeviceServer server, IBinder deviceToken) {
++                MidiDevice device;
++                if (server != null) {
++                    device = new MidiDevice(deviceInfoF, server, mService, mToken, deviceToken);
++                } else {
++                    device = null;
++                }
++                sendOpenDeviceResponse(device, listenerF, handlerF);
++            }
++        };
++
++        try {
++            mService.openDevice(mToken, deviceInfo, callback);
++        } catch (RemoteException e) {
++            throw new RuntimeException("MidiService is dead", e);
++        }
++    }
++
++    /**
++     * Opens a Bluetooth MIDI device for reading and writing.
++     *
++     * @param bluetoothDevice a {@link android.bluetooth.BluetoothDevice} to open as a MIDI device
++     * @param listener a {@link MidiManager.OnDeviceOpenedListener} to be called to receive the
++     * result
++     * @param handler the {@link android.os.Handler Handler} that will be used for delivering
++     *                the result. If handler is null, then the thread used for the
++     *                listener is unspecified.
++     */
++    public void openBluetoothDevice(BluetoothDevice bluetoothDevice,
++            OnDeviceOpenedListener listener, Handler handler) {
++        final OnDeviceOpenedListener listenerF = listener;
++        final Handler handlerF = handler;
++
++        IMidiDeviceOpenCallback callback = new IMidiDeviceOpenCallback.Stub() {
++            @Override
++            public void onDeviceOpened(IMidiDeviceServer server, IBinder deviceToken) {
++                MidiDevice device = null;
++                if (server != null) {
++                    try {
++                        // fetch MidiDeviceInfo from the server
++                        MidiDeviceInfo deviceInfo = server.getDeviceInfo();
++                        device = new MidiDevice(deviceInfo, server, mService, mToken, deviceToken);
++                    } catch (RemoteException e) {
++                        Log.e(TAG, "remote exception in getDeviceInfo()");
++                    }
++                }
++                sendOpenDeviceResponse(device, listenerF, handlerF);
++            }
++        };
++
++        try {
++            mService.openBluetoothDevice(mToken, bluetoothDevice, callback);
++        } catch (RemoteException e) {
++            throw new RuntimeException("MidiService is dead", e);
++        }
++    }
++
++    /** @hide */
++    public MidiDeviceServer createDeviceServer(MidiReceiver[] inputPortReceivers,
++            int numOutputPorts, String[] inputPortNames, String[] outputPortNames,
++            Bundle properties, int type, MidiDeviceServer.Callback callback) {
++        try {
++            MidiDeviceServer server = new MidiDeviceServer(mService, inputPortReceivers,
++                    numOutputPorts, callback);
++            MidiDeviceInfo deviceInfo = mService.registerDeviceServer(server.getBinderInterface(),
++                    inputPortReceivers.length, numOutputPorts, inputPortNames, outputPortNames,
++                    properties, type);
++            if (deviceInfo == null) {
++                Log.e(TAG, "registerVirtualDevice failed");
++                return null;
++            }
++            return server;
++        } catch (RemoteException e) {
++            throw new RuntimeException("MidiService is dead", e);
++        }
+     }
+ }
+diff --git a/core/java/android/media/midi/MidiOutputPort.java b/core/java/android/media/midi/MidiOutputPort.java
+index a22301ad..5411e669 100644
+--- a/core/java/android/media/midi/MidiOutputPort.java
++++ b/core/java/android/media/midi/MidiOutputPort.java
+@@ -1,14 +1,166 @@
+-/* Generated by scripts/api-stubgen-classes.py. Licensed under the Apache License, Version 2.0. */
++/*
++ * Copyright (C) 2014 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
+ 
+ package android.media.midi;
+ 
++import android.os.IBinder;
++import android.os.ParcelFileDescriptor;
++import android.os.RemoteException;
++import android.util.Log;
++
++import com.android.internal.midi.MidiDispatcher;
++
++import dalvik.system.CloseGuard;
++
++import libcore.io.IoUtils;
++
++import java.io.Closeable;
++import java.io.FileDescriptor;
++import java.io.FileInputStream;
++import java.io.IOException;
++
+ /**
+- * jbr [compat stub]: Android API class added after 4.2.2, default behaviour only (see scripts/api-stubgen-classes.py).
+- * @hide
++ * This class is used for receiving data from a port on a MIDI device
+  */
+-public final class MidiOutputPort extends android.media.midi.MidiSender implements java.io.Closeable {
+-    public void close() throws java.io.IOException {  }
+-    public int getPortNumber() { return 0; }
+-    public void onConnect(android.media.midi.MidiReceiver p0) {  }
+-    public void onDisconnect(android.media.midi.MidiReceiver p0) {  }
++public final class MidiOutputPort extends MidiSender implements Closeable {
++    private static final String TAG = "MidiOutputPort";
++
++    private IMidiDeviceServer mDeviceServer;
++    private final IBinder mToken;
++    private final int mPortNumber;
++    private final FileInputStream mInputStream;
++    private final MidiDispatcher mDispatcher = new MidiDispatcher();
++
++    private final CloseGuard mGuard = CloseGuard.get();
++    private boolean mIsClosed;
++
++    // This thread reads MIDI events from a socket and distributes them to the list of
++    // MidiReceivers attached to this device.
++    private final Thread mThread = new Thread() {
++        @Override
++        public void run() {
++            byte[] buffer = new byte[MidiPortImpl.MAX_PACKET_SIZE];
++
++            try {
++                while (true) {
++                    // read next event
++                    int count = mInputStream.read(buffer);
++                    if (count < 0) {
++                        // This is the exit condition as read() returning <0 indicates
++                        // that the pipe has been closed.
++                        break;
++                        // FIXME - inform receivers here?
++                    }
++
++                    int packetType = MidiPortImpl.getPacketType(buffer, count);
++                    switch (packetType) {
++                        case MidiPortImpl.PACKET_TYPE_DATA: {
++                            int offset = MidiPortImpl.getDataOffset(buffer, count);
++                            int size = MidiPortImpl.getDataSize(buffer, count);
++                            long timestamp = MidiPortImpl.getPacketTimestamp(buffer, count);
++
++                            // dispatch to all our receivers
++                            mDispatcher.send(buffer, offset, size, timestamp);
++                            break;
++                        }
++                        case MidiPortImpl.PACKET_TYPE_FLUSH:
++                            mDispatcher.flush();
++                            break;
++                        default:
++                            Log.e(TAG, "Unknown packet type " + packetType);
++                            break;
++                    }
++                } // while (true)
++            } catch (IOException e) {
++                // FIXME report I/O failure?
++                // TODO: The comment above about the exit condition is not currently working
++                // as intended. The read from the closed pipe is throwing an error rather than
++                // returning <0, so this becomes (probably) not an error, but the exit case.
++                // This warrants further investigation;
++                // Silence the (probably) spurious error message.
++                // Log.e(TAG, "read failed", e);
++            } finally {
++                IoUtils.closeQuietly(mInputStream);
++            }
++        }
++    };
++
++    /* package */ MidiOutputPort(IMidiDeviceServer server, IBinder token,
++            FileDescriptor fd, int portNumber) {
++        mDeviceServer = server;
++        mToken = token;
++        mPortNumber = portNumber;
++        mInputStream = new ParcelFileDescriptor.AutoCloseInputStream(new ParcelFileDescriptor(fd));
++        mThread.start();
++        mGuard.open("close");
++    }
++
++    /* package */ MidiOutputPort(FileDescriptor fd, int portNumber) {
++        this(null, null, fd, portNumber);
++    }
++
++    /**
++     * Returns the port number of this port
++     *
++     * @return the port's port number
++     */
++    public final int getPortNumber() {
++        return mPortNumber;
++    }
++
++    @Override
++    public void onConnect(MidiReceiver receiver) {
++        mDispatcher.getSender().connect(receiver);
++    }
++
++    @Override
++    public void onDisconnect(MidiReceiver receiver) {
++        mDispatcher.getSender().disconnect(receiver);
++    }
++
++    @Override
++    public void close() throws IOException {
++        synchronized (mGuard) {
++            if (mIsClosed) return;
++
++            mGuard.close();
++            mInputStream.close();
++            if (mDeviceServer != null) {
++                try {
++                    mDeviceServer.closePort(mToken);
++                } catch (RemoteException e) {
++                    Log.e(TAG, "RemoteException in MidiOutputPort.close()");
++                }
++            }
++            mIsClosed = true;
++        }
++    }
++
++    @Override
++    protected void finalize() throws Throwable {
++        try {
++            if (mGuard != null) {
++                mGuard.warnIfOpen();
++            }
++
++            // not safe to make binder calls from finalize()
++            mDeviceServer = null;
++            close();
++        } finally {
++            super.finalize();
++        }
++    }
+ }
+diff --git a/core/java/android/media/midi/MidiPortImpl.java b/core/java/android/media/midi/MidiPortImpl.java
+new file mode 100644
+index 00000000..6b170cd5
+--- /dev/null
++++ b/core/java/android/media/midi/MidiPortImpl.java
+@@ -0,0 +1,141 @@
++/*
++ * Copyright (C) 2014 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.media.midi;
++
++/**
++ * This class contains utilities for socket communication between a
++ * MidiInputPort and MidiOutputPort
++ */
++/* package */ class MidiPortImpl {
++    private static final String TAG = "MidiPort";
++
++    /**
++     * Packet type for data packet
++     */
++    public static final int PACKET_TYPE_DATA = 1;
++
++    /** jbr [AC237]: the 4.2.2 AIDL has no FileDescriptor type; takes the descriptor out of its parcel wrapper */
++    static java.io.FileDescriptor take(android.os.ParcelFileDescriptor wrapper) {
++        java.io.FileDescriptor fd = new java.io.FileDescriptor();
++        fd.setInt$(wrapper.detachFd());
++        return fd;
++    }
++
++    /**
++     * Packet type for flush packet
++     */
++    public static final int PACKET_TYPE_FLUSH = 2;
++
++    /**
++     * Maximum size of a packet that can be passed between processes.
++     */
++    public static final int MAX_PACKET_SIZE = 1024;
++
++    /**
++     * size of message timestamp in bytes
++     */
++    private static final int TIMESTAMP_SIZE = 8;
++
++    /**
++     * Data packet overhead is timestamp size plus packet type byte
++     */
++    private static final int DATA_PACKET_OVERHEAD = TIMESTAMP_SIZE + 1;
++
++    /**
++     * Maximum amount of MIDI data that can be included in a packet
++     */
++    public static final int MAX_PACKET_DATA_SIZE = MAX_PACKET_SIZE - DATA_PACKET_OVERHEAD;
++
++    /**
++     * Utility function for packing MIDI data to be passed between processes
++     *
++     * message byte array contains variable length MIDI message.
++     * messageSize is size of variable length MIDI message
++     * timestamp is message timestamp to pack
++     * dest is buffer to pack into
++     * returns size of packed message
++     */
++    public static int packData(byte[] message, int offset, int size, long timestamp,
++            byte[] dest) {
++        if (size  > MAX_PACKET_DATA_SIZE) {
++            size = MAX_PACKET_DATA_SIZE;
++        }
++        int length = 0;
++        // packet type goes first
++        dest[length++] = PACKET_TYPE_DATA;
++        // data goes next
++        System.arraycopy(message, offset, dest, length, size);
++        length += size;
++
++        // followed by timestamp
++        for (int i = 0; i < TIMESTAMP_SIZE; i++) {
++            dest[length++] = (byte)timestamp;
++            timestamp >>= 8;
++        }
++
++        return length;
++    }
++
++    /**
++     * Utility function for packing a flush command to be passed between processes
++     */
++    public static int packFlush(byte[] dest) {
++        dest[0] = PACKET_TYPE_FLUSH;
++        return 1;
++    }
++
++    /**
++     * Returns the packet type (PACKET_TYPE_DATA or PACKET_TYPE_FLUSH)
++     */
++    public static int getPacketType(byte[] buffer, int bufferLength) {
++        return buffer[0];
++    }
++
++    /**
++     * Utility function for unpacking MIDI data received from other process
++     * returns the offset of the MIDI message in packed buffer
++     */
++    public static int getDataOffset(byte[] buffer, int bufferLength) {
++        // data follows packet type byte
++        return 1;
++    }
++
++    /**
++     * Utility function for unpacking MIDI data received from other process
++     * returns size of MIDI data in packed buffer
++     */
++    public static int getDataSize(byte[] buffer, int bufferLength) {
++        // message length is total buffer length minus size of the timestamp
++        return bufferLength - DATA_PACKET_OVERHEAD;
++    }
++
++    /**
++     * Utility function for unpacking MIDI data received from other process
++     * unpacks timestamp from packed buffer
++     */
++    public static long getPacketTimestamp(byte[] buffer, int bufferLength) {
++        // timestamp is at end of the packet
++        int offset = bufferLength;
++        long timestamp = 0;
++
++        for (int i = 0; i < TIMESTAMP_SIZE; i++) {
++            int b = (int)buffer[--offset] & 0xFF;
++            timestamp = (timestamp << 8) | b;
++        }
++        return timestamp;
++    }
++}
+diff --git a/core/java/android/media/midi/MidiReceiver.java b/core/java/android/media/midi/MidiReceiver.java
+index 3b23d336..12a5f044 100644
+--- a/core/java/android/media/midi/MidiReceiver.java
++++ b/core/java/android/media/midi/MidiReceiver.java
+@@ -21,7 +21,6 @@ import java.io.IOException;
+ /**
+  * Interface for sending and receiving data to and from a MIDI device.
+  */
+-/** @hide */
+ abstract public class MidiReceiver {
+ 
+     private final int mMaxMessageSize;
+diff --git a/core/java/android/media/midi/MidiSender.java b/core/java/android/media/midi/MidiSender.java
+index 58738fca..c5f1edc4 100644
+--- a/core/java/android/media/midi/MidiSender.java
++++ b/core/java/android/media/midi/MidiSender.java
+@@ -20,7 +20,6 @@ package android.media.midi;
+  * Interface provided by a device to allow attaching
+  * MidiReceivers to a MIDI device.
+  */
+-/** @hide */
+ abstract public class MidiSender {
+ 
+     /**
+diff --git a/core/java/android/view/DisplayCutout.java b/core/java/android/view/DisplayCutout.java
+index 81e75ae4..0bbe75f0 100644
+--- a/core/java/android/view/DisplayCutout.java
++++ b/core/java/android/view/DisplayCutout.java
+@@ -168,16 +168,20 @@ public final class DisplayCutout {
+                 Rect r = new Rect();
+                 f.round(r);
+                 if (r.isEmpty()) continue;
+-                // as Android 10: in portrait the insets are top and bottom, in landscape left and right
+-                int side;
++                // the natural top (or bottom) edge, turned with the screen: left 0, top 1, right 2, bottom 3
++                int top = rotation == Surface.ROTATION_90 ? 0 : rotation == Surface.ROTATION_180 ? 3
++                        : rotation == Surface.ROTATION_270 ? 2 : 1;
++                bounds[i == 0 ? top : top ^ 2] = r;
++                // as Android 10 (WmDisplayCutout): insets on the short edges only (top and bottom in portrait, left and
++                // right in landscape), and only for a shape touching that edge. A top notch on a naturally landscape
++                // screen therefore has no inset.
+                 if (width <= height) {
+-                    side = r.centerY() < height / 2 ? 1 : 3;
+-                    if (side == 1) safe.top = r.bottom; else safe.bottom = height - r.top;
++                    if (r.top <= 0) safe.top = Math.max(safe.top, r.bottom);
++                    if (r.bottom >= height) safe.bottom = Math.max(safe.bottom, height - r.top);
+                 } else {
+-                    side = r.centerX() < width / 2 ? 0 : 2;
+-                    if (side == 0) safe.left = r.right; else safe.right = width - r.left;
++                    if (r.left <= 0) safe.left = Math.max(safe.left, r.right);
++                    if (r.right >= width) safe.right = Math.max(safe.right, width - r.left);
+                 }
+-                bounds[side] = r;
+                 outPath.addPath(path);
+             }
+             return new DisplayCutout(android.graphics.Insets.of(safe), bounds[0], bounds[1], bounds[2], bounds[3]);
+diff --git a/core/java/com/android/internal/midi/EventScheduler.java b/core/java/com/android/internal/midi/EventScheduler.java
+new file mode 100644
+index 00000000..506902f6
+--- /dev/null
++++ b/core/java/com/android/internal/midi/EventScheduler.java
+@@ -0,0 +1,251 @@
++/*
++ * Copyright (C) 2014 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.internal.midi;
++
++import java.util.Iterator;
++import java.util.SortedMap;
++import java.util.TreeMap;
++
++/**
++ * Store arbitrary timestamped events using a Long timestamp.
++ * Only one Thread can write into the buffer.
++ * And only one Thread can read from the buffer.
++ */
++public class EventScheduler {
++    private static final long NANOS_PER_MILLI = 1000000;
++
++    private final Object mLock = new Object();
++    volatile private SortedMap<Long, FastEventQueue> mEventBuffer;
++    private FastEventQueue mEventPool = null;
++    private int mMaxPoolSize = 200;
++    private boolean mClosed;
++
++    public EventScheduler() {
++        mEventBuffer = new TreeMap<Long, FastEventQueue>();
++    }
++
++    // If we keep at least one node in the list then it can be atomic
++    // and non-blocking.
++    private class FastEventQueue {
++        // One thread takes from the beginning of the list.
++        volatile SchedulableEvent mFirst;
++        // A second thread returns events to the end of the list.
++        volatile SchedulableEvent mLast;
++        volatile long mEventsAdded;
++        volatile long mEventsRemoved;
++
++        FastEventQueue(SchedulableEvent event) {
++            mFirst = event;
++            mLast = mFirst;
++            mEventsAdded = 1;
++            mEventsRemoved = 0;
++        }
++
++        int size() {
++            return (int)(mEventsAdded - mEventsRemoved);
++        }
++
++        /**
++         * Do not call this unless there is more than one event
++         * in the list.
++         * @return first event in the list
++         */
++        public SchedulableEvent remove() {
++            // Take first event.
++            mEventsRemoved++;
++            SchedulableEvent event = mFirst;
++            mFirst = event.mNext;
++            event.mNext = null;
++            return event;
++        }
++
++        /**
++         * @param event
++         */
++        public void add(SchedulableEvent event) {
++            event.mNext = null;
++            mLast.mNext = event;
++            mLast = event;
++            mEventsAdded++;
++        }
++    }
++
++    /**
++     * Base class for events that can be stored in the EventScheduler.
++     */
++    public static class SchedulableEvent {
++        private long mTimestamp;
++        volatile private SchedulableEvent mNext = null;
++
++        /**
++         * @param timestamp
++         */
++        public SchedulableEvent(long timestamp) {
++            mTimestamp = timestamp;
++        }
++
++        /**
++         * @return timestamp
++         */
++        public long getTimestamp() {
++            return mTimestamp;
++        }
++
++        /**
++         * The timestamp should not be modified when the event is in the
++         * scheduling buffer.
++         */
++        public void setTimestamp(long timestamp) {
++            mTimestamp = timestamp;
++        }
++    }
++
++    /**
++     * Get an event from the pool.
++     * Always leave at least one event in the pool.
++     * @return event or null
++     */
++    public SchedulableEvent removeEventfromPool() {
++        SchedulableEvent event = null;
++        if (mEventPool != null && (mEventPool.size() > 1)) {
++            event = mEventPool.remove();
++        }
++        return event;
++    }
++
++    /**
++     * Return events to a pool so they can be reused.
++     *
++     * @param event
++     */
++    public void addEventToPool(SchedulableEvent event) {
++        if (mEventPool == null) {
++            mEventPool = new FastEventQueue(event);
++        // If we already have enough items in the pool then just
++        // drop the event. This prevents unbounded memory leaks.
++        } else if (mEventPool.size() < mMaxPoolSize) {
++            mEventPool.add(event);
++        }
++    }
++
++    /**
++     * Add an event to the scheduler. Events with the same time will be
++     * processed in order.
++     *
++     * @param event
++     */
++    public void add(SchedulableEvent event) {
++        synchronized (mLock) {
++            FastEventQueue list = mEventBuffer.get(event.getTimestamp());
++            if (list == null) {
++                long lowestTime = mEventBuffer.isEmpty() ? Long.MAX_VALUE
++                        : mEventBuffer.firstKey();
++                list = new FastEventQueue(event);
++                mEventBuffer.put(event.getTimestamp(), list);
++                // If the event we added is earlier than the previous earliest
++                // event then notify any threads waiting for the next event.
++                if (event.getTimestamp() < lowestTime) {
++                    mLock.notify();
++                }
++            } else {
++                list.add(event);
++            }
++        }
++    }
++
++    private SchedulableEvent removeNextEventLocked(long lowestTime) {
++        SchedulableEvent event;
++        FastEventQueue list = mEventBuffer.get(lowestTime);
++        // Remove list from tree if this is the last node.
++        if ((list.size() == 1)) {
++            mEventBuffer.remove(lowestTime);
++        }
++        event = list.remove();
++        return event;
++    }
++
++    /**
++     * Check to see if any scheduled events are ready to be processed.
++     *
++     * @param timestamp
++     * @return next event or null if none ready
++     */
++    public SchedulableEvent getNextEvent(long time) {
++        SchedulableEvent event = null;
++        synchronized (mLock) {
++            if (!mEventBuffer.isEmpty()) {
++                long lowestTime = mEventBuffer.firstKey();
++                // Is it time for this list to be processed?
++                if (lowestTime <= time) {
++                    event = removeNextEventLocked(lowestTime);
++                }
++            }
++        }
++        // Log.i(TAG, "getNextEvent: event = " + event);
++        return event;
++    }
++
++    /**
++     * Return the next available event or wait until there is an event ready to
++     * be processed. This method assumes that the timestamps are in nanoseconds
++     * and that the current time is System.nanoTime().
++     *
++     * @return event
++     * @throws InterruptedException
++     */
++    public SchedulableEvent waitNextEvent() throws InterruptedException {
++        SchedulableEvent event = null;
++        synchronized (mLock) {
++            while (!mClosed) {
++                long millisToWait = Integer.MAX_VALUE;
++                if (!mEventBuffer.isEmpty()) {
++                    long now = System.nanoTime();
++                    long lowestTime = mEventBuffer.firstKey();
++                    // Is it time for the earliest list to be processed?
++                    if (lowestTime <= now) {
++                        event = removeNextEventLocked(lowestTime);
++                        break;
++                    } else {
++                        // Figure out how long to sleep until next event.
++                        long nanosToWait = lowestTime - now;
++                        // Add 1 millisecond so we don't wake up before it is
++                        // ready.
++                        millisToWait = 1 + (nanosToWait / NANOS_PER_MILLI);
++                        // Clip 64-bit value to 32-bit max.
++                        if (millisToWait > Integer.MAX_VALUE) {
++                            millisToWait = Integer.MAX_VALUE;
++                        }
++                    }
++                }
++                mLock.wait((int) millisToWait);
++            }
++        }
++        return event;
++    }
++
++    protected void flush() {
++        // Replace our event buffer with a fresh empty one
++        mEventBuffer = new TreeMap<Long, FastEventQueue>();
++    }
++
++    public void close() {
++        synchronized (mLock) {
++            mClosed = true;
++            mLock.notify();
++        }
++    }
++}
+diff --git a/core/java/com/android/internal/midi/MidiConstants.java b/core/java/com/android/internal/midi/MidiConstants.java
+new file mode 100644
+index 00000000..b6b8bf0a
+--- /dev/null
++++ b/core/java/com/android/internal/midi/MidiConstants.java
+@@ -0,0 +1,112 @@
++/*
++ * Copyright (C) 2015 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.internal.midi;
++
++/**
++ * MIDI related constants and static methods.
++ */
++public final class MidiConstants {
++    public static final byte STATUS_COMMAND_MASK = (byte) 0xF0;
++    public static final byte STATUS_CHANNEL_MASK = (byte) 0x0F;
++
++    // Channel voice messages.
++    public static final byte STATUS_NOTE_OFF = (byte) 0x80;
++    public static final byte STATUS_NOTE_ON = (byte) 0x90;
++    public static final byte STATUS_POLYPHONIC_AFTERTOUCH = (byte) 0xA0;
++    public static final byte STATUS_CONTROL_CHANGE = (byte) 0xB0;
++    public static final byte STATUS_PROGRAM_CHANGE = (byte) 0xC0;
++    public static final byte STATUS_CHANNEL_PRESSURE = (byte) 0xD0;
++    public static final byte STATUS_PITCH_BEND = (byte) 0xE0;
++
++    // System Common Messages.
++    public static final byte STATUS_SYSTEM_EXCLUSIVE = (byte) 0xF0;
++    public static final byte STATUS_MIDI_TIME_CODE = (byte) 0xF1;
++    public static final byte STATUS_SONG_POSITION = (byte) 0xF2;
++    public static final byte STATUS_SONG_SELECT = (byte) 0xF3;
++    public static final byte STATUS_TUNE_REQUEST = (byte) 0xF6;
++    public static final byte STATUS_END_SYSEX = (byte) 0xF7;
++
++    // System Real-Time Messages
++    public static final byte STATUS_TIMING_CLOCK = (byte) 0xF8;
++    public static final byte STATUS_START = (byte) 0xFA;
++    public static final byte STATUS_CONTINUE = (byte) 0xFB;
++    public static final byte STATUS_STOP = (byte) 0xFC;
++    public static final byte STATUS_ACTIVE_SENSING = (byte) 0xFE;
++    public static final byte STATUS_RESET = (byte) 0xFF;
++
++    /** Number of bytes in a message nc from 8c to Ec */
++    public final static int CHANNEL_BYTE_LENGTHS[] = { 3, 3, 3, 3, 2, 2, 3 };
++
++    /** Number of bytes in a message Fn from F0 to FF */
++    public final static int SYSTEM_BYTE_LENGTHS[] = { 1, 2, 3, 2, 1, 1, 1, 1, 1,
++            1, 1, 1, 1, 1, 1, 1 };
++
++
++    /**
++     * MIDI messages, except for SysEx, are 1,2 or 3 bytes long.
++     * You can tell how long a MIDI message is from the first status byte.
++     * Do not call this for SysEx, which has variable length.
++     * @param statusByte
++     * @return number of bytes in a complete message or zero if data byte passed
++     */
++    public static int getBytesPerMessage(byte statusByte) {
++        // Java bytes are signed so we need to mask off the high bits
++        // to get a value between 0 and 255.
++        int statusInt = statusByte & 0xFF;
++        if (statusInt >= 0xF0) {
++            // System messages use low nibble for size.
++            return SYSTEM_BYTE_LENGTHS[statusInt & 0x0F];
++        } else if(statusInt >= 0x80) {
++            // Channel voice messages use high nibble for size.
++            return CHANNEL_BYTE_LENGTHS[(statusInt >> 4) - 8];
++        } else {
++            return 0; // data byte
++        }
++    }
++
++
++    /**
++     * @param msg
++     * @param offset
++     * @param count
++     * @return true if the entire message is ActiveSensing commands
++     */
++    public static boolean isAllActiveSensing(byte[] msg, int offset,
++            int count) {
++        // Count bytes that are not active sensing.
++        int goodBytes = 0;
++        for (int i = 0; i < count; i++) {
++            byte b = msg[offset + i];
++            if (b != MidiConstants.STATUS_ACTIVE_SENSING) {
++                goodBytes++;
++            }
++        }
++        return (goodBytes == 0);
++    }
++
++    // Returns true if this command can be used for running status
++    public static boolean allowRunningStatus(byte command) {
++        // only Channel Voice and Channel Mode commands can use running status
++        return (command >= STATUS_NOTE_OFF && command < STATUS_SYSTEM_EXCLUSIVE);
++    }
++
++    // Returns true if this command cancels running status
++    public static boolean cancelsRunningStatus(byte command) {
++        // System Common messages cancel running status
++        return (command >= STATUS_SYSTEM_EXCLUSIVE && command <= STATUS_END_SYSEX);
++    }
++}
+diff --git a/core/java/com/android/internal/midi/MidiDispatcher.java b/core/java/com/android/internal/midi/MidiDispatcher.java
+new file mode 100644
+index 00000000..c16628a9
+--- /dev/null
++++ b/core/java/com/android/internal/midi/MidiDispatcher.java
+@@ -0,0 +1,118 @@
++/*
++ * Copyright (C) 2015 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.internal.midi;
++
++import android.media.midi.MidiReceiver;
++import android.media.midi.MidiSender;
++
++import java.io.IOException;
++import java.util.concurrent.CopyOnWriteArrayList;
++
++/**
++ * Utility class for dispatching MIDI data to a list of {@link android.media.midi.MidiReceiver}s.
++ * This class subclasses {@link android.media.midi.MidiReceiver} and dispatches any data it receives
++ * to its receiver list. Any receivers that throw an exception upon receiving data will
++ * be automatically removed from the receiver list. If a MidiReceiverFailureHandler has been
++ * provided to the MidiDispatcher, it will be notified about the failure, but the exception
++ * itself will be swallowed.
++ */
++public final class MidiDispatcher extends MidiReceiver {
++
++    // MidiDispatcher's client and MidiReceiver's owner can be different
++    // classes (e.g. MidiDeviceService is a client, but MidiDeviceServer is
++    // the owner), and errors occuring during sending need to be reported
++    // to the owner rather than to the sender.
++    //
++    // Note that the callbacks will be called on the sender's thread.
++    public interface MidiReceiverFailureHandler {
++        void onReceiverFailure(MidiReceiver receiver, IOException failure);
++    }
++
++    private final MidiReceiverFailureHandler mFailureHandler;
++    private final CopyOnWriteArrayList<MidiReceiver> mReceivers
++            = new CopyOnWriteArrayList<MidiReceiver>();
++
++    private final MidiSender mSender = new MidiSender() {
++        @Override
++        public void onConnect(MidiReceiver receiver) {
++            mReceivers.add(receiver);
++        }
++
++        @Override
++        public void onDisconnect(MidiReceiver receiver) {
++            mReceivers.remove(receiver);
++        }
++    };
++
++    public MidiDispatcher() {
++        this(null);
++    }
++
++    public MidiDispatcher(MidiReceiverFailureHandler failureHandler) {
++        mFailureHandler = failureHandler;
++    }
++
++    /**
++     * Returns the number of {@link android.media.midi.MidiReceiver}s this dispatcher contains.
++     * @return the number of receivers
++     */
++    public int getReceiverCount() {
++        return mReceivers.size();
++    }
++
++    /**
++     * Returns a {@link android.media.midi.MidiSender} which is used to add and remove
++     * {@link android.media.midi.MidiReceiver}s
++     * to the dispatcher's receiver list.
++     * @return the dispatcher's MidiSender
++     */
++    public MidiSender getSender() {
++        return mSender;
++    }
++
++    @Override
++    public void onSend(byte[] msg, int offset, int count, long timestamp) throws IOException {
++       for (MidiReceiver receiver : mReceivers) {
++            try {
++                receiver.send(msg, offset, count, timestamp);
++            } catch (IOException e) {
++                // If the receiver fails we remove the receiver but do not propagate the exception.
++                // Note that this may also happen if the client code stalls, and thus underlying
++                // MidiInputPort.onSend has raised IOException for EAGAIN / EWOULDBLOCK error.
++                mReceivers.remove(receiver);
++                if (mFailureHandler != null) {
++                    mFailureHandler.onReceiverFailure(receiver, e);
++                }
++            }
++        }
++    }
++
++    @Override
++    public void onFlush() throws IOException {
++       for (MidiReceiver receiver : mReceivers) {
++            try {
++                receiver.flush();
++            } catch (IOException e) {
++                // This is just a special case of 'send' thus handle in the same way.
++                mReceivers.remove(receiver);
++                if (mFailureHandler != null) {
++                    mFailureHandler.onReceiverFailure(receiver, e);
++                }
++            }
++       }
++    }
++}
+diff --git a/core/java/com/android/internal/midi/MidiEventScheduler.java b/core/java/com/android/internal/midi/MidiEventScheduler.java
+new file mode 100644
+index 00000000..7b019044
+--- /dev/null
++++ b/core/java/com/android/internal/midi/MidiEventScheduler.java
+@@ -0,0 +1,123 @@
++/*
++ * Copyright (C) 2014 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.internal.midi;
++
++import android.media.midi.MidiReceiver;
++
++import java.io.IOException;
++
++/**
++ * Add MIDI Events to an EventScheduler
++ */
++public class MidiEventScheduler extends EventScheduler {
++    private static final String TAG = "MidiEventScheduler";
++    // Maintain a pool of scheduled events to reduce memory allocation.
++    // This pool increases performance by about 14%.
++    private final static int POOL_EVENT_SIZE = 16;
++    private MidiReceiver mReceiver = new SchedulingReceiver();
++
++    private class SchedulingReceiver extends MidiReceiver {
++        /**
++         * Store these bytes in the EventScheduler to be delivered at the specified
++         * time.
++         */
++        @Override
++        public void onSend(byte[] msg, int offset, int count, long timestamp)
++                throws IOException {
++            MidiEvent event = createScheduledEvent(msg, offset, count, timestamp);
++            if (event != null) {
++                add(event);
++            }
++        }
++
++        @Override
++        public void onFlush() {
++            MidiEventScheduler.this.flush();
++        }
++    }
++
++    public static class MidiEvent extends SchedulableEvent {
++        public int count = 0;
++        public byte[] data;
++
++        private MidiEvent(int count) {
++            super(0);
++            data = new byte[count];
++        }
++
++        private MidiEvent(byte[] msg, int offset, int count, long timestamp) {
++            super(timestamp);
++            data = new byte[count];
++            System.arraycopy(msg, offset, data, 0, count);
++            this.count = count;
++        }
++
++        @Override
++        public String toString() {
++            String text = "Event: ";
++            for (int i = 0; i < count; i++) {
++                text += data[i] + ", ";
++            }
++            return text;
++        }
++    }
++
++    /**
++     * Create an event that contains the message.
++     */
++    private MidiEvent createScheduledEvent(byte[] msg, int offset, int count,
++            long timestamp) {
++        MidiEvent event;
++        if (count > POOL_EVENT_SIZE) {
++            event = new MidiEvent(msg, offset, count, timestamp);
++        } else {
++            event = (MidiEvent) removeEventfromPool();
++            if (event == null) {
++                event = new MidiEvent(POOL_EVENT_SIZE);
++            }
++            System.arraycopy(msg, offset, event.data, 0, count);
++            event.count = count;
++            event.setTimestamp(timestamp);
++        }
++        return event;
++    }
++
++    /**
++     * Return events to a pool so they can be reused.
++     *
++     * @param event
++     */
++    @Override
++    public void addEventToPool(SchedulableEvent event) {
++        // Make sure the event is suitable for the pool.
++        if (event instanceof MidiEvent) {
++            MidiEvent midiEvent = (MidiEvent) event;
++            if (midiEvent.data.length == POOL_EVENT_SIZE) {
++                super.addEventToPool(event);
++            }
++        }
++    }
++
++    /**
++     * This MidiReceiver will write date to the scheduling buffer.
++     * @return the MidiReceiver
++     */
++    public MidiReceiver getReceiver() {
++        return mReceiver;
++    }
++
++}
+diff --git a/core/java/com/android/internal/midi/MidiFramer.java b/core/java/com/android/internal/midi/MidiFramer.java
+new file mode 100644
+index 00000000..62517fa8
+--- /dev/null
++++ b/core/java/com/android/internal/midi/MidiFramer.java
+@@ -0,0 +1,123 @@
++/*
++ * Copyright (C) 2015 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.internal.midi;
++
++import android.media.midi.MidiReceiver;
++//import android.util.Log;
++
++import java.io.IOException;
++
++/**
++ * Convert stream of bytes to discrete messages.
++ *
++ * Parses the incoming bytes and then posts individual messages to the receiver
++ * specified in the constructor. Short messages of 1-3 bytes will be complete.
++ * System Exclusive messages may be posted in pieces.
++ *
++ * Resolves Running Status and
++ * interleaved System Real-Time messages.
++ */
++public class MidiFramer extends MidiReceiver {
++
++    public String TAG = "MidiFramer";
++    private MidiReceiver mReceiver;
++    private byte[] mBuffer = new byte[3];
++    private int mCount;
++    private byte mRunningStatus;
++    private int mNeeded;
++    private boolean mInSysEx;
++
++    public MidiFramer(MidiReceiver receiver) {
++        mReceiver = receiver;
++    }
++
++    public static String formatMidiData(byte[] data, int offset, int count) {
++        String text = "MIDI+" + offset + " : ";
++        for (int i = 0; i < count; i++) {
++            text += String.format("0x%02X, ", data[offset + i]);
++        }
++        return text;
++    }
++
++    /*
++     * @see android.midi.MidiReceiver#onSend(byte[], int, int, long)
++     */
++    @Override
++    public void onSend(byte[] data, int offset, int count, long timestamp)
++            throws IOException {
++        int sysExStartOffset = (mInSysEx ? offset : -1);
++
++        for (int i = 0; i < count; i++) {
++            final byte currentByte = data[offset];
++            final int currentInt = currentByte & 0xFF;
++            if (currentInt >= 0x80) { // status byte?
++                if (currentInt < 0xF0) { // channel message?
++                    mRunningStatus = currentByte;
++                    mCount = 1;
++                    mNeeded = MidiConstants.getBytesPerMessage(currentByte) - 1;
++                } else if (currentInt < 0xF8) { // system common?
++                    if (currentInt == 0xF0 /* SysEx Start */) {
++                        // Log.i(TAG, "SysEx Start");
++                        mInSysEx = true;
++                        sysExStartOffset = offset;
++                    } else if (currentInt == 0xF7 /* SysEx End */) {
++                        // Log.i(TAG, "SysEx End");
++                        if (mInSysEx) {
++                            mReceiver.send(data, sysExStartOffset,
++                                offset - sysExStartOffset + 1, timestamp);
++                            mInSysEx = false;
++                            sysExStartOffset = -1;
++                        }
++                    } else {
++                        mBuffer[0] = currentByte;
++                        mRunningStatus = 0;
++                        mCount = 1;
++                        mNeeded = MidiConstants.getBytesPerMessage(currentByte) - 1;
++                    }
++                } else { // real-time?
++                    // Single byte message interleaved with other data.
++                    if (mInSysEx) {
++                        mReceiver.send(data, sysExStartOffset,
++                                offset - sysExStartOffset, timestamp);
++                        sysExStartOffset = offset + 1;
++                    }
++                    mReceiver.send(data, offset, 1, timestamp);
++                }
++            } else { // data byte
++                if (!mInSysEx) {
++                    mBuffer[mCount++] = currentByte;
++                    if (--mNeeded == 0) {
++                        if (mRunningStatus != 0) {
++                            mBuffer[0] = mRunningStatus;
++                        }
++                        mReceiver.send(mBuffer, 0, mCount, timestamp);
++                        mNeeded = MidiConstants.getBytesPerMessage(mBuffer[0]) - 1;
++                        mCount = 1;
++                    }
++                }
++            }
++            ++offset;
++        }
++
++        // send any accumulatedSysEx data
++        if (sysExStartOffset >= 0 && sysExStartOffset < offset) {
++            mReceiver.send(data, sysExStartOffset,
++                    offset - sysExStartOffset, timestamp);
++        }
++    }
++
++}
+diff --git a/core/res/AndroidManifest.xml b/core/res/AndroidManifest.xml
+index 56f84c98..cbb42326 100644
+--- a/core/res/AndroidManifest.xml
++++ b/core/res/AndroidManifest.xml
+@@ -1847,6 +1847,10 @@
+ 
+     <!-- Must be required by device administration receiver, to ensure that only the
+          system can interact with it. -->
++    <!-- jbr [AC237]: a MidiDeviceService must require this so that only the system can bind it -->
++    <permission android:name="android.permission.BIND_MIDI_DEVICE_SERVICE"
++        android:protectionLevel="signature" />
++
+     <permission android:name="android.permission.BIND_DEVICE_ADMIN"
+         android:label="@string/permlab_bindDeviceAdmin"
+         android:description="@string/permdesc_bindDeviceAdmin"
+diff --git a/services/java/com/android/server/SystemServer.java b/services/java/com/android/server/SystemServer.java
+index f2f2a1cb..d61d29cd 100644
+--- a/services/java/com/android/server/SystemServer.java
++++ b/services/java/com/android/server/SystemServer.java
+@@ -715,6 +715,13 @@ class ServerThread extends Thread {
+                 Slog.e(TAG, "Failure starting SerialService", e);
+             }
+ 
++            try {
++                // jbr [AC237]: nothing but the binder until an app uses MIDI
++                ServiceManager.addService(Context.MIDI_SERVICE, new com.android.server.midi.MidiService(context));
++            } catch (Throwable e) {
++                Slog.e(TAG, "Failure starting MidiService", e);
++            }
++
+             try {
+                 // jbr [AC232]: only with a transmitter
+                 long irHal = ConsumerIrService.halOpen();
+diff --git a/services/java/com/android/server/midi/JbrUsbMidi.java b/services/java/com/android/server/midi/JbrUsbMidi.java
+new file mode 100644
+index 00000000..01917034
+--- /dev/null
++++ b/services/java/com/android/server/midi/JbrUsbMidi.java
+@@ -0,0 +1,257 @@
++/* Licensed under the Apache License, Version 2.0 (the "License"). */
++
++package com.android.server.midi;
++
++import android.content.Context;
++import android.media.midi.MidiDeviceInfo;
++import android.media.midi.MidiDeviceServer;
++import android.media.midi.MidiDeviceStatus;
++import android.media.midi.MidiManager;
++import android.media.midi.MidiReceiver;
++import android.os.Bundle;
++import android.os.SystemProperties;
++import android.os.UEventObserver;
++import android.system.ErrnoException;
++import android.system.Os;
++import android.system.OsConstants;
++import android.system.StructPollfd;
++import android.util.Log;
++
++import com.android.internal.midi.MidiEventScheduler;
++
++import libcore.io.IoUtils;
++
++import java.io.BufferedReader;
++import java.io.File;
++import java.io.FileDescriptor;
++import java.io.FileReader;
++import java.io.IOException;
++import java.util.ArrayList;
++import java.util.HashMap;
++
++/**
++ * jbr [AC237]: USB MIDI devices as android.media.midi devices: the job of Android's UsbAlsaManager and UsbMidiDevice,
++ * over the raw MIDI nodes in Java. Started by MidiService on its first use; without a USB MIDI node it does nothing but
++ * wait for one (on the UEventObserver thread system_server has anyway).
++ *
++ * shortcut: one port per direction for each /dev/snd node (choosing further ALSA subdevices needs an ioctl on the
++ * control node); add native code when a multi-port interface matters.
++ */
++final class JbrUsbMidi {
++    private static final String TAG = "JbrUsbMidi";
++    /** simulator only: path of a FIFO that stands for a USB MIDI cable looped back to itself */
++    private static final String FAKE = "debug.jbr.midi.fake";
++
++    private final Context mContext;
++    private final MidiManager mManager;
++    private final HashMap<String, Device> mDevices = new HashMap<String, Device>();
++
++    JbrUsbMidi(Context context, MidiService service) {
++        mContext = context;
++        mManager = new MidiManager(service);
++    }
++
++    void start() {
++        new UEventObserver() {
++            @Override
++            public void onUEvent(UEvent event) {
++                scan();
++            }
++        }.startObserving("SUBSYSTEM=sound");
++        scan();
++    }
++
++    private synchronized void scan() {
++        ArrayList<String> present = new ArrayList<String>();
++        String[] names = new File("/sys/class/sound").list();
++        if (names != null) {
++            for (String name : names) {
++                try {
++                    if (name.startsWith("midiC")
++                            && new File("/sys/class/sound", name).getCanonicalPath().contains("/usb")) {
++                        present.add("/dev/snd/" + name);
++                    }
++                } catch (IOException e) {
++                    Log.w(TAG, "cannot resolve " + name, e);
++                }
++            }
++        }
++        String fake = SystemProperties.get("ro.hardware").equals("jbrqemu") ? SystemProperties.get(FAKE) : "";
++        if (fake.length() > 0 && new File(fake).exists()) present.add(fake);
++
++        for (String path : new ArrayList<String>(mDevices.keySet())) {
++            if (!present.contains(path)) {
++                Device device = mDevices.remove(path);
++                device.stop();
++                IoUtils.closeQuietly(device.mServer);
++            }
++        }
++        for (String path : present) {
++            if (!mDevices.containsKey(path)) add(path, path.equals(fake));
++        }
++    }
++
++    private void add(String path, boolean fake) {
++        int inputs = 1, outputs = 1;    // as MIDI sees them: to the device, from the device
++        String name = "USB MIDI";
++        if (!fake) {
++            int c = path.indexOf("midiC") + 5, d = path.indexOf('D', c);
++            String proc = "/proc/asound/card" + path.substring(c, d) + "/midi" + path.substring(d + 1);
++            BufferedReader reader = null;
++            try {
++                reader = new BufferedReader(new FileReader(proc));
++                inputs = outputs = 0;
++                String line = reader.readLine();
++                if (line != null) name = line.trim();
++                while ((line = reader.readLine()) != null) {
++                    if (line.startsWith("Output ")) inputs = 1;    // ALSA names the directions from our side
++                    if (line.startsWith("Input ")) outputs = 1;
++                }
++            } catch (IOException e) {
++                Log.w(TAG, "cannot read " + proc, e);
++                return;
++            } finally {
++                IoUtils.closeQuietly(reader);
++            }
++            if (inputs == 0 && outputs == 0) return;
++        }
++        Device device = new Device(path, fake, inputs);
++        Bundle properties = new Bundle();
++        properties.putString(MidiDeviceInfo.PROPERTY_NAME, name);
++        properties.putString(MidiDeviceInfo.PROPERTY_PRODUCT, name);
++        MidiReceiver[] receivers = inputs == 0 ? new MidiReceiver[0] : new MidiReceiver[] { device.mToDevice };
++        device.mServer = mManager.createDeviceServer(receivers, outputs, null, null, properties,
++                MidiDeviceInfo.TYPE_USB, device);
++        if (device.mServer != null) mDevices.put(path, device);
++    }
++
++    /** one raw MIDI node; a thread per direction only while a client has that direction open */
++    private static final class Device implements MidiDeviceServer.Callback {
++        private final String mPath;
++        private final boolean mFake;
++        private final boolean mHasInput;
++        MidiDeviceServer mServer;
++        private MidiEventScheduler mScheduler;     // app -> device, honours timestamps
++        private FileDescriptor mStopReader;        // write end of the pipe that ends the reader thread
++
++        final MidiReceiver mToDevice = new MidiReceiver() {
++            @Override
++            public void onSend(byte[] msg, int offset, int count, long timestamp) throws IOException {
++                MidiEventScheduler scheduler;
++                synchronized (Device.this) {
++                    scheduler = mScheduler;
++                }
++                if (scheduler != null) scheduler.getReceiver().send(msg, offset, count, timestamp);
++            }
++        };
++
++        Device(String path, boolean fake, int inputs) {
++            mPath = path;
++            mFake = fake;
++            mHasInput = inputs > 0;
++        }
++
++        private FileDescriptor open(int mode) throws ErrnoException {
++            // the fake FIFO has to be opened for both, or the open waits for the other end
++            return Os.open(mPath, mFake ? OsConstants.O_RDWR : mode, 0);
++        }
++
++        @Override
++        public synchronized void onDeviceStatusChanged(MidiDeviceServer server, MidiDeviceStatus status) {
++            boolean send = mHasInput && status.isInputPortOpen(0);
++            boolean receive = status.getDeviceInfo().getOutputPortCount() > 0 && status.getOutputPortOpenCount(0) > 0;
++            if (send && mScheduler == null) startWriter();
++            if (!send && mScheduler != null) stopWriter();
++            if (receive && mStopReader == null) startReader();
++            if (!receive && mStopReader != null) stopReader();
++        }
++
++        @Override
++        public void onClose() {
++            stop();
++        }
++
++        synchronized void stop() {
++            if (mScheduler != null) stopWriter();
++            if (mStopReader != null) stopReader();
++        }
++
++        private void startWriter() {
++            final FileDescriptor fd;
++            try {
++                fd = open(OsConstants.O_WRONLY);
++            } catch (ErrnoException e) {
++                Log.e(TAG, "cannot open " + mPath, e);
++                return;
++            }
++            final MidiEventScheduler scheduler = new MidiEventScheduler();
++            mScheduler = scheduler;
++            new Thread("MidiOut") {
++                @Override
++                public void run() {
++                    try {
++                        MidiEventScheduler.MidiEvent event;
++                        while ((event = (MidiEventScheduler.MidiEvent) scheduler.waitNextEvent()) != null) {
++                            for (int done = 0; done < event.count; ) {
++                                done += Os.write(fd, event.data, done, event.count - done);
++                            }
++                            scheduler.addEventToPool(event);
++                        }
++                    } catch (Exception e) {
++                        Log.w(TAG, "write to " + mPath + " ended", e);
++                    } finally {
++                        IoUtils.closeQuietly(fd);
++                    }
++                }
++            }.start();
++        }
++
++        private void stopWriter() {
++            mScheduler.close();
++            mScheduler = null;
++        }
++
++        private void startReader() {
++            final FileDescriptor fd;
++            final FileDescriptor[] pipe;
++            try {
++                fd = open(OsConstants.O_RDONLY);   // first: it is the one that can fail
++                pipe = Os.pipe();
++            } catch (ErrnoException e) {
++                Log.e(TAG, "cannot open " + mPath, e);
++                return;
++            }
++            mStopReader = pipe[1];
++            final MidiReceiver out = mServer.getOutputPortReceivers()[0];
++            new Thread("MidiIn") {
++                @Override
++                public void run() {
++                    byte[] buffer = new byte[1000];
++                    StructPollfd[] polls = { new StructPollfd(), new StructPollfd() };
++                    polls[0].fd = fd;
++                    polls[1].fd = pipe[0];
++                    polls[0].events = polls[1].events = (short) OsConstants.POLLIN;
++                    try {
++                        while (true) {
++                            Os.poll(polls, -1);
++                            if (polls[1].revents != 0 || (polls[0].revents & OsConstants.POLLIN) == 0) break;
++                            int count = Os.read(fd, buffer, 0, buffer.length);
++                            if (count <= 0) break;
++                            out.send(buffer, 0, count, System.nanoTime());
++                        }
++                    } catch (Exception e) {
++                        Log.w(TAG, "read from " + mPath + " ended", e);
++                    } finally {
++                        IoUtils.closeQuietly(fd);
++                        IoUtils.closeQuietly(pipe[0]);
++                    }
++                }
++            }.start();
++        }
++
++        private void stopReader() {
++            IoUtils.closeQuietly(mStopReader);    // POLLHUP on the other end
++            mStopReader = null;
++        }
++    }
++}
+diff --git a/services/java/com/android/server/midi/MidiService.java b/services/java/com/android/server/midi/MidiService.java
+new file mode 100644
+index 00000000..43f44d19
+--- /dev/null
++++ b/services/java/com/android/server/midi/MidiService.java
+@@ -0,0 +1,980 @@
++/*
++ * Copyright (C) 2014 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions an
++ * limitations under the License.
++ */
++
++package com.android.server.midi;
++
++import android.bluetooth.BluetoothDevice;
++import android.content.BroadcastReceiver;
++import android.content.ComponentName;
++import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
++import android.content.ServiceConnection;
++import android.content.pm.ApplicationInfo;
++import android.content.pm.PackageInfo;
++import android.content.pm.PackageManager;
++import android.content.pm.ResolveInfo;
++import android.content.pm.ServiceInfo;
++import android.content.res.XmlResourceParser;
++import android.media.midi.IMidiDeviceListener;
++import android.media.midi.IMidiDeviceOpenCallback;
++import android.media.midi.IMidiDeviceServer;
++import android.media.midi.IMidiManager;
++import android.media.midi.MidiDeviceInfo;
++import android.media.midi.MidiDeviceService;
++import android.media.midi.MidiDeviceStatus;
++import android.media.midi.MidiManager;
++import android.os.Binder;
++import android.os.Bundle;
++import android.os.IBinder;
++import android.os.Process;
++import android.os.RemoteException;
++import android.os.UserHandle;
++import android.util.Log;
++
++
++import org.xmlpull.v1.XmlPullParser;
++
++import java.io.FileDescriptor;
++import java.io.PrintWriter;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.Iterator;
++import java.util.List;
++
++public class MidiService extends IMidiManager.Stub {
++
++    // jbr [AC237]: adding the service costs one binder object. Packages are scanned, receivers registered and USB looked at
++    // on the first call, so nothing runs until an app uses MIDI.
++    private final Object mStartLock = new Object();
++    private boolean mStarted;
++
++    private void ensureStarted() {
++        synchronized (mStartLock) {
++            if (mStarted) return;
++            mStarted = true;
++            long identity = Binder.clearCallingIdentity();
++            try {
++                start();
++                new JbrUsbMidi(mContext, this).start();
++            } finally {
++                Binder.restoreCallingIdentity(identity);
++            }
++        }
++    }
++
++    private static final String TAG = "MidiService";
++
++    private final Context mContext;
++
++    // list of all our clients, keyed by Binder token
++    private final HashMap<IBinder, Client> mClients = new HashMap<IBinder, Client>();
++
++    // list of all devices, keyed by MidiDeviceInfo
++    private final HashMap<MidiDeviceInfo, Device> mDevicesByInfo
++            = new HashMap<MidiDeviceInfo, Device>();
++
++    // list of all Bluetooth devices, keyed by BluetoothDevice
++     private final HashMap<BluetoothDevice, Device> mBluetoothDevices
++            = new HashMap<BluetoothDevice, Device>();
++
++    // list of all devices, keyed by IMidiDeviceServer
++    private final HashMap<IBinder, Device> mDevicesByServer = new HashMap<IBinder, Device>();
++
++    // used for assigning IDs to MIDI devices
++    private int mNextDeviceId = 1;
++
++    private final PackageManager mPackageManager;
++
++    // UID of BluetoothMidiService
++    private int mBluetoothServiceUid;
++
++    // PackageMonitor for listening to package changes
++    private final BroadcastReceiver mPackageReceiver = new BroadcastReceiver() {
++        @Override
++        public void onReceive(Context context, Intent intent) {
++            if (intent.getData() == null) return;
++            String packageName = intent.getData().getSchemeSpecificPart();
++            boolean replacing = intent.getBooleanExtra(Intent.EXTRA_REPLACING, false);
++            if (Intent.ACTION_PACKAGE_REMOVED.equals(intent.getAction()) && replacing) return;  // ADDED follows
++            removePackageDeviceServers(packageName);
++            if (!Intent.ACTION_PACKAGE_REMOVED.equals(intent.getAction())) addPackageDeviceServers(packageName);
++        }
++    };
++
++    private final class Client implements IBinder.DeathRecipient {
++        // Binder token for this client
++        private final IBinder mToken;
++        // This client's UID
++        private final int mUid;
++        // This client's PID
++        private final int mPid;
++        // List of all receivers for this client
++        private final HashMap<IBinder, IMidiDeviceListener> mListeners
++                = new HashMap<IBinder, IMidiDeviceListener>();
++        // List of all device connections for this client
++        private final HashMap<IBinder, DeviceConnection> mDeviceConnections
++                = new HashMap<IBinder, DeviceConnection>();
++
++        public Client(IBinder token) {
++            mToken = token;
++            mUid = Binder.getCallingUid();
++            mPid = Binder.getCallingPid();
++        }
++
++        public int getUid() {
++            return mUid;
++        }
++
++        public void addListener(IMidiDeviceListener listener) {
++            // Use asBinder() so that we can match it in removeListener().
++            // The listener proxy objects themselves do not match.
++            mListeners.put(listener.asBinder(), listener);
++        }
++
++        public void removeListener(IMidiDeviceListener listener) {
++            mListeners.remove(listener.asBinder());
++            if (mListeners.size() == 0 && mDeviceConnections.size() == 0) {
++                close();
++            }
++        }
++
++        public void addDeviceConnection(Device device, IMidiDeviceOpenCallback callback) {
++            DeviceConnection connection = new DeviceConnection(device, this, callback);
++            mDeviceConnections.put(connection.getToken(), connection);
++            device.addDeviceConnection(connection);
++        }
++
++        // called from MidiService.closeDevice()
++        public void removeDeviceConnection(IBinder token) {
++            DeviceConnection connection = mDeviceConnections.remove(token);
++            if (connection != null) {
++                connection.getDevice().removeDeviceConnection(connection);
++            }
++            if (mListeners.size() == 0 && mDeviceConnections.size() == 0) {
++                close();
++            }
++        }
++
++        // called from Device.close()
++        public void removeDeviceConnection(DeviceConnection connection) {
++            mDeviceConnections.remove(connection.getToken());
++            if (mListeners.size() == 0 && mDeviceConnections.size() == 0) {
++                close();
++            }
++        }
++
++        public void deviceAdded(Device device) {
++            // ignore private devices that our client cannot access
++            if (!device.isUidAllowed(mUid)) return;
++
++            MidiDeviceInfo deviceInfo = device.getDeviceInfo();
++            try {
++                for (IMidiDeviceListener listener : mListeners.values()) {
++                    listener.onDeviceAdded(deviceInfo);
++                }
++            } catch (RemoteException e) {
++                Log.e(TAG, "remote exception", e);
++            }
++        }
++
++        public void deviceRemoved(Device device) {
++            // ignore private devices that our client cannot access
++            if (!device.isUidAllowed(mUid)) return;
++
++            MidiDeviceInfo deviceInfo = device.getDeviceInfo();
++            try {
++                for (IMidiDeviceListener listener : mListeners.values()) {
++                    listener.onDeviceRemoved(deviceInfo);
++                }
++            } catch (RemoteException e) {
++                Log.e(TAG, "remote exception", e);
++            }
++        }
++
++        public void deviceStatusChanged(Device device, MidiDeviceStatus status) {
++            // ignore private devices that our client cannot access
++            if (!device.isUidAllowed(mUid)) return;
++
++            try {
++                for (IMidiDeviceListener listener : mListeners.values()) {
++                    listener.onDeviceStatusChanged(status);
++                }
++            } catch (RemoteException e) {
++                Log.e(TAG, "remote exception", e);
++            }
++        }
++
++        private void close() {
++            synchronized (mClients) {
++                mClients.remove(mToken);
++                mToken.unlinkToDeath(this, 0);
++            }
++
++            for (DeviceConnection connection : mDeviceConnections.values()) {
++                connection.getDevice().removeDeviceConnection(connection);
++            }
++        }
++
++        @Override
++        public void binderDied() {
++            Log.d(TAG, "Client died: " + this);
++            close();
++        }
++
++        @Override
++        public String toString() {
++            StringBuilder sb = new StringBuilder("Client: UID: ");
++            sb.append(mUid);
++            sb.append(" PID: ");
++            sb.append(mPid);
++            sb.append(" listener count: ");
++            sb.append(mListeners.size());
++            sb.append(" Device Connections:");
++            for (DeviceConnection connection : mDeviceConnections.values()) {
++                sb.append(" <device ");
++                sb.append(connection.getDevice().getDeviceInfo().getId());
++                sb.append(">");
++            }
++            return sb.toString();
++        }
++    }
++
++    private Client getClient(IBinder token) {
++        synchronized (mClients) {
++            Client client = mClients.get(token);
++            if (client == null) {
++                client = new Client(token);
++
++                try {
++                    token.linkToDeath(client, 0);
++                } catch (RemoteException e) {
++                    return null;
++                }
++                mClients.put(token, client);
++            }
++            return client;
++        }
++    }
++
++    private final class Device implements IBinder.DeathRecipient {
++        private IMidiDeviceServer mServer;
++        private MidiDeviceInfo mDeviceInfo;
++        private final BluetoothDevice mBluetoothDevice;
++        private MidiDeviceStatus mDeviceStatus;
++
++        // ServiceInfo for the device's MidiDeviceServer implementation (virtual devices only)
++        private final ServiceInfo mServiceInfo;
++        // UID of device implementation
++        private final int mUid;
++
++        // ServiceConnection for implementing Service (virtual devices only)
++        // mServiceConnection is non-null when connected or attempting to connect to the service
++        private ServiceConnection mServiceConnection;
++
++        // List of all device connections for this device
++        private final ArrayList<DeviceConnection> mDeviceConnections
++                = new ArrayList<DeviceConnection>();
++
++        public Device(IMidiDeviceServer server, MidiDeviceInfo deviceInfo,
++                ServiceInfo serviceInfo, int uid) {
++            mDeviceInfo = deviceInfo;
++            mServiceInfo = serviceInfo;
++            mUid = uid;
++            mBluetoothDevice = (BluetoothDevice)deviceInfo.getProperties().getParcelable(
++                    MidiDeviceInfo.PROPERTY_BLUETOOTH_DEVICE);;
++            setDeviceServer(server);
++        }
++
++        public Device(BluetoothDevice bluetoothDevice) {
++            mBluetoothDevice = bluetoothDevice;
++            mServiceInfo = null;
++            mUid = mBluetoothServiceUid;
++        }
++
++        private void setDeviceServer(IMidiDeviceServer server) {
++            if (server != null) {
++                if (mServer != null) {
++                    Log.e(TAG, "mServer already set in setDeviceServer");
++                    return;
++                }
++                IBinder binder = server.asBinder();
++                try {
++                    binder.linkToDeath(this, 0);
++                    mServer = server;
++                } catch (RemoteException e) {
++                    mServer = null;
++                    return;
++                }
++                mDevicesByServer.put(binder, this);
++            } else if (mServer != null) {
++                server = mServer;
++                mServer = null;
++
++                IBinder binder = server.asBinder();
++                mDevicesByServer.remove(binder);
++
++                try {
++                    server.closeDevice();
++                    binder.unlinkToDeath(this, 0);
++                } catch (RemoteException e) {
++                    // nothing to do here
++                }
++            }
++
++            if (mDeviceConnections != null) {
++                for (DeviceConnection connection : mDeviceConnections) {
++                    connection.notifyClient(server);
++                }
++            }
++        }
++
++        public MidiDeviceInfo getDeviceInfo() {
++            return mDeviceInfo;
++        }
++
++        // only used for bluetooth devices, which are created before we have a MidiDeviceInfo
++        public void setDeviceInfo(MidiDeviceInfo deviceInfo) {
++            mDeviceInfo = deviceInfo;
++        }
++
++        public MidiDeviceStatus getDeviceStatus() {
++            return mDeviceStatus;
++        }
++
++        public void setDeviceStatus(MidiDeviceStatus status) {
++            mDeviceStatus = status;
++        }
++
++        public IMidiDeviceServer getDeviceServer() {
++            return mServer;
++        }
++
++        public ServiceInfo getServiceInfo() {
++            return mServiceInfo;
++        }
++
++        public String getPackageName() {
++            return (mServiceInfo == null ? null : mServiceInfo.packageName);
++        }
++
++        public int getUid() {
++            return mUid;
++        }
++
++        public boolean isUidAllowed(int uid) {
++            return (!mDeviceInfo.isPrivate() || mUid == uid);
++        }
++
++        public void addDeviceConnection(DeviceConnection connection) {
++            synchronized (mDeviceConnections) {
++                if (mServer != null) {
++                    mDeviceConnections.add(connection);
++                    connection.notifyClient(mServer);
++                } else if (mServiceConnection == null &&
++                    (mServiceInfo != null || mBluetoothDevice != null)) {
++                    mDeviceConnections.add(connection);
++
++                    mServiceConnection = new ServiceConnection() {
++                        @Override
++                        public void onServiceConnected(ComponentName name, IBinder service) {
++                            IMidiDeviceServer server = IMidiDeviceServer.Stub.asInterface(service);
++                            setDeviceServer(server);
++                        }
++
++                        @Override
++                        public void onServiceDisconnected(ComponentName name) {
++                            setDeviceServer(null);
++                            mServiceConnection = null;
++                        }
++                    };
++
++                    Intent intent;
++                    if (mBluetoothDevice != null) {
++                        intent = new Intent(MidiManager.BLUETOOTH_MIDI_SERVICE_INTENT);
++                        intent.setComponent(new ComponentName(
++                                MidiManager.BLUETOOTH_MIDI_SERVICE_PACKAGE,
++                                MidiManager.BLUETOOTH_MIDI_SERVICE_CLASS));
++                    } else {
++                        intent = new Intent(MidiDeviceService.SERVICE_INTERFACE);
++                        intent.setComponent(
++                                new ComponentName(mServiceInfo.packageName, mServiceInfo.name));
++                    }
++
++                    if (!mContext.bindService(intent, mServiceConnection,
++                            Context.BIND_AUTO_CREATE, UserHandle.USER_OWNER)) {
++                        Log.e(TAG, "Unable to bind service: " + intent);
++                        setDeviceServer(null);
++                        mServiceConnection = null;
++                    }
++                } else {
++                    Log.e(TAG, "No way to connect to device in addDeviceConnection");
++                    connection.notifyClient(null);
++                }
++            }
++        }
++
++        public void removeDeviceConnection(DeviceConnection connection) {
++            synchronized (mDeviceConnections) {
++                mDeviceConnections.remove(connection);
++
++                if (mDeviceConnections.size() == 0 && mServiceConnection != null) {
++                    mContext.unbindService(mServiceConnection);
++                    mServiceConnection = null;
++                    if (mBluetoothDevice != null) {
++                        // Bluetooth devices are ephemeral - remove when no clients exist
++                        synchronized (mDevicesByInfo) {
++                            closeLocked();
++                        }
++                    } else {
++                        setDeviceServer(null);
++                    }
++                }
++            }
++        }
++
++        // synchronize on mDevicesByInfo
++        public void closeLocked() {
++            synchronized (mDeviceConnections) {
++                for (DeviceConnection connection : mDeviceConnections) {
++                    connection.getClient().removeDeviceConnection(connection);
++                }
++                mDeviceConnections.clear();
++            }
++            setDeviceServer(null);
++
++            // closed virtual devices should not be removed from mDevicesByInfo
++            // since they can be restarted on demand
++            if (mServiceInfo == null) {
++                removeDeviceLocked(this);
++            } else {
++                mDeviceStatus = new MidiDeviceStatus(mDeviceInfo);
++            }
++
++            if (mBluetoothDevice != null) {
++                mBluetoothDevices.remove(mBluetoothDevice);
++            }
++        }
++
++        @Override
++        public void binderDied() {
++            Log.d(TAG, "Device died: " + this);
++            synchronized (mDevicesByInfo) {
++                closeLocked();
++            }
++        }
++
++        @Override
++        public String toString() {
++            StringBuilder sb = new StringBuilder("Device Info: ");
++            sb.append(mDeviceInfo);
++            sb.append(" Status: ");
++            sb.append(mDeviceStatus);
++            sb.append(" UID: ");
++            sb.append(mUid);
++            sb.append(" DeviceConnection count: ");
++            sb.append(mDeviceConnections.size());
++            sb.append(" mServiceConnection: ");
++            sb.append(mServiceConnection);
++            return sb.toString();
++        }
++    }
++
++    // Represents a connection between a client and a device
++    private final class DeviceConnection {
++        private final IBinder mToken = new Binder();
++        private final Device mDevice;
++        private final Client mClient;
++        private IMidiDeviceOpenCallback mCallback;
++
++        public DeviceConnection(Device device, Client client, IMidiDeviceOpenCallback callback) {
++            mDevice = device;
++            mClient = client;
++            mCallback = callback;
++        }
++
++        public Device getDevice() {
++            return mDevice;
++        }
++
++        public Client getClient() {
++            return mClient;
++        }
++
++        public IBinder getToken() {
++            return mToken;
++        }
++
++        public void notifyClient(IMidiDeviceServer deviceServer) {
++            if (mCallback != null) {
++                try {
++                    mCallback.onDeviceOpened(deviceServer, (deviceServer == null ? null : mToken));
++                } catch (RemoteException e) {
++                    // Client binderDied() method will do necessary cleanup, so nothing to do here
++                }
++                mCallback = null;
++            }
++        }
++
++        @Override
++        public String toString() {
++            return "DeviceConnection Device ID: " + mDevice.getDeviceInfo().getId();
++        }
++    }
++
++    public MidiService(Context context) {
++        mContext = context;
++        mPackageManager = context.getPackageManager();
++
++        mBluetoothServiceUid = -1;
++    }
++
++    private void start() {
++        IntentFilter filter = new IntentFilter();
++        filter.addAction(Intent.ACTION_PACKAGE_ADDED);
++        filter.addAction(Intent.ACTION_PACKAGE_CHANGED);
++        filter.addAction(Intent.ACTION_PACKAGE_REMOVED);
++        filter.addDataScheme("package");
++        mContext.registerReceiver(mPackageReceiver, filter);
++
++        Intent intent = new Intent(MidiDeviceService.SERVICE_INTERFACE);
++        List<ResolveInfo> resolveInfos = mPackageManager.queryIntentServices(intent,
++                PackageManager.GET_META_DATA);
++        if (resolveInfos != null) {
++            int count = resolveInfos.size();
++            for (int i = 0; i < count; i++) {
++                ServiceInfo serviceInfo = resolveInfos.get(i).serviceInfo;
++                if (serviceInfo != null) {
++                    addPackageDeviceServer(serviceInfo);
++                }
++            }
++        }
++    }
++
++    @Override
++    public void registerListener(IBinder token, IMidiDeviceListener listener) {
++        ensureStarted();
++        Client client = getClient(token);
++        if (client == null) return;
++        client.addListener(listener);
++        // Let listener know whether any ports are already busy.
++        updateStickyDeviceStatus(client.mUid, listener);
++    }
++
++    @Override
++    public void unregisterListener(IBinder token, IMidiDeviceListener listener) {
++        ensureStarted();
++        Client client = getClient(token);
++        if (client == null) return;
++        client.removeListener(listener);
++    }
++
++    // Inform listener of the status of all known devices.
++    private void updateStickyDeviceStatus(int uid, IMidiDeviceListener listener) {
++        synchronized (mDevicesByInfo) {
++            for (Device device : mDevicesByInfo.values()) {
++                // ignore private devices that our client cannot access
++                if (device.isUidAllowed(uid)) {
++                    try {
++                        MidiDeviceStatus status = device.getDeviceStatus();
++                        if (status != null) {
++                            listener.onDeviceStatusChanged(status);
++                        }
++                    } catch (RemoteException e) {
++                        Log.e(TAG, "remote exception", e);
++                    }
++                }
++            }
++        }
++    }
++
++    private static final MidiDeviceInfo[] EMPTY_DEVICE_INFO_ARRAY = new MidiDeviceInfo[0];
++
++    public MidiDeviceInfo[] getDevices() {
++        ensureStarted();
++        ArrayList<MidiDeviceInfo> deviceInfos = new ArrayList<MidiDeviceInfo>();
++        int uid = Binder.getCallingUid();
++
++        synchronized (mDevicesByInfo) {
++            for (Device device : mDevicesByInfo.values()) {
++                if (device.isUidAllowed(uid)) {
++                    deviceInfos.add(device.getDeviceInfo());
++                }
++            }
++        }
++
++        return deviceInfos.toArray(EMPTY_DEVICE_INFO_ARRAY);
++    }
++
++    @Override
++    public void openDevice(IBinder token, MidiDeviceInfo deviceInfo,
++            IMidiDeviceOpenCallback callback) {
++        ensureStarted();
++        Client client = getClient(token);
++        if (client == null) return;
++
++        Device device;
++        synchronized (mDevicesByInfo) {
++            device = mDevicesByInfo.get(deviceInfo);
++            if (device == null) {
++                throw new IllegalArgumentException("device does not exist: " + deviceInfo);
++            }
++            if (!device.isUidAllowed(Binder.getCallingUid())) {
++                throw new SecurityException("Attempt to open private device with wrong UID");
++            }
++        }
++
++        // clear calling identity so bindService does not fail
++        long identity = Binder.clearCallingIdentity();
++        try {
++            client.addDeviceConnection(device, callback);
++        } finally {
++            Binder.restoreCallingIdentity(identity);
++        }
++    }
++
++    @Override
++    public void openBluetoothDevice(IBinder token, BluetoothDevice bluetoothDevice,
++            IMidiDeviceOpenCallback callback) {
++        // jbr [AC237]: no Bluetooth MIDI (the stack has no BLE client): the open fails
++        try {
++            callback.onDeviceOpened(null, null);
++        } catch (RemoteException e) {
++        }
++    }
++
++    @Override
++    public void closeDevice(IBinder clientToken, IBinder deviceToken) {
++        ensureStarted();
++        Client client = getClient(clientToken);
++        if (client == null) return;
++        client.removeDeviceConnection(deviceToken);
++    }
++
++    @Override
++    public MidiDeviceInfo registerDeviceServer(IMidiDeviceServer server, int numInputPorts,
++            int numOutputPorts, String[] inputPortNames, String[] outputPortNames,
++            Bundle properties, int type) {
++        ensureStarted();
++        int uid = Binder.getCallingUid();
++        if (type == MidiDeviceInfo.TYPE_USB && uid != Process.SYSTEM_UID) {
++            throw new SecurityException("only system can create USB devices");
++        } else if (type == MidiDeviceInfo.TYPE_BLUETOOTH && uid != mBluetoothServiceUid) {
++            throw new SecurityException("only MidiBluetoothService can create Bluetooth devices");
++        }
++
++        synchronized (mDevicesByInfo) {
++            return addDeviceLocked(type, numInputPorts, numOutputPorts, inputPortNames,
++                    outputPortNames, properties, server, null, false, uid);
++        }
++    }
++
++    @Override
++    public void unregisterDeviceServer(IMidiDeviceServer server) {
++        ensureStarted();
++        synchronized (mDevicesByInfo) {
++            Device device = mDevicesByServer.get(server.asBinder());
++            if (device != null) {
++                device.closeLocked();
++            }
++        }
++    }
++
++    @Override
++    public MidiDeviceInfo getServiceDeviceInfo(String packageName, String className) {
++        ensureStarted();
++        synchronized (mDevicesByInfo) {
++            for (Device device : mDevicesByInfo.values()) {
++                 ServiceInfo serviceInfo = device.getServiceInfo();
++                 if (serviceInfo != null &&
++                        packageName.equals(serviceInfo.packageName) &&
++                        className.equals(serviceInfo.name)) {
++                    return device.getDeviceInfo();
++                }
++            }
++            return null;
++        }
++    }
++
++    @Override
++    public MidiDeviceStatus getDeviceStatus(MidiDeviceInfo deviceInfo) {
++        ensureStarted();
++        Device device = mDevicesByInfo.get(deviceInfo);
++        if (device == null) {
++            throw new IllegalArgumentException("no such device for " + deviceInfo);
++        }
++        return device.getDeviceStatus();
++    }
++
++    @Override
++    public void setDeviceStatus(IMidiDeviceServer server, MidiDeviceStatus status) {
++        ensureStarted();
++        Device device = mDevicesByServer.get(server.asBinder());
++        if (device != null) {
++            if (Binder.getCallingUid() != device.getUid()) {
++                throw new SecurityException("setDeviceStatus() caller UID " + Binder.getCallingUid()
++                        + " does not match device's UID " + device.getUid());
++            }
++            device.setDeviceStatus(status);
++            notifyDeviceStatusChanged(device, status);
++        }
++    }
++
++    private void notifyDeviceStatusChanged(Device device, MidiDeviceStatus status) {
++        synchronized (mClients) {
++            for (Client c : mClients.values()) {
++                c.deviceStatusChanged(device, status);
++            }
++        }
++    }
++
++    // synchronize on mDevicesByInfo
++    private MidiDeviceInfo addDeviceLocked(int type, int numInputPorts, int numOutputPorts,
++            String[] inputPortNames, String[] outputPortNames, Bundle properties,
++            IMidiDeviceServer server, ServiceInfo serviceInfo,
++            boolean isPrivate, int uid) {
++
++        int id = mNextDeviceId++;
++        MidiDeviceInfo deviceInfo = new MidiDeviceInfo(type, id, numInputPorts, numOutputPorts,
++                inputPortNames, outputPortNames, properties, isPrivate);
++
++        if (server != null) {
++            try {
++                server.setDeviceInfo(deviceInfo);
++            } catch (RemoteException e) {
++                Log.e(TAG, "RemoteException in setDeviceInfo()");
++                return null;
++            }
++        }
++
++        Device device = null;
++        BluetoothDevice bluetoothDevice = null;
++        if (type == MidiDeviceInfo.TYPE_BLUETOOTH) {
++            bluetoothDevice = (BluetoothDevice)properties.getParcelable(
++                    MidiDeviceInfo.PROPERTY_BLUETOOTH_DEVICE);
++            device = mBluetoothDevices.get(bluetoothDevice);
++            if (device != null) {
++                device.setDeviceInfo(deviceInfo);
++            }
++        }
++        if (device == null) {
++            device = new Device(server, deviceInfo, serviceInfo, uid);
++        }
++        mDevicesByInfo.put(deviceInfo, device);
++        if (bluetoothDevice != null) {
++            mBluetoothDevices.put(bluetoothDevice, device);
++        }
++
++        synchronized (mClients) {
++            for (Client c : mClients.values()) {
++                c.deviceAdded(device);
++            }
++        }
++
++        return deviceInfo;
++    }
++
++    // synchronize on mDevicesByInfo
++    private void removeDeviceLocked(Device device) {
++        IMidiDeviceServer server = device.getDeviceServer();
++        if (server != null) {
++            mDevicesByServer.remove(server.asBinder());
++        }
++        mDevicesByInfo.remove(device.getDeviceInfo());
++
++        synchronized (mClients) {
++            for (Client c : mClients.values()) {
++                c.deviceRemoved(device);
++            }
++        }
++    }
++
++    private void addPackageDeviceServers(String packageName) {
++        Intent intent = new Intent(MidiDeviceService.SERVICE_INTERFACE).setPackage(packageName);
++        List<ResolveInfo> resolveInfos = mPackageManager.queryIntentServices(intent,
++                PackageManager.GET_META_DATA);
++        if (resolveInfos == null) return;
++        for (ResolveInfo resolveInfo : resolveInfos) {
++            addPackageDeviceServer(resolveInfo.serviceInfo);
++        }
++    }
++
++    private static final String[] EMPTY_STRING_ARRAY = new String[0];
++
++    private void addPackageDeviceServer(ServiceInfo serviceInfo) {
++        XmlResourceParser parser = null;
++
++        try {
++            parser = serviceInfo.loadXmlMetaData(mPackageManager,
++                    MidiDeviceService.SERVICE_INTERFACE);
++            if (parser == null) return;
++
++            // ignore virtual device servers that do not require the correct permission
++            if (!android.Manifest.permission.BIND_MIDI_DEVICE_SERVICE.equals(
++                    serviceInfo.permission)) {
++                Log.w(TAG, "Skipping MIDI device service " + serviceInfo.packageName
++                        + ": it does not require the permission "
++                        + android.Manifest.permission.BIND_MIDI_DEVICE_SERVICE);
++                return;
++            }
++
++            Bundle properties = null;
++            int numInputPorts = 0;
++            int numOutputPorts = 0;
++            boolean isPrivate = false;
++            ArrayList<String> inputPortNames = new ArrayList<String>();
++            ArrayList<String> outputPortNames = new ArrayList<String>();
++
++            while (true) {
++                int eventType = parser.next();
++                if (eventType == XmlPullParser.END_DOCUMENT) {
++                    break;
++                } else if (eventType == XmlPullParser.START_TAG) {
++                    String tagName = parser.getName();
++                    if ("device".equals(tagName)) {
++                        if (properties != null) {
++                            Log.w(TAG, "nested <device> elements in metadata for "
++                                + serviceInfo.packageName);
++                            continue;
++                        }
++                        properties = new Bundle();
++                        properties.putParcelable(MidiDeviceInfo.PROPERTY_SERVICE_INFO, serviceInfo);
++                        numInputPorts = 0;
++                        numOutputPorts = 0;
++                        isPrivate = false;
++
++                        int count = parser.getAttributeCount();
++                        for (int i = 0; i < count; i++) {
++                            String name = parser.getAttributeName(i);
++                            String value = parser.getAttributeValue(i);
++                            if ("private".equals(name)) {
++                                isPrivate = "true".equals(value);
++                            } else {
++                                properties.putString(name, value);
++                            }
++                        }
++                    } else if ("input-port".equals(tagName)) {
++                        if (properties == null) {
++                            Log.w(TAG, "<input-port> outside of <device> in metadata for "
++                                + serviceInfo.packageName);
++                            continue;
++                        }
++                        numInputPorts++;
++
++                        String portName = null;
++                        int count = parser.getAttributeCount();
++                        for (int i = 0; i < count; i++) {
++                            String name = parser.getAttributeName(i);
++                            String value = parser.getAttributeValue(i);
++                            if ("name".equals(name)) {
++                                portName = value;
++                                break;
++                            }
++                        }
++                        inputPortNames.add(portName);
++                    } else if ("output-port".equals(tagName)) {
++                        if (properties == null) {
++                            Log.w(TAG, "<output-port> outside of <device> in metadata for "
++                                + serviceInfo.packageName);
++                            continue;
++                        }
++                        numOutputPorts++;
++
++                        String portName = null;
++                        int count = parser.getAttributeCount();
++                        for (int i = 0; i < count; i++) {
++                            String name = parser.getAttributeName(i);
++                            String value = parser.getAttributeValue(i);
++                            if ("name".equals(name)) {
++                                portName = value;
++                                break;
++                            }
++                        }
++                        outputPortNames.add(portName);
++                    }
++                } else if (eventType == XmlPullParser.END_TAG) {
++                    String tagName = parser.getName();
++                    if ("device".equals(tagName)) {
++                        if (properties != null) {
++                            if (numInputPorts == 0 && numOutputPorts == 0) {
++                                Log.w(TAG, "<device> with no ports in metadata for "
++                                    + serviceInfo.packageName);
++                                continue;
++                            }
++
++                            int uid;
++                            try {
++                                ApplicationInfo appInfo = mPackageManager.getApplicationInfo(
++                                        serviceInfo.packageName, 0);
++                                uid = appInfo.uid;
++                            } catch (PackageManager.NameNotFoundException e) {
++                                Log.e(TAG, "could not fetch ApplicationInfo for "
++                                        + serviceInfo.packageName);
++                                continue;
++                            }
++
++                            synchronized (mDevicesByInfo) {
++                                addDeviceLocked(MidiDeviceInfo.TYPE_VIRTUAL,
++                                    numInputPorts, numOutputPorts,
++                                    inputPortNames.toArray(EMPTY_STRING_ARRAY),
++                                    outputPortNames.toArray(EMPTY_STRING_ARRAY),
++                                    properties, null, serviceInfo, isPrivate, uid);
++                            }
++                            // setting properties to null signals that we are no longer
++                            // processing a <device>
++                            properties = null;
++                            inputPortNames.clear();
++                            outputPortNames.clear();
++                        }
++                    }
++                }
++            }
++        } catch (Exception e) {
++            Log.w(TAG, "Unable to load component info " + serviceInfo.toString(), e);
++        } finally {
++            if (parser != null) parser.close();
++        }
++    }
++
++    private void removePackageDeviceServers(String packageName) {
++        synchronized (mDevicesByInfo) {
++            Iterator<Device> iterator = mDevicesByInfo.values().iterator();
++            while (iterator.hasNext()) {
++                Device device = iterator.next();
++                if (packageName.equals(device.getPackageName())) {
++                    iterator.remove();
++                    removeDeviceLocked(device);
++                }
++            }
++        }
++    }
++
++    @Override
++    public void dump(FileDescriptor fd, PrintWriter pw, String[] args) {
++        if (mContext.checkCallingOrSelfPermission(android.Manifest.permission.DUMP)
++                != PackageManager.PERMISSION_GRANTED) {
++            pw.println("Permission Denial: can't dump MidiService");
++            return;
++        }
++        pw.println("MIDI Manager State: " + (mStarted ? "started" : "not used yet"));
++        synchronized (mDevicesByInfo) {
++            for (Device device : mDevicesByInfo.values()) pw.println("  " + device);
++        }
++        synchronized (mClients) {
++            for (Client client : mClients.values()) pw.println("  " + client);
++        }
++    }
++}
+diff --git a/services/java/com/android/server/pm/PackageManagerService.java b/services/java/com/android/server/pm/PackageManagerService.java
+index d93c23ae..94dc4dd5 100644
+--- a/services/java/com/android/server/pm/PackageManagerService.java
++++ b/services/java/com/android/server/pm/PackageManagerService.java
+@@ -1038,7 +1038,8 @@ public class PackageManagerService extends IPackageManager.Stub {
+             readPermissions();
+             for (String name : new String[] { "android.software.webview", "android.software.app_widgets",
+                     "android.software.input_methods", "android.hardware.audio.output",   // jbr [sBEHS]
+-                    "android.software.companion_device_setup" }) {   // jbr [AC210]
++                    "android.software.companion_device_setup",   // jbr [AC210]
++                    "android.software.midi" }) {   // jbr [AC237]: virtual devices need no hardware
+                 if (!mAvailableFeatures.containsKey(name)) {
+                     final FeatureInfo feature = new FeatureInfo();
+                     feature.name = name;
+-- 
+2.56.1
+

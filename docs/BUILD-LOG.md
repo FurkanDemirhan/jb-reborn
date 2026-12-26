@@ -910,3 +910,6 @@ Real regression: `com.eblan.launcher` crashed because `UserManager.isUserRunning
 
 ### 2026-12-25 — r141 on the phone: apps that fail in QEMU, Settings pages
 24 of the 28 start (all three HiddenApiBypass apps no longer crash there; rootlessjamesdsp and wifi_password_manager run, dsusideloader needs hidden API calls that this ROM cannot give), notificationalerter opens our repaired page, fourthtools (okhttp 5) and natural_revenge (libGDX, 3D) run after one tap on "Open with a newer Android version": **27 of 28**. Settings: 123 pages opened, 1 crash left (`WifiSettingsForSetupWizardXL`, a tablet layout that is not in this build; only by explicit intent). Traps: a wait loop with `pgrep -f NAME` finds the shell that contains NAME in its own command line; the crash dialog blocks `am start -W`.
+
+### 2026-12-26 — AC237 (MIDI)
+4.2.2 `aidl` has no FileDescriptor ("unknown return type"): the MIDI server passes ParcelFileDescriptor. Android 10 sources need their `android.annotation.*` uses removed. `services.jar` is compiled into `boot.oat`: replacing only `services.jar` in an image changes nothing. `framework.jar` classes must be refreshed (`scripts/refresh-fwclasses.sh`) before the self-test compiles.
